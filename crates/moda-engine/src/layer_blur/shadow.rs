@@ -45,10 +45,6 @@ use moda_scene::Scene;
 use crate::backdrop::plan::{PlanCtx, Rect};
 use crate::seams::{CaptureBlend, LayerBlurGroup, LayerFilters, ShadowFilter, ShadowPass};
 
-/// wgpu texture dimension ceiling (as the layer blur).
-const MAX_TEXTURE_DIM: f64 = 8192.0;
-/// Capture area budget (as the layer blur): beyond it the capture scale drops.
-const MAX_CAPTURE_AREA_PX: f64 = 4096.0 * 4096.0;
 /// Empty border kept around the capture, in capture px: samples past the
 /// capture clamp to its edge, which must read "no shape".
 const EDGE_PX: f64 = 2.0;
@@ -468,6 +464,7 @@ pub(crate) fn plan_shadow_group(
     items: Vec<crate::seams::DrawItem>,
     bounds: Rect,
     node_opacity: f64,
+    diagnostics: &mut Vec<String>,
 ) -> Option<LayerBlurGroup> {
     let blur_scale = node_blur_scale(scene, node);
     let shadow = |color: &moda_scene::value::Value, opacity: f64, blur: f64, ox: f64, oy: f64, behind| {
@@ -539,6 +536,10 @@ pub(crate) fn plan_shadow_group(
         .map(|s| s.offset.0.abs().max(s.offset.1.abs()) + s.reach)
         .fold(0.0, f64::max);
     if !reach.is_finite() {
+        diagnostics.push(format!(
+            "{}: shadow read extent exceeds the floating-point coordinate range",
+            node.id()
+        ));
         return None;
     }
     let canvas_scale = ctx.canvas_target_scale().max(1e-4);
@@ -564,24 +565,8 @@ pub(crate) fn plan_shadow_group(
         };
         region = region.intersect(&reachable)?;
     }
-    // Full target resolution, reduced only to fit the texture limits.
-    let mut zoom = canvas_scale;
-    let edge = |zoom: f64| EDGE_PX / zoom;
-    let dims = |zoom: f64| {
-        (
-            (region.w + 2.0 * edge(zoom)) * zoom,
-            (region.h + 2.0 * edge(zoom)) * zoom,
-        )
-    };
-    let (w, h) = dims(zoom);
-    if w.max(h) > MAX_TEXTURE_DIM {
-        zoom *= MAX_TEXTURE_DIM / w.max(h);
-    }
-    let (w, h) = dims(zoom);
-    if w * h > MAX_CAPTURE_AREA_PX {
-        zoom *= (MAX_CAPTURE_AREA_PX / (w * h)).sqrt();
-    }
-    let e = edge(zoom);
+    let zoom = canvas_scale;
+    let e = EDGE_PX / zoom;
     region = Rect {
         x: region.x - e,
         y: region.y - e,
@@ -631,23 +616,27 @@ pub(crate) fn plan_shadow_group(
     let block = {
         let mut r = shadows.iter().map(|s| s.reach * zoom).fold(0.0, f64::max);
         let mut b = 1.0;
-        while r > crate::layer_blur::exec::PROGRESSIVE_BLUR_MAX_TAPS as f64 {
+        while r > crate::layer_blur::exec::PROGRESSIVE_BLUR_MAX_TAPS as f64
+            && b <= f64::from(u32::MAX)
+        {
             r /= 2.0;
             b *= 2.0;
         }
         b
     };
-    let whole_blocks = |v: f64| {
-        let v = whole(v);
-        let padded = (v / block).ceil() * block;
-        if padded <= MAX_TEXTURE_DIM {
-            padded
-        } else {
-            v
-        }
-    };
-    let width_px = whole_blocks(region.w * zoom).clamp(1.0, MAX_TEXTURE_DIM) as u32;
-    let height_px = whole_blocks(region.h * zoom).clamp(1.0, MAX_TEXTURE_DIM) as u32;
+    let whole_blocks = |v: f64| (whole(v) / block).ceil() * block;
+    let size = [region.w, region.h].map(|v| whole_blocks(v * zoom));
+    if size
+        .iter()
+        .any(|v| !v.is_finite() || *v > f64::from(u32::MAX))
+    {
+        diagnostics.push(format!(
+            "{}: shadow capture exceeds the 32-bit pixel coordinate range",
+            node.id()
+        ));
+        return None;
+    }
+    let [width_px, height_px] = size.map(|v| v.max(1.0) as u32);
     region.w = width_px as f64 / zoom;
     region.h = height_px as f64 / zoom;
     if width_px < 2 || height_px < 2 {
@@ -659,12 +648,13 @@ pub(crate) fn plan_shadow_group(
             color: s.color,
             offset_px: [(s.offset.0 * zoom) as f32, (s.offset.1 * zoom) as f32],
             radius_px: (s.reach * zoom) as f32,
+            ellipse: None,
             show_behind: s.show_behind,
             center: s.center,
         })
         .collect();
     Some(LayerBlurGroup {
-        items,
+        content: crate::seams::CaptureContent::new(items, Vec::new(), Default::default()),
         region_canvas: [region.x, region.y, region.w, region.h],
         extent_canvas: [region.x, region.y, region.w, region.h],
         width_px,
@@ -683,8 +673,6 @@ pub(crate) fn plan_shadow_group(
             ..Default::default()
         },
         cache_key: None,
-        coverage: Vec::new(),
-        masks: Default::default(),
     })
 }
 
@@ -724,9 +712,10 @@ pub fn draw_bounds(item: &crate::seams::DrawItem) -> Option<[f64; 4]> {
 
 /// Endpoints of each nonempty alpha row. Their four pixel corners suffice for
 /// the extrema under any affine placement, including a rotated colour glyph.
-fn alpha_row_corners(rgba: &[u8], width: u32, mut point: impl FnMut(f32, f32)) {
-    for (y, row) in rgba.chunks_exact(width as usize * 4).enumerate() {
-        let mut ink = row.chunks_exact(4).enumerate().filter(|(_, p)| p[3] > 0);
+fn alpha_row_corners(rgba: &[u8], width: u32, half: bool, mut point: impl FnMut(f32, f32)) {
+    let stride = if half { 8 } else { 4 };
+    for (y, row) in rgba.chunks_exact(width as usize * stride).enumerate() {
+        let mut ink = row.chunks_exact(stride).enumerate().filter(|(_, p)| if half { p[6] != 0 || p[7] != 0 } else { p[3] != 0 });
         if let Some((left, _)) = ink.next() {
             let right = ink.next_back().map_or(left, |(x, _)| x) + 1;
             for x in [left, right] {
@@ -738,18 +727,15 @@ fn alpha_row_corners(rgba: &[u8], width: u32, mut point: impl FnMut(f32, f32)) {
 
 fn geometry_extents(items: &[crate::seams::DrawItem], vertices: bool) -> Option<ItemExtents> {
     use crate::seams::DrawItem;
-    let mut min = (f64::INFINITY, f64::INFINITY);
-    let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut add = |m: &[f32; 16], x: f32, y: f32| {
-        let (x, y) = (x as f64, y as f64);
-        let cx = m[0] as f64 * x + m[4] as f64 * y + m[12] as f64;
-        let cy = m[1] as f64 * x + m[5] as f64 * y + m[13] as f64;
-        if cx.is_finite() && cy.is_finite() {
-            min = (min.0.min(cx), min.1.min(cy));
-            max = (max.0.max(cx), max.1.max(cy));
-        }
-    };
+    let mut extent = moda_scene::transform::TransformedExtent::default();
     for item in items {
+        if let DrawItem::Body { paint: crate::seams::BodyPaint::Instances { run, parent }, .. } = item {
+            if let Some(bounds) = run.world_extents(*parent, |_, _| {}) {
+                extent.include(bounds);
+            }
+            continue;
+        }
+        let mut add = |m: &[f32; 16], x, y| extent.add(m, x, y);
         match item {
             DrawItem::Body { geometry, instance, .. } if vertices => {
                 for p in geometry.positions.chunks_exact(2) {
@@ -798,7 +784,7 @@ fn geometry_extents(items: &[crate::seams::DrawItem], vertices: bool) -> Option<
                                     // Use the two triangles' collected f32 corners. Round the projected
                                     // texel edge once, as for CPU-collected glyph bounds.
                                     let [x0, y0, x1, y1, x2, y2, x3, y3] = glyph.corners.map(f64::from);
-                                    alpha_row_corners(&img.rgba, img.width, |x, y| {
+                                    alpha_row_corners(&img.rgba, img.width, false, |x, y| {
                                         let u = f64::from(x) / f64::from(img.width);
                                         let v = f64::from(y) / f64::from(img.height);
                                         let (x, y) = if u >= v {
@@ -830,7 +816,7 @@ fn geometry_extents(items: &[crate::seams::DrawItem], vertices: bool) -> Option<
                         let raster = &dq.raster;
                         let sx = raster.logical_w as f32 / raster.width as f32;
                         let sy = raster.logical_h as f32 / raster.height as f32;
-                        alpha_row_corners(&raster.rgba, raster.width, |x, y| add(m, x0 + x*sx, y0 + y*sy));
+                        alpha_row_corners(&raster.rgba, raster.width, raster.working_half, |x, y| add(m, x0 + x*sx, y0 + y*sy));
                         continue;
                     }
                     for (px, py) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
@@ -891,7 +877,7 @@ fn geometry_extents(items: &[crate::seams::DrawItem], vertices: bool) -> Option<
             _ => {}
         }
     }
-    (min.0 <= max.0 && min.1 <= max.1).then_some(ItemExtents { min, max })
+    extent.bounds().map(|[l, t, r, b]| ItemExtents { min: (l, t), max: (r, b) })
 }
 
 /// The ordered rectangle union used by capture and capture-local isolation bounds.

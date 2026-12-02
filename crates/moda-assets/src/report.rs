@@ -434,31 +434,8 @@ pub fn summarize_runtime_events(
     summary
 }
 
-/// The one place the label's text lives. Both the public constant and the match
-/// prefix below expand from it, because as two independent literals they can
-/// DESYNC — and that failure is silent and maximally misleading: the numerator
-/// matches nothing while the denominator keeps counting, so every render reads as
-/// 100% healthy vector, the exact shape of the bug this file exists to measure.
-macro_rules! vector_lane_label {
-    () => {
-        "vector→msdf"
-    };
-}
-
-/// The label the page-global vector lane stamps on its declines
-/// (`renderWithVector` → false → `renderWithMsdf`).
-///
-/// Load-bearing in TWO places that must agree: the numerator's prefix match here,
-/// and the denominator's gate at the draw site (`moda_engine::text_draw`, which
-/// counts a served node only for THIS lane). The hybrid arm and the
-/// effects/kinetic reroute go through the same builder under different labels; if
-/// they fed the same counters, the vector share would read healthier than reality
-/// whenever `NATIVE_RENDER_TEXT_ENGINE=hybrid`.
-pub const VECTOR_LANE_LABEL: &str = vector_lane_label!();
-
-/// [`VECTOR_LANE_LABEL`] as it appears at the start of a recorded reason/cause.
-const VECTOR_TO_MSDF_PREFIX: &str = concat!(vector_lane_label!(), ":");
-
+/// The label the page-global vector lane uses when it falls back to MSDF.
+pub const VECTOR_LANE_LABEL: &str = "vector→msdf";
 
 /// Record one text node served by the page-global vector lane
 /// ([`VECTOR_LANE_LABEL`]) — the denominator of `vector_lane_msdf_fallbacks`.

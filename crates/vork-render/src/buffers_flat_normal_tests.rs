@@ -13,7 +13,7 @@
                 "indices":"i","face_vertex_counts":[3,3]}}});
         let load=|value:serde_json::Value| -> Result<geometry::Geometry> {
             let scene: ::vork_scene::v2::Scene=::vork_scene::v2::from_test_value(value)?;
-            geometry_v2(&SceneBuffers::decode(&scene,Path::new("."))?,&scene.geometry["mesh"],&["_marker".into()],4,None)
+            geometry_v2(&scene,"mesh",&SceneBuffers::decode(&scene,Path::new("."))?,&["_marker".into()],4,None)
         };
         let flat=load(input.clone())?;
         assert_eq!(flat.indices,vec![0,1,2,3,4,5]);

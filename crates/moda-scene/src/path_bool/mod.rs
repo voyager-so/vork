@@ -91,10 +91,6 @@ use crate::value::{json, Value};
 /// JSON keys, same `apply_affine`) rather than defining a second one.
 pub use crate::blend::BlendPathPoint as PathPoint;
 
-/// Public so moda-engine can assert it still equals the tessellator's
-/// `MAX_PATH_SEGMENTS`; see the constant's own doc comment.
-pub use solve::MAX_RESULT_POINTS;
-
 pub use pathfinder::{
     pathfinder_paths, pathfinder_paths_json, OperandPaint, PathfinderOp, PathfinderOutcome,
     PathfinderPiece, PathfinderRequest,

@@ -28,16 +28,16 @@
     }
 
     #[test]
-    fn text_clip_uses_only_the_glyph_batches_built_for_this_frame() -> Result<()> {
+    fn text_clip_builds_glyphs_for_its_live_occurrence() -> Result<()> {
         use serde_json::json;
         let doc = css_document(json!([
             {"name":"group","children":[{"name":"clip","type":"text","content":"A","font-size":48,
                 "font":concat!(env!("CARGO_MANIFEST_DIR"), "/../vork-std/tests/fonts/LiberationSans-Regular.ttf")}]},
             {"type":"path","d":"M0 0H100V100H0Z","fill":"red","clip-path":"clip"}
         ]), json!([{"tracks":[{"path":["nodes","group","scale"],"keys":[[0,[0,1,1]],[1,[1,1,1]]]}]}]));
-        for (at, empty) in [(0., true), (1., false), (0., true)] {
+        for at in [0., 1., 0.] {
             doc.frame(&vork_time::Request::Numeric(at))?;
-            assert_eq!(doc.plan(&[])?.items.is_empty(), empty, "text clip at {at}");
+            assert!(!doc.plan(&[])?.items.is_empty(), "text clip at {at}");
         }
         Ok(())
     }
@@ -108,7 +108,9 @@
         if std::env::var_os(CHILD).is_none() {
             let name = std::thread::current().name().unwrap().to_owned();
             ensure!(std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", &name, "--ignored"]).env(CHILD, "1").status()?.success(), "matte publication test failed");
+                // An unoptimized Worker::render frame exceeds libtest's default thread stack.
+                .args(["--exact", &name, "--ignored"]).env(CHILD, "1").env("RUST_MIN_STACK", "16777216")
+                .status()?.success(), "matte publication test failed");
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
@@ -121,20 +123,27 @@
                 {"name":"matte","type":"path","d":"M0 0H64V64H0Z","fill":{"image":"film"}},
                 {"name":"body","type":"path","d":"M0 0H64V64H0Z","mask":"matte","fill":"red","stroke":"white","stroke-width":1}]});
         let mut worker = Worker::new();
+        // A worker prepares candidate installations only after it has rendered a delivery.
+        // A paint-only canvas establishes that delivery while leaving the image store empty.
+        let shot = crate::shot::Shot { out: vec![base.join("look.png").into()], ..Default::default() };
+        let plain = json!({"version":2,"composition":{"space":"2d"},"render":{"resolution":[64,64]},
+            "nodes":[{"type":"path","d":"M0 0H64V64H0Z","fill":"white"}]});
+        worker.open(Source::Document { document: plain, base })?;
+        worker.render(shot.clone())?;
+        worker.close();
         image::RgbaImage::from_pixel(1, 1, image::Rgba([255u8; 4])).save(base.join("still.png"))?;
         let mut rejected = doc.clone();
         rejected["images"]["film"]["file"] = json!("still.png");
-        rejected["nodes"][1]["stroke-dasharray"] = json!([0.00001, 0.00001]);
+        rejected["nodes"][1]["stroke-dasharray"] = json!([1e-9, 1e-9]);
         assert!(installed().is_none());
         let before = store_generation();
         let error = worker.open(Source::Document { document: rejected, base }).unwrap_err();
-        assert!(format!("{error:#}").contains("stroke-dasharray expansion"), "{error:#}");
+        assert!(format!("{error:#}").contains("stroke-dasharray exceeds the 32-bit draw vertex budget"), "{error:#}");
         assert!(store_generation() > before, "the rejected open must have published its image");
         assert!(installed().is_none(), "the first refusal must restore the empty store");
 
         worker.open(Source::Document { document: doc.clone(), base })?;
-        let shot = crate::shot::Shot { out: vec![base.join("look.png").into()], ..Default::default() };
-        doc["nodes"][1]["stroke-dasharray"] = json!([0.00001, 0.00001]);
+        doc["nodes"][1]["stroke-dasharray"] = json!([1e-9, 1e-9]);
         for (file, swap) in [("a.mp4", false), ("b.mp4", true)] {
             worker.render(shot.clone())?;
             doc["images"]["film"]["file"] = file.into();
@@ -142,7 +151,7 @@
             let before = store_generation();
             let error = worker.open(Source::Document { document: doc.clone(), base }).unwrap_err();
             let message = format!("{error:#}");
-            assert!(message.contains("update scene") && message.contains("stroke-dasharray expansion"), "{message}");
+            assert!(message.contains("update scene") && message.contains("stroke-dasharray exceeds the 32-bit draw vertex budget"), "{message}");
             // Observe at the refused open itself, before another render can publish.
             // Restoring an unchanged store does not advance its resource generation.
             let after = store_generation();
@@ -202,7 +211,7 @@
     }
 
     #[test]
-    fn css_blur_plans_at_large_target_sigmas() -> Result<()> {
+    fn css_blur_plans_large_sigmas_and_names_unaddressable_captures() -> Result<()> {
         for group in [false, true] {
             for (sigma, scale) in [
                 (100., 1.), (100.01, 1.), (128., 1.), (500., 1.),
@@ -216,7 +225,13 @@
                 node["scale"] = serde_json::json!([scale, scale, 1.]);
                 let doc = css_document(serde_json::json!([node]), serde_json::json!([]));
                 let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
-                doc.plan_snapshot(&frame, &[])?;
+                let plan = doc.plan_snapshot(&frame, &[]);
+                if sigma == 1e30 {
+                    let error = plan.err().expect("capture exceeds pixel coordinate range");
+                    assert!(format!("{error:#}").contains("layer capture exceeds the 32-bit pixel coordinate range"), "{error:#}");
+                } else {
+                    plan?;
+                }
             }
         }
         Ok(())
@@ -242,14 +257,14 @@
 
     #[test]
     #[ignore = "requires real GPU and pinned Slang"]
-    fn budget_bound_gaussian_preserves_translated_coverage() -> Result<()> {
+    fn native_tiled_gaussian_preserves_translated_coverage() -> Result<()> {
         let renderer = Renderer::new()?;
         let engine = crate::canvas_draw::Engine::new_picture(
             &renderer, true, v2::WorkingColorSpace::LinearRec709)?;
         let (width, height) = (8192, 768);
         for phase in [0.0, 0.25, 0.5, 0.75] {
-            // Offscreen contours fix a roughly 6000 × 6700 capture. Its sides
-            // fit individually, but their product forces the area reduction.
+            // Offscreen contours extend the artwork past the former area budget.
+            // Only the visible window and its filter support need storage.
             let x = 4096.0 + phase;
             let path = format!("M-64 64h1v640h-1Z M{x} 64h0.5v640h-0.5Z M6000 6700h1v1h-1Z");
             let scene = Scene::from_json(&serde_json::to_vec(&serde_json::json!({
@@ -264,9 +279,11 @@
                 moda_engine::seams::DrawItem::LayerBlurComposite { group, .. } => Some(group),
                 _ => None,
             }).expect("filtered strip");
+            let [_, _, extent_w, extent_h] = group.extent_canvas;
+            assert!(extent_w * extent_h > 4096. * 4096.);
             let [_, _, w, h] = group.region_canvas;
-            assert!(w.max(h) < 8192. && w*h > 4096.*4096.);
-            assert!(f64::from(group.width_px) / w < 0.7);
+            assert!(h < extent_h, "the offscreen contour should be cropped");
+            assert_eq!([group.width_px, group.height_px], [w.ceil() as u32, h.ceil() as u32]);
             let texture = engine.render_to_texture(&plan)?;
             let rgba = moda_engine::readback::read_texture_rgba16f(
                 &renderer.device, &renderer.queue, &texture, width, height)?;
@@ -1056,12 +1073,14 @@
         let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
         let nodes: Vec<_> = doc.items.iter().map(|item| &item.node).collect();
         let fonts = doc.fonts.clone();
-        let draws: HashMap<_, _> = frame.batches().map(|d| ((d.item, d.sub), d.clone())).collect();
+        let draws: HashMap<_, _> = (0..frame.values.len()).flat_map(|item| {
+            frame.draws[item].iter().enumerate().map(move |(sub, draw)| ((item, sub), draw.clone()))
+        }).collect();
         let builder: crate::canvas_draw::CanvasTextBuilder = std::rc::Rc::new(move |item, sub, model, z, clip, scale, opacity, _| {
             let mut placed: Draw = draws.get(&(item, sub)).context("a text batch the frame did not plan")?.clone();
             placed.model = model;
             Arc::make_mut(&mut placed.spec).opacity = opacity;
-            fonts.build(&placed, z, clip, scale)
+            fonts.build(&placed, z, clip, scale, None)
         });
         let mut values = frame.values.clone();
         let mut retained = crate::canvas_draw::Retained::new(&doc.page, &nodes, &values)?;
@@ -1245,6 +1264,14 @@
 
     #[test]
     fn plain_text_placement_preserves_glyph_records_and_content_replans() -> Result<()> {
+        // These assertions require an unchanged process asset generation.
+        const CHILD: &str = "VORK_TEST_PLAIN_TEXT_PLACEMENT";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            ensure!(std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &name]).env(CHILD, "1").status()?.success(), "text placement test failed");
+            return Ok(());
+        }
         let scene = Scene::from_json(&serde_json::to_vec(&serde_json::json!({
             "version":2, "composition":{"space":"2d"}, "nodes":[
                 {"name":"shown", "type":"text", "content":"Cache", "font-size":40,
@@ -1321,7 +1348,7 @@
             let scene = Scene::from_json(&serde_json::to_vec(&json)?)?;
             let doc = Document::new(&scene, &port.path())?;
             let nodes: Vec<_> = doc.items.iter().map(|i| &i.node).collect();
-            crate::canvas_draw::install_images(&Default::default(), &nodes, &[])?;
+            crate::canvas_draw::install_images(&Default::default(), &Default::default(), &nodes, &[])?;
             let frames = (duration * fps).round() as usize;
             let mut elapsed = std::time::Duration::ZERO;
             for f in (0..frames).chain((0..frames).rev().step_by(17)) {

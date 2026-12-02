@@ -1,10 +1,12 @@
 //! The displayed-picture clock used by movie textures, canvas readers and soundtracks.
+#[cfg(vork_avformat)]
+mod native;
 mod process;
 mod records;
 mod revision;
 pub use process::{DecoderProcess, PixelPipes, stop_decoders_for_exit};
 pub use vork_inputs::tool_command;
-pub use revision::{MediaBinding, MediaReader, MediaRevision};
+pub use revision::{ApertureFrame, MediaBinding, MediaReader, MediaRevision, Streams};
 
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -121,6 +123,10 @@ impl Probe {
             .args([
                 "-v",
                 "error",
+                // A grid can have many clocks open. One decoder thread bounds each
+                // probe's frame buffers independently of the host's core count.
+                "-threads",
+                "1",
                 "-skip_loop_filter",
                 "all",
                 "-select_streams",
@@ -144,6 +150,7 @@ impl Probe {
             source_raster,
         })
     }
+    #[cfg(test)]
     fn start(command: ProbeCommand) -> Result<(Self, Picture)> {
         let mut probe = Self::spawn(command)?;
         let first = probe.next()?.context("video has no displayed frames")?;
@@ -235,20 +242,33 @@ impl Probe {
     }
 }
 
-/// The audio mixer needs only the first displayed timestamp.
-pub fn first_picture_pts(revision: &MediaRevision) -> Result<i64> {
-    let command = Probe::command(revision, "frame=best_effort_timestamp", None)?;
-    Ok(Probe::start(command)?.1.pts)
+enum PictureReader {
+    #[cfg(vork_avformat)]
+    Native(native::PictureReader),
+    External(Probe),
+}
+
+impl PictureReader {
+    fn validation_prefix(&self) -> Option<usize> {
+        match self {
+            #[cfg(vork_avformat)]
+            Self::Native(reader) => reader.validation_prefix(),
+            Self::External(_) => None,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Picture>> {
+        match self {
+            #[cfg(vork_avformat)]
+            Self::Native(reader) => reader.next(),
+            Self::External(reader) => reader.next(),
+        }
+    }
 }
 
 enum Tail {
     Complete,
-    // Opening an unused source must leave no child reading ahead.
-    Pending {
-        command: Option<ProbeCommand>,
-        first: Picture,
-    },
-    Reading(Probe),
+    Reading(PictureReader),
     Failed(String),
 }
 
@@ -321,24 +341,10 @@ impl State {
 
     fn extend(&mut self) -> Result<bool> {
         let result = (|| {
-            if let Tail::Pending {
-                command,
-                first: expected,
-            } = &mut self.tail
-            {
-                let (mut probe, first) =
-                    Probe::start(command.take().context("missing frame probe")?)?;
-                ensure!(
-                    first == *expected && probe.next()? == self.pending,
-                    "movie changed after opening; reopen the scene"
-                );
-                self.tail = Tail::Reading(probe);
-            }
             let frame = match &mut self.tail {
                 Tail::Complete => return Ok(false),
                 Tail::Failed(error) => anyhow::bail!("{error}"),
                 Tail::Reading(probe) => probe.next()?,
-                Tail::Pending { .. } => unreachable!(),
             };
             self.append(frame)?;
             Ok(frame.is_some())
@@ -373,22 +379,22 @@ pub enum PictureStamp {
 }
 
 impl PictureIndex {
-    pub fn open(revision: &MediaRevision, unrotated_size: [u32; 2]) -> Result<Self> {
-        let source_raster = cfg!(target_os = "macos").then_some(unrotated_size);
-        let (mut probe, first) = Probe::start(Probe::pictures(revision, source_raster)?)?;
-        let second = probe.next()?;
-        drop(probe);
-        let mut state = State::new(first, Tail::Complete);
-        state.append(second)?;
-        if second.is_some() {
-            // Bind the deferred probe to its own cursor while the name is
-            // available. A native session can grow this clock after replacement.
-            state.tail = Tail::Pending {
-                command: Some(Probe::pictures(revision, source_raster)?),
-                first,
-            };
+    fn open(mut reader: PictureReader) -> Result<Self> {
+        let first = reader.next()?.context("video has no displayed frames")?;
+        let validation_prefix = reader.validation_prefix();
+        let mut index = State::new(first, Tail::Reading(reader));
+        if let Some(prefix) = validation_prefix {
+            index.through(prefix)?;
         }
-        Ok(Self(Mutex::new(state)))
+        Ok(Self(Mutex::new(index)))
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.0.lock().unwrap().tail, Tail::Failed(_))
+    }
+
+    pub fn first_pts(&self) -> i64 {
+        self.0.lock().unwrap().first
     }
 
     /// Display-matrix rotation on the first decoded picture, when present.

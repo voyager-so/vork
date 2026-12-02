@@ -52,6 +52,12 @@ fn main() {
          pub static MODULES: &[ShaderSource] = &[\n",
     );
 
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_dir.join("manifest.json")).unwrap())
+            .expect("valid shader manifest");
+    let offset = manifest["pinned_constants"]["STROKE_DEPTH_OFFSET"]
+        .as_f64().expect("numeric STROKE_DEPTH_OFFSET") as f32;
+    let stroke_depth = format!("const STROKE_DEPTH_OFFSET: f32 = {offset:e};");
     let include_dir = wgsl_dir.join("include");
     let expanded_dir = PathBuf::from(env::var("OUT_DIR").unwrap()).join("wgsl");
     fs::create_dir_all(&expanded_dir).unwrap();
@@ -59,7 +65,7 @@ fn main() {
     for path in &paths {
         let id = path.file_stem().unwrap().to_str().unwrap().to_string();
         let raw = fs::read_to_string(path).unwrap();
-        let (source, embed_path) = match expand_includes(&raw, &include_dir, &id) {
+        let (source, embed_path) = match expand_includes(&raw, &include_dir, &id, &stroke_depth) {
             Some(expanded) => {
                 let out = expanded_dir.join(format!("{id}.wgsl"));
                 fs::write(&out, &expanded).unwrap();
@@ -149,9 +155,9 @@ fn working_samples() -> [(&'static str, working_color::WorkingColor); 2] {
     ]
 }
 
-/// Splice every `// #include "<name>"` line from `include_dir`, or `None`
-/// when the module has no include. Includes don't nest.
-fn expand_includes(source: &str, include_dir: &Path, id: &str) -> Option<String> {
+/// Splice shared includes and the generated stroke-depth declaration.
+/// Includes don't nest.
+fn expand_includes(source: &str, include_dir: &Path, id: &str, stroke_depth: &str) -> Option<String> {
     const DIRECTIVE: &str = "// #include \"";
     if !source.lines().any(|l| l.trim().starts_with(DIRECTIVE)) {
         return None;
@@ -165,10 +171,14 @@ fn expand_includes(source: &str, include_dir: &Path, id: &str) -> Option<String>
         let name = rest
             .strip_suffix('"')
             .unwrap_or_else(|| panic!("[{id}] malformed include: {}", line.trim()));
-        let snippet_path = include_dir.join(name);
-        let snippet = fs::read_to_string(&snippet_path)
-            .unwrap_or_else(|e| panic!("[{id}] include {} ({e})", snippet_path.display()));
-        out.push_str(snippet.trim_end_matches('\n'));
+        if name == "stroke-depth.wgsl" {
+            out.push_str(stroke_depth);
+        } else {
+            let snippet_path = include_dir.join(name);
+            let snippet = fs::read_to_string(&snippet_path)
+                .unwrap_or_else(|e| panic!("[{id}] include {} ({e})", snippet_path.display()));
+            out.push_str(snippet.trim_end_matches('\n'));
+        }
         if line.ends_with('\n') {
             out.push('\n');
         }

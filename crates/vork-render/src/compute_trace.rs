@@ -58,7 +58,19 @@ impl Queries {
         let tables=bind("compute query snapshot",&table_layout,&[entry(0,words.as_entire_binding()),entry(1,diagnostics.as_entire_binding()),entry(2,wgpu::BindingResource::AccelerationStructure(&snapshot.tlas)),entry(3,snapshot.rays.alpha.as_entire_binding())]);
         let buffers:Vec<_>=snapshot.rays.hit_buffers.iter().map(|b|match b {rt::HitBuffer::Static(b)=>b.as_entire_buffer_binding(),_=>unreachable!("static query snapshot")}).collect();
         let hits=bind("compute query geometry",&hit_layout,&[entry(0,wgpu::BindingResource::BufferArray(&buffers))]);
-        let source=format!("@group(0) @binding(0) var<storage,read_write> source:array<atomic<u32>>;@group(0) @binding(1) var<storage,read_write> destination:array<atomic<u32>>;@compute @workgroup_size(1) fn main() {{atomicMax(&destination[0],atomicLoad(&source[0]));atomicMin(&destination[1],atomicLoad(&source[1]));let rays=atomicExchange(&source[{}],0u);let before=atomicAdd(&destination[{}],rays);if(before>{}u || rays>{}u-before) {{atomicMax(&destination[0],{}u);atomicMin(&destination[1],1u);}}}}",vork_slang::registry::TRACE_RAYS_WORD,vork_slang::registry::TRACE_RAYS_WORD,vork_slang::registry::TRACE_RAY_LIMIT,vork_slang::registry::TRACE_RAY_LIMIT,vork_slang::registry::TRACE_EXHAUSTED);
+        let low=vork_slang::registry::TRACE_RAYS_WORD;
+        let high=low+1;
+        let source=format!(r#"
+            @group(0) @binding(0) var<storage,read_write> source:array<atomic<u32>>;
+            @group(0) @binding(1) var<storage,read_write> destination:array<atomic<u32>>;
+            @compute @workgroup_size(1) fn main() {{
+                atomicMax(&destination[0],atomicLoad(&source[0]));
+                atomicMin(&destination[1],atomicLoad(&source[1]));
+                let lo=atomicExchange(&source[{low}],0u);
+                let hi=atomicExchange(&source[{high}],0u);
+                let previous=atomicAdd(&destination[{low}],lo);
+                atomicAdd(&destination[{high}],hi+u32(previous>0xffffffffu-lo));
+            }}"#);
         let publish=compute::pipeline_layout(r,&source,"compute query diagnostics",&[Some(false),Some(false)],"main");
         Ok(Self {identity:identity.finalize(),_snapshot:snapshot,diagnostics,global,tables,hits,layouts:[global_layout,table_layout,hit_layout],publish})
     }

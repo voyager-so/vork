@@ -10,6 +10,35 @@
         Document::new(&scene, Path::new(env!("CARGO_MANIFEST_DIR")))
     }
 
+    #[test]
+    fn blank_lines_keep_base_typography_and_source_indices() -> Result<()> {
+        use serde_json::json;
+        let node = |name: &str, content: serde_json::Value| json!({
+            "name":name, "type":"text", "content":content,
+            "font":"../vork-std/tests/fonts/LiberationSans-Regular.ttf",
+            "font-size":80, "line-height":1, "white-space":"pre-line"
+        });
+        let doc = emoji_doc(json!([
+            node("blank", json!("\nH\n\nH\n")),
+            node("control", json!([
+                {"content":"H","fill":"transparent"}, {"content":"\nH\n"},
+                {"content":"H","fill":"transparent"}, {"content":"\nH\n"},
+                {"content":"H","fill":"transparent"}
+            ]))
+        ]), json!([]))?;
+        let blank = doc.text_item(&doc.items[0]).unwrap();
+        let control = doc.text_item(&doc.items[1]).unwrap();
+        assert_eq!(blank.layout.metrics.len(), 5);
+        assert_eq!(blank.layout.height, control.layout.height);
+        for (blank, control) in blank.layout.metrics.iter().zip(&control.layout.metrics) {
+            assert_eq!(blank[1], control[1], "each line has the same baseline");
+        }
+        assert_eq!(blank.code_points, 6);
+        assert_eq!(blank.units[&TextUnit::Glyphs], [vec![1], vec![4]]);
+        assert_eq!(blank.units[&TextUnit::Lines], [vec![], vec![1], vec![], vec![4], vec![]]);
+        Ok(())
+    }
+
     const WIDE: &str = "../moda-text/tests/fonts/colour/Wide.ttf";
     const NARROW: &str = "../moda-text/tests/fonts/colour/Narrow.ttf";
 
@@ -24,7 +53,7 @@
         let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
         let mut emojis = Vec::new();
         for draw in frame.batches() {
-            if let Some(batch) = doc.fonts.build(draw, 0., [0., 0., 2048., 2048.], scale)? {
+            if let Some(batch) = doc.fonts.build(draw, 0., [0., 0., 2048., 2048.], scale, None)? {
                 emojis.extend(batch.vector.as_ref().unwrap().emojis.iter().cloned());
             }
         }
@@ -45,7 +74,7 @@
                     {"font":[first,second],"content":"✅"},{"font":[second,first],"content":"✅"}]}
             ]), json!([]))?;
             for (item, width) in doc.items.iter().zip([advances[0], advances[1], advances.iter().sum()]) {
-                assert_eq!(item.text.as_ref().unwrap().layout.metrics[0][0], width);
+                assert_eq!(doc.text_item(item).unwrap().layout.metrics[0][0], width);
             }
             let ops = emoji_ops(&doc, 1.)?;
             let engine = doc.fonts.host.canvas_engine();
@@ -112,7 +141,7 @@
         for draw in frame.batches() {
             let mut draw = draw.clone();
             Arc::make_mut(&mut draw.spec).opacity = 0.5;
-            if let Some(batch) = doc.fonts.build(&draw, 0., [0.,0.,512.,512.], 1.)? {
+            if let Some(batch) = doc.fonts.build(&draw, 0., [0.,0.,512.,512.], 1., None)? {
                 for glyph in &batch.vector.as_ref().unwrap().emojis {
                     if glyph.effect.is_some() { strokes.push(glyph.cluster.clone()); }
                     else { base.push((glyph.cluster.clone(), glyph.opacity)); }
@@ -131,7 +160,7 @@
         use serde_json::json;
         let node = json!([{"type":"text","name":"title","font":WIDE,"font-size":100,"content":"✅"}]);
         let rest = emoji_doc(node.clone(), json!([]))?;
-        let text = rest.items[0].text.as_ref().unwrap();
+        let text = rest.text_item(&rest.items[0]).unwrap();
         let ink = text.layout.vector.as_ref().unwrap().code_point_boxes(1)[0].unwrap();
         let baseline = text.layout.metrics[0][1];
         for (got, expected) in ink.into_iter().zip([10.,baseline-60.,80.,baseline]) {
@@ -213,7 +242,7 @@
     fn text_units_preserve_unicode_spaces_and_blank_lines() -> Result<()> {
         for content in ["A\u{a0}\u{a0}B", "\u{2007}A\u{202f}", "A\n\nB"] {
             let doc = document(content, serde_json::json!({"white-space":"pre-line"}))?;
-            let text = doc.items[0].text.as_ref().unwrap();
+            let text = doc.text_item(&doc.items[0]).unwrap();
             assert_eq!(text.code_points, content.chars().count(), "{content:?}");
             assert_eq!(text.units[&TextUnit::Glyphs].len(), v2::unit_ranges(content, TextUnit::Glyphs).len(), "{content:?}");
         }
@@ -240,7 +269,7 @@
     fn sanitized_controls_do_not_lose_the_following_ink_box() -> Result<()> {
         let content = format!("A{}B", "\u{2060}".repeat(16));
         let doc = document(&content, serde_json::json!({}))?;
-        let boxes = doc.items[0].text.as_ref().unwrap().layout.vector.as_ref().unwrap().code_point_boxes(content.chars().count());
+        let boxes = doc.text_item(&doc.items[0]).unwrap().layout.vector.as_ref().unwrap().code_point_boxes(content.chars().count());
         assert!(boxes[17].is_some(), "B keeps its authored character index after sanitization");
         Ok(())
     }
@@ -255,7 +284,7 @@
         let regular = make(serde_json::json!({}))?;
         let heavy = make(serde_json::json!({"font-weight":800}))?;
         let explicit = make(serde_json::json!({"font-variation-settings":"'wght' 800"}))?;
-        let boxes = |doc: &Document| doc.items[0].text.as_ref().unwrap().layout.vector.as_ref().unwrap().code_point_boxes("Hamburgefonts".chars().count());
+        let boxes = |doc: &Document| doc.text_item(&doc.items[0]).unwrap().layout.vector.as_ref().unwrap().code_point_boxes("Hamburgefonts".chars().count());
         assert_ne!(boxes(&regular), boxes(&heavy));
         assert_eq!(boxes(&heavy), boxes(&explicit));
         Ok(())
@@ -275,7 +304,7 @@
             ("©️", serde_json::json!([{"content":"A©","fill":"black"},{"content":"\u{2060}️B","fill":"white"}])),
         ] {
             let doc = document("", serde_json::json!({"content":content}))?;
-            let text = doc.items[0].text.as_ref().unwrap();
+            let text = doc.text_item(&doc.items[0]).unwrap();
             let boxes = text.layout.vector.as_ref().unwrap().code_point_boxes(text.code_points);
             let [left, top, right, bottom] = boxes[1].expect("the emoji has a measured box");
             assert!(right > left && bottom > top);

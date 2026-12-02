@@ -24,12 +24,12 @@ pub struct Image {
     #[serde(default)]
     #[schemars(extend("x-source" = "Blender 5.2.1 Image.colorspace_settings.name", "x-help-path" = "image.color_space", "x-help" = "sRGB|Display P3|Linear Rec.709|Linear Rec.2020|ACEScg|Non-Color|null; omitted/null: embedded colour description, else hdr/exr/ies linear Rec.709 and other files sRGB"))]
     pub color_space: Option<ColorSpace>,
-    #[serde(default)]
-    #[schemars(extend("x-source" = "glTF 2.0 sampler.wrapS", "x-help-path" = "image.wrap_s", "x-help" = "repeat|clamp_to_edge|mirrored_repeat"))]
-    pub wrap_s: Wrap,
-    #[serde(default)]
-    #[schemars(extend("x-source" = "glTF 2.0 sampler.wrapT", "x-help-path" = "image.wrap_t", "x-help" = "repeat|clamp_to_edge|mirrored_repeat"))]
-    pub wrap_t: Wrap,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::output::optional_present")]
+    #[schemars(with = "Wrap", extend("default" = "repeat", "x-source" = "glTF 2.0 sampler.wrapS", "x-help-path" = "image.wrap_s", "x-help" = "repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge"))]
+    pub wrap_s: Option<Wrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::output::optional_present")]
+    #[schemars(with = "Wrap", extend("default" = "repeat", "x-source" = "glTF 2.0 sampler.wrapT", "x-help-path" = "image.wrap_t", "x-help" = "repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge"))]
+    pub wrap_t: Option<Wrap>,
     #[serde(default)]
     #[schemars(extend("x-source" = "glTF 2.0 sampler.magFilter (undefined default: vork linear)", "x-help-path" = "image.mag_filter", "x-help" = "nearest|linear"))]
     pub mag_filter: MagFilter,
@@ -54,7 +54,7 @@ impl Image {
             background: render.background.clone(),
             compositor: self.compositor().to_vec(),
             settings: Settings {
-                promotion_denoise: parent.settings.promotion_denoise,
+                explicit_denoise: parent.settings.explicit_denoise,
                 bounded_secondary_compilation: parent.settings.bounded_secondary_compilation,
                 approximate_field_boundaries: parent.settings.approximate_field_boundaries,
                 previs: parent.settings.previs,
@@ -85,8 +85,8 @@ impl Image {
     }
     pub fn sampler(&self) -> Sampler {
         Sampler {
-            wrap_s: self.wrap_s,
-            wrap_t: self.wrap_t,
+            wrap_s: self.wrap_s.unwrap_or_default(),
+            wrap_t: self.wrap_t.unwrap_or_default(),
             mag_filter: self.mag_filter,
             min_filter: self.min_filter,
         }
@@ -296,6 +296,21 @@ pub struct Material {
     #[serde(default)]
     #[schemars(extend("x-source" = "vork surface presence semantics", "x-help-path" = "material.opacity", "x-help" = "coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration"))]
     pub opacity: Option<Opacity>,
+}
+/// The implementation selected by a material binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialImplementation<'a> {
+    OpenPbr,
+    Source(&'a str),
+}
+
+impl Material {
+    pub fn implementation(&self) -> MaterialImplementation<'_> {
+        match self.program.as_str() {
+            "std/openpbr" => MaterialImplementation::OpenPbr,
+            source => MaterialImplementation::Source(source),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

@@ -365,7 +365,7 @@ fn applyColorChange(
         @group(2) @binding(1) var patternTexture: texture_2d<f32>;
         
         // Stroke depth offset constant
-        const STROKE_DEPTH_OFFSET: f32 = -0.000001490116119384765625;
+// #include "stroke-depth.wgsl"
         
         struct VertexInput {
           @location(0) position: vec2<f32>,
@@ -489,7 +489,7 @@ fn applyColorChange(
             uv.x = clamp(uv.x, 0.0, 1.0);
             uv.y = fract(uv.y);
           }
-          // Note: for no-repeat (0.75), we keep scaled UV and handle transparency after sampling
+          // No-repeat (0.75) clips after sampling. Sampler addressing (1.0) uses the continuous UV.
           
           // Sample the texture unconditionally (required for uniform control flow)
           // Texture data is premultiplied alpha — un-premultiply so color filters
@@ -549,7 +549,7 @@ fn applyColorChange(
             let outside = (uv < vec2<f32>(0.0)) | (uv > vec2<f32>(1.0));
             // The top-left rule on pixel-rounded bounds excludes a centre tied with the leading image edge and includes one tied with the trailing edge.
             let tiedOutside = (outside & (input.position.xy != input.imageEdges.zw)) | (input.position.xy == input.imageEdges.xy);
-            if (repeatMode > 0.6 && any(tiedOutside)) {
+            if (repeatMode > 0.6 && repeatMode < 0.9 && any(tiedOutside)) {
               color = vec4<f32>(0.0);
             } else {
               // Use the texture color with opacity

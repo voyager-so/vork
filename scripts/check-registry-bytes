@@ -9,20 +9,17 @@ from pathlib import Path
 import tarfile
 import zipfile
 
-from runtime_platform import redundant_library_names
+from release_inventory import registry_runtime
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--tree', required=True, type=Path)
 p.add_argument('--dist', required=True, type=Path)
 p.add_argument('--platform', required=True)
 a = p.parse_args()
-runtime = {}
-for f in a.tree.rglob('*'):
-    rel = f.relative_to(a.tree)
-    if f.is_file() and rel.parts[0] not in ('sdk', 'python', 'examples', 'skills', 'README.md'):
-        runtime[rel.as_posix()] = f
-for name in redundant_library_names(runtime):
-    del runtime[name]
+try:
+    runtime = registry_runtime(a.tree, a.platform)
+except (ValueError, OSError) as error:
+    p.error(str(error))
 expected = {name: hashlib.sha256(f.read_bytes()).hexdigest() for name, f in runtime.items()}
 with tarfile.open(next(a.dist.glob(f'voyager-so-vork-{a.platform}-*.tgz'))) as t:
     actual = {f.name.removeprefix('package/runtime/'): hashlib.sha256(t.extractfile(f).read()).hexdigest()

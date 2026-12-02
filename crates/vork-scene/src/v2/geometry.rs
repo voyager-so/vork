@@ -148,9 +148,9 @@ pub struct EdgeCrease {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialRange {
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "geometry.material_ranges.start", "x-help" = "u32; first index"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "geometry.material_ranges.start", "x-help" = "u32; first index offset, a multiple of 3"))]
     pub start: u32,
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "geometry.material_ranges.count", "x-help" = "u32; whole triangles"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "geometry.material_ranges.count", "x-help" = "u32; number of indices, a multiple of 3"))]
     pub count: u32,
     #[schemars(extend("x-source" = "Blender MeshPolygon.material_index", "x-help-path" = "geometry.material_ranges.material_index", "x-help" = "u32; node.materials slot"))]
     pub material_index: u32,

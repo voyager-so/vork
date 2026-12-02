@@ -10,30 +10,12 @@ pub(crate) fn headroom(device: &wgpu::Device) -> Option<(u64, u64)> {
     let (used, mut free) = crate::residency::camera_usage_headroom(device)?;
     if let Some(cap) = ceiling() { free = free.min(cap.saturating_sub(used)); }
     #[cfg(target_os = "macos")]
-    { free = free.min(unified_free()?); }
+    { free = free.min(vork_slang::host_memory::unified_free()?); }
     Some((used, free))
 }
 #[cfg(target_os = "macos")]
-pub(crate) fn unified_free() -> Option<u64> {
-    // XNU's free_count already includes speculative pages (osfmk/kern/host.c).
-    // Purgeable pages can be discarded without application paging. Inactive
-    // application pages and swap are not capacity for replication.
-    unsafe {
-        // One process-lifetime send right; repeated probes must not leak ports.
-        static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
-        let host = *HOST.get_or_init(|| libc::mach_host_self());
-        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
-        let mut count = libc::HOST_VM_INFO64_COUNT;
-        let status = libc::host_statistics64(host, libc::HOST_VM_INFO64,
-            &mut stats as *mut _ as *mut libc::integer_t, &mut count);
-        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
-        if status != libc::KERN_SUCCESS || page_size <= 0 { return None; }
-        (u64::from(stats.free_count) + u64::from(stats.purgeable_count)).checked_mul(page_size as u64)
-    }
-}
-#[cfg(target_os = "macos")]
 fn host_working_set() -> Option<u64> {
-    crate::canvas_host_memory::macos_resident_sizes().map(|(rss, _)| rss)
+    vork_slang::host_memory::macos_resident_sizes().map(|(rss, _)| rss)
 }
 /// Leave native command buffers, staging and other applications room to grow.
 /// The mandatory serial target/ring are never charged to optional capacity.

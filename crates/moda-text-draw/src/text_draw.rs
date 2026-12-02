@@ -16,12 +16,14 @@
 //! Fonts come from a `moda_text::TextHost` — vendored bytes under `fixtures/oracle/fonts` natively (env
 //! `MODA_FONTS_DIR` overrides), the installed VFS on wasm.
 
+mod bitmap;
+
 use crate::records::{Column, PendingRecords};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use moda_text::lru::ByteLruCache;
 use moda_text::ops::{TextNodeSpec, TextOp, TextOpPipeline};
 use moda_text::TextHost;
@@ -91,13 +93,42 @@ fn vector_emoji_ops(emojis: &[moda_text::vector::VectorEmoji]) -> Vec<TextOp> {
     ops
 }
 
-fn emoji_module(b: &TextQuadBatch, emoji: u32) -> &'static str {
+fn emoji_program(b: &TextQuadBatch, index: u32) -> Option<(&moda_text::ops::TextProgram, &moda_text::vector::VectorEmoji, moda_text::ops::GlyphPaintContext, moda_text::ops::PathProgram)> {
+    let v = b.vector.as_ref()?;
+    let text = v.program.as_deref()?;
+    let emoji = v.emojis.get(index as usize)?;
+    let glyph = *text.glyphs.get(emoji.code_point as usize)?;
+    let binding = if emoji.effect.is_some() { text.stroke } else { text.default_fill.or_else(|| text.fills.get(glyph.run as usize).copied().flatten()) }?;
+    Some((text, emoji, glyph, binding))
+}
+
+type BitmapPaintUniform = [[u32; 4]; 5];
+
+fn bitmap_words(glyph: moda_text::ops::GlyphPaintContext, rect: [f32;4], size: [f32;2],
+    binding: moda_text::ops::PathProgram, mode: u32) -> BitmapPaintUniform {
+    [glyph.ink.map(f32::to_bits), glyph.indices, rect.map(f32::to_bits),
+        [size[0].to_bits(), size[1].to_bits(), glyph.run, binding.inputs],
+        [binding.clock, binding.site, mode, 0]]
+}
+
+fn fixed_emoji(b: &TextQuadBatch, i: u32) -> Option<(&moda_text::ops::TextProgram,&moda_text::vector::VectorEmoji)> {
+    let v = b.vector.as_ref()?;
+    let text = v.program.as_deref()?;
+    let glyph = v.emojis.get(i as usize)?;
+    (glyph.effect.is_none() && !text.fixed_fills.descriptors.is_empty()).then_some((text,glyph))
+}
+
+fn emoji_module(b: &TextQuadBatch, emoji: u32) -> String {
+    if let Some((text, _)) = fixed_emoji(b,emoji) { return format!("text-emoji-fixed:{}", text.fixed_fills.frames.len()); }
+    if let Some((_, _, _, binding)) = emoji_program(b, emoji) {
+        return format!("text-emoji/{}", binding.unit);
+    }
     let additive = b.vector.as_ref().and_then(|v| v.emojis.get(emoji as usize))
         .and_then(|e| e.effect.as_ref()).is_some_and(|fx| fx.additive);
     if additive {
-        "text-emoji-additive"
+        "text-emoji-additive".into()
     } else {
-        "text-emoji"
+        "text-emoji".into()
     }
 }
 
@@ -213,7 +244,7 @@ pub fn vector_or_degraded(
     )? {
         return Ok(out);
     }
-    build_degraded_batch(engine, spec, model, z, clip, render_scale).or_else(|e| {
+    build_degraded_batch(engine, spec, model, z, clip, render_scale, None).or_else(|e| {
         Ok(TextBuildOutcome::Degraded {
             reason: format!("vector declined; degraded raster failed: {e}"),
         })
@@ -222,8 +253,7 @@ pub fn vector_or_degraded(
 
 /// Build the raster batch for fallback text. Placement mirrors the Canvas2D display quad
 /// (`richtext/transforms.ts:77-117`): quad = texture logical size, alignment
-/// offsets against the node box, opacity × the raster's uniform-alpha
-/// `fill_alpha`.
+/// offsets against the node box, and node opacity applied once to the raster.
 ///
 /// The raster is as fine as the output ([`moda_text::degraded::output_raster_scale`]): `render_scale` px per
 /// canvas unit × the model's MIN axis scale.
@@ -234,12 +264,17 @@ pub fn build_degraded_batch(
     z: f64,
     page_clip: [f32; 4],
     render_scale: f64,
+    working: Option<moda_shaders::working_color::Conversion>,
 ) -> Result<TextBuildOutcome> {
+    // Both native ink and program-painted ink are filtered as associated RGBA16F.
+    let conversion = working.unwrap_or(moda_shaders::working_color::Conversion {
+        decode: false, matrix: None, encode: false,
+    });
     let raster = engine
-        .render_node_at(spec, render_scale * model_axis_scales(&model_matrix)[0])
+        .render_node_at_in(spec, render_scale * model_axis_scales(&model_matrix)[0], Some(conversion))
         .map_err(|e| anyhow!("degraded raster: {e}"))?;
     let (offset_x, offset_y) = moda_text::degraded::raster_quad_offset(spec, &raster);
-    let opacity = (spec.opacity as f32) * raster.fill_alpha;
+    let opacity = spec.opacity as f32;
     Ok(TextBuildOutcome::Item(std::sync::Arc::new(TextQuadBatch {
         emoji_engine: None,
         node_id: spec.node_id.clone(),
@@ -288,6 +323,9 @@ struct TextLayouts {
     bgl0: wgpu::BindGroupLayout,
     /// Group 1 of the textured modules (`text-emoji`, the degraded raster): sampler + texture.
     texture_bgl: wgpu::BindGroupLayout,
+    bitmap_bgl: wgpu::BindGroupLayout,
+    bitmap_publish_bgl: wgpu::BindGroupLayout,
+    brush_layouts: std::sync::Mutex<HashMap<usize, wgpu::BindGroupLayout>>,
     layout_textured: wgpu::PipelineLayout,
     layout_solid: wgpu::PipelineLayout,
     // Tessellation and analytic pipelines share the frame, packed operation
@@ -301,11 +339,33 @@ struct TextLayouts {
     layout_vec_gradient: wgpu::PipelineLayout,
 }
 
+type BitmapLinker = Arc<dyn Fn(&[u32]) -> Result<String> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct TextPaintSources {
+    pub material_image_count: u32,
+    pub units: Vec<String>,
+    pub bitmap_library: Option<BitmapLinker>,
+}
+
+#[derive(Clone)]
+struct BitmapProgram {
+    image_count: usize,
+    units: Vec<u32>,
+    library: Arc<str>,
+    publish: Option<Vec<wgpu::RenderPipeline>>,
+}
+
 pub struct TextDraw {
+    programs: RefCell<TextPaintSources>,
+    bitmap_programs: RefCell<Vec<Option<BitmapProgram>>>,
+    publications: RefCell<bitmap::Publications>,
+    program_layout: RefCell<Option<wgpu::BindGroupLayout>>,
+    program_inputs: RefCell<Option<wgpu::BindGroup>>,
     layouts: Arc<TextLayouts>,
     /// (module id, sample_count) → pipeline. String keys: the per-shader
     /// `<id>.vector-text-fill` modules are dynamic.
-    pipelines: RefCell<Arc<HashMap<(String, u32), wgpu::RenderPipeline>>>,
+    pipelines: RefCell<Arc<HashMap<(String, u32), TextPipelines>>>,
     /// Shaped run, resolution and optional silhouette effect → texture bind group.
     emoji_bind_groups: RefCell<ByteLruCache<(u64, u32, Option<[u32; 9]>), Arc<wgpu::BindGroup>>>,
     /// Node-local vertices, indices and curves can be shared across placement
@@ -328,6 +388,12 @@ pub struct TextDraw {
 const VEC_ROLE_VERTS: u8 = 0;
 const VEC_ROLE_INDICES: u8 = 1;
 const VEC_ROLE_CURVES: u8 = 2;
+
+#[derive(Clone)]
+struct TextPipelines {
+    color: wgpu::RenderPipeline,
+    coverage: Option<wgpu::RenderPipeline>,
+}
 
 impl TextDraw {
     /// `frame_format` is the owning engine's immutable frame color format and `working` its working colour
@@ -357,9 +423,7 @@ impl TextDraw {
             ],
         });
         // Group 1 (manifest BGLs 298/302/306): sampler + texture.
-        let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Text Texture BGL"),
-            entries: &[
+        let texture_entries = [
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -376,7 +440,29 @@ impl TextDraw {
                     },
                     count: None,
                 },
-            ],
+        ];
+        let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Text Texture BGL"), entries: &texture_entries,
+        });
+        let words_entry = wgpu::BindGroupLayoutEntry {
+            binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false, min_binding_size: None }, count: None,
+        };
+        let mut bitmap_entries = texture_entries.to_vec();
+        bitmap_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 4, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..words_entry
+        });
+        let bitmap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Text bitmap coverage"), entries: &bitmap_entries,
+        });
+        let bitmap_publish_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Text bitmap publication"),
+            entries: &[uniform_entry(2, false), wgpu::BindGroupLayoutEntry {
+                binding: 5, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false, min_binding_size: None }, count: None,
+            }],
         });
         let layout_textured = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Text Textured Pipeline Layout"),
@@ -393,7 +479,7 @@ impl TextDraw {
         // bind glyph curves and, for a gradient, its dynamic uniform.
         let frame_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -434,6 +520,7 @@ impl TextDraw {
                 draw_uniform_entry,
                 placement_entry,
                 curve_entry(2),
+                curve_entry(5),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -472,19 +559,26 @@ impl TextDraw {
             ..Default::default()
         });
         let layouts = Arc::new(TextLayouts {
-            sampler, bgl0, texture_bgl, layout_textured, layout_solid, vec_tess_bgl,
+            sampler, bgl0, texture_bgl, bitmap_bgl, bitmap_publish_bgl, brush_layouts: Default::default(), layout_textured, layout_solid, vec_tess_bgl,
             vec_analytic_bgl, vec_gradient_bgl, layout_vec_tess, layout_vec_analytic, layout_vec_gradient,
         });
         Ok(Self::from_layouts(frame_format, working, layouts, Default::default()))
     }
 
     pub fn replica(&self) -> Self {
-        Self::from_layouts(self.frame_format, self.working, self.layouts.clone(), self.pipelines.borrow().clone())
+        let replica = Self::from_layouts(self.frame_format, self.working, self.layouts.clone(), self.pipelines.borrow().clone());
+        replica.bitmap_programs.replace(self.bitmap_programs.borrow().clone());
+        replica.programs.replace(self.programs.borrow().clone());
+        replica.program_layout.replace(self.program_layout.borrow().clone());
+        replica.program_inputs.replace(self.program_inputs.borrow().clone());
+        replica
     }
 
     fn from_layouts(frame_format: wgpu::TextureFormat, working: Option<moda_shaders::WorkingColor>,
-        layouts: Arc<TextLayouts>, pipelines: Arc<HashMap<(String, u32), wgpu::RenderPipeline>>) -> Self {
+        layouts: Arc<TextLayouts>, pipelines: Arc<HashMap<(String, u32), TextPipelines>>) -> Self {
         Self { frame_format, working, layouts, pipelines: RefCell::new(pipelines),
+            bitmap_programs: Default::default(), programs: Default::default(), program_layout: Default::default(), program_inputs: Default::default(),
+            publications: RefCell::new(ByteLruCache::new(crate::vec_arena_cache::VEC_ARENA_BUDGET_BYTES as u64, moda_text::host::EMOJI_CACHE_MAX_ENTRIES)),
             emoji_bind_groups: RefCell::new(ByteLruCache::new(
                 moda_text::host::emoji_cap_bytes(),
                 moda_text::host::EMOJI_CACHE_MAX_ENTRIES,
@@ -501,6 +595,7 @@ impl TextDraw {
     /// forces the legacy create-and-upload-every-`prepare` path.
     pub fn set_vec_arena_cache_enabled(&self, on: bool) {
         self.vec_arena_cache.borrow_mut().set_enabled(on);
+        if !on { self.publications.borrow_mut().retain(|_| false); }
     }
 
     /// T9: drop the node-local text arena cache's GPU buffers (keeps it enabled).
@@ -509,6 +604,7 @@ impl TextDraw {
     /// retained GPU state; it repopulates lazily on the next `prepare`.
     pub fn clear_vec_arena_cache(&self) {
         self.vec_arena_cache.borrow_mut().clear();
+        self.publications.borrow_mut().retain(|_| false);
     }
 
     /// T9: snapshot of the vector-text arena cache counters, surfaced in the
@@ -556,6 +652,63 @@ impl TextDraw {
         (buf, upload_len)
     }
 
+    pub fn set_programs(&self, sources: Option<TextPaintSources>, layout: &wgpu::BindGroupLayout, inputs: Option<&wgpu::BindGroup>) {
+        if let Some(sources) = sources {
+            let old = self.programs.replace(sources);
+            let new = self.programs.borrow();
+            let unchanged = |i: usize| old.units.get(i) == new.units.get(i);
+            let mut bitmaps = self.bitmap_programs.borrow_mut();
+            for slot in bitmaps.iter_mut() {
+                if slot.as_ref().is_some_and(|p| p.units.iter().any(|&i| !unchanged(i as usize))) { *slot = None; }
+            }
+            Arc::make_mut(&mut *self.pipelines.borrow_mut()).retain(|(name,_),_| {
+                text_program_unit(name).is_none_or(|(module, i)| {
+                    if module == "text-bitmap" { bitmaps.get(i).is_some_and(Option::is_some) }
+                    else { unchanged(i) }
+                })
+            });
+        }
+        self.program_layout.replace(Some(layout.clone()));
+        self.program_inputs.replace(inputs.cloned());
+    }
+
+    fn brush_layout(&self, device: &wgpu::Device, images: usize) -> Result<wgpu::BindGroupLayout> {
+        let count = u32::try_from(images)?;
+        let limit = device.limits().max_binding_array_elements_per_shader_stage;
+        anyhow::ensure!(count <= limit, "glyph paint needs {count} image bindings, device supports {limit}");
+        let mut layouts = self.layouts.brush_layouts.lock().unwrap();
+        Ok(layouts.entry(images).or_insert_with(|| {
+            let mut entries = vec![wgpu::BindGroupLayoutEntry {
+                binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false, min_binding_size: None }, count: None,
+            }];
+            if let Some(count) = std::num::NonZeroU32::new(count) {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 3, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: Some(count),
+                });
+            }
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Glyph coverage and brush textures"), entries: &entries,
+            })
+        }).clone())
+    }
+
+    fn brush_group(&self, gpu: &GpuContext, words: &wgpu::Buffer, brushes: &moda_text::ops::BitmapBrushes, held: &mut Vec<Arc<wgpu::TextureView>>) -> Result<wgpu::BindGroup> {
+        let layout = self.brush_layout(&gpu.device, brushes.frames.len())?;
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 2, resource: words.as_entire_binding() }];
+        let views = brushes.frames.iter().map(|frame| frame.view(&gpu.device, &gpu.queue)).collect::<Result<Vec<_>>>()?;
+        let start = held.len();
+        held.extend(views);
+        let refs: Vec<_> = held[start..].iter().map(Arc::as_ref).collect();
+        if !refs.is_empty() { entries.push(wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureViewArray(&refs) }); }
+        Ok(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Glyph coverage and brush textures"), layout: &layout, entries: &entries,
+        }))
+    }
+
     fn ensure_pipeline(&self, gpu: &GpuContext, module_id: &str, sample_count: u32) -> Result<()> {
         if self
             .pipelines
@@ -564,7 +717,52 @@ impl TextDraw {
         {
             return Ok(());
         }
-        let layout = match module_id {
+        let key = module_id;
+        let program = text_program_unit(key);
+        let shader_kind = program.map_or(key, |(base, _)| base);
+        let composed = shader_kind == "text-bitmap";
+        let fixed_count = key.strip_prefix("text-emoji-fixed:").and_then(|s| s.parse::<usize>().ok());
+        let fixed = fixed_count.is_some();
+        let shader_kind = if fixed { "text-emoji-fixed" } else { shader_kind };
+        let associated_raster = composed || shader_kind == "text-raster";
+        let module_id = if fixed || associated_raster { "text-emoji" } else { shader_kind };
+        // Retain the native blend precision on normalized canvases. Other targets
+        // accept an associated source directly. Both use one-minus-source-alpha below.
+        let native_blend = self.working.is_none() && gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        let factored = native_blend && !composed && (program.is_some() || fixed);
+        let dynamic_layout;
+        let layout = if fixed {
+            // Five text uniforms, intrinsic glyph texture and fixed brush words.
+            crate::device::PaintFragment { textures: 1, buffers: 6 }
+                .check(&gpu.device, u32::try_from(fixed_count.unwrap())?, "fixed glyph paint")?;
+            dynamic_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Fixed intrinsic glyph paint"),
+                bind_group_layouts: &[Some(&self.layouts.bgl0), Some(&self.layouts.texture_bgl), Some(&self.brush_layout(&gpu.device, fixed_count.unwrap())?)],
+                ..Default::default()
+            });
+            &dynamic_layout
+        } else if program.is_some() {
+            let bgl = if module_id == "vector-text-tess" { &self.layouts.vec_tess_bgl } else { &self.layouts.vec_analytic_bgl };
+            let material = !composed || !self.bitmap_programs.borrow()[program.unwrap().1].as_ref().unwrap().units.is_empty();
+            let inputs = self.program_layout.borrow();
+            if material {
+                let fragment = if module_id == "text-emoji" {
+                    // Five uniforms, three material buffers, optional bitmap coverage.
+                    crate::device::PaintFragment { textures: 1, buffers: 8 + u32::from(composed) }
+                } else {
+                    // Frame and draw records, optional analytic curves, three material buffers.
+                    crate::device::PaintFragment { textures: 0, buffers: 5 + u32::from(module_id != "vector-text-tess") }
+                };
+                fragment.check(&gpu.device, self.programs.borrow().material_image_count, "glyph material paint")?;
+            }
+            dynamic_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Canvas glyph paint layout"),
+                bind_group_layouts: &if module_id == "text-emoji" {
+                    vec![Some(&self.layouts.bgl0), Some(if composed { &self.layouts.bitmap_bgl } else { &self.layouts.texture_bgl }), inputs.as_ref().filter(|_| material)]
+                } else { vec![Some(bgl), inputs.as_ref()] }, ..Default::default()
+            });
+            &dynamic_layout
+        } else { match module_id {
             "text-emoji" | "text-emoji-additive" => &self.layouts.layout_textured,
             "text-decoration" => &self.layouts.layout_solid,
             // Track C — vector text engine modules (manifest pipeline
@@ -576,7 +774,7 @@ impl TextDraw {
             "vector-text-analytic" | "vector-text-analytic-additive" => &self.layouts.layout_vec_analytic,
             "vector-text-analytic-gradient" => &self.layouts.layout_vec_gradient,
             other => bail!("unknown text module '{other}'"),
-        };
+        } };
         let manifest = moda_shaders::manifest();
         let meta = manifest
             .modules
@@ -590,6 +788,15 @@ impl TextDraw {
             .ok_or_else(|| anyhow!("no extracted WGSL module '{module_id}'"))?
             .source
             .into();
+        let source = if let Some((_, unit)) = program {
+            let bitmaps = self.bitmap_programs.borrow();
+            let programs = self.programs.borrow();
+            let library = if composed {
+                bitmaps.get(unit).and_then(Option::as_ref).map(|p| p.library.as_ref())
+            } else { programs.units.get(unit).map(String::as_str) }.context("missing glyph paint program")?;
+            text_program_shader(&source, library, shader_kind, factored, if composed { bitmaps[unit].as_ref().unwrap().image_count } else { 0 }).into()
+        } else if fixed { text_program_shader(&source, "", shader_kind, factored, fixed_count.unwrap()).into() }
+        else { source };
         let module = gpu
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -605,7 +812,7 @@ impl TextDraw {
             .as_ref()
             .and_then(|v| v.buffers.as_ref())
             .unwrap_or(&empty);
-        let attr_storage: Vec<Vec<wgpu::VertexAttribute>> = buffer_descs
+        let mut attr_storage: Vec<Vec<wgpu::VertexAttribute>> = buffer_descs
             .iter()
             .map(|b| {
                 b.attributes
@@ -625,11 +832,20 @@ impl TextDraw {
                     .collect()
             })
             .collect();
+        let paint_record = program.is_some() && module_id == "vector-text-analytic";
+        if paint_record {
+            for (offset, format, shader_location) in [
+                (68, wgpu::VertexFormat::Float32x4, 9), (84, wgpu::VertexFormat::Uint32x4, 10),
+                (100, wgpu::VertexFormat::Uint32, 11),
+            ] {
+                attr_storage[0].push(wgpu::VertexAttribute { format, offset, shader_location });
+            }
+        }
         let buffers: Vec<wgpu::VertexBufferLayout> = buffer_descs
             .iter()
             .zip(attr_storage.iter())
             .map(|(b, attrs)| wgpu::VertexBufferLayout {
-                array_stride: b.array_stride,
+                array_stride: if paint_record { 104 } else { b.array_stride },
                 // stepMode from the manifest descriptor (the vector-text
                 // analytic instance buffer is "instance"; absent = vertex).
                 step_mode: match b.step_mode.as_deref() {
@@ -644,8 +860,7 @@ impl TextDraw {
             .fragment
             .as_ref()
             .ok_or_else(|| anyhow!("text pipeline lacks fragment state"))?;
-        // Blend state from the extracted manifest (text pipelines blend
-        // src-alpha / one-minus-src-alpha on color — straight-alpha output).
+        // Glyph fragments supply associated working colour to the blend unit.
         let targets: Vec<Option<wgpu::ColorTargetState>> = fragment
             .targets
             .iter()
@@ -657,7 +872,9 @@ impl TextDraw {
                     format: self.frame_format,
                     blend: t.blend.as_ref().map(|b| wgpu::BlendState {
                         color: wgpu::BlendComponent {
-                            src_factor: text_blend_factor(&b.color.src_factor),
+                            src_factor: if factored { wgpu::BlendFactor::Src1 }
+                                else if native_blend && !associated_raster && !fixed { text_blend_factor(&b.color.src_factor) }
+                                else { wgpu::BlendFactor::One },
                             dst_factor: text_blend_factor(&b.color.dst_factor),
                             operation: wgpu::BlendOperation::Add,
                         },
@@ -691,24 +908,40 @@ impl TextDraw {
         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
             eprintln!("moda-pipeline-stat: {module_id} desc=text msaa={sample_count} blend=-");
         }
-        let pipeline = crate::device::create_render_pipeline(&gpu.device, &wgpu::RenderPipelineDescriptor {
+        let make_pipeline = |check: bool| {
+            let bitmap_check = check && composed;
+            let mut targets = targets.clone();
+            let mut depth_stencil = depth_stencil.clone();
+            if check {
+                for target in targets.iter_mut().flatten() { target.write_mask = wgpu::ColorWrites::empty(); target.blend = None; }
+                if let Some(depth) = &mut depth_stencil {
+                    depth.depth_compare = Some(wgpu::CompareFunction::Always);
+                    depth.depth_write_enabled = Some(false);
+                }
+            }
+            crate::device::create_render_pipeline(&gpu.device, &wgpu::RenderPipelineDescriptor {
                 label: Some(&format!("{module_id} s{sample_count}")),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some(
+                    entry_point: Some(if bitmap_check { "vsCheckBitmap" } else {
                         desc.vertex
                             .as_ref()
                             .map(|v| v.entry_point.as_str())
-                            .unwrap_or("vs"),
-                    ),
+                            .unwrap_or("vs")
+                    }),
                     compilation_options: Default::default(),
-                    buffers: &buffers,
+                    buffers: if bitmap_check { &[] } else { &buffers },
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some(&fragment.entry_point),
-                    compilation_options: Default::default(),
+                    entry_point: Some(if check { "checkCoverage" } else if associated_raster { "fsRaster" } else if program.is_some() || fixed { "fsPaint" } else { &fragment.entry_point }),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if !native_blend && program.is_none() && !fixed && !associated_raster {
+                            &[("associateTextSource",1.)]
+                        } else { &[] },
+                        ..Default::default()
+                    },
                     targets: &targets,
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -722,8 +955,12 @@ impl TextDraw {
                 },
                 multiview_mask: None,
                 cache: None,
-            });
-        Arc::make_mut(&mut self.pipelines.borrow_mut()).insert((module_id.to_string(), sample_count), pipeline);
+            })
+        };
+        let has_material = program.is_some_and(|(_, unit)| !composed ||
+            !self.bitmap_programs.borrow()[unit].as_ref().unwrap().units.is_empty());
+        let pipelines = TextPipelines { color: make_pipeline(false), coverage: has_material.then(|| make_pipeline(true)) };
+        Arc::make_mut(&mut self.pipelines.borrow_mut()).insert((key.to_string(), sample_count), pipelines);
         Ok(())
     }
 
@@ -736,7 +973,8 @@ impl TextDraw {
         if let Some(hit) = self.emoji_bind_groups.borrow_mut().get(&key) { return Ok(hit); }
         let img = emoji.image(engine).ok_or_else(|| anyhow!("cannot rasterize colour emoji {:?}", emoji.cluster))?;
         let bytes = img.width as u64 * img.height as u64 * if self.working.is_some() { 8 } else { 4 };
-        let made = Arc::new(self.create_texture_bind_group(gpu, &img.rgba, img.width, img.height, "emoji"));
+        let view = self.create_texture_view(gpu, &img.rgba, img.width, img.height, "emoji");
+        let made = Arc::new(self.texture_group(gpu, &view, None, "emoji"));
         self.emoji_bind_groups.borrow_mut().insert(key, made.clone(), bytes);
         Ok(made)
     }
@@ -745,15 +983,14 @@ impl TextDraw {
     /// group. In an engine that blends in another encoding (`working`) the texture is half floats in that
     /// encoding, each texel's colour converted here and its alpha kept straight, as the text shaders take
     /// it: the sampler then filters colour in the encoding the engine blends in.
-    fn create_texture_bind_group(
+    fn create_texture_view(
         &self,
         gpu: &GpuContext,
         rgba: &[u8],
         width: u32,
         height: u32,
         label: &str,
-    ) -> wgpu::BindGroup {
-        let device = &gpu.device;
+    ) -> wgpu::TextureView {
         let converted: Option<Vec<u8>> = self.working.map(|working| {
             let mut texels = Vec::with_capacity(rgba.len() * 2);
             for texel in rgba.chunks_exact(4) {
@@ -769,6 +1006,12 @@ impl TextDraw {
             // rgba8unorm, never -srgb (render-semantics §7).
             None => (rgba, 4, wgpu::TextureFormat::Rgba8Unorm),
         };
+        self.upload_text_texture(gpu, texels, width, height, label, format, texel_bytes)
+    }
+
+    fn upload_text_texture(&self, gpu: &GpuContext, texels: &[u8], width: u32, height: u32,
+        label: &str, format: wgpu::TextureFormat, texel_bytes: u32) -> wgpu::TextureView {
+        let device = &gpu.device;
         let tex = gpu.admission.texture(device, &wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -803,20 +1046,21 @@ impl TextDraw {
                 depth_or_array_layers: 1,
             },
         );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        tex.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn texture_group(&self, gpu: &GpuContext, view: &wgpu::TextureView, publication: Option<&wgpu::Buffer>, label: &str) -> wgpu::BindGroup {
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.layouts.sampler) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
+        ];
+        if let Some(buffer) = publication {
+            entries.push(wgpu::BindGroupEntry { binding: 4, resource: buffer.as_entire_binding() });
+        }
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
-            layout: &self.layouts.texture_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Sampler(&self.layouts.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-            ],
+            layout: if publication.is_some() { &self.layouts.bitmap_bgl } else { &self.layouts.texture_bgl },
+            entries: &entries,
         })
     }
 
@@ -828,7 +1072,13 @@ impl TextDraw {
         frame_uniform: &wgpu::Buffer,
         batches: &[&TextQuadBatch],
         sample_count: u32,
+        picture_scale: [f32; 2],
     ) -> Result<PreparedText> {
+        let vec_gradient_uniform_size = std::mem::size_of::<[u32; 16]>();
+        debug_assert_eq!(
+            vec_gradient_uniform_size,
+            moda_shaders::manifest().vector_text.text_gradient_uniform_bytes as usize,
+        );
         if batches.is_empty() {
             return Ok(PreparedText::default());
         }
@@ -850,27 +1100,14 @@ impl TextDraw {
             }
             // M4d: Degraded raster quads draw via the text-emoji image
             // module (sampled texture, color uniform ignored).
-            if b.degraded.is_some() && !want.iter().any(|m| m == "text-emoji") {
-                want.push("text-emoji".into());
+            if let Some(quad) = &b.degraded {
+                let module = self.bitmap_draw_module(&quad.raster)?;
+                if !want.contains(&module) { want.push(module); }
             }
             // Track C: vector-engine modules used by this batch.
             if let Some(v) = &b.vector {
                 for op in &v.ops {
-                    let m: String = match op.pipeline {
-                        moda_text::vector::VectorOpPipeline::Tess => "vector-text-tess".into(),
-                        // Glow passes (additive blend) compile their own
-                        // pipeline over the same analytic module.
-                        moda_text::vector::VectorOpPipeline::Analytic if op.additive => {
-                            "vector-text-analytic-additive".into()
-                        }
-                        moda_text::vector::VectorOpPipeline::Analytic => {
-                            "vector-text-analytic".into()
-                        }
-                        moda_text::vector::VectorOpPipeline::AnalyticGradient => {
-                            "vector-text-analytic-gradient".into()
-                        }
-
-                    };
+                    let m = vector_module(v, op);
                     if !want.contains(&m) {
                         want.push(m);
                     }
@@ -897,6 +1134,7 @@ impl TextDraw {
 
         let mut prepared_batches: Vec<PreparedBatch> = Vec::new();
         let mut padding = Vec::new();
+        let mut brush_views = Vec::new();
         let mut textures: Vec<Arc<wgpu::BindGroup>> = Vec::new();
         // Track C: vector-engine resources. Curve buffers are created
         // immediately (no arena dependency); group-0 bind groups are
@@ -913,6 +1151,7 @@ impl TextDraw {
         // The layout and the curve buffer identify its bind group.
         let mut group_indices = HashMap::new();
         let mut operations = Vec::new();
+        let mut gradient_stops = Vec::new();
         // Size the vertex arena for the vector ops up front (their triangles and per-glyph
         // analytic instances are nearly all of it): grown by doubling, a frame with every
         // text node of a large document in view held up to three times its final size at
@@ -926,6 +1165,10 @@ impl TextDraw {
                 .map(|op| op.tris.len() * 4 + op.records.len() * std::mem::size_of::<moda_text::vector::ops::VectorAnalyticRecord>())
                 .sum(),
         );
+        let mut fixed_groups = HashMap::new();
+        let mut bitmap_encoder = None;
+        let mut bitmap_bindings = Vec::new();
+        let mut publications = Vec::new();
         for b in batches {
             // Quad draws bind separate dynamic ranges for the model and clip.
             let mut quad_uniforms = None;
@@ -946,45 +1189,66 @@ impl TextDraw {
             // production qualityScale-2 texture).
             if let Some(dq) = &b.degraded {
                 let r = &dq.raster;
-                let bg = Arc::new(self.create_texture_bind_group(
-                    gpu,
-                    &r.rgba,
-                    r.width,
-                    r.height,
-                    "degraded text raster",
-                ));
-                textures.push(bg);
-                let tex = textures.len() - 1;
-                let (x0, y0) = (dq.offset[0], dq.offset[1]);
-                let (x1, y1) = (x0 + r.logical_w as f32, y0 + r.logical_h as f32);
-                #[rustfmt::skip]
-                let quad: [f32; 16] = [
-                    x0, y0, 0.0, 0.0,
-                    x1, y0, 1.0, 0.0,
-                    x1, y1, 1.0, 1.0,
-                    x0, y1, 0.0, 1.0,
-                ];
-                let quad_indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-                let color_off = alloc(
-                    bytemuck::cast_slice(&[1.0f32, 1.0, 1.0, 1.0]),
-                    &mut uniforms,
-                );
-                let params: [f32; 4] = [depth, dq.opacity, 0.0, 0.0];
-                let params_off = alloc(bytemuck::cast_slice(&params), &mut uniforms);
-                let v_off = verts.len() as u64;
-                verts.extend_from_slice(bytemuck::cast_slice(&quad));
-                let i_off = indices.len() as u64;
-                indices.extend_from_slice(bytemuck::cast_slice(&quad_indices));
-                draws.push(PreparedDraw {
-                    module: "text-emoji".into(),
-                    offsets: quad_offsets(&mut uniforms, color_off, params_off),
-                    tex: Some(tex),
-                    v_off,
-                    v_len: (quad.len() * 4) as u64,
-                    i_off,
-                    i_len: (quad_indices.len() * 4) as u64,
-                    index_count: quad_indices.len() as u32,
-                });
+                let step = [r.logical_w as f32 / r.width as f32, r.logical_h as f32 / r.height as f32];
+                let local_rect = |px: [f32; 4]| std::array::from_fn(|i| dq.offset[i%2] + px[i] * step[i%2]);
+                let mut push = |tex: usize, rect: [f32; 4], uv: [f32; 4], module: String, words: &[u8]| {
+                    let [x0,y0,x1,y1] = rect;
+                    let [u0,v0,u1,v1] = uv;
+                    let quad: [f32;16] = [x0,y0,u0,v0, x1,y0,u1,v0, x1,y1,u1,v1, x0,y1,u0,v1];
+                    let color = alloc(words, &mut uniforms);
+                    let params = alloc(bytemuck::cast_slice(&[depth,dq.opacity,0.,0.]), &mut uniforms);
+                    let v_off = verts.len() as u64;
+                    let i_off = indices.len() as u64;
+                    verts.extend_from_slice(bytemuck::cast_slice(&quad));
+                    indices.extend_from_slice(bytemuck::cast_slice(&[0u32,1,2,0,2,3]));
+                    draws.push(PreparedDraw { module, offsets: quad_offsets(&mut uniforms, color, params),
+                        tex: Some(tex), fixed: None, v_off, v_len: 64, i_off, i_len: 24, index_count: 6 });
+                };
+                let rect = [dq.offset[0], dq.offset[1], dq.offset[0]+r.logical_w as f32, dq.offset[1]+r.logical_h as f32];
+                let uv = [0.,0.,1.,1.];
+                let module = self.bitmap_draw_module(r)?;
+                let mut words = BitmapPaintUniform::default();
+                let composed = r.paint.as_ref().filter(|_| module.starts_with("text-bitmap/"));
+                if let Some(paint) = composed {
+                    if let Some(binding) = paint.bindings.first() { words[4] = [binding.clock, binding.site, 0, 0]; }
+                    words[2] = rect.map(f32::to_bits);
+                    words[3][..2].copy_from_slice(&paint.size.map(f32::to_bits));
+                }
+                let group = if let Some(paint) = composed {
+                    // Columns of the source-texel -> picture matrix. Store its
+                    // inverse columns for native dpdx/dpdy in picture units.
+                    let m = &b.model_matrix;
+                    let [sx,sy] = picture_scale;
+                    let (a,b,c,d) = (m[0]*sx*step[0],m[1]*sy*step[0],m[4]*sx*step[1],m[5]*sy*step[1]);
+                    let det = a*d-b*c;
+                    let jacobian = if paint.spatial && det != 0. { [d/det,-b/det,-c/det,a/det] } else { [0.;4] };
+                    words[0] = jacobian.map(f32::to_bits);
+                    words[4][2] = if paint.spatial { 2 } else { 3 };
+                    bitmap_bindings.extend_from_slice(&paint.bindings);
+                    let key = (Arc::as_ptr(r) as usize,words[2],words[0]);
+                    if let Some(group) = self.published_bitmap(key) { group } else {
+                        anyhow::ensure!(paint.coverage_word_count(r.width, r.height) as u64 * 4 <= u64::from(gpu.device.limits().max_storage_buffer_binding_size), "bitmap text coverage exceeds device storage binding");
+                        let coverage = create_filled_buffer(gpu, "Text bitmap spans", bytemuck::cast_slice(&paint.coverage_words(r.width, r.height, local_rect)), wgpu::BufferUsages::STORAGE);
+                        let encoder = bitmap_encoder.get_or_insert_with(|| gpu.device.create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor { label: Some("Native text bitmaps") }));
+                        let (image,palette) = self.publish_bitmap(gpu,encoder,&module,&coverage,&paint.fixed_fills,&mut brush_views,&words,r.width,r.height,
+                            if paint.spatial { 1 } else { paint.palette_words() })?;
+                        let group = Arc::new(self.texture_group(gpu,&image,Some(&palette),"Painted native text bitmap"));
+                        let bytes = palette.size() + u64::from(r.width)*u64::from(r.height)*8;
+                        if self.vec_arena_cache.borrow().is_enabled() { publications.push((r,key,group.clone(),bytes)); }
+                        group
+                    }
+                } else {
+                    let view = if r.working_half {
+                        self.upload_text_texture(gpu, &r.rgba, r.width, r.height, "degraded text raster", wgpu::TextureFormat::Rgba16Float, 8)
+                    } else {
+                        self.create_texture_view(gpu, &r.rgba, r.width, r.height, "degraded text raster")
+                    };
+                    Arc::new(self.texture_group(gpu,&view,None,"degraded text raster"))
+                };
+                let tex = textures.len();
+                textures.push(group);
+                push(tex, rect, uv, module, bytemuck::cast_slice(&words));
             }
 
             for op in &b.ops {
@@ -998,7 +1262,37 @@ impl TextDraw {
                     }
                     TextOpPipeline::Solid => None,
                 };
-                let color_off = alloc(bytemuck::cast_slice(&op.color), &mut uniforms);
+                let fixed = match op.pipeline {
+                    TextOpPipeline::Emoji { emoji } => fixed_emoji(b,emoji),
+                    _ => None,
+                };
+                let fixed_group = if let Some((text, _)) = fixed {
+                    let key = Arc::as_ptr(&text.fixed_fills);
+                    if let Some(&slot) = fixed_groups.get(&key) { Some(slot) } else {
+                        let data = &text.fixed_fills.descriptors[0];
+                        let brush = create_filled_buffer(gpu,"Intrinsic glyph brush",bytemuck::cast_slice(data),wgpu::BufferUsages::STORAGE);
+                        textures.push(Arc::new(self.brush_group(gpu, &brush, &text.fixed_fills, &mut brush_views)?));
+                        let slot = textures.len()-1;
+                        fixed_groups.insert(key, slot);
+                        Some(slot)
+                    }
+                } else { None };
+                let color_off = match op.pipeline {
+                    _ if fixed.is_some() => {
+                        let (text,glyph) = fixed.unwrap();
+                        let mut words = BitmapPaintUniform::default();
+                        words[2] = glyph.local_rect.map(f32::to_bits);
+                        words[3][..2].copy_from_slice(&text.size.map(f32::to_bits));
+                        alloc(bytemuck::cast_slice(&words), &mut uniforms)
+                    }
+                    TextOpPipeline::Emoji { emoji } if emoji_program(b, emoji).is_some() => {
+                        let (text, e, glyph, binding) = emoji_program(b, emoji).unwrap();
+                        let words = bitmap_words(glyph, e.local_rect, text.size, binding,
+                            u32::from(e.effect.is_some()));
+                        alloc(bytemuck::cast_slice(&words), &mut uniforms)
+                    }
+                    _ => alloc(bytemuck::cast_slice(&op.color), &mut uniforms),
+                };
                 let params: [f32; 4] = [depth, op.opacity, op.blur_px, op.stroke_px];
                 let params_off = alloc(bytemuck::cast_slice(&params), &mut uniforms);
 
@@ -1014,6 +1308,7 @@ impl TextDraw {
                 };
                 draws.push(PreparedDraw {
                     module,
+                    fixed: fixed_group,
                     offsets,
                     tex,
                     v_off,
@@ -1046,22 +1341,16 @@ impl TextDraw {
                     curve_uploaded_bytes += up;
                     Some(buf)
                 };
-                // Gradient uniforms: one contiguous 176-byte record
-                // (packTextGradientUniformFloats layout) per node.
-                let gradient_floats = |g: &moda_text::ops::TextGradientUniforms| -> Vec<f32> {
-                    let mut floats: Vec<f32> = Vec::with_capacity(44);
-                    floats.extend_from_slice(&g.text_bounds);
-                    floats.extend_from_slice(&g.params);
-                    floats.extend_from_slice(&g.config);
-                    for stop in &g.stops {
-                        floats.extend_from_slice(stop);
-                    }
-                    floats
+                let mut gradient_uniform = |g: &moda_text::ops::TextGradientUniforms| {
+                    let mut words = [0; 16];
+                    words[..4].copy_from_slice(&g.text_bounds.map(f32::to_bits));
+                    words[4..8].copy_from_slice(&g.params.map(f32::to_bits));
+                    words[8..12].copy_from_slice(&g.config.map(f32::to_bits));
+                    words[12..14].copy_from_slice(&moda_text::ops::append_gradient_stops(&mut gradient_stops, &g.stops));
+                    words
                 };
-                let vec_grad_off: Option<u32> = v
-                    .gradient
-                    .as_ref()
-                    .map(|g| alloc(bytemuck::cast_slice(&gradient_floats(g)), &mut uniforms));
+                let vec_grad_off = v.gradient.as_ref()
+                    .map(|g| alloc(bytemuck::cast_slice(&gradient_uniform(g)), &mut uniforms));
                 let mut group_for = |flavor: usize| -> usize {
                     let curve = if flavor == VEC_FLAVOR_TESS { None } else { curve_buffer.as_ref() };
                     *group_indices.entry((flavor, curve.map(Arc::as_ptr))).or_insert_with(|| {
@@ -1087,7 +1376,7 @@ impl TextDraw {
                             let v_off = verts.len() as u64;
                             verts.extend_from_slice(bytemuck::cast_slice(&op.tris));
                             vector_draws.push(PreparedVectorDraw {
-                                module: "vector-text-tess".into(),
+                                module: vector_module(v, op),
                                 kind: VectorDrawKind::Tess {
                                     vertex_count: (op.tris.len() / 2) as u32,
                                 },
@@ -1124,6 +1413,12 @@ impl TextDraw {
                                 }
                                 verts.extend_from_slice(&r.glyph_opacity.to_le_bytes());
                                 verts.extend_from_slice(&r.local_aa_px.to_le_bytes());
+                                if let Some(text) = v.program.as_ref().filter(|p| program_for(p, op).is_some()) {
+                                    let glyph = text.glyphs.get(r.code_point as usize).copied().unwrap_or_default();
+                                    verts.extend_from_slice(bytemuck::cast_slice(&glyph.ink));
+                                    verts.extend_from_slice(bytemuck::cast_slice(&glyph.indices));
+                                    verts.extend_from_slice(&glyph.run.to_le_bytes());
+                                }
                             }
                             let v_len = verts.len() as u64 - v_off;
                             let kind = VectorDrawKind::Analytic {
@@ -1137,11 +1432,7 @@ impl TextDraw {
                                 // identical BGL, so the group-0 flavor is
                                 // shared.
                                 VP::Analytic => vector_draws.push(PreparedVectorDraw {
-                                    module: if op.additive {
-                                        "vector-text-analytic-additive".into()
-                                    } else {
-                                        "vector-text-analytic".into()
-                                    },
+                                    module: vector_module(v, op),
                                     kind,
                                     group: Some(group_for(VEC_FLAVOR_ANALYTIC)),
                                     operation, gradient_offset: None,
@@ -1151,7 +1442,7 @@ impl TextDraw {
                                 VP::AnalyticGradient => {
                                     // A text range's own gradient (`--nf-text-fill`), else the node's.
                                     let op_grad_off = op.gradient.as_ref().map(|g| {
-                                        alloc(bytemuck::cast_slice(&gradient_floats(g)), &mut uniforms)
+                                        alloc(bytemuck::cast_slice(&gradient_uniform(g)), &mut uniforms)
                                     });
                                     let g = op_grad_off.or(vec_grad_off).ok_or_else(|| {
                                         anyhow!(
@@ -1185,8 +1476,14 @@ impl TextDraw {
             });
         }
 
+        bitmap_bindings.sort_unstable_by_key(|b| (b.unit,b.inputs,b.clock,b.site,b.stroke_uv));
+        bitmap_bindings.dedup();
+        if let Some(encoder) = bitmap_encoder {
+            gpu.queue.submit([encoder.finish()]);
+            for (r,key,group,bytes) in publications { self.keep_bitmap(r,key,group,bytes); }
+        }
         if uniforms.is_empty() && operations.is_empty() {
-            return Ok(PreparedText { batches: prepared_batches, padding, sample_count, ..Default::default() });
+            return Ok(PreparedText { bitmap_bindings, batches: prepared_batches, padding, ..Default::default() });
         }
         let device = &gpu.device;
         let mk = |label: &str, data: &[u8], usage: wgpu::BufferUsages| -> wgpu::Buffer {
@@ -1218,7 +1515,16 @@ impl TextDraw {
             else { batches.iter().map(|b| VectorPlacement::of(b)).collect() };
         let placement_buf = (!placements.is_empty()).then(|| mk("vector text placements",
             bytemuck::cast_slice(&placements), wgpu::BufferUsages::STORAGE));
-        let gradient_uniform_size = std::num::NonZeroU64::new(176);
+        anyhow::ensure!(std::mem::size_of_val(gradient_stops.as_slice()) as u64
+            <= u64::from(device.limits().max_storage_buffer_binding_size),
+            "text gradient stops exceed the device storage binding size");
+        let gradient_stop_buf = pending_vec_groups.iter().any(|&(flavor, _)| flavor == VEC_FLAVOR_GRADIENT)
+            .then(|| {
+                let bytes = bytemuck::cast_slice(&gradient_stops);
+                mk("vector text gradient stops", if bytes.is_empty() { &[0; 4] } else { bytes },
+                    wgpu::BufferUsages::STORAGE)
+            });
+        let gradient_uniform_size = std::num::NonZeroU64::new(vec_gradient_uniform_size as u64);
         let mut vector_binds: Vec<wgpu::BindGroup> = Vec::new();
         for (flavor, curve_idx) in &pending_vec_groups {
             let draw_binding = wgpu::BindGroupEntry {
@@ -1269,6 +1575,10 @@ impl TextDraw {
                                 resource: curve.as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: gradient_stop_buf.as_ref().expect("gradient stop storage").as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
                                 binding: 3,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                     buffer: uniform_buf.as_ref().expect("gradient uniform"),
@@ -1309,7 +1619,7 @@ impl TextDraw {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: arena(vec4),
+                        resource: arena(wgpu::BufferSize::new(std::mem::size_of::<BitmapPaintUniform>() as u64)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -1324,7 +1634,7 @@ impl TextDraw {
         });
         // The pipelines the draws use, resolved once: a draw looks its module up here (a handful of entries)
         // instead of cloning its name into a hashed key into the shared map every frame.
-        let pipes: Vec<(String, wgpu::RenderPipeline)> = {
+        let pipes: Vec<(String, TextPipelines)> = {
             let pipelines = self.pipelines.borrow();
             let mut modules: Vec<&str> = Vec::new();
             for b in &prepared_batches {
@@ -1344,14 +1654,15 @@ impl TextDraw {
                 .collect()
         };
         Ok(PreparedText {
+            bitmap_bindings,
             pipes,
             operation_buf,
             vbuf: Some(vbuf),
             ibuf: Some(ibuf),
             bind0,
             textures,
+            _brush_views: brush_views,
             batches: prepared_batches, padding,
-            sample_count,
             vector_binds,
             _curve_bufs: curve_bufs,
             uploaded_bytes: std::mem::size_of_val(operations.as_slice()) as u64 + std::mem::size_of_val(placements.as_slice()) as u64
@@ -1373,7 +1684,20 @@ impl TextDraw {
         pass: &mut impl wgpu::util::RenderEncoder<'p>,
         prepared: &'p PreparedText,
         batch_index: usize,
+        inputs: Option<&'p wgpu::BindGroup>,
     ) {
+        self.encode_batch(pass, prepared, batch_index, false, inputs);
+    }
+
+    /// Record the same glyph geometry before visible draws, with depth and colour writes disabled.
+    pub fn check_coverage<'p>(&self, pass: &mut impl wgpu::util::RenderEncoder<'p>, prepared: &'p PreparedText, inputs: Option<&'p wgpu::BindGroup>) {
+        if prepared.pipes.iter().any(|(_, pipes)| pipes.coverage.is_some()) {
+            for i in 0..prepared.batches.len() { self.encode_batch(pass, prepared, i, true, inputs); }
+        }
+    }
+
+    fn encode_batch<'p>(&self, pass: &mut impl wgpu::util::RenderEncoder<'p>,
+        prepared: &'p PreparedText, batch_index: usize, check: bool, inputs: Option<&'p wgpu::BindGroup>) {
         let Some(batch) = prepared.batches.get(batch_index) else {
             return;
         };
@@ -1384,13 +1708,23 @@ impl TextDraw {
         let mut current_module: Option<&str> = None;
         for d in &batch.draws {
             if current_module != Some(d.module.as_str()) {
-                let Some(p) = prepared.pipe(&d.module) else { continue };
+                let Some(p) = prepared.pipe(&d.module, check) else { continue };
                 pass.set_pipeline(p);
                 current_module = Some(d.module.as_str());
             }
             pass.set_bind_group(0, Some(prepared.bind0.as_ref().expect("quad uniforms")), &d.offsets);
+            if let Some(fixed) = d.fixed {
+                pass.set_bind_group(2,Some(prepared.textures[fixed].as_ref()), &[]);
+            } else if let Some(inputs) = inputs.filter(|_| text_program_unit(&d.module).is_some()) {
+                pass.set_bind_group(2, Some(inputs), &[]);
+            }
             if let Some(tex) = d.tex {
                 pass.set_bind_group(1, Some(prepared.textures[tex].as_ref()), &[]);
+            }
+            if check && d.module.starts_with("text-bitmap/") {
+                // The source pass retained the result of checking every ink texel.
+                pass.draw(0..3, 0..1);
+                continue;
             }
             pass.set_vertex_buffer(0, vbuf.slice(d.v_off..d.v_off + d.v_len));
             pass.set_index_buffer(
@@ -1404,9 +1738,12 @@ impl TextDraw {
         // order is the op order — same depth, no depth write, order layers).
         for d in &batch.vector_draws {
             if current_module != Some(d.module.as_str()) {
-                let Some(p) = prepared.pipe(&d.module) else { continue };
+                let Some(p) = prepared.pipe(&d.module, check) else { continue };
                 pass.set_pipeline(p);
                 current_module = Some(d.module.as_str());
+            }
+            if text_program_unit(&d.module).is_some() {
+                pass.set_bind_group(1, Some(inputs.expect("text paint inputs")), &[]);
             }
             let group = &prepared.vector_binds[d.group.expect("vector group")];
             pass.set_bind_group(0, Some(group), d.gradient_offset.as_slice());
@@ -1425,6 +1762,101 @@ impl TextDraw {
             }
         }
     }
+}
+
+fn program_for(p: &moda_text::ops::TextProgram, op: &moda_text::vector::VectorOp) -> Option<moda_text::ops::PathProgram> {
+    if op.stroke_px > 0. { p.stroke } else {
+        op.paint.map_or(p.default_fill, |i| p.fills.get(i as usize).copied().flatten())
+    }
+}
+
+fn vector_module(v: &moda_text::vector::VectorNodeOps, op: &moda_text::vector::VectorOp) -> String {
+    use moda_text::vector::VectorOpPipeline as P;
+    let base = match op.pipeline {
+        P::Tess => "vector-text-tess", P::AnalyticGradient => "vector-text-analytic-gradient",
+        P::Analytic if op.additive => "vector-text-analytic-additive", P::Analytic => "vector-text-analytic",
+    };
+    match v.program.as_ref().and_then(|p| program_for(p, op)) {
+        Some(binding) => format!("{base}/{}", binding.unit),
+        None => base.to_owned(),
+    }
+}
+
+fn text_program_unit(name: &str) -> Option<(&str, usize)> {
+    let (base, slot) = name.split_once('/')?;
+    Some((base, slot.parse().ok()?))
+}
+
+fn text_program_shader(base: &str, library: &str, module: &str, factored: bool, image_count: usize) -> String {
+    let wgsl = glyph_shader(base, library, module, image_count);
+    let out = if factored { include_str!("paint-output-factored.wgsl") } else { include_str!("paint-output-associated.wgsl") };
+    let signature = if factored { "-> GlyphOutput" } else { "-> @location(0) vec4f" };
+    let enable = if factored { "enable dual_source_blending;\n" } else { "" };
+    format!("{enable}{wgsl}\n{out}").replace("-> GLYPH_OUTPUT",signature)
+}
+
+fn glyph_shader(base: &str, library: &str, module: &str, image_count: usize) -> String {
+    let base = base.replace("// TEXT_PAINT_FRAME", "groupPlacement: array<vec4f,3>, pictureFromRaster: vec4f,");
+    let fixed_shader = || {
+        let sampler = if image_count == 0 {
+            "fn fixedImageSample(slot:u32,h:vec4u,u:vec2f,x:vec2f,y:vec2f)->vec4f{return vec4f(0);}".into()
+        } else {
+            let group = if module == "text-emoji-fixed" { 2 } else { 1 };
+            format!("@group({group}) @binding(3) var brushTextures: binding_array<texture_2d<f32>, {image_count}>;\n{}",
+                moda_shaders::texture_image_sampler("fixedImage", "brushTextures"))
+        };
+        format!("{}\n{sampler}\n{}", moda_shaders::GRADIENT_FILL, include_str!("bitmap-fixed.wgsl"))
+    };
+    if module == "text-emoji-fixed" {
+        return format!("{base}\n{}\n{}", fixed_shader(), include_str!("emoji-fixed.wgsl"));
+    }
+    if module == "text-bitmap" {
+        let adapter = if library.is_empty() {
+            // Fixed-only nodes have no material input table or diagnostic buffer.
+            "fn rawBrush(at:u32, local:vec2f)->vec4f { return vec4f(0,0,0,1); }
+             fn reportBitmapError(inputs:u32) {}".into()
+        } else {
+            format!("{}\n{}\n{}", library.replace("@group(1)", "@group(2)"),
+                include_str!("text-paint.wgsl"), include_str!("bitmap-material.wgsl"))
+        };
+        return format!("{base}\n{adapter}\n{}\n{}", fixed_shader(), include_str!("bitmap-compose.wgsl"));
+    }
+    let library = format!("{library}\n{}", include_str!("text-paint.wgsl"));
+    if module == "text-emoji" {
+        let library = library.replace("@group(1)", "@group(2)");
+        let fragment = include_str!("bitmap-paint.wgsl");
+        return format!("{base}\n{library}\n{fragment}");
+    }
+    let mut source = base;
+    let output_alpha = if module == "vector-text-tess" {
+        source = source.replace("/* TEXT_PAINT_TESS_VARYINGS */", "@location(2) local: vec2f,")
+            .replace("// TEXT_PAINT_TESS_VERTEX", "o.local = pos;");
+        "draw.params.y"
+    } else {
+        source = source.replace("// TEXT_PAINT_VARYINGS", "@location(6) local: vec2f, @location(7) @interpolate(flat) ink: vec4f, @location(8) @interpolate(flat) indices: vec4u, @location(9) @interpolate(flat) run: u32,")
+            .replace("// TEXT_PAINT_ATTRIBUTES", "@location(9) ink: vec4f, @location(10) indices: vec4u, @location(11) run: u32,")
+            .replace("// TEXT_PAINT_VERTEX", "o.local = pen + vertex.em * fontSizePx; o.ink = ink; o.indices = indices; o.run = run;");
+        "draw.params.y * input.glyphOpacity"
+    };
+    let shape = if module == "vector-text-tess" { "1." } else { "glyphAlpha(input)" };
+    let context = if module == "vector-text-tess" { "vec4f(0), vec4u(0), 0u" } else { "input.ink, input.indices, input.run" };
+    format!("{source}\n{library}\nfn glyphPaint(input: VSOut) -> vec4f {{
+        let draw = draws[input.operation];
+        return samplePicturePaint(input.pos.xy, frameUniforms.pictureFromRaster, vec4f(input.local,0,0), PicturePaintContext(draw.color.xy, {context}, draw.clock, draw.inputs));
+    }}
+    @fragment fn checkCoverage(input: VSOut) -> @location(0) vec4f {{
+        let paint = glyphPaint(input);
+        if {shape} <= 0. {{ discard; }}
+        let draw = draws[input.operation];
+        return checkedPathPaint(paint, draw.site, draw.color.z > 0., draw.inputs);
+    }}
+    @fragment fn fsPaint(input: VSOut) -> GLYPH_OUTPUT {{
+        let draw = draws[input.operation];
+        let paint = glyphPaint(input);
+        let coverage = {shape} * {output_alpha};
+        if outsideRectClip(input.pos.xy, input.clip) || coverage <= 0. {{ discard; }}
+        return glyphOutput(paint,coverage);
+    }}")
 }
 
 /// Create a 4-byte-rounded buffer with `usage | COPY_DST` and fill it (skipping
@@ -1463,6 +1895,7 @@ fn text_blend_factor(s: &str) -> wgpu::BlendFactor {
 }
 
 struct PreparedDraw {
+    fixed: Option<usize>,
     module: String,
     offsets: Vec<u32>,
     tex: Option<usize>,
@@ -1504,7 +1937,7 @@ fn uniform_geometry(batch: &TextQuadBatch) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let key = batch.paint_geometry_key?;
     let vector = batch.vector.as_ref()?;
-    if !batch.ops.is_empty() || batch.degraded.is_some()
+    if vector.program.is_some() || !batch.ops.is_empty() || batch.degraded.is_some()
         || !vector.emojis.is_empty() || vector.gradient.is_some()
         || vector.ops.iter().any(|op| op.gradient.is_some()) { return None; }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -1536,8 +1969,10 @@ fn vector_uniform(batch: &TextQuadBatch, op: &moda_text::vector::VectorOp, depth
         Some(h) => [[h[0], h[1], h[2], 1.], [h[3], h[4], h[5], 0.], [h[6], h[7], h[8], 0.]],
         None => [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
     };
+    let paint = batch.vector.as_ref().and_then(|v| v.program.as_ref()).and_then(|p| Some((program_for(p, op)?, p.size)));
+    let (words, color) = paint.map_or(([0; 3], op.color), |(b, size)| ([b.inputs, b.clock, b.site], [size[0], size[1], f32::from(op.stroke_px > 0.), 1.]));
     VectorUniform {
-        placement, _pad: [0; 3], color: op.color, params: [depth, op.opacity, op.blur_px, op.stroke_px],
+        placement, _pad: words, color, params: [depth, op.opacity, op.blur_px, op.stroke_px],
         clip: batch.page_clip_bounds, distort,
     }
 }
@@ -1555,8 +1990,9 @@ struct PreparedBatch {
 /// the inner draw metadata (hence no `Clone` derive: the packet shares the Arc).
 #[derive(Default)]
 pub struct PreparedText {
+    pub bitmap_bindings: Vec<moda_text::ops::PathProgram>,
     /// The pipelines this text's draws use, by module name (see `prepare`).
-    pipes: Vec<(String, wgpu::RenderPipeline)>,
+    pipes: Vec<(String, TextPipelines)>,
     operation_buf: Option<wgpu::Buffer>,
     operations: RefCell<Column<VectorUniform>>,
     placement_buf: Option<wgpu::Buffer>,
@@ -1568,10 +2004,10 @@ pub struct PreparedText {
     ibuf: Option<Arc<wgpu::Buffer>>,
     bind0: Option<wgpu::BindGroup>,
     textures: Vec<Arc<wgpu::BindGroup>>,
+    _brush_views: Vec<Arc<wgpu::TextureView>>,
     batches: Vec<PreparedBatch>,
     /// Run starts in batch order. Fonts and render scales usually agree across a text chunk.
     padding: Vec<(usize, Option<(f64, f64)>)>,
-    sample_count: u32,
     /// Prepared bind groups for tessellated, analytic and gradient draws.
     vector_binds: Vec<wgpu::BindGroup>,
     /// T9: `Arc` per-node curve storage (shared with the content cache on a hit).
@@ -1645,8 +2081,9 @@ impl PreparedText {
         written
     }
 
-    fn pipe(&self, module: &str) -> Option<&wgpu::RenderPipeline> {
-        self.pipes.iter().find(|(m, _)| m == module).map(|(_, p)| p)
+    fn pipe(&self, module: &str, check: bool) -> Option<&wgpu::RenderPipeline> {
+        let (_, p) = self.pipes.iter().find(|(m, _)| m == module)?;
+        if check { p.coverage.as_ref() } else { Some(&p.color) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1694,10 +2131,38 @@ mod tests {
         // node key, baked padding and number of analytic draws still match.
         let mut with_image = batch(1.);
         with_image.vector.as_mut().unwrap().emojis.push(moda_text::vector::VectorEmoji {
+            code_point: 0, local_rect: [0.; 4],
             cluster: "✅".into(), shaped: None, ppem: 64, corners: [0.; 8], opacity: 1., effect: None,
         });
         for placement_only in [false, true] {
             assert!(!collected.can_update_uniforms(0, &with_image, placement_only));
         }
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+
+    #[test]
+    fn programmed_coverage_links_the_existing_vertex_and_fragment_interfaces() -> Result<()> {
+        let library = "var<private> bitmapPaintUnit: u32; const pathPaintUsesDerivatives = true; fn samplePicturePaint(pixel:vec2f, mapping:vec4f, coords:vec4f, ctx:PicturePaintContext)->vec4f {return evaluatePicturePaint(coords,ctx);}
+            fn evaluateTextPaint(local:vec2f, size:vec2f, ink:vec4f, indices:vec4u,
+            run:u32, clock:u32, inputs:u32)->vec4f { return vec4f(fwidth(local), 0., 1.); }
+            fn checkedPathPaint(c:vec4f, site:u32, stroke:bool, inputs:u32)->vec4f {return c;}";
+        for name in ["vector-text-analytic", "vector-text-tess", "text-emoji", "text-emoji-fixed", "text-bitmap"] {
+            let base = if matches!(name,"text-bitmap" | "text-emoji-fixed") { "text-emoji" } else { name };
+            for factored in [false,true] {
+                let wgsl = text_program_shader(moda_shaders::module_source(base).unwrap().source, library, name, factored, 2);
+                let module = wgpu::naga::front::wgsl::parse_str(&wgsl)
+                    .map_err(|e| anyhow!("{name}: {}", e.emit_to_string(&wgsl)))?;
+                use wgpu::naga::valid::Capabilities;
+                let mut caps = Capabilities::SHADER_FLOAT16_IN_FLOAT32 | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+                caps.set(Capabilities::DUAL_SOURCE_BLENDING, factored);
+                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(),caps).validate(&module)
+                    .map_err(|e| anyhow!("{name}: {}", e.emit_to_string(&wgsl)))?;
+            }
+        }
+        Ok(())
     }
 }

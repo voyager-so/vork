@@ -14,6 +14,7 @@ use crate::*;
 #[derive(Debug, Clone)]
 pub struct ShaderModule {
     pub(crate) inner: dispatch::DispatchShaderModule,
+    pub(crate) passthrough_code_bytes: usize,
 }
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(ShaderModule: Send, Sync);
@@ -21,6 +22,13 @@ static_assertions::assert_impl_all!(ShaderModule: Send, Sync);
 crate::cmp::impl_eq_ord_hash_proxy!(ShaderModule => .inner);
 
 impl ShaderModule {
+    /// Input size for host memory admission of native pipeline creation.
+    #[doc(hidden)]
+    pub fn passthrough_code_bytes(&self) -> usize {
+        self.passthrough_code_bytes
+    }
+
+
     /// Get the compilation info for the shader module.
     pub fn get_compilation_info(&self) -> impl Future<Output = CompilationInfo> + WasmNotSend {
         self.inner.get_compilation_info()

@@ -28,6 +28,7 @@ pub struct EntryMap {
     /// We only need sorted if it is used in a Hash or PartialEq, so we never need
     /// to actively sort it.
     sorted: bool,
+    pub(crate) variable_texture_count: bool,
 }
 
 impl PartialEq for EntryMap {
@@ -35,7 +36,7 @@ impl PartialEq for EntryMap {
         self.assert_sorted();
         other.assert_sorted();
 
-        self.inner == other.inner
+        self.variable_texture_count == other.variable_texture_count && self.inner == other.inner
     }
 }
 
@@ -47,6 +48,7 @@ impl Hash for EntryMap {
         //
         // We know this is stable and will match the behavior of PartialEq as we ensure
         // that the array is sorted.
+        self.variable_texture_count.hash(state);
         for entry in self.inner.values() {
             entry.hash(state);
         }
@@ -78,6 +80,7 @@ impl EntryMap {
         Ok(Self {
             inner,
             sorted: true,
+            variable_texture_count: false,
         })
     }
 

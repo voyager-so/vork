@@ -5,7 +5,7 @@ local change below and this file. Registry metadata `.cargo-ok` and
 `.cargo_vcs_info.json` are omitted. Upstream: https://github.com/gfx-rs/wgpu.
 Licensed MIT OR Apache-2.0; both license files are retained.
 
-Local patch: `src/lib.rs`, `PollError::DeviceLost(String)`, returned by the
+Local patch: `src/lib.rs`, `PollError::DeviceLost`, returned by the
 vendored `wgpu` `Device::poll` when the device is lost (vendor/wgpu/PROVENANCE.md).
 Remove together with that patch.
 
@@ -19,3 +19,5 @@ Local native geometry extension: axis-aligned bounding-box BLAS descriptions and
 build inputs use the existing Vulkan/Metal HAL AABB implementation. Core checks
 geometry counts, compatible flags, stride/alignment, buffer range, usage and device
 ownership, and tracks initialization and build-input transitions.
+
+Native loss callbacks and poll errors distinguish logical invalidation, OOM and the Metal command-buffer error code.

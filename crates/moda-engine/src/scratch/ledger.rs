@@ -1,6 +1,6 @@
 //! Ownership of physical capture storage. An image has exactly one charge even
 //! when several layers, pages or command encoders still refer to its backing.
-use super::{texture_bytes, SubmittedStorage};
+use super::{texture_bytes, SubmittedStorage, TexKey};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -119,12 +119,81 @@ impl Backing {
 
 const REQUIRED_PAGE: usize = 7;
 
+/// Resting scratch beyond the current capture's requested multiplicity. Fence
+/// callbacks transfer whole descriptor counts, without visiting GPU objects.
+#[derive(Default)]
+pub(super) struct IdleTextures {
+    resting: HashMap<TexKey, (usize, u64)>,
+    pending: BTreeMap<u64, HashMap<TexKey, (usize, u64)>>,
+    wanted: HashMap<TexKey, usize>,
+    // Keys with more reusable slots than the current batch has reserved.
+    pub(super) evictable: std::collections::HashSet<TexKey>,
+    pub(super) surplus: u64,
+}
+
+impl IdleTextures {
+    fn reserve_bytes(&self, wanted: &HashMap<TexKey, usize>) -> u64 {
+        wanted.iter().filter_map(|(key, &need)| {
+            let &(idle, bytes) = self.resting.get(key)?;
+            Some(idle.min(need) as u64 * bytes)
+        }).sum()
+    }
+
+    pub(super) fn reserve(&mut self, wanted: &HashMap<TexKey, usize>) {
+        self.surplus += self.reserve_bytes(&self.wanted);
+        self.surplus -= self.reserve_bytes(wanted);
+        // Only changed reservations can change membership.
+        for key in self.wanted.keys().chain(wanted.keys()) {
+            let count = self.resting.get(key).map_or(0, |r| r.0);
+            if count > wanted.get(key).copied().unwrap_or(0) {
+                self.evictable.insert(key.clone());
+            } else {
+                self.evictable.remove(key);
+            }
+        }
+        self.wanted.clone_from(wanted);
+    }
+
+    fn rest(&mut self, key: &TexKey, bytes: u64, count: usize, add: bool) {
+        let need = self.wanted.get(key).copied().unwrap_or(0);
+        let (idle, _) = self.resting.entry(key.clone()).or_insert((0, bytes));
+        self.surplus -= idle.saturating_sub(need) as u64 * bytes;
+        let was_evictable = *idle > need;
+        if add { *idle += count; } else { *idle -= count; }
+        if was_evictable != (*idle > need) {
+            if was_evictable { self.evictable.remove(key); } else { self.evictable.insert(key.clone()); }
+        }
+        self.surplus += idle.saturating_sub(need) as u64 * bytes;
+        if *idle == 0 { self.resting.remove(key); }
+    }
+
+    fn change(&mut self, key: &TexKey, bytes: u64, generation: u64, done: u64, add: bool) {
+        if generation <= done {
+            self.rest(key, bytes, 1, add);
+        } else {
+            let bucket = self.pending.entry(generation).or_default();
+            let (count, _) = bucket.entry(key.clone()).or_insert((0, bytes));
+            if add { *count += 1; } else { *count -= 1; }
+            if *count == 0 { bucket.remove(key); }
+        }
+    }
+
+    fn complete(&mut self, done: u64) {
+        while self.pending.first_key_value().is_some_and(|(&g, _)| g <= done) {
+            for (key, (count, bytes)) in self.pending.pop_first().unwrap().1 {
+                self.rest(&key, bytes, count, true);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Accounts {
     backings: HashMap<wgpu::Texture, Backing>,
     buffers: HashMap<wgpu::Buffer, Backing>,
     totals: [u64; REQUIRED_PAGE + 1],
     busy: u64,
+    pub(super) idle: IdleTextures,
     generations: BTreeMap<u64, u64>,
     done: u64,
     next: u64,
@@ -193,17 +262,23 @@ impl Accounts {
 
     pub(super) fn pool(&mut self, texture: &wgpu::Texture, generation: Option<u64>) {
         let bytes = texture_bytes(texture);
-        if let Some(gen) = self.backings.get(texture).and_then(|b| b.pooled) {
+        let key = TexKey::of(texture);
+        let previous = self.backings.get(texture).and_then(|b| b.pooled);
+        if previous == generation { return; }
+        if let Some(gen) = previous {
             self.busy_bytes(gen, bytes, false);
+            self.idle.change(&key, bytes, gen, self.done, false);
         }
         self.texture(texture, |b| b.pooled = generation);
         if let Some(gen) = generation {
             self.busy_bytes(gen, bytes, true);
+            self.idle.change(&key, bytes, gen, self.done, true);
         }
     }
 
     fn complete(&mut self, done: u64) {
         self.done = self.done.max(done);
+        self.idle.complete(self.done);
         while self
             .generations
             .first_key_value()

@@ -6,7 +6,7 @@ import sys
 root = Path(__file__).resolve().parent
 schema = json.loads((root / '../ts/scene.schema.json').read_text())
 definitions = schema.get('$defs', schema.get('definitions', {}))
-lines = ['# Generated from scene.schema.json; do not edit.', 'from __future__ import annotations', 'from typing import Any, Literal, Union, TypedDict, Required', '']
+lines = ['# Generated from scene.schema.json; do not edit.', 'from __future__ import annotations', 'from typing import Any, Literal, Never, Union, TypedDict, Required', '']
 pending = []
 
 def type_of(s, name):
@@ -54,6 +54,14 @@ while pending:
             annotation = f'Required[{annotation}]'
         fields.append(f'{key!r}: {annotation}')
     lines.append(f'{name} = TypedDict({name!r}, {{{", ".join(fields)}}}, total=False)')
+lines.extend([
+    '',
+    '',
+    'def __getattr__(name: str) -> Never:',
+    '    if name == "TextPaint":',
+    '        raise ImportError("TextPaint was renamed to Paint in vork 0.7.0; use Paint")',
+    '    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")',
+])
 text = '\n'.join(lines) + '\n'
 target = root / 'vork/types.py'
 if '--check' in sys.argv:

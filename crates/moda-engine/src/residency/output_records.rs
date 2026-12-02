@@ -24,7 +24,7 @@ fn same_paint(a: &crate::seams::BodyPaint, b: &crate::seams::BodyPaint) -> bool 
             let (at, bt) = (&a.texture, &b.texture);
             let (ai, bi) = (&at.image, &bt.image);
             a.instance == b.instance
-                && a.clamp_sampler == b.clamp_sampler
+                && a.sampler == b.sampler
                 && at.key == bt.key
                 && at.state == bt.state
                 && at.scale_factor.0.to_bits() == bt.scale_factor.0.to_bits()
@@ -40,18 +40,6 @@ fn same_paint(a: &crate::seams::BodyPaint, b: &crate::seams::BodyPaint) -> bool 
         _ => false,
     }
 }
-fn same_mask(a: &Option<crate::seams::MaskRef>, b: &Option<crate::seams::MaskRef>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            a.mask_id == b.mask_id
-                && a.origin.map(f32::to_bits) == b.origin.map(f32::to_bits)
-                && a.inv_size.map(f32::to_bits) == b.inv_size.map(f32::to_bits)
-        }
-        _ => false,
-    }
-}
-
 /// Immutable geometry/capture identity and packed instance bytes are emission proofs.
 /// Other output kinds retain the exact cold admission comparison until they expose the same columns.
 fn same_output(a: &DrawItem, b: &DrawItem) -> bool {
@@ -68,7 +56,7 @@ fn same_output(a: &DrawItem, b: &DrawItem) -> bool {
                 .map(|r| (r.rect.map(f32::to_bits), r.radii.map(f32::to_bits)));
             an == bn && az.to_bits() == bz.to_bits()
                 && ac.map(f32::to_bits) == bc.map(f32::to_bits)
-                && rounded(ar) == rounded(br) && same_mask(am, bm)
+                && rounded(ar) == rounded(br) && am == bm
         }
         (
             DrawItem::Body {
@@ -98,7 +86,7 @@ fn same_output(a: &DrawItem, b: &DrawItem) -> bool {
                 && ab == bb
                 && bytemuck::bytes_of(ai.as_ref()) == bytemuck::bytes_of(bi.as_ref())
                 && same_paint(ac, bc)
-                && same_mask(am, bm)
+                && am == bm
         }
         (DrawItem::Text(a), DrawItem::Text(b)) if Arc::ptr_eq(a, b) => true,
         (DrawItem::Text(a), DrawItem::Text(b))
@@ -387,6 +375,12 @@ impl OutputRecords {
     pub(super) fn leaf_storage(&self) -> usize { self.leaves.as_ptr() as usize }
 
     /// No emitted operation reads this source, including through a prepared child's ancestors.
+    /// Captures with a private mask table have their own copies of coverage
+    /// inputs. A page-table write alone cannot update those readers.
+    pub(super) fn reads_only_page_masks(&self) -> bool {
+        self.valid && self.captures.iter().all(|capture| capture.recipe.mask_table.is_empty())
+    }
+
     pub(super) fn ignores_source(&self, row: u32) -> bool {
         self.valid && self.input(row).is_none_or(|edges| edges.held == 0 && edges.compositions.is_empty()
             && edges.readers.iter().all(Vec::is_empty))

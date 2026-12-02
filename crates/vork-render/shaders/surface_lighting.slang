@@ -38,10 +38,16 @@ import variant;
 #ifdef VORK_PROBES
 import probes;
 #endif
+// Only the primary table-material evaluation enables capture. The two sums
+// retain the directional response/visibility correlation of the existing MIS
+// quadrature. Dividing gives this light’s response-weighted transmittance.
+static bool capture_camera_visibility=false;
+static float3 camera_direct_scale[REG_ANALYTIC_LIGHT_SAMPLES];
+static float3 camera_shadowed[REG_ANALYTIC_LIGHT_SAMPLES];
 // One closure's lighting and the responses replaced by screen passes.
 
 // How a shading point queries triangle visibility, including a ray tracer's
-// own visibility (path.slang PathShadows).
+// own visibility.
 // Consumers own visibility and thickness queries, without raster bindings.
 interface IShadows : IProbeVisibility {
     static const bool subsurface;
@@ -197,17 +203,43 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
     // camera sample's origin and front-to-back transmission weight.
     var normalization=covered_normalization;var taps=1u;
     if(!sampled) {taps=S.integration_count(site.sample_index,normalization);}
-    for(uint tap=0u;tap<taps;tap++) {
+    // Normalize the finite-source estimate by a deterministic angular
+    // response. The gather admits donors only within a factor of two in
+    // each channel, including at the edge of a narrow highlight.
+    if(capture_camera_visibility && !emitter_delta(record) && i<REG_ANALYTIC_LIGHT_SAMPLES) {
+        // A fixed area quadrature follows the smooth unoccluded irradiance,
+        // including source falloff and highlights that vary across the emitter.
+        // Using the visibility samples themselves would reintroduce their noise.
+        let local=record.position.w!=0.;
+        let cells=local ? 4u : 1u;
+        var guide=float3(0.);
+        for(uint cell=0u;cell<cells;cell++) {
+            let uv=(float2(cell&1u,cell>>1u)+.5)*.5;
+            let source=local ? emitter_sample_li<V>(record,i,v.world,uv) : emitter_center_li<V>(record,i,v.world);
+            let axis=source.direction;
+            let response=layered_direct<V>(l,c,direct_brdf(l.base,view,axis,contribution_mask,diffuse_albedo,reflection_scale),view,axis,contribution_mask);
+            let irradiance=local ? source.radiance/max(source.pdf,1e-30) : float3(1.);
+            guide+=max(response,.01*(c.base_color+float3(.04)))*irradiance;
+        }
+        camera_direct_scale[i]+=guide/float(cells);
+    }
+    // A finite emitter can subtend a tiny fraction of the glossy proposal.
+    // Stratify the emitter/BSDF mixture at each covered point, so the number
+    // of light-proposal samples does not fluctuate between neighboring pixels.
+    let paired=capture_camera_visibility && record.position.w!=0. && !emitter_delta(record);
+    let proposals=paired ? 2u : 1u;
+    for(uint tap=0u;tap<taps*proposals;tap++) {
         var source_sample=sampled ? covered_sample : site.sample_index;var source_world=sampled ? covered_world : v.world;
         var sample_weight=covered_weight;
-        if(!sampled) {sample_weight=S.integration_sample(tap,source_sample,source_world)/normalization;}
+        if(!sampled) {sample_weight=S.integration_sample(tap/proposals,source_sample,source_world)/normalization;}
         if(all(sample_weight==float3(0.))) {continue;}
         // Source selection estimates the existing per-covered-sample sum.
         // Keep its conditional emitter coordinates, including repeated picks:
         // changing this quadrature would move another sampling dimension.
         let source_u=sample_2d(site.pixel,source_sample,S.sample_count(),REG_SAMPLING_STREAM_SECONDARY_EMITTER);
         let rotation=float2(float(pixel_hash(i)&65535u),float(pixel_hash(i^REG_SAMPLE_HASH_MIX)&65535u))/65536.;
-        let u=frac(source_u+rotation);
+        var u=frac(source_u+rotation);
+        if(paired) {u.x=.5*(u.x+float(tap&1u));sample_weight*=.5;}
         let source=surface_light_sample<V>(record,i,source_world,l,c,view,s.is_hair,contribution_mask,u,source_sample);
         if ((!source.delta && source.pdf<=0.) || all(source.radiance==float3(0.))) {continue;}
         let axis=source.direction;
@@ -217,7 +249,7 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
             float pdf;
             response=select((contribution_mask&REG_RAY_SPECULAR)!=0u,strand_direct(s.hair0,s.hair1,s.strand,geometric,view,axis,pdf),float3(0.));
 #ifdef VORK_FIBRE
-            let behind=fibre_neighbours(i,v.world,record.position.xyz,v.object,v.curve_strand);
+            let behind=fibre_neighbours(i,v.world,record.position.xyz,v.object,uint(v.tangent_metadata.y));
             response+=select((contribution_mask&REG_RAY_SPECULAR)!=0u,strand_neighbours(s.hair0,s.hair1,s.strand,view,axis,behind),float3(0.));
 #endif
         } else {response=layered_direct<V>(l,c,direct_brdf(l.base,view,axis,contribution_mask,diffuse_albedo,reflection_scale),view,axis,contribution_mask);}
@@ -227,12 +259,15 @@ Response analytic_radiance_at<V:IVariant, S:IShadows>(Varying v, Surface s, Ligh
             var shadow_world=source_world+select(s.is_hair || dot(geometric,axis)<=0.,float3(0.),surface_shadow_offset(site.shadow_offset,site.facet,geometric,axis));var shadow_normal=geometric;
             if(s.is_hair) {
                 let model=object_model(v.object);let inverse=transpose(object_normal(v.object));
-                let offset=strand_shadow(mul(float4(source_world,1.),inverse).xyz,mul(float4(facet,0.),transpose(model)).xyz,mul(float4(axis,0.),inverse).xyz,objects[v.object].padding.x,v.curve_strand);
+                let offset=strand_shadow(mul(float4(source_world,1.),inverse).xyz,mul(float4(facet,0.),transpose(model)).xyz,mul(float4(axis,0.),inverse).xyz,objects[v.object].padding.x,uint(v.tangent_metadata.y));
                 shadow_world+=mul(float4(offset,0.),model).xyz;shadow_normal=axis;
             }
             if (thin && dot(geometric,axis)<0.) {shadow_normal=-geometric;}
             let connection=surface_ray_connection(shadow_world,source_world,axis,source.distance);
             var visibility=S.visibility_direction(shadow_world,shadow_normal,record,i,connection.xyz,connection.w,site.position_error,source_sample,S.sample_count(),s.is_hair);
+            if(capture_camera_visibility && !source.delta && i<REG_ANALYTIC_LIGHT_SAMPLES) {
+                camera_shadowed[i]+=response*weight*visibility;
+            }
             direct+=response*weight*visibility;scattering+=scattered*weight*visibility;
         }
         if (spatial && dot(geometric,axis)<0. && (contribution_mask&REG_RAY_DIFFUSE)!=0u) {
@@ -537,17 +572,17 @@ Response surface_radiance<V:IVariant,S:IShadows,P:IProgram,let decode_table:bool
     return r;
 }
 // A ray hit's lit stage sees every lobe before replacing its chosen surface.
-Surface lit_surface<V:IVariant,S:IShadows, P:IProgram>(Varying v, bool entering, Coordinates k, Surface picked, LightSite site) {
+SurfaceLighting lit_input<V:IVariant,S:IShadows, P:IProgram,let first_is_indexed:bool=false,let decode_table:bool=true>(Varying v, bool entering, Coordinates k, Surface picked, LightSite site,out Surface first) {
     site.exact_sources=true;
-    var first=picked;
-    if (P.lobes) {first=surface_at<V,P>(v,entering,picked.view,k,Lobe(0u,0.));}
+    first=picked;
+    if (P.lobes && !first_is_indexed) {first=surface_at<V,P,decode_table>(v,entering,picked.view,k,Lobe(0u,0.));}
     first.closure.emission_luminance=0.;
     float3 scattering;float3 indirect_scattering;
     Response r={};
     // One call site for every lobe, including the first.
     for (uint i=0u;i<max(first.lobes,1u);i++) {
         var lobe=first;
-        if (i>0u) {lobe=surface_at<V,P>(v,entering,picked.view,k,Lobe(i,0.));}
+        if (i>0u) {lobe=surface_at<V,P,decode_table>(v,entering,picked.view,k,Lobe(i,0.));}
         lobe.closure.emission_luminance=0.;
         let terms=weighted(shade_terms_at<V,S>(v,lobe,site,scattering,indirect_scattering),lobe.weight);
         if(i==0u) {r=terms;}
@@ -558,7 +593,12 @@ Surface lit_surface<V:IVariant,S:IShadows, P:IProgram>(Varying v, bool entering,
             r.baseline.diffuse+=terms.baseline.diffuse;r.baseline.glossy+=terms.baseline.glossy;
         }
     }
-    return surface_response<V>(P.apply_lit(v,first,k,SurfaceLighting(r.color,first.closure.geometry_opacity,r.direct)));
+    return SurfaceLighting(r.color,first.closure.geometry_opacity,r.direct);
+}
+Surface lit_surface<V:IVariant,S:IShadows, P:IProgram>(Varying v, bool entering, Coordinates k, Surface picked, LightSite site) {
+    Surface first;
+    let input=lit_input<V,S,P>(v,entering,k,picked,site,first);
+    return surface_response<V>(P.apply_lit(v,first,k,input));
 }
 // A lighting site: its own footprint, its sample (~0: the exposure sample), whether it lights a
 // secondary (ray) hit, and optional conservative camera clusters for reconstructed camera slots.

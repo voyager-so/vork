@@ -222,6 +222,23 @@ unsafe impl<Fence> Send for FenceGuard<Fence> where Fence: Send {}
 unsafe impl<Fence> Sync for FenceGuard<Fence> where Fence: Sync {}
 
 impl Global {
+    /// Borrow the native cache for external pipeline creation.
+    pub fn with_hal_cache<A: hal::Api, T>(
+        &self,
+        id: crate::id::PipelineCacheId,
+        use_cache: impl FnOnce(&A::PipelineCache) -> T,
+    ) -> Option<T> {
+        let cache = self.hub.pipeline_caches.get(id).get().ok()?;
+        Some(use_cache(cache.raw().as_any().downcast_ref()?))
+    }
+
+    /// Borrow the immutable native pipeline layout for an externally compiled path pipeline.
+    pub fn with_path_layout<A: hal::Api, T>(&self, id: crate::id::PipelineLayoutId,
+        use_layout: impl FnOnce(&A::PipelineLayout) -> T) -> Option<T> {
+        let layout = self.hub.pipeline_layouts.get(id).get().ok()?;
+        Some(use_layout(layout.raw().as_any().downcast_ref()?))
+    }
+
     /// # Safety
     ///
     /// - The raw buffer handle must not be manually destroyed

@@ -1,10 +1,11 @@
 use crate::{FrameOutput, FrameReadback, ReadbackOutputs};
 use anyhow::{Result, anyhow};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use vork_limits::OUTPUT_FRAME_DIGITS;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{Arc, LazyLock, mpsc},
     thread,
 };
 
@@ -105,11 +106,43 @@ impl Outputs {
 }
 /// The render thread only packs the mapped rows. The first PNG worker
 /// converts the owned bytes in place. Every destination reads that result.
-pub(crate) struct CanvasPixels(std::sync::LazyLock<Vec<u8>, Box<dyn FnOnce() -> Vec<u8> + Send + Sync>>);
+pub(crate) struct CanvasPixels(LazyLock<Vec<u8>, Box<dyn FnOnce() -> Vec<u8> + Send + Sync>>);
 
 impl CanvasPixels {
+    /// Pack the current mapping, reusing the previous allocation once its writers have released it.
+    pub(crate) fn pack(
+        previous: &mut Option<Arc<Self>>,
+        mapped: &[u8],
+        row_bytes: usize,
+        stride: usize,
+        rows: usize,
+        format: wgpu::TextureFormat,
+    ) -> Arc<Self> {
+        let mut bytes = previous
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .and_then(|pixels| LazyLock::get_mut(&mut pixels.0))
+            .map(std::mem::take)
+            .unwrap_or_default();
+
+        let len = row_bytes * rows;
+        bytes.clear();
+        bytes.reserve_exact(len);
+        if stride == row_bytes {
+            bytes.extend_from_slice(&mapped[..len]);
+        } else {
+            for row in mapped.chunks(stride).take(rows) {
+                bytes.extend_from_slice(&row[..row_bytes]);
+            }
+        }
+
+        let pixels = Arc::new(Self::new(bytes, format));
+        *previous = Some(pixels.clone());
+        pixels
+    }
+
     pub(crate) fn new(mut bytes: Vec<u8>, format: wgpu::TextureFormat) -> Self {
-        Self(std::sync::LazyLock::new(Box::new(move || {
+        Self(LazyLock::new(Box::new(move || {
             if format == wgpu::TextureFormat::Bgra8Unorm {
                 for texel in bytes.as_chunks_mut::<4>().0 { texel.swap(0, 2); }
             }
@@ -119,6 +152,7 @@ impl CanvasPixels {
 
     fn rgba(&self) -> &[u8] { &self.0 }
 }
+
 
 enum Input {
     Canvas { frame: usize, rgba: Arc<CanvasPixels>, lease: Arc<crate::ring::Lease> },
@@ -612,9 +646,7 @@ impl FrameOutputWriter {
                     let written = files.and_then(|files| {
                         for (suffix, bytes) in files {
                             let path = if exr {
-                                let stem = out.file_stem().unwrap().to_string_lossy();
-                                let stem = stem.replace("%06d", &format!("{frame:06}"));
-                                out.with_file_name(format!("{stem}{suffix}"))
+                                crate::output_run::exr_frame_path(&out, frame)
                             } else if one_still(&out) {
                                 // A one-still PNG destination: colour at the path, other channels beside it.
                                 if suffix == ".png" {
@@ -624,9 +656,9 @@ impl FrameOutputWriter {
                                     out.with_file_name(format!("{stem}{suffix}"))
                                 }
                             } else {
-                                out.join(format!("{frame:06}{suffix}"))
+                                out.join(format!("{frame:0OUTPUT_FRAME_DIGITS$}{suffix}"))
                             };
-                            std::fs::write(path, bytes)?;
+                            crate::output_run::write_atomic(&path, &bytes)?;
                         }
                         Ok(())
                     });

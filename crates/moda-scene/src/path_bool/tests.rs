@@ -2,20 +2,16 @@
 //!
 //! Every behavioural case is tiny — no operand larger than a few dozen cubics.
 //! The guard cases in `every_error_code_is_reachable_through_the_envelope` are
-//! deliberately not: most are sized just past a cap and cost nothing because
-//! the cap refuses them before the solver runs, but the 60x60 grid that pins
-//! `MAX_RESULT_POINTS` has to produce a real oversized result (14_400 points)
-//! and so genuinely solves. It costs ~1.4 s of the module's ~1.8 s in a debug
-//! build, which is the price of proving that cap fires on geometry rather than
-//! on a number.
+//! exercise the guarded input sizes and a 60×60 intersection that produces
+//! 14,400 output points.
 
 use crate::value::{json, Value};
 
 use super::convert::{conversion_count, flatten_subpath, points_to_subpaths};
 use super::solve::{
-    check_intermediate, check_output_finite, check_pairwise_work, check_request_bytes,
-    check_result_points, solve_on, Lane, MAX_INTERMEDIATE_CUBICS, MAX_OPERANDS, MAX_PAIRWISE_WORK,
-    MAX_POINTS_TOTAL, MAX_REQUEST_BYTES, MAX_RESULT_POINTS, MAX_TOTAL_CUBICS,
+    check_intermediate, check_output_finite, check_pairwise_work, check_request_bytes, solve_on,
+    Lane, MAX_INTERMEDIATE_CUBICS, MAX_OPERANDS, MAX_PAIRWISE_WORK, MAX_POINTS_TOTAL,
+    MAX_REQUEST_BYTES, MAX_TOTAL_CUBICS,
 };
 use super::*;
 
@@ -304,6 +300,31 @@ fn subtract_of_overlapping_rects_is_an_l() {
     assert_eq!(count, 1);
     assert_close(even_odd_area(&points), 75.0, 0.05, "L area");
     assert_close(bounds.max_x, 10.0, 1e-6, "maxX");
+}
+
+#[test]
+fn subtraction_preserves_small_disjoint_geometry_after_translation() {
+    let side = 1.0 / 16.0;
+    for origin in [0.0, 9_000_000.0] {
+        let operands = [(origin, side), (origin + 2.0, 1.0)]
+            .into_iter()
+            .map(|(x, size)| BooleanOperand {
+                points: rect(x, x, size, size),
+                fill_rule: FillRule::NonZero,
+            })
+            .collect();
+        let result = boolean_paths(&BooleanRequest {
+            op: BooleanOp::Subtract,
+            operands,
+            accuracy: Some(0.0001),
+        }).unwrap();
+        let BooleanOutcome::Shape { bounds, subpath_count, .. } = result else {
+            panic!("disjoint subtraction erased the small square at {origin}");
+        };
+        assert_eq!(subpath_count, 1);
+        assert_eq!([bounds.min_x, bounds.min_y], [origin; 2]);
+        assert_eq!([bounds.max_x, bounds.max_y], [origin + side; 2]);
+    }
 }
 
 #[test]
@@ -800,6 +821,41 @@ fn solve_json(op: &str, operands: Value) -> Value {
 }
 
 #[test]
+fn dense_boolean_result_can_be_the_next_operand() {
+    // Perpendicular bars leave 3,600 unit squares and 14,400 points.
+    let grid = solve_json(
+        "intersect",
+        json!([
+            { "points": bars_json(60, true) },
+            { "points": bars_json(60, false) },
+        ]),
+    );
+    assert_eq!(grid["status"], "ok");
+    assert_eq!(grid["subpathCount"], 3_600);
+    assert_eq!(grid["points"].as_array().unwrap().len(), 14_400);
+
+    // Clip the actual returned path to one of its unit squares.
+    let clipped = solve_json(
+        "intersect",
+        json!([
+            { "points": grid["points"], "fillRule": grid["fillRule"] },
+            { "points": points_json(&rect(118.25, 118.25, 1.0, 1.0)) },
+        ]),
+    );
+    assert_eq!(clipped["status"], "ok", "{clipped}");
+    assert_eq!(clipped["subpathCount"], 1);
+    for (key, expected) in [
+        ("minX", 118.25),
+        ("minY", 118.25),
+        ("maxX", 119.0),
+        ("maxY", 119.0),
+    ] {
+        let actual = clipped["bounds"][key].as_f64().unwrap();
+        assert!((actual - expected).abs() < 1e-6, "{key}: {actual}");
+    }
+}
+
+#[test]
 fn json_round_trip_produces_an_ok_envelope() {
     let response = solve_json(
         "union",
@@ -887,20 +943,6 @@ fn every_error_code_is_reachable_through_the_envelope() {
     let r = solve_json("union", Value::Array(many));
     assert_eq!(r["code"], "too_many_operands");
 
-    // too_many_points
-    let long: Vec<Value> = (0..10_001)
-        .map(|i| json!({ "type": "line", "x": i as f64, "y": 0.0 }))
-        .collect();
-    let r = solve_json(
-        "union",
-        json!([
-            { "points": Value::Array(long) },
-            { "points": points_json(&rect(0.0, 0.0, 1.0, 1.0)) },
-        ]),
-    );
-    assert_eq!(r["code"], "too_many_points");
-    assert_eq!(r["operandIndex"], 0);
-
     // non_finite_coordinate (out of range and NaN-shaped input)
     let r = solve_json(
         "union",
@@ -913,8 +955,8 @@ fn every_error_code_is_reachable_through_the_envelope() {
     assert_eq!(r["operandIndex"], 1);
 
     // too_complex — more cubics than the total budget, caught before any solve.
-    // Four 9_000-point rings: each inside MAX_POINTS_PER_OPERAND, together
-    // inside MAX_POINTS_TOTAL (40_000), and 36_000 cubics over 32_000.
+    // Four 9_000-point rings fit the conversion budget and expand to
+    // 36_000 cubics, over the 32_000-cubic solver budget.
     let zig = polygon_points_json(9_000, 100.0);
     let r = solve_json("union", Value::Array(vec![json!({ "points": zig }); 4]));
     assert_eq!(r["code"], "too_complex");
@@ -1024,15 +1066,9 @@ fn every_error_code_is_reachable_through_the_envelope() {
         "too_many_points"
     );
 
-    // too_many_points — the cross-operand total. Five operands of 8_200 points
-    // each: every one is inside MAX_POINTS_PER_OPERAND (10_000) and the request
-    // is inside the byte budget, so neither of those caps can be what refuses
-    // it. 41_000 points are over MAX_POINTS_TOTAL (40_000).
-    //
-    // 10.1 — the resource is the conversion that never happens: without this
-    // cap, 2_000 × 10_000 points would expand to as many as 80M cubics and
-    // *then* meet MAX_TOTAL_CUBICS. The conversion counter is what a
-    // downstream `too_complex` cannot satisfy.
+    // Five operands of 8_200 points fit in the request byte allowance.
+    // Their 41_000 points exceed the conversion budget. The counter
+    // distinguishes this refusal from the cubic guard after conversion.
     let bulk: Vec<Value> = (0..5)
         .map(|_| json!({ "points": polygon_points_json(8_200, 100.0) }))
         .collect();
@@ -1051,45 +1087,6 @@ fn every_error_code_is_reachable_through_the_envelope() {
     assert_eq!(
         MAX_POINTS_TOTAL, 40_000,
         "the fixture above is sized on this"
-    );
-
-    // too_complex — the result-point cap. MAX_RESULT_POINTS is the same
-    // constant as MAX_POINTS_PER_OPERAND and mirrors the tessellator's
-    // MAX_PATH_SEGMENTS, which answers an over-cap path by silently slicing it
-    // to the first 10_000 commands. The cubic budgets do not cover this: at
-    // MAX_INTERMEDIATE_CUBICS (50_000) an `ok` envelope could carry ~50_000
-    // points, five times what the renderer will draw.
-    //
-    // Two perpendicular 60-bar grids reach it from operands that are inside
-    // every other guard — 240 points and 240 cubics each, 57_600 pairwise work
-    // against a 4e6 ceiling — and intersect into 3_600 squares. 10.1: the
-    // message carries the count, so the assertion below pins the size of the
-    // result that was refused rather than just the fact of a refusal.
-    let r = solve_json(
-        "intersect",
-        json!([
-            { "points": bars_json(60, true) },
-            { "points": bars_json(60, false) },
-        ]),
-    );
-    assert_eq!(r["code"], "too_complex", "60 × 60 grid intersection");
-    let message = r["message"].as_str().unwrap_or_default().to_string();
-    let produced: usize = message
-        .split_whitespace()
-        .nth(2)
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("expected a point count in {message:?}"));
-    assert!(
-        produced > MAX_RESULT_POINTS,
-        "refused a result of {produced} points, which is not over the cap"
-    );
-
-    assert!(check_result_points(MAX_RESULT_POINTS).is_ok());
-    assert_eq!(
-        check_result_points(MAX_RESULT_POINTS + 1)
-            .expect_err("over MAX_RESULT_POINTS must be refused")
-            .code,
-        "too_complex"
     );
 
     // solver_failed — reachable two ways. A real panic inside flo_curves cannot

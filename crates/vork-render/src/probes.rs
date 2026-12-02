@@ -86,12 +86,6 @@ pub(crate) fn read_entries(first: u32, stages: wgpu::ShaderStages) -> [wgpu::Bin
         pipelines::buffer_entry(first + 2, stages, wgpu::BufferBindingType::Storage {read_only:false}),
     ]
 }
-pub(crate) fn read_layout(d: &wgpu::Device) -> wgpu::BindGroupLayout {
-    d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("probe volume read"),
-        entries: &read_entries(0, wgpu::ShaderStages::COMPUTE),
-    })
-}
 /// probe_update.slang group 0: the scene globals, TLAS, ray table, the traced
 /// batch, gathered sums, outputs and the batch uniform (one dynamic offset per batch).
 pub(crate) fn update_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -125,6 +119,8 @@ pub(crate) struct Volume {
     pub(crate) dependencies: vork_slang::ProgramDependencies,
     storage: crate::residency::Cache<Storage>,
     recipe: std::sync::Arc<StorageRecipe>,
+    /// The initial placement and unsplit ray budget for fixed, timed shutters.
+    exposure_field: Option<Field>,
     pub(crate) demand: std::sync::Arc<std::sync::Mutex<Demand>>,
     #[cfg(test)]
     batch_stride: u32,
@@ -319,16 +315,8 @@ impl Storage {
 /// creates them through this constructor too.
 pub(crate) fn pipelines(r: &Renderer, pipelines: &CachedPipelines, features:crate::forward_variant::FeatureMask, variants:&pipelines::VariantCompile) -> Result<(wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::ComputePipeline,wgpu::BindGroupLayout,wgpu::BindGroupLayout)> {
     let d = &r.device;
-    let update_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("probe update"),
-        entries: &update_entries(),
-    });
-    let read_layout = read_layout(d);
-    let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("probe update layout"),
-        bind_group_layouts: &[Some(&update_layout), Some(&pipelines.mat_layout), Some(&read_layout), Some(&rt::hits_layout(d))],
-        immediate_size: 0,
-    });
+    let requested = pipelines::ProgramKernel::Probes { features, directional: false };
+    let layout = pipelines.compute_layout(d, requested, "probe update layout");
     let pipeline = |label, module: &wgpu::ShaderModule, entry| r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
@@ -337,15 +325,13 @@ pub(crate) fn pipelines(r: &Renderer, pipelines: &CachedPipelines, features:crat
         compilation_options: Default::default(),
         cache: r.cache.as_ref(),
     });
-    let kernel=pipelines.drawn_kernel(pipelines::ProgramKernel::Probes {features,directional:false},variants,&r.compiler);
-    let (module, entry) = pipelines.program_kernel(kernel)?;
-    let trace = pipeline("probe volume trace", &module, entry);
-    r.compiler.remember(pipelines.kernel_content_key(kernel));
+    let kernel=pipelines.drawn_kernel(requested,variants,&r.compiler);
+    let trace = pipelines.build_kernel(&r.compiler, kernel, &layout, "probe volume trace", None)?;
+    let update_layout = trace.get_bind_group_layout(0);
+    let read_layout = trace.get_bind_group_layout(2);
     let gather = pipeline("probe volume gather", &native::shader_module(d, &native::PROBE_UPDATE_GATHER), native::PROBE_UPDATE_GATHER.entry);
     let kernel=pipelines.drawn_kernel(pipelines::ProgramKernel::Probes {features,directional:true},variants,&r.compiler);
-    let (module,entry)=pipelines.program_kernel(kernel)?;
-    let directional_trace=pipeline("local directional capture",&module,entry);
-    r.compiler.remember(pipelines.kernel_content_key(kernel));
+    let directional_trace = pipelines.build_kernel(&r.compiler, kernel, &layout, "local directional capture", None)?;
     let choose=pipeline("choose directional capture positions",&native::shader_module(d,&native::PROBE_UPDATE_CHOOSE),native::PROBE_UPDATE_CHOOSE.entry);
     let directional_gather=pipeline("gather directional captures",&native::shader_module(d,&native::PROBE_UPDATE_DIRECTIONAL_GATHER),native::PROBE_UPDATE_DIRECTIONAL_GATHER.entry);
     let filter=pipeline("filter directional captures",&native::shader_module(d,&native::PROBE_UPDATE_FILTER),native::PROBE_UPDATE_FILTER.entry);
@@ -370,12 +356,8 @@ impl Volume {
         // A timed shutter must integrate the exposure's capture budget, rather
         // than multiply the entire bake by the number of camera time strata.
         let dynamic = timed && animated_shutter;
-        let strata=if timed && !dynamic {exposure_samples.max(1)} else {1};
-        field.header.counts[3]=field.header.counts[3].div_ceil(strata);
-        // Zero selects the current frame's stratum count. Reserve the complete
-        // closed-exposure ray allocation, and use its prefix for open exposures.
-        field.header.visibility_policy[0]=if dynamic {0} else {strata};
-        for brick in &mut field.bricks {brick.counts[3]=field.header.counts[3];}
+        let exposure_field = (timed && !dynamic).then(|| field.clone());
+        Self::apply_exposure_budget(&mut field, dynamic, if timed { exposure_samples } else { 1 });
         let demand = std::sync::Arc::new(std::sync::Mutex::new(Demand {capacity:field.header.count().max(1),..Default::default()}));
         let grid=field.header;
         let capacity=field.header.count().max(1);
@@ -394,6 +376,7 @@ impl Volume {
             dependencies,
             storage: crate::residency::Cache::new(&r.residency),
             recipe,
+            exposure_field,
             #[cfg(test)]
             batch_stride,
             #[cfg(test)]
@@ -410,6 +393,27 @@ impl Volume {
         result.allocate(r)?;
         Ok(result)
     }
+    fn apply_exposure_budget(field: &mut Field, dynamic: bool, exposure_samples: u32) {
+        let strata = if dynamic { 1 } else { exposure_samples.max(1) };
+        field.header.counts[3] = field.header.counts[3].div_ceil(strata);
+        // Zero selects a prefix based on the current frame while reserving a closed exposure.
+        field.header.visibility_policy[0] = if dynamic { 0 } else { strata };
+        for brick in &mut field.bricks { brick.counts[3] = field.header.counts[3]; }
+    }
+
+    pub(crate) fn set_exposure_budget(&mut self, r: &Renderer, exposure_samples: u32) -> Result<bool> {
+        let Some(mut field) = self.exposure_field.as_ref().filter(|_| self.grid.visibility_policy[0] != exposure_samples).cloned() else {
+            return Ok(false);
+        };
+        Self::apply_exposure_budget(&mut field, false, exposure_samples);
+        let capacity = field.header.count().max(1);
+        if let Some(old) = self.storage.take() { old.retire(); }
+        self.configure(r, field, capacity)?;
+        self.allocate(r)?;
+        self.demand.lock().unwrap().cells.clear();
+        Ok(true)
+    }
+
     pub(crate) fn feedback(&self) -> Option<Feedback> {
         let storage=self.storage();
         let offset=u64::from(storage.recipe.field.header.visibility_policy[2])*std::mem::size_of::<Grid>() as u64;
@@ -467,7 +471,7 @@ impl Volume {
         // All submitted users have been drained by redo_frame. Retire their
         // buffers before admission so the old generation is not double charged.
         if let Some(old)=self.storage.take() {old.retire();}
-        let _=r.device.poll(wgpu::PollType::Poll);
+        let _=crate::gpu_memory::poll(&r.device);
         self.configure(r,field,capacity)?;
         self.allocate(r)?;
         self.demand.lock().unwrap().cells.clear();

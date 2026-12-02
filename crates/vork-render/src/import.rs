@@ -37,9 +37,9 @@ fn warn_instancing(document: &gltf::Document,path: &Path) {
 
 /// Source admission needs the GLB document and BIN extent, not the BIN payload.
 /// Installation still uses `open` and the original buffer loader.
-pub(crate) fn validate_file(path: &Path,base: &Path) -> Result<Vec<std::path::PathBuf>> {
+pub(crate) fn validate_file(path: &Path,base: &Path, open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>) -> Result<Vec<std::path::PathBuf>> {
     check_extension(path)?;
-    let mut file=crate::source_file(path).with_context(||format!("read {}",path.display()))?;
+    let mut file=open(path).with_context(||format!("read {}",path.display()))?;
     let length=file.metadata().with_context(||format!("read {}",path.display()))?.len();
     let (gltf,bin_length)=crate::failure::contain("the glTF parser",||source_document(&mut file,length))
         .map_err(|error|if error.is::<std::io::Error>() {error.context(format!("read {}",path.display()))} else {error})?;
@@ -135,8 +135,15 @@ fn validate_sources(gltf: &gltf::Document, bin_length: Option<u64>, base: &Path)
                 gltf::buffer::Source::Uri(uri) => match external(uri, base)? {
                     Some(path) => {
                         // Use the importer's error type, retaining its failure category.
-                        let length = crate::source_file(&path).map_err(gltf::Error::Io)?
-                            .metadata().map_err(gltf::Error::Io)?.len();
+                        let length = crate::source_file(&path).and_then(|file| file.metadata()).map_err(|error| {
+                            let missing = error.kind() == std::io::ErrorKind::NotFound;
+                            let error = anyhow::Error::new(gltf::Error::Io(error));
+                            if missing {
+                                let field = format!("glTF buffers[{}].uri", buffer.index());
+                                let reference = vork_scene::v2::diagnostics::file_reference(&field, uri, &path);
+                                error.context(format!("{reference}: restore the buffer file or correct its URI/byteLength"))
+                            } else { error }
+                        })?.len();
                         files.push(path);
                         length
                     }
@@ -150,6 +157,11 @@ fn validate_sources(gltf: &gltf::Document, bin_length: Option<u64>, base: &Path)
             Ok(())
         })();
         if let Err(error) = result {
+            if error.downcast_ref::<gltf::Error>().is_some_and(|error|
+                matches!(error, gltf::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound)) {
+                errors.push(error);
+                continue;
+            }
             let source = match source { gltf::buffer::Source::Uri(uri) => uri, _ => "GLB binary chunk" };
             errors.push(error.context(format!("glTF buffer {} ({source}): restore the buffer file or correct its URI/byteLength", buffer.index())));
         }
@@ -181,8 +193,22 @@ pub(crate) fn buffers(
     base: Option<&Path>,
     blob: Option<Vec<u8>>,
 ) -> Result<Vec<gltf::buffer::Data>> {
+    let bin_length = blob.as_ref().map(|bytes| bytes.len() as u64);
     crate::failure::contain("the glTF buffer reader", || {
-        Ok(gltf::import_buffers(document, base, blob)?)
+        match gltf::import_buffers(document, base, blob) {
+            // A sidecar can disappear after admission. Recover its URI and
+            // resolved path from the same dependency walk used for admission.
+            Err(gltf::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(diagnostic) = validate_sources(document, bin_length, base.unwrap_or(Path::new(".")))
+                    && diagnostic.downcast_ref::<gltf::Error>().is_some_and(|error|
+                        matches!(error, gltf::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound))
+                {
+                    return Err(diagnostic);
+                }
+                Err(gltf::Error::Io(error).into())
+            }
+            result => Ok(result?),
+        }
     })
 }
 
@@ -613,7 +639,6 @@ impl GeometryUpload<'_> {
                 std::sync::Arc::clone(geometry)
             }),
             exit_bvh: None,
-            open_edges: None,
             indices: index_buffer,
             refit_indices: None,
             geometry_page,
@@ -622,6 +647,7 @@ impl GeometryUpload<'_> {
             count: indices.len() as u32,
             vertex_count: vertices.len() as u32,
             computed: false,
+            ray_nonopaque: false,
             ray_corners: None,
             material,
             material_slot: None,

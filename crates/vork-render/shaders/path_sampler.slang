@@ -18,7 +18,7 @@
 //   continuation) owns groups 1+5v .. 5+5v:
 //   scatter:     direction pair (BSDF, fibre or phase) and component pick; mixture lobe.
 //   light:       point on the light; light pick.
-//   mesh:        triangle barycentrics; triangle pick.
+//   mesh:        triangle barycentrics; triangle pick; shadow roulette.
 //   environment: environment direction.
 //   decisions:   stochastic opacity, subsurface entry, Russian roulette;
 //                the first vertex's unused fourth coordinate samples wavelength.
@@ -105,7 +105,8 @@ public float4 path_scatter(PathSampler s) {return path_vertex_group(s,PATH_SAMPL
 // xy the conditional emitter coordinates; zw independent source/strategy picks.
 public float4 path_light(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_LIGHT);}
 // emitter_mesh_sample's order: x the triangle pick, yz its barycentrics.
-public float3 path_triangle(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_MESH).zxy;}
+public float4 path_triangle_sample(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_MESH).zxyw;}
+public float3 path_triangle(PathSampler s) {return path_triangle_sample(s).xyz;}
 public float2 path_environment(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_ENVIRONMENT).xy;}
 public float path_opacity(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_DECISIONS).x;}
 public float path_subsurface_entry(PathSampler s) {return path_vertex_group(s,PATH_SAMPLE_DECISIONS).y;}

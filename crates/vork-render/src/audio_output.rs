@@ -1,7 +1,7 @@
 //! Soundtrack muxing. The scene mixer supplies PCM. Call after finishing the movie encoder and
 //! before publishing complete output metadata.
 //!
-//! Decoding/resampling uses user-installed ffmpeg/ffprobe, never linked or bundled.
+//! FFmpeg resamples and muxes the rendered mix, which is already stereo.
 //! FFmpeg's baseline is LGPL; the installed executable may enable other licences.
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -49,17 +49,28 @@ fn sample_offset(frames: u64, fps: Time) -> Result<i64> {
     Ok(samples)
 }
 
+/// The mixer wrote this private WAV as stereo at the delivery sample rate.
+pub(crate) fn mux_mix(
+    movie: &Path,
+    file: &Path,
+    frames: std::ops::Range<u64>,
+    fps: Time,
+) -> Result<()> {
+    mux_source(movie, file, 1., 0., frames, fps, || Ok(false))
+}
+
 /// Offset is the source's onset on this movie's clock: positive inserts silence,
 /// negative cuts the source's beginning. Frame i is at i/fps; the end is N/fps.
 /// Durations and offsets round once to the nearest 48 kHz sample (ties away from
 /// zero). Gain is finite linear amplitude, including zero or phase inversion.
-pub(crate) fn mux_file(
+fn mux_source(
     movie: &Path,
     file: &Path,
     gain: f64,
     offset: f64,
     frames: std::ops::Range<u64>,
     fps: Time,
+    is_mono: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     // A sequence directory can itself have a .mov/.mp4 suffix.
     if super::shot::directory_marked(movie)
@@ -85,35 +96,7 @@ pub(crate) fn mux_file(
         "audio offset exceeds the sample clock; supply a finite offset in seconds"
     );
     let shift = shift as i64;
-    let unreadable = || {
-        format!("cannot read audio {file:?}; convert it to a mono or stereo PCM WAV file and retry")
-    };
-    let probe = vork_inputs::tool_command("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=channels",
-            "-of",
-            "json",
-            "-i",
-        ])
-        .arg(file)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| anyhow::anyhow!(TOOLS).context(crate::failure::FailureKind::Setup))?;
-    ensure!(probe.status.success(), "{}", unreadable());
-    let channels = serde_json::from_slice::<serde_json::Value>(&probe.stdout)
-        .ok()
-        .and_then(|v| v["streams"][0]["channels"].as_u64());
-    ensure!(matches!(channels, Some(1 | 2)), "{}", unreadable());
-    let layout = if channels == Some(1) {
-        "pan=stereo|c0=c0|c1=c0,"
-    } else {
-        ""
-    };
+    let layout = if is_mono()? { "pan=stereo|c0=c0|c1=c0," } else { "" };
     let placement = if shift < 0 {
         format!("atrim=start_sample={},asetpts=N/SR/TB,", -shift)
     } else {
@@ -187,6 +170,32 @@ pub(crate) fn mux_file(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    fn mux_file(
+        movie: &Path,
+        file: &Path,
+        gain: f64,
+        offset: f64,
+        frames: std::ops::Range<u64>,
+        fps: Time,
+    ) -> Result<()> {
+        mux_source(movie, file, gain, offset, frames, fps, || {
+            let unreadable = || {
+                format!("cannot read audio {file:?}; convert it to a mono or stereo PCM WAV file and retry")
+            };
+            let revision = vork_media::MediaRevision::open(file).map_err(|_| anyhow::anyhow!(unreadable()))?;
+            let streams = revision.streams().map_err(|error| {
+                if error.is::<std::io::Error>() {
+                    anyhow::anyhow!(TOOLS).context(crate::failure::FailureKind::Setup)
+                } else {
+                    anyhow::anyhow!(unreadable())
+                }
+            })?;
+            let channels = streams.audio.as_ref().and_then(|audio| audio["channels"].as_u64());
+            ensure!(matches!(channels, Some(1 | 2)), "{}", unreadable());
+            Ok(channels == Some(1))
+        })
+    }
 
     struct Workspace(PathBuf);
     impl Workspace {

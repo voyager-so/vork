@@ -4,15 +4,18 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 pub fn expand_scene(document: &mut Value, base: &Path) -> Result<()> {
-    expand_scene_with(document, base, &super::evaluate)
+    expand_scene_with(document, base, &|_, _, shape, args| super::evaluate(shape, args))
 }
 
+/// The evaluator receives the owner, authored builder options, builder name and resolved arguments.
+type Evaluate<'a> = dyn Fn(&str, &Value, &str, &str) -> Result<String> + 'a;
+
 /// Expand through the same builders with caller-owned persistence for closed inputs.
-pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &dyn Fn(&str, &str) -> Result<String>) -> Result<()> {
+pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &Evaluate) -> Result<()> {
     // Nothing here reads the order a map holds its keys in: a builder's identity and its options are written
     // as sorted text, and the geometry table is visited by name. The document is sorted once, where it is
     // admitted.
-    fn expand(value: &mut Value, base: &Path, built: &mut BTreeMap<String, (Value, usize)>, apply: bool, evaluate: &dyn Fn(&str, &str) -> Result<String>) -> Result<()> {
+    fn expand(value: &mut Value, owner: &str, base: &Path, built: &mut BTreeMap<String, (Value, usize)>, apply: bool, evaluate: &Evaluate) -> Result<()> {
         let Some(shape) = value.get("std") else {
             return Ok(());
         };
@@ -45,10 +48,19 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &dyn Fn(&s
                 );
             }
         }
-        let mut fragment: Value = serde_json::from_str(&evaluate(
-            &shape,
-            &serde_json::to_string(&Value::Object(options))?,
-        )?)?;
+        let argument = serde_json::to_string(&Value::Object(options))?;
+        let built_fragment = evaluate(owner, value, &shape, &argument).map_err(|error| {
+            if shape == "text"
+                && let Some(font) = value.get("font").and_then(Value::as_str)
+                && error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            {
+                let reference = vork_scene::v2::diagnostics::file_reference("font", font, &base.join(font));
+                return anyhow::Error::new(error.downcast::<std::io::Error>().expect("missing font I/O cause"))
+                    .context(format!("read {reference}: restore the font file or correct its path"));
+            }
+            error
+        })?;
+        let mut fragment: Value = serde_json::from_str(&built_fragment)?;
         let mut geometry = fragment
             .pointer_mut("/geometry/shape")
             .context("std builder must return geometry")?
@@ -88,15 +100,17 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &dyn Fn(&s
         built.insert(key, (geometry, 1));
         Ok(())
     }
-    fn nodes(value: &mut Value, base: &Path, built: &mut BTreeMap<String, (Value, usize)>, errors: &mut Vec<anyhow::Error>, apply: bool, evaluate: &dyn Fn(&str, &str) -> Result<String>) {
-        for node in value.as_array_mut().into_iter().flatten() {
-            if let Some(Err(error)) = node.get_mut("geometry").map(|geometry| expand(geometry, base, built, apply, evaluate)) {
-                // The node is named only for a builder that failed.
-                let name = node.get("name").and_then(Value::as_str).unwrap_or("unnamed");
-                errors.push(error.context(format!("node {name:?}: geometry")));
+    fn nodes(value: &mut Value, parent: &str, base: &Path, built: &mut BTreeMap<String, (Value, usize)>, errors: &mut Vec<anyhow::Error>, apply: bool, evaluate: &Evaluate) {
+        for (index, node) in value.as_array_mut().into_iter().flatten().enumerate() {
+            if node.get("geometry").is_some_and(|geometry| geometry.get("std").is_some()) {
+                let name = node.get("name").and_then(Value::as_str);
+                let owner = name.map_or_else(|| format!("{parent}[{index}]"), |name| format!("node {name:?}"));
+                if let Err(error) = expand(&mut node["geometry"], &owner, base, built, apply, evaluate) {
+                    errors.push(error.context(format!("{owner}: geometry")));
+                }
             }
             if let Some(children) = node.get_mut("children") {
-                nodes(children, base, built, errors, apply, evaluate);
+                nodes(children, &format!("{parent}[{index}].children"), base, built, errors, apply, evaluate);
             }
         }
     }
@@ -106,13 +120,13 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &dyn Fn(&s
         let mut names: Vec<String> = table.keys().cloned().collect();
         names.sort_unstable();
         for name in &names {
-            if let Err(error) = expand(&mut table[name.as_str()], base, &mut built, false, evaluate).with_context(|| format!("geometry {name}")) {
+            if let Err(error) = expand(&mut table[name.as_str()], &format!("geometry {name:?}"), base, &mut built, false, evaluate).with_context(|| format!("geometry {name}")) {
                 errors.push(error);
             }
         }
     }
     if let Some(value) = document.get_mut("nodes") {
-        nodes(value, base, &mut built, &mut errors, false, evaluate);
+        nodes(value, "nodes", base, &mut built, &mut errors, false, evaluate);
     }
     if !errors.is_empty() {
         let messages = errors.iter().map(|error| format!("{error:#}").replace(['\r', '\n'], " ")).collect::<Vec<_>>().join("; ");
@@ -125,10 +139,10 @@ pub fn expand_scene_with(document: &mut Value, base: &Path, evaluate: &dyn Fn(&s
     // Publish only after every builder succeeds. The existing deduplication map
     // owns the prepared geometry, so this walk does not evaluate builders again.
     if let Some(table) = document.get_mut("geometry").and_then(Value::as_object_mut) {
-        for geometry in table.values_mut() { expand(geometry, base, &mut built, true, evaluate)?; }
+        for geometry in table.values_mut() { expand(geometry, "", base, &mut built, true, evaluate)?; }
     }
     if let Some(value) = document.get_mut("nodes") {
-        nodes(value, base, &mut built, &mut errors, true, evaluate);
+        nodes(value, "nodes", base, &mut built, &mut errors, true, evaluate);
     }
     debug_assert!(errors.is_empty());
     Ok(())
@@ -153,7 +167,7 @@ mod tests {
         let fragment = json!({"geometry":{"shape":{"attributes":{"POSITION":"shared","NORMAL":"shared","ABSENT":"missing"},
             "indices":"shared"}},"buffers":{"shared":payload}}).to_string();
         let mut scene = json!({"geometry":{"shape":{"std":"test"}}});
-        expand_scene_with(&mut scene, Path::new("."), &|_, _| Ok(fragment.clone()))?;
+        expand_scene_with(&mut scene, Path::new("."), &|_, _, _, _| Ok(fragment.clone()))?;
         let geometry = &scene["geometry"]["shape"];
         assert_eq!(geometry["attributes"]["POSITION"], payload);
         assert_eq!(geometry["attributes"]["NORMAL"], payload);
@@ -168,7 +182,7 @@ mod tests {
         let mut scene = json!({"geometry":{"a":shape,"b":shape},
             "nodes":[{"geometry":shape,"children":[{"geometry":shape}]}]});
         let calls = std::cell::Cell::new(0);
-        expand_scene_with(&mut scene, Path::new("."), &|name, args| {
+        expand_scene_with(&mut scene, Path::new("."), &|_, _, name, args| {
             calls.set(calls.get() + 1);
             super::super::evaluate(name, args)
         })?;
@@ -199,13 +213,23 @@ mod tests {
     fn unreadable_font_stays_one_line_and_an_io_failure() {
         let directory = std::env::temp_dir().join(format!("vork-font-directory-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        for font in [directory.to_string_lossy().into_owned(), directory.join("missing.ttf").to_string_lossy().into_owned()] {
+        for (path, kind) in [
+            (directory.clone(), std::io::ErrorKind::InvalidInput),
+            (directory.join("missing.ttf"), std::io::ErrorKind::NotFound),
+        ] {
+            let font = path.to_string_lossy();
             let mut scene = json!({"nodes":[{"name":"title","geometry":{"std":"text","body":"A","font":font}}]});
             let error = expand_scene(&mut scene, Path::new(".")).unwrap_err();
             let text = format!("{error:#}");
             assert_eq!(text.lines().count(), 1, "{text}");
-            assert!(text.contains("title") && text.contains(&font), "{text}");
-            assert!(error.chain().any(|cause| cause.is::<std::io::Error>()), "filesystem failures keep their I/O kind: {text}");
+            let reported_font = if kind == std::io::ErrorKind::NotFound {
+                format!("{font:?}")
+            } else {
+                font.into_owned()
+            };
+            assert!(text.contains("title") && text.contains(&reported_font), "{text}");
+            let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
+            assert_eq!(io.map(std::io::Error::kind), Some(kind), "{text}");
         }
         std::fs::remove_dir_all(directory).unwrap();
     }

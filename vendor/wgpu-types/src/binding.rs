@@ -244,6 +244,8 @@ bitflags::bitflags! {
         const CLOSEST_HIT = 1 << 7;
         /// Binding is visible from the ray miss shader of a ray tracing pipeline.
         const MISS = 1 << 8;
+        /// Binding is visible from a Vulkan callable shader.
+        const CALLABLE = 1 << 9;
     }
 }
 

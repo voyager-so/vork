@@ -110,10 +110,20 @@ public float3 coat_darkening(float3 albedo, float roughness, float exit_fresnel,
     let k=clamp(lerp(exit_fresnel,rough,roughness),0.,1.);
     return lerp(float3(1.),(1.-k)/max(float3(1.)-clamp(albedo,float3(0.),float3(1.))*k,float3(1e-6)),amount);
 }
-public float distribution(float nh, float alpha) {
-    // Keep the transport form: subtracting one from alpha squared loses the
-    // minimum-alpha lobe at nh=1 in float32.
-    let x=(1.-nh*nh)+nh*nh*alpha*alpha;return alpha*alpha/(PI*x*x);
+// Scalar queries have only the stored cosine. Vector queries retain the
+// actual angular separation and are used for resolved transport directions.
+public float distribution(float nh,float alpha) {
+    let axial=nh*alpha;
+    let ratio=alpha/((1.-nh)*(1.+nh)+axial*axial);
+    return ratio*ratio/PI;
+}
+public float distribution(float3 normal,float3 half_vector,float alpha) {
+    // The cosine rounds to one long before the cross product loses the
+    // angular separation at the center of a narrow highlight.
+    let tangent=cross(normal,half_vector);
+    let axial=dot(normal,half_vector)*alpha;
+    let ratio=alpha/(dot(tangent,tangent)+axial*axial);
+    return ratio*ratio/PI;
 }
 // Height-correlated Smith G2 / (4 No Ni). The raster denominator floor is
 // applied before division so horizon directions remain finite without 0/0.
@@ -185,14 +195,18 @@ public float3 coat_brdf(float weight, float roughness, float eta, float no, floa
 // without the incident cosine, and the NDF-sampled solid-angle PDF (no Fresnel
 // branch probability). The eta² Jacobian cancels the radiance eta⁻² factor.
 public float ggx_transmission(float no, float ni, float nh, float oh, float ih,
-    float roughness, float eta, out float pdf) {
+    float roughness, float eta, float d, out float pdf) {
     pdf=0.;
     if (no<=0. || ni>=0. || nh<=0. || oh<=0. || ih>=0.) {return 0.;}
     let denominator=oh+eta*ih;
     if (denominator==0.) {return 0.;}
-    let a=specular_alpha(roughness);let d=distribution(nh,a);
+    let a=specular_alpha(roughness);
     pdf=d*nh*abs(eta*eta*ih/(denominator*denominator));
     return (1.-fresnel(oh,eta))*d*g2(no,ni,a)*abs(oh*ih/(no*ni*denominator*denominator));
+}
+public float ggx_transmission(float no, float ni, float nh, float oh, float ih,
+    float roughness, float eta, out float pdf) {
+    return ggx_transmission(no,ni,nh,oh,ih,roughness,eta,distribution(nh,specular_alpha(roughness)),pdf);
 }
 // Cycles Principled splits a solid's depth-zero colour between its two
 // refracting interfaces. A zero-thickness sheet carries the full authored tint;
@@ -217,10 +231,14 @@ public float3 transmission_attenuation(float3 color, float depth, float distance
 // Sum the coincident front/back interface series for a zero-thickness sheet.
 public float sheet_reflectance(float f) {return 2.*f/(1.+f);}
 public float ggx_sheet_transmission(float no, float ni, float nh, float oh,
-    float roughness, float eta, out float pdf) {
+    float roughness, float eta, float d, out float pdf) {
     pdf=0.;
     if (no<=0. || ni>=0. || nh<=0. || oh<=0.) {return 0.;}
-    let a=specular_alpha(roughness);let d=distribution(nh,a);
+    let a=specular_alpha(roughness);
     pdf=d*nh/(4.*oh);
     return (1.-sheet_reflectance(fresnel(oh,eta)))*d*g2(no,ni,a)/(4.*no*abs(ni));
+}
+public float ggx_sheet_transmission(float no, float ni, float nh, float oh,
+    float roughness, float eta, out float pdf) {
+    return ggx_sheet_transmission(no,ni,nh,oh,roughness,eta,distribution(nh,specular_alpha(roughness)),pdf);
 }

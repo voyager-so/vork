@@ -1,4 +1,5 @@
 use super::*;
+use serde::de::{DeserializeSeed, MapAccess, Visitor, value::{MapAccessDeserializer, StringDeserializer}};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +39,7 @@ impl Isolation {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(remote = "Self")]
 pub struct Node {
     #[serde(default)]
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.name", "x-help" = "string; globally unique, including imported nodes"))]
@@ -55,7 +57,7 @@ pub struct Node {
     #[serde(default)]
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.light_link_tags", "x-help" = "string[]; matched by light illuminates/shadowed_by; inherited"))]
     pub light_link_tags: Vec<String>,
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.pass_index", "x-help" = "u32|null; 1..65535; object ID"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.pass_index", "x-help" = format!("u32|null; {MIN_OBJECT_ID}..{MAX_OBJECT_ID}; object ID")))]
     pub pass_index: Option<u32>,
     /// Cycles holdout: transparent black on transparent film; opaque black otherwise.
     #[serde(default)]
@@ -63,7 +65,14 @@ pub struct Node {
     pub is_holdout: bool,
     /// Cycles shadow catcher. Combined treats this surface as a holdout.
     #[serde(default)]
-    #[schemars(extend("x-source" = "Blender Cycles Object.is_shadow_catcher", "x-help-path" = "node.is_shadow_catcher", "x-help" = "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented"))]
+    #[schemars(extend("x-source" = "Blender Cycles Object.is_shadow_catcher", "x-help-path" = "node.is_shadow_catcher", "x-help" = concat!(
+        "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. ",
+        "In fog, the shadow ratio matches the change in light on a real surface under the same conditions. ",
+        "The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. ",
+        "Composite over the photograph or use a real surface for the final picture. ",
+        "Bounded fog shadows the catcher like any other rendered object. ",
+        "For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate"
+    )))]
     pub is_shadow_catcher: bool,
     /// 2D canvas only: the node's whole picture, children included, placed once (CSS opacity).
     #[serde(default = "canvas::one", skip_serializing_if = "canvas::is_one", deserialize_with = "super::numeric")]
@@ -118,6 +127,66 @@ pub struct Node {
     #[serde(flatten)]
     pub kind: NodeKind,
 }
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NodeVisitor;
+
+        impl<'de> Visitor<'de> for NodeVisitor {
+            type Value = Node;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a node object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Node, A::Error> {
+                let mut fields = NodeFields { map, camera_authored: false };
+                let mut node = Node::deserialize(MapAccessDeserializer::new(&mut fields))?;
+                if !fields.camera_authored {
+                    node.visibility.camera = match &node.kind {
+                        NodeKind::Light { shape, radius, angle, .. } => match shape {
+                            LightShape::Point | LightShape::Spot => *radius == 0.,
+                            LightShape::Sun => *angle == 0.,
+                            LightShape::Rectangle | LightShape::Ellipse | LightShape::Environment => true,
+                        },
+                        _ => true,
+                    };
+                }
+                Ok(node)
+            }
+        }
+
+        deserializer.deserialize_map(NodeVisitor)
+    }
+}
+
+// Observe the flat visibility key while the derived reader decodes the values.
+// In particular, it reads children directly as nodes, without buffering their subtrees.
+struct NodeFields<A> {
+    map: A,
+    camera_authored: bool,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for NodeFields<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error> {
+        let Some(key) = self.map.next_key::<String>()? else { return Ok(None); };
+        self.camera_authored |= key == "visible_camera";
+        seed.deserialize(StringDeserializer::new(key)).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        self.map.next_value_seed(seed)
+    }
+}
+
+impl Serialize for Node {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Node::serialize(self, serializer)
+    }
+}
+
 // Keep the strict derived variant fields; omission alone selects a plain group.
 impl<'de> Deserialize<'de> for NodeKind {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -313,10 +382,10 @@ pub enum NodeKind {
         #[schemars(extend("x-source" = "END-STATE-API §7 (width to wrap)", "x-help-path" = "node.width (text)", "x-help" = "number|null; px; lines wrap and align in it; null = no wrapping"))]
         width: Option<f32>,
         #[serde(default = "canvas::black")]
-        #[schemars(with = "canvas::TextPaint", extend("default" = "#000", "x-source" = "SVG 2 fill; CSS Color 4", "x-help-path" = "node.fill (text)", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit}"))]
+        #[schemars(extend("default" = "#000", "x-source" = "SVG 2 fill; CSS Color 4", "x-help-path" = "node.fill (text)", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material}"))]
         fill: Paint,
         #[serde(default = "canvas::no_paint")]
-        #[schemars(with = "canvas::TextPaint", extend("default" = "none", "x-source" = "SVG 2 stroke; CSS Color 4", "x-help-path" = "node.stroke (text)", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit}; the glyph outlines"))]
+        #[schemars(extend("default" = "none", "x-source" = "SVG 2 stroke; CSS Color 4", "x-help-path" = "node.stroke (text)", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material}; the glyph outlines"))]
         stroke: Paint,
         #[serde(rename = "stroke-width", default = "text::one")]
         #[schemars(extend("default" = 1.0, "x-source" = "SVG 2 stroke-width", "x-help-path" = "node.stroke-width (text)", "x-help" = "number; px"))]
@@ -330,7 +399,7 @@ pub enum NodeKind {
         #[schemars(extend("default" = "none", "x-source" = "SVG 2 path d", "x-help-path" = "node.d (path)", "x-help" = "string; SVG path data, px; \"none\" or empty paints nothing"))]
         d: String,
         #[serde(default = "canvas::black")]
-        #[schemars(extend("default" = "#000", "x-source" = "SVG 2 fill; CSS colour and gradient", "x-help-path" = "node.fill (path)", "x-help" = "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit}|{material}"))]
+        #[schemars(extend("default" = "#000", "x-source" = "SVG 2 fill; CSS colour and gradient", "x-help-path" = "node.fill (path)", "x-help" = "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}"))]
         fill: Paint,
         #[serde(rename = "fill-rule", default)]
         #[schemars(extend("x-source" = "SVG 2 fill-rule", "x-help-path" = "node.fill-rule (path)", "x-help" = "nonzero|evenodd"))]
@@ -339,7 +408,7 @@ pub enum NodeKind {
         #[schemars(extend("default" = 1.0, "x-source" = "SVG 2 fill-opacity", "x-help-path" = "node.fill-opacity (path)", "x-help" = "number; 0..1"))]
         fill_opacity: f32,
         #[serde(default = "canvas::no_paint")]
-        #[schemars(extend("default" = "none", "x-source" = "SVG 2 stroke; CSS colour and gradient", "x-help-path" = "node.stroke (path)", "x-help" = "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit}|{material}"))]
+        #[schemars(extend("default" = "none", "x-source" = "SVG 2 stroke; CSS colour and gradient", "x-help-path" = "node.stroke (path)", "x-help" = "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}"))]
         stroke: Paint,
         #[serde(rename = "stroke-width", default = "constants::stroke_width")]
         #[schemars(extend("default" = 1.0, "x-source" = "SVG 2 stroke-width", "x-help-path" = "node.stroke-width (path)", "x-help" = "number; px; 0 paints nothing"))]
@@ -378,7 +447,7 @@ pub struct AssetNodeOverrides {
     pub visibility: Option<Visibility>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.light_link_tags", "x-help" = "string[]|null; replaces inherited tags"))]
     pub light_link_tags: Option<Vec<String>>,
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.pass_index", "x-help" = "u32|null; 1..65535; object ID"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.pass_index", "x-help" = format!("u32|null; {MIN_OBJECT_ID}..{MAX_OBJECT_ID}; object ID")))]
     pub pass_index: Option<u32>,
 }
 /// Aiming references a node origin or a fixed point in world coordinates.
@@ -651,6 +720,71 @@ mod field_write_tests {
 #[cfg(test)]
 mod visibility_tests {
     use super::*;
+    #[test]
+    fn camera_visibility_defaults_by_light_shape_and_size() {
+        use serde_json::json;
+        for (mut value, default) in [
+            (json!({"type":"light","shape":"point","radius":0.2}), false),
+            (json!({"type":"light","shape":"spot","radius":0.2}), false),
+            (json!({"type":"light","shape":"point","radius":0}), true),
+            (json!({"type":"light","shape":"spot"}), true),
+            (json!({"type":"light","shape":"sun"}), false),
+            (json!({"type":"light","shape":"sun","angle":0}), true),
+            (json!({"type":"light","shape":"rectangle"}), true),
+            (json!({"type":"light","shape":"ellipse"}), true),
+            (json!({"type":"light","shape":"environment"}), true),
+            (json!({"type":"mesh","geometry":"quad"}), true),
+        ] {
+            for authored in [None, Some(true), Some(false)] {
+                if let Some(flag) = authored {
+                    value["visible_camera"] = json!(flag);
+                }
+                let node: Node = serde_json::from_value(value.clone()).unwrap();
+                assert_eq!(node.visibility.camera, authored.unwrap_or(default), "{value}");
+                assert!(node.visibility.shadow && node.visibility.diffuse && node.visibility.glossy && node.visibility.transmission);
+            }
+            value["visible_camera"] = json!(null);
+            assert!(serde_json::from_value::<Node>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn camera_visibility_presence_is_local_in_a_deep_scene() {
+        scene_thread().spawn(|| {
+            let groups = 64;
+            let mut source = String::from(r#"{"version":2,"nodes":[{"type":"camera","name":"camera"},"#);
+            for depth in 0..groups {
+                source.push_str(&format!(r#"{{"name":"group{depth}","children":["#));
+            }
+            source.push_str(r#"
+                {"type":"light","name":"area_default","shape":"rectangle"},
+                {"type":"light","name":"area_on","shape":"rectangle","visible_camera":true},
+                {"type":"light","name":"area_off","shape":"rectangle","visible_camera":false},
+                {"type":"light","name":"point_default","shape":"point","radius":0.2},
+                {"type":"light","name":"point_on","shape":"point","radius":0.2,"visible_camera":true},
+                {"type":"light","name":"point_off","shape":"point","radius":0.2,"visible_camera":false},
+                {"type":"light","name":"sun_default","shape":"sun"},
+                {"type":"light","name":"sun_on","shape":"sun","visible_camera":true},
+                {"type":"light","name":"sun_off","shape":"sun","visible_camera":false}
+            "#);
+            for depth in (0..groups).rev() {
+                source.push_str(if depth % 2 == 0 { r#"],"visible_camera":false}"# } else { "]}" });
+            }
+            source.push_str("]}");
+
+            let scene = Scene::from_json(source.as_bytes()).unwrap();
+            let mut group = &scene.nodes[1];
+            for depth in 0..groups {
+                assert_eq!(group.visibility.camera, depth % 2 == 1, "{}", group.name);
+                if depth + 1 < groups {
+                    group = &group.children[0];
+                }
+            }
+            assert_eq!(group.children.iter().map(|node| node.visibility.camera).collect::<Vec<_>>(),
+                [true, true, false, false, true, false, false, true, false]);
+        }).unwrap().join().unwrap();
+    }
+
     #[test]
     fn omitted_type_is_a_strict_group_node() {
         let node: Node = crate::v2::from_test_value(serde_json::json!({"name":"group","children":[{}]})).unwrap();

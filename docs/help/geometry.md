@@ -1,5 +1,10 @@
 GEOMETRY
 Std scene geometry shorthand and builder signatures: vork help std --all.
+For a rounded pipe elbow, replace the corner in std/sweep's path with samples
+of a tangent arc. For an XY quarter-turn from +X to +Y around (cx, cy), use
+[cx + r*sin(t), cy - r*cos(t), z] for t from 0 to pi/2. Connect the straight
+legs to the arc endpoints. Profile resolution controls the cross-section.
+  vork render examples/recipes/rounded-elbow.json --profile std/path --out elbow.png
 
 Instance columns are node-relative.
 

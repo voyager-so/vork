@@ -27,6 +27,8 @@ pub(crate) enum Crossing {
     /// A world's viewed picture (straight alpha, sRGB code values) into the canvas: the encoding the canvas
     /// blends in, associated alpha, the form of Moda's image paints.
     ToCanvas,
+    /// A viewed canvas already has associated alpha. Convert its straight colour once.
+    AssociatedToCanvas,
     /// An 8-bit canvas's frame (associated alpha, sRGB-encoded) into the world: scene-linear associated alpha.
     ToWorld,
     /// A canvas's float picture (a float canvas's, or any canvas's through its reader's view stage) into the
@@ -87,6 +89,12 @@ impl Convert {
                 Some(function) => format!("{function}{}", SHADER.replace("{canvas}", "to_canvas_encoding(c.rgb)")),
                 None => SHADER.replace("{canvas}", "c.rgb"),
             };
+            let source = if crossing == Crossing::AssociatedToCanvas {
+                let rgb = if self.canvas.is_some() { "to_canvas_encoding(p.rgb / p.a)" } else { "p.rgb / p.a" };
+                format!("{source}\n@fragment fn associated_to_canvas(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+                    let p = textureLoad(source, vec2<i32>(at.xy), 0); if (p.a <= 0.0) {{ return vec4<f32>(0.0); }}\n\
+                    return vec4<f32>(({rgb}) * p.a, p.a); }}")
+            } else { source };
             let module = crate::timing::shader_module(device, wgpu::ShaderModuleDescriptor { label: Some("picture crossing"), source: wgpu::ShaderSource::Wgsl(source.into()) });
             // Through the persistent pipeline cache; the compiler chooses `cache`.
             renderer.compiler.render_cached(&wgpu::RenderPipelineDescriptor {
@@ -95,7 +103,7 @@ impl Convert {
                 vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some(match crossing { Crossing::ToCanvas => "to_canvas", Crossing::ToWorld => "to_world", Crossing::ToWorldFloat => "to_world_float" }),
+                    entry_point: Some(match crossing { Crossing::ToCanvas => "to_canvas", Crossing::AssociatedToCanvas => "associated_to_canvas", Crossing::ToWorld => "to_world", Crossing::ToWorldFloat => "to_world_float" }),
                     compilation_options: Default::default(),
                     targets: &[Some(format.into())],
                 }),
@@ -150,9 +158,10 @@ pub(crate) struct World {
     slot: crate::residency::Cache<std::sync::Mutex<WorldRecording>>,
     ray_history: Arc<std::sync::Mutex<Option<crate::frame::RayHistory>>>,
     preserve_rays: bool,
+    history_bytes: u64,
+    recording_bytes: Option<u64>,
     pub size: [u32; 2],
-    /// The viewed picture the canvas reads, and the pass that copies it out of the frame's staging planes.
-    picture: wgpu::Texture,
+    /// Copies the viewed world out of the staging planes.
     copy: wgpu::ComputePipeline,
 }
 impl World {
@@ -163,11 +172,6 @@ impl World {
             crate::pipelines::VariantCompile::Page
         } else { Default::default() };
         let scene = renderer.install_with_options(scene, base, crate::InstallOptions { opened: opened.clone(), readback: Default::default(), view_picture: true, variants, ..Default::default() })?;
-        let picture = crate::gpu_memory::texture(&renderer.device, &wgpu::TextureDescriptor {
-            label: Some("floating world view"), size: wgpu::Extent3d {width:size[0],height:size[1],depth_or_array_layers:1},
-            mip_level_count:1, sample_count:1, dimension:wgpu::TextureDimension::D2, format:wgpu::TextureFormat::Rgba16Float,
-            usage:wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING, view_formats:&[],
-        });
         let module = crate::timing::shader_module(&renderer.device, wgpu::ShaderModuleDescriptor {
             label:Some("floating world view"), source:wgpu::ShaderSource::Wgsl(r#"
 @group(0) @binding(0) var<storage,read> pixels:array<u32>;
@@ -185,42 +189,74 @@ impl World {
         });
         let preserve_rays = crate::frame::RayHistory::supports(&scene);
         Ok(Self { scene, slot: crate::residency::Cache::new(&renderer.residency),
-            ray_history: Arc::new(std::sync::Mutex::new(None)), preserve_rays, size, picture, copy })
+            ray_history: Arc::new(std::sync::Mutex::new(None)), preserve_rays, history_bytes: 0, recording_bytes: None, size, copy })
     }
+    pub(crate) fn set_sample_budget(&mut self, renderer: &crate::Renderer, samples: u32) -> Result<()> {
+        if self.scene.render().settings.samples != samples {
+            self.slot.take();
+            // Reprice the new camera recording when the planner next needs this world.
+            self.recording_bytes = None;
+            self.scene.set_sample_budget(renderer, samples)?;
+        }
+        Ok(())
+    }
+
     /// Hidden worlds retain their installation and cached backing, but do not
     /// pin a camera working set. The device ledger can reclaim unleased backing
     /// under pressure; a roomy device reuses it when the world becomes visible.
     pub(crate) fn hide(&mut self) { self.slot.take(); }
 
+    /// Price the installed 3D renderer's real camera resources before the 2D
+    /// placement. A cold world acquires its normal recording once. The device
+    /// ledger can still reclaim an idle camera between this and its draw.
+    pub(crate) fn prepare_recording(&mut self, renderer: &crate::Renderer) -> Result<()> {
+        if self.recording_bytes.is_none() { self.recording(renderer)?; }
+        Ok(())
+    }
+
+    /// Resident storage is already deducted from a native headroom reading.
+    /// An evicted but needed camera must also fit when its world is drawn.
+    pub(crate) fn storage(&self, needed: bool) -> (u64, u64) {
+        let slot = self.recording_bytes.unwrap_or(0);
+        if self.slot.is_resident() {
+            (self.history_bytes + slot, 0)
+        } else {
+            (self.history_bytes, if needed { slot } else { 0 })
+        }
+    }
+
+    fn recording(&mut self, renderer: &crate::Renderer) -> Result<Arc<std::sync::Mutex<WorldRecording>>> {
+        if let Some(slot) = self.slot.get() { return Ok(slot); }
+        let allocated = || renderer.device.generate_allocator_report().map(|r| r.total_allocated_bytes)
+            .or_else(|| crate::residency::camera_usage_headroom(&renderer.device).map(|(used, _)| used)).unwrap_or(0);
+        let history = match self.ray_history.lock().unwrap().take() {
+            Some(history) => Some(history),
+            None if self.preserve_rays => {
+                let before = allocated();
+                let history = crate::frame::RayHistory::new(&self.scene, renderer)?;
+                self.history_bytes = allocated().saturating_sub(before);
+                Some(history)
+            }
+            None => None,
+        };
+        let before = allocated();
+        let cached_before = renderer.residency.retained_bytes();
+        let slot = crate::FrameSlot::resume_ray_history(&self.scene, renderer, Default::default(), history)?;
+        let bytes = allocated().saturating_sub(before);
+        // Shared transients are charged to this frame but their eviction
+        // belongs to their own ledger entries. Preserve the cold footprint
+        // when a recreated recording borrows a backing that is already live.
+        self.recording_bytes = Some(self.recording_bytes.unwrap_or(0).max(bytes));
+        let shared = renderer.residency.retained_bytes().saturating_sub(cached_before);
+        Ok(self.slot.insert(std::sync::Mutex::new(WorldRecording {
+            slot: Some(slot), history: self.ray_history.clone(), preserve_rays: self.preserve_rays,
+        }), bytes.saturating_sub(shared)))
+    }
+
     /// The world's viewed picture at `request`, its node's local time: straight alpha, the view's code values
     /// for sRGB with the world's output dither, unquantized and unclamped (RGBA16F), left on the GPU.
-    pub(crate) fn draw(&mut self, renderer: &crate::Renderer, request: &vork_time::Request) -> Result<&wgpu::Texture> {
-        // Pin only while drawing and copying this world. Other worlds can reclaim
-        // this idle slot through the same ledger as its transient backing.
-        let retained = match self.slot.get() {
-            Some(slot) => slot,
-            None => {
-                let allocated = || renderer.device.generate_allocator_report()
-                    .map_or(0, |report| report.total_allocated_bytes);
-                let history = match self.ray_history.lock().unwrap().take() {
-                    Some(history) => Some(history),
-                    None if self.preserve_rays => Some(crate::frame::RayHistory::new(&self.scene, renderer)?),
-                    None => None,
-                };
-                // Ray history survives this cache entry. Its initial allocation
-                // must not inflate the bytes an eviction claims to release.
-                let before = allocated();
-                let cached_before = renderer.residency.retained_bytes();
-                let slot = crate::FrameSlot::resume_ray_history(&self.scene, renderer, Default::default(), history)?;
-                let cached_growth = renderer.residency.retained_bytes().saturating_sub(cached_before);
-                // Shared transient backings have their own ledger entries.
-                // Do not count them again just because this slot pins them.
-                let bytes = allocated().saturating_sub(before).saturating_sub(cached_growth);
-                self.slot.insert(std::sync::Mutex::new(WorldRecording {
-                    slot: Some(slot), history: self.ray_history.clone(), preserve_rays: self.preserve_rays,
-                }), bytes)
-            }
-        };
+    pub(crate) fn draw(&mut self, renderer: &crate::Renderer, request: &vork_time::Request) -> Result<wgpu::Texture> {
+        let retained = self.recording(renderer)?;
         let mut guard = retained.lock().unwrap();
         let slot = guard.slot.as_mut().expect("resident world recording");
         slot.profile = moda_engine::prof::capturing();
@@ -245,7 +281,12 @@ impl World {
         drop(paused);
         let params = crate::init(&renderer.device,"world picture planes",bytemuck::cast_slice(&[
             slot.view.post.display_base.expect("world view staging"),self.size[0],self.size[1],0u32]),wgpu::BufferUsages::UNIFORM);
-        let target=self.picture.create_view(&Default::default());
+        let picture = crate::gpu_memory::texture(&renderer.device, &wgpu::TextureDescriptor {
+            label: Some("floating world view"), size: wgpu::Extent3d {width:self.size[0],height:self.size[1],depth_or_array_layers:1},
+            mip_level_count:1, sample_count:1, dimension:wgpu::TextureDimension::D2, format:wgpu::TextureFormat::Rgba16Float,
+            usage:wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING, view_formats:&[],
+        });
+        let target=picture.create_view(&Default::default());
         let group=renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("world picture"),layout:&self.copy.get_bind_group_layout(0),entries:&[
             crate::entry(0,slot.view.post.pixels.as_entire_binding()),crate::entry(1,wgpu::BindingResource::TextureView(&target)),crate::entry(2,params.as_entire_binding()),
         ]});
@@ -264,8 +305,10 @@ impl World {
         }
         #[cfg(feature = "frame-profile")]
         crate::frame_profile::count("queue_submissions", 1);
-        renderer.queue.submit([encoder.finish()]);
-        Ok(&self.picture)
+        let command = encoder.finish();
+        renderer.errors.check()?;
+        renderer.queue.submit([command]);
+        Ok(picture)
     }
 }
 
@@ -276,6 +319,7 @@ pub(crate) struct Picture {
     opened: crate::footage::Opened,
     id: u64,
     node: String,
+    world_samples: Option<u32>,
     scene: Arc<vork_scene::Scene>,
     base: Arc<PathBuf>,
     _held: Arc<Held>,
@@ -303,7 +347,7 @@ impl Picture {
     pub(crate) fn new(renderer: &crate::Renderer, node: &str, scene: vork_scene::Scene, base: &Path, opened: &crate::footage::Opened) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let picture = Self { opened: opened.clone(), id, node: node.to_string(), scene: Arc::new(scene), base: Arc::new(base.to_path_buf()), _held: Arc::new(Held(id)) };
+        let picture = Self { opened: opened.clone(), id, node: node.to_string(), world_samples: scene.has_composition_parts().then_some(scene.render.settings.samples), scene: Arc::new(scene), base: Arc::new(base.to_path_buf()), _held: Arc::new(Held(id)) };
         picture.with_state(|state| {
             state.worlds = Some(crate::canvas::Pictures::new(renderer, &state.document, base, true)?);
             Ok(())
@@ -314,6 +358,12 @@ impl Picture {
     pub(crate) fn node(&self) -> &str { &self.node }
     /// The picture's size in px.
     pub(crate) fn size(&self) -> [u32; 2] { self.scene.render.resolution }
+    pub(crate) fn sample_budget(&self) -> Option<u32> { self.world_samples }
+
+    pub(crate) fn set_sample_budget(&mut self, samples: u32) {
+        if let Some(budget) = &mut self.world_samples { *budget = samples; }
+    }
+
     fn with_state<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         // Release the registry borrow before entering another composition: nested worlds can
         // install and draw their own canvas pictures on this same thread.
@@ -334,7 +384,7 @@ impl Picture {
     /// picture's size, as scene-linear associated alpha. Moda submits its drawing before the caller's encoder.
     /// `errors`: the owning frame's shader diagnostics, where this picture's view reports a non-finite result.
     pub(crate) fn encode(&self, renderer: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, request: &vork_time::Request, target: &wgpu::TextureView,
-        errors: Option<&wgpu::Buffer>) -> Result<()> {
+        errors: Option<&wgpu::Buffer>) -> Result<Option<crate::canvas::FramePaintErrors>> {
         self.with_state(|state| {
             if state.engine.is_none() {
                 state.engine = Some(crate::canvas_draw::Engine::new_picture(renderer, state.document.float(), state.document.working())?);
@@ -343,10 +393,12 @@ impl Picture {
                 state.worlds = Some(crate::canvas::Pictures::new(renderer, &state.document, &self.base, true)?);
             }
             let engine = state.engine.as_ref().expect("made");
-            let drawn = state.document.draw(engine, state.worlds.as_ref().expect("installed"), renderer, request, errors)?;
+            let worlds = state.worlds.as_ref().expect("installed");
+            if let Some(samples) = self.world_samples { worlds.set_sample_budget(renderer, samples)?; }
+            let (drawn, paints) = state.document.draw_for_world(engine, worlds, renderer, request, errors)?;
             let crossing = if drawn.format() == wgpu::TextureFormat::Rgba16Float { Crossing::ToWorldFloat } else { Crossing::ToWorld };
             state.convert.encode(renderer, encoder, &drawn, target, wgpu::TextureFormat::Rgba16Float, crossing);
-            Ok(())
+            Ok(paints)
         })
     }
 }

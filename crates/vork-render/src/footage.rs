@@ -2,8 +2,12 @@
 //! decoder: timestamp/keyframe lookup, sequential raw-frame pipe, indexed backwards
 //! seeks. No clip is decoded into an unbounded in-memory frame collection.
 use anyhow::{Context, Result, ensure};
+use vork_limits::MAX_SEQUENCE_FIELD_DIGITS;
 use vork_time::exact::{Germ, Rational, decimal};
-use std::{path::{Path, PathBuf}, process::Command, sync::Arc};
+use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex}};
+
+pub(crate) mod frame_worker;
+use frame_worker::FrameWorker;
 
 pub fn is_media(path: &Path) -> bool {
     is_sequence(path) || vork_scene::v2::is_movie_path(path)
@@ -26,19 +30,23 @@ pub enum Source {
     Video(Video),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameColor {
+    Surface,
+    Light,
+    CanvasGraph,
+}
+
 type PathMap<T> = Arc<std::sync::Mutex<std::collections::BTreeMap<PathBuf, T>>>;
 
-/// The media sources one document open has read, by path. The open owns it: every clock
-/// plan it compiles and every image it installs takes a source from here, so a source is
-/// read from disk once per open (a sequence's listing and first frame's rate, a movie's
-/// probe) and all of them agree on what was read. It is dropped with the open; nothing
-/// about a source is remembered for the next one.
+/// An admission maps author-visible names to held sources. File revisions carry
+/// their stream facts and picture clocks into queries, installs and verified reopens.
 #[derive(Clone, Default)]
 pub struct Opened {
     pub(crate) files: crate::asset_revision::SourceFiles,
-    previous: Option<(PathMap<Arc<vork_media::MediaRevision>>, PathMap<Arc<MovieHeader>>)>,
+    pub(crate) paint_sources: crate::canvas_images::Sources,
+    previous: Option<PathMap<Arc<vork_media::MediaRevision>>>,
     sources: PathMap<Source>,
-    headers: PathMap<Arc<MovieHeader>>,
     sequence_names: PathMap<PathBuf>,
     sequence_pins: PathMap<Result<Source, String>>,
     soundtracks: PathMap<Option<Arc<vork_audio::Source>>>,
@@ -46,7 +54,7 @@ pub struct Opened {
 }
 impl Opened {
     pub(crate) fn pins(&self) -> Self {
-        Self { files: self.files.clone(), revisions: self.revisions.clone(), headers: self.headers.clone(), soundtracks: self.soundtracks.clone(), sequence_pins: self.sequence_pins.clone(), ..Default::default() }
+        Self { files: self.files.clone(), paint_sources: self.paint_sources.clone(), revisions: self.revisions.clone(), soundtracks: self.soundtracks.clone(), sequence_pins: self.sequence_pins.clone(), ..Default::default() }
     }
     pub(crate) fn handles_current(&self) -> bool {
         self.revisions.lock().unwrap().iter().all(|(path, pin)| pin.signal().is_some_and(|s| s.current(path)))
@@ -54,7 +62,7 @@ impl Opened {
 
     /// A new admission adopts only the unchanged generations it actually opens.
     pub(crate) fn next(&self) -> Self {
-        Self { previous: Some((self.revisions.clone(), self.headers.clone())), ..Default::default() }
+        Self { previous: Some(self.revisions.clone()), paint_sources: self.paint_sources.next(), ..Default::default() }
     }
 
     pub(crate) fn pin_sequence(&self, path: &Path, source: Result<Source, String>) -> Result<()> {
@@ -81,12 +89,9 @@ impl Opened {
         let revision = match revisions.get(&target) {
             Some(known) => known.clone(),
             None => {
-                let previous = self.previous.as_ref().and_then(|(revisions, headers)| {
+                let previous = self.previous.as_ref().and_then(|revisions| {
                     let revision = revisions.lock().unwrap().get(&target)?.clone();
                     if !revision.signal().is_some_and(|signal| signal.current(&target)) { return None; }
-                    if let Some(header) = headers.lock().unwrap().get(&target) {
-                        self.headers.lock().unwrap().insert(target.clone(), header.clone());
-                    }
                     Some(revision)
                 });
                 match previous { Some(pin) => pin, None => file.open_media(&target)? }
@@ -119,16 +124,9 @@ impl Opened {
         hash.update_reader(revision.reader()?)?;
         Ok(crate::asset_revision::FileVersion { target: revision.original().to_owned(), content: hash.finalize(), binding: Some(revision.binding()) })
     }
-    fn movie_header(&self, revision: &vork_media::MediaRevision) -> Result<Arc<MovieHeader>> {
-        let mut headers = self.headers.lock().unwrap();
-        if let Some(header) = headers.get(revision.original()) { return Ok(header.clone()); }
-        let header = Arc::new(MovieHeader::read(revision)?);
-        if !header.unresolved_aperture() { headers.insert(revision.original().into(), header.clone()); }
-        Ok(header)
-    }
     pub(crate) fn movie_info(&self, path: &Path) -> Result<serde_json::Value> {
         let revision = self.revision(path)?;
-        self.movie_header(&revision)?.info()
+        MovieHeader::read(&revision)?.info()
     }
     pub(super) fn read<T>(&self, path: &Path, with: impl FnOnce(&Source) -> Result<T>) -> Result<T> {
         let revision = if is_sequence(path) {
@@ -157,7 +155,7 @@ impl Opened {
         if !sources.contains_key(&key) {
             let source = if let Some(revision) = revision {
                 let remedy = || format!("movie {}; restore a playable movie and install ffmpeg/ffprobe on PATH", path.display());
-                let header = self.movie_header(&revision).with_context(remedy)?;
+                let header = MovieHeader::read(&revision).with_context(remedy)?;
                 let source = Source::Video(Video::from_header(revision, &header).with_context(remedy)?);
                 // Only this reader uses the fallback. Let the next reader measure it again.
                 if header.unresolved_aperture() { return with(&source); }
@@ -223,13 +221,14 @@ impl Source {
         }
         Ok(Self::Video(Video::open(path).with_context(||format!("movie {}; restore a playable movie and install ffmpeg/ffprobe on PATH",path.display()))?))
     }
-    /// Natural texel size, without decoding a frame before the device's limits are known.
+    /// Natural canvas paint size, without decoding a frame before the device's limits are known.
     pub(crate) fn dimensions(&self) -> Result<[u32; 2]> {
         match self {
             Self::Video(video) => Ok(video.size),
             Self::Sequence { files, inputs, .. } => {
                 let path = &files[0];
-                let (width, height, _) = crate::texture_source::header(image::ImageFormat::from_path(path)?, &inputs.source(path).read()?, u32::MAX)?;
+                let (width, height) = inputs.source(path).dimensions(true)
+                    .with_context(||format!("read sequence frame {}", path.display()))?;
                 Ok([width, height])
             }
         }
@@ -244,6 +243,7 @@ impl Source {
             video.hardware = hardware;
             #[cfg(vork_nvdecode)]
             {
+                video.loss = r.errors.health().session.clone();
                 let uuid = unsafe { r.device.as_hal::<wgpu::hal::api::Vulkan>() }
                     .and_then(|hal| crate::footage_nvidia::device_uuid(&hal).ok());
                 if uuid != video.nvidia {
@@ -327,40 +327,43 @@ impl Source {
     /// (an environment), and a colour that conversion carries outside the upload's gamut is limited to it
     /// (`texture_source::decode_light`).
     pub(crate) fn frame_color_exact(&mut self,time:&Germ,fps:vork_time::Time,max_side:u32,explicit:Option<vork_scene::v2::ColorSpace>,upload:vork_scene::v2::WorkingColorSpace,light:bool)->Result<image::DynamicImage> {
+        let policy = if light { FrameColor::Light } else { FrameColor::Surface };
+        self.frame_with_color(time, fps, max_side, explicit, upload, policy)
+    }
+
+    fn frame_with_color(
+        &mut self, time: &Germ, fps: vork_time::Time, max_side: u32,
+        explicit: Option<vork_scene::v2::ColorSpace>, upload: vork_scene::v2::WorkingColorSpace,
+        policy: FrameColor,
+    ) -> Result<image::DynamicImage> {
         let _decode = moda_engine::prof::span("canvas.input_decode");
-        let index=self.frame_index_exact(time,fps)?;
+        let index = self.frame_index_exact(time, fps)?;
+        self.frame_color_at(index, max_side, explicit, upload, policy)
+    }
+
+    fn frame_color_at(
+        &mut self, index: usize, max_side: u32, explicit: Option<vork_scene::v2::ColorSpace>,
+        upload: vork_scene::v2::WorkingColorSpace, policy: FrameColor,
+    ) -> Result<image::DynamicImage> {
         match self {
-            Self::Sequence {files,inputs,..} => {
-                let path=&files[index];
-                let decode=if light {crate::texture_source::decode_light} else {crate::texture_source::decode_color};
-                decode(path,&inputs.source(path).read()?,max_side,explicit,upload)
-                    .with_context(||format!("decode sequence frame {}",path.display()))
+            Self::Sequence { files, inputs, .. } => {
+                use crate::texture_source::{decode_canvas_graph, decode_color, decode_light};
+                let path = &files[index];
+                let decode = match policy {
+                    FrameColor::Surface => decode_color,
+                    FrameColor::Light => decode_light,
+                    FrameColor::CanvasGraph => decode_canvas_graph,
+                };
+                decode(path, &inputs.source(path).read()?, max_side, explicit, upload)
+                    .with_context(|| format!("decode sequence frame {}", path.display()))
             }
             Self::Video(video) => {
-                use vork_scene::v2::{ColorSpace as C,WorkingColorSpace as S};
-                // The stream's own tags (ffprobe's names), when the image declares no space. HDR transfers and
-                // wide primaries are not decoded yet and refuse. Every other SDR tag (BT.709, BT.601, sRGB, or
-                // none) is read as sRGB, as Blender and browsers read video; linear light is read as linear.
-                let source = match explicit {
-                    Some(C::NonColor) => return video.frame_at(index,max_side),
-                    Some(C::Srgb) => S::Srgb, Some(C::DisplayP3) => S::DisplayP3, Some(C::LinearRec709) => S::LinearRec709,
-                    Some(C::LinearRec2020) => S::LinearRec2020, Some(C::ACEScg) => S::ACEScg,
-                    None if video.map_hdr => S::Srgb,
-                    None => {
-                        let tagged=|what:&str|crate::texture_source::declared_colour(format!("footage {} is tagged {what}",video.path.display()));
-                        if video.is_hdr() {return Err(tagged("PQ or HLG, which is not decoded yet"));}
-                        match video.primaries.as_str() {
-                            "smpte432" => return Err(tagged("Display P3 (smpte432): \"Display P3\" reads the tagged colours")),
-                            "bt2020" => return Err(tagged("Rec.2020 (bt2020), which is not read yet")),
-                            "smpte431" => return Err(tagged("DCI-P3 (smpte431), which is not read yet")),
-                            _ => {}
-                        }
-                        if video.transfer=="linear" {S::LinearRec709} else {S::Srgb}
-                    }
+                let Some(source) = video.color_encoding(explicit)? else {
+                    return video.frame_at(index, max_side);
                 };
                 // A decoded video frame has no negative samples of its own.
                 let frame=crate::texture_source::convert_image(video.frame_at(index,max_side)?,source,upload);
-                Ok(if light {crate::texture_source::limit_to_gamut(frame)} else {frame})
+                Ok(if policy == FrameColor::Light { crate::texture_source::limit_to_gamut(frame) } else { frame })
             }
         }
     }
@@ -384,6 +387,15 @@ impl Source {
 
 }
 
+#[derive(Debug)]
+pub(crate) struct SequenceFrame(PathBuf);
+
+impl std::fmt::Display for SequenceFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sequence frame {}: restore a readable image file or correct the pattern", self.0.display())
+    }
+}
+
 pub(crate) fn sequence(path: &Path) -> Result<Vec<PathBuf>> {
     let name = path.file_name().context("sequence needs a filename")?.to_str().context("sequence filename must be UTF-8")?;
     let start = name.find('%').context("sequence pattern missing %")?;
@@ -392,7 +404,7 @@ pub(crate) fn sequence(path: &Path) -> Result<Vec<PathBuf>> {
     let digits = &tail[..end];
     ensure!(digits.is_empty() || (digits.starts_with('0') && digits[1..].chars().all(|c| c.is_ascii_digit())), "sequence pattern must use %d or %04d");
     let width = if digits.is_empty() {0} else {digits.parse::<usize>()?};
-    ensure!(width <= 20, "sequence field width exceeds 20 digits");
+    ensure!(width <= MAX_SEQUENCE_FIELD_DIGITS, "sequence field width exceeds {MAX_SEQUENCE_FIELD_DIGITS} digits");
     let prefix = &name[..start];
     let suffix = &tail[end+1..];
     ensure!(!suffix.contains('%'), "sequence must have one frame field");
@@ -423,7 +435,7 @@ pub(crate) fn sequence(path: &Path) -> Result<Vec<PathBuf>> {
     }
     for frame in frames.values() {
         if let Err(error) = crate::source_file(frame) {
-            errors.push(anyhow::Error::new(error).context(format!("sequence frame {}: restore a readable image file or correct the pattern", frame.display())));
+            errors.push(anyhow::Error::new(error).context(SequenceFrame(frame.clone())));
         }
     }
     vork_scene::v2::diagnostics::joined(errors)?;
@@ -452,19 +464,33 @@ pub struct Video {
     #[cfg(test)]
     decoded: usize,
     pub(super) size: [u32;2],
-    /// Present when the stream reports a container aperture. A successful
-    /// geometry probe also records the decoder's native cropped pixel format.
+    /// A known or unresolved container aperture requires the software reader.
+    /// A successful measurement records that reader's raster and pixel format.
     pub(super) container_crop: Option<ContainerCrop>,
     session: Option<Session>,
     pub(super) hardware: bool,
     #[cfg(vork_nvdecode)]
     nvidia: Option<[u8; 16]>,
     #[cfg(vork_nvdecode)]
+    pub(super) loss: crate::failure::SessionLoss,
+    #[cfg(vork_nvdecode)]
     deep: Option<crate::footage_nvidia::DeepReader>,
-    frames: std::collections::VecDeque<(usize, image::DynamicImage)>,
+    frames: std::collections::VecDeque<(usize, Arc<image::DynamicImage>)>,
 }
 #[derive(Clone)]
-pub(super) struct ContainerCrop { picture: Option<([u32; 2], String)> }
+pub(super) enum ContainerCrop {
+    Cropped(vork_media::ApertureFrame),
+    Unresolved(Option<vork_media::ApertureFrame>),
+}
+
+impl ContainerCrop {
+    fn picture(&self) -> Option<&vork_media::ApertureFrame> {
+        match self {
+            Self::Cropped(picture) => Some(picture),
+            Self::Unresolved(picture) => picture.as_ref(),
+        }
+    }
+}
 
 /// Undeclared movie length. Until EOF the last observed PTS gives a lower
 /// bound. Only EOF determines the old last-frame hold (one mean frame).
@@ -480,6 +506,7 @@ fn displayed_by(time: &Germ, pts: i64, origin: i64, tick: &Rational) -> bool {
 }
 
 impl PictureSpan {
+
     pub(crate) fn through(&self, until: Option<&Germ>) -> Result<(Rational, bool)> {
         let (first, last, count, complete) = self.index.span_through(|pts, origin|
             until.is_none_or(|time| displayed_by(time, pts, origin, &self.timebase)))?;
@@ -493,7 +520,7 @@ impl PictureSpan {
 
 /// Facts available without opening a picture index.
 struct MovieHeader {
-    probe: serde_json::Value,
+    streams: Arc<vork_media::Streams>,
     size: [u32; 2],
     rotation: Option<i64>,
     crop: Option<ContainerCrop>,
@@ -503,14 +530,15 @@ struct MovieHeader {
 impl MovieHeader {
     fn read(revision: &vork_media::MediaRevision) -> Result<Self> {
         let path = revision.original();
-        let probe = revision.probe(&["-v","error","-select_streams","v:0","-show_streams","-show_entries",
-            "stream=codec_name,pix_fmt,width,height,time_base,duration,avg_frame_rate,color_transfer,color_primaries,color_space:stream_tags=alpha_mode:stream_side_data=side_data_type,rotation:format=format_name,duration","-of","json"]).context("video inputs require ffprobe and ffmpeg on PATH")?;
-        ensure!(probe.status.success(), "probe video {}: {}", path.display(), String::from_utf8_lossy(&probe.stderr));
-        let value: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
-        revision.check_format(value["format"]["format_name"].as_str().unwrap_or(""))?;
-        let stream = &value["streams"][0];
-        let size = [stream["width"].as_u64().context("video width missing")? as u32,
-                    stream["height"].as_u64().context("video height missing")? as u32];
+        let streams = revision.streams().map_err(|error| {
+            if error.is::<std::io::Error>() {
+                error.context("video inputs require ffprobe and ffmpeg on PATH")
+            } else {
+                error.context(format!("probe video {}", path.display()))
+            }
+        })?;
+        let stream = streams.video()?;
+        let size = streams.video_size()?;
         let codec = stream["codec_name"].as_str().unwrap_or("");
         // Matroska carries VPx alpha in BlockAdditional. The default software and hardware
         // decoders report only the colour plane's pixel format, even on an alpha track.
@@ -523,11 +551,20 @@ impl MovieHeader {
         };
         let side_data = stream["side_data_list"].as_array().map(Vec::as_slice).unwrap_or_default();
         let rotation = side_data.iter().find_map(|side| side["rotation"].as_i64());
-        let crop = side_data.iter().any(|side| side["side_data_type"] == "Frame Cropping").then(|| {
+        let signalled_crop = side_data.iter().any(|side| side["side_data_type"] == "Frame Cropping");
+        let crop = if signalled_crop || streams.portable_crop_unknown {
             let probe_frame = || Video::cropped_frame(revision, alpha_decoder);
-            ContainerCrop { picture: probe_frame().or_else(probe_frame) }
-        });
-        let header = Self { probe: value, size, rotation, crop, alpha_decoder };
+            match streams.clean_aperture(|| probe_frame().or_else(probe_frame)) {
+                Some(frame) if signalled_crop || frame.has_container_crop == Some(true) =>
+                    Some(ContainerCrop::Cropped(frame)),
+                Some(frame) if frame.size == size && frame.has_container_crop == Some(false) =>
+                    None,
+                picture => Some(ContainerCrop::Unresolved(picture)),
+            }
+        } else {
+            None
+        };
+        let header = Self { streams, size, rotation, crop, alpha_decoder };
         if header.unresolved_aperture() {
             let [width, height] = header.display_size(None);
             crate::warnings::approximated("movie_clean_aperture", serde_json::json!({"movie":path}),
@@ -537,11 +574,11 @@ impl MovieHeader {
     }
 
     fn unresolved_aperture(&self) -> bool {
-        self.crop.as_ref().is_some_and(|crop| crop.picture.is_none())
+        matches!(&self.crop, Some(ContainerCrop::Unresolved(None)))
     }
 
     fn display_size(&self, frame_rotation: Option<i32>) -> [u32; 2] {
-        if let Some((size, _)) = self.crop.as_ref().and_then(|crop| crop.picture.as_ref()) { return *size; }
+        if let Some(frame) = self.crop.as_ref().and_then(ContainerCrop::picture) { return frame.size; }
         let [w, h] = self.size;
         if frame_rotation.map(i64::from).or(self.rotation).is_some_and(|angle| angle.rem_euclid(180) == 90) {
             [h, w]
@@ -550,9 +587,9 @@ impl MovieHeader {
 
     fn info(&self) -> Result<serde_json::Value> {
         let [width, height] = self.display_size(None);
-        let stream = &self.probe["streams"][0];
+        let stream = self.streams.video()?;
         let duration: f64 = stream["duration"].as_str().filter(|v| *v != "N/A")
-            .or_else(|| self.probe["format"]["duration"].as_str())
+            .or_else(|| self.streams.format_duration.as_deref())
             .context("ask: movie has no duration")?.parse()?;
         let fps: vork_time::Time = stream["avg_frame_rate"].as_str().context("ask: movie has no frame rate")?.parse()?;
         ensure!(duration.is_finite() && duration >= 0. && fps > vork_time::Time::ZERO,
@@ -562,6 +599,31 @@ impl MovieHeader {
 }
 
 impl Video {
+    pub(crate) fn color_encoding(
+        &self, explicit: Option<vork_scene::v2::ColorSpace>,
+    ) -> Result<Option<vork_scene::v2::WorkingColorSpace>> {
+        use vork_scene::v2::{ColorSpace as C,WorkingColorSpace as S};
+        // The stream's own tags (ffprobe's names), when the image declares no space. HDR transfers and
+        // wide primaries are not decoded yet and refuse. Every other SDR tag (BT.709, BT.601, sRGB, or
+        // none) is read as sRGB, as Blender and browsers read video; linear light is read as linear.
+        Ok(Some(match explicit {
+            Some(C::NonColor) => return Ok(None),
+            Some(C::Srgb) => S::Srgb, Some(C::DisplayP3) => S::DisplayP3, Some(C::LinearRec709) => S::LinearRec709,
+            Some(C::LinearRec2020) => S::LinearRec2020, Some(C::ACEScg) => S::ACEScg,
+            None if self.map_hdr => S::Srgb,
+            None => {
+                let tagged=|what:&str|crate::texture_source::declared_colour(format!("footage {} is tagged {what}",self.path.display()));
+                if self.is_hdr() {return Err(tagged("PQ or HLG, which is not decoded yet"));}
+                match self.primaries.as_str() {
+                    "smpte432" => return Err(tagged("Display P3 (smpte432): \"Display P3\" reads the tagged colours")),
+                    "bt2020" => return Err(tagged("Rec.2020 (bt2020), which is not read yet")),
+                    "smpte431" => return Err(tagged("DCI-P3 (smpte431), which is not read yet")),
+                    _ => {}
+                }
+                if self.transfer=="linear" {S::LinearRec709} else {S::Srgb}
+            }
+        }))
+    }
     fn is_hdr(&self) -> bool {
         matches!(self.transfer.as_str(), "smpte2084" | "arib-std-b67")
     }
@@ -575,12 +637,13 @@ impl Video {
             size: self.size, container_crop: self.container_crop.clone(),
             last_request: None, session: None, hardware: false, frames: Default::default(),
             #[cfg(vork_nvdecode)] nvidia: None,
+            #[cfg(vork_nvdecode)] loss: Default::default(),
             #[cfg(vork_nvdecode)] deep: None,
             #[cfg(test)] decoded: 0,
         }
     }
     fn frame_index(&self,time:&Germ)->Result<usize> {
-        self.index.select(|pts, origin| displayed_by(time, pts, origin, &self.timebase))
+        movie_frame_index(&self.index, &self.timebase, time)
     }
     fn picture_span(&self, fps: vork_time::Time) -> PictureSpan {
         PictureSpan { index: self.index.clone(), timebase: self.timebase.clone(), fps }
@@ -593,13 +656,16 @@ impl Video {
         Self::from_header(revision, &header)
     }
     fn from_header(revision: Arc<vork_media::MediaRevision>, header: &MovieHeader) -> Result<Self> {
-        let stream = &header.probe["streams"][0];
+        let stream = header.streams.video()?;
         let (numerator,denominator)=stream["time_base"].as_str().context("video time base missing")?.split_once('/').context("invalid video time base")?;
         let timebase=decimal(&format!("{numerator}/{denominator}"))?;
         ensure!(timebase > Rational::from_integer(0.into()), "video time base must be positive");
         let duration=stream["duration"].as_str().and_then(|text|decimal(text).ok()).filter(|d|d>&Rational::from_integer(0.into()));
         ensure!(header.size.iter().all(|&n|n>0), "video has no displayed frames");
-        let index = Arc::new(vork_media::PictureIndex::open(&revision, header.size)?);
+        let index = revision.picture_index()?;
+        // Validate the first display interval during video admission. A soundtrack
+        // only needs the origin and can open a movie with a single readable frame.
+        index.pts(1)?;
         let opaque = vork_media::opaque_stream(stream["codec_name"].as_str().unwrap_or(""), stream["pix_fmt"].as_str().unwrap_or(""));
         let size = header.display_size(index.first_rotation());
         let matrix_unspecified = matches!(stream["color_space"].as_str(), None | Some("unknown"));
@@ -609,6 +675,7 @@ impl Video {
             primaries: stream["color_primaries"].as_str().unwrap_or("").into(), matrix_unspecified,
             index, timebase, duration, size, container_crop: header.crop.clone(), last_request: None, session: None, hardware: false,
             #[cfg(vork_nvdecode)] nvidia: None,
+            #[cfg(vork_nvdecode)] loss: Default::default(),
             #[cfg(vork_nvdecode)] deep: None,
             frames: Default::default(), #[cfg(test)] decoded: 0,
         })
@@ -639,7 +706,10 @@ impl Video {
         command
     }
 
-    fn cropped_frame(revision: &vork_media::MediaRevision, alpha_decoder: Option<&str>) -> Option<([u32; 2], String)> {
+    fn cropped_frame(
+        revision: &vork_media::MediaRevision,
+        alpha_decoder: Option<&str>,
+    ) -> Option<vork_media::ApertureFrame> {
         let mut command = Self::decoder_command(alpha_decoder, false);
         revision.input(command.args(["-hide_banner", "-v", "info", "-i"])).ok()?;
         let probe = command.args(["-map", "0:v:0", "-frames:v", "1", "-vf", "showinfo=checksum=0",
@@ -653,8 +723,25 @@ impl Video {
         let (w, h) = field("s:")?.split_once('x')?;
         let size = [w.parse().ok()?, h.parse().ok()?];
         let format = field("fmt:")?;
-        (size.iter().all(|&n| n > 0) && !format.is_empty() && format.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-            .then(|| (size, format.to_owned()))
+        if size.contains(&0) || format.is_empty()
+            || !format.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+        // The selected pixel tool dumps the first input video's container side
+        // data before mapping it. Dimensions alone cannot rule out an offset.
+        let mut input_video = log.lines().map(str::trim_start)
+            .take_while(|line| !line.starts_with("Stream mapping:"))
+            .skip_while(|line| !(line.starts_with("Stream #0:") && line.contains(": Video: ")));
+        let has_container_crop = input_video.next().map(|_| {
+            input_video.take_while(|line| !line.starts_with("Stream #") && !line.starts_with("Output #"))
+                .any(|line| line.split_once(':').is_some_and(|(label, _)| label.eq_ignore_ascii_case("Frame cropping")))
+        });
+        Some(vork_media::ApertureFrame {
+            size,
+            pixel_format: format.to_owned(),
+            has_container_crop,
+        })
     }
 
     fn command(&self, anchor: Option<(usize, i64)>, canvas_filter: Option<&str>, hardware: bool, pipes: &vork_media::PixelPipes) -> Result<Command> {
@@ -691,8 +778,8 @@ impl Video {
         let colour = mapped.as_deref().or(canvas_filter);
         // Keep the cropped picture on its native planes until after the aperture
         // is applied. Negotiating RGB first changes odd subsampled crop edges.
-        let crop_filter = self.container_crop.as_ref().and_then(|crop| crop.picture.as_ref()).map(|(_, format)| {
-            let mut filter = format!("format={format}");
+        let crop_filter = self.container_crop.as_ref().and_then(ContainerCrop::picture).map(|frame| {
+            let mut filter = format!("format={}", frame.pixel_format);
             if let Some(colour) = colour { filter.push(','); filter.push_str(colour); }
             filter
         });
@@ -727,26 +814,34 @@ impl Video {
         Ok(())
     }
     fn frame_at(&mut self,index:usize,max_side:u32)->Result<image::DynamicImage> {
+        self.frame_publication(index,max_side).map(Arc::unwrap_or_clone)
+    }
+
+    /// The decoder and every retained canvas interpretation share one immutable raster.
+    pub(crate) fn frame_publication(&mut self,index:usize,max_side:u32)->Result<Arc<image::DynamicImage>> {
         self.check_limit(max_side)?;
         #[cfg(vork_nvdecode)]
         if let Some(uuid) = self.nvidia {
             if let Some((_, frame)) = self.frames.iter().find(|(i, _)| *i == index) {
                 return Ok(frame.clone());
             }
-            let result = self.deep.take().map_or_else(
+            let loss = self.loss.clone();
+            let result = loss.native(|| self.deep.take().map_or_else(
                 || crate::footage_nvidia::DeepReader::open(self, uuid), Ok
             ).and_then(|mut reader| {
                 let image = reader.frame(self, index)?;
                 self.deep = Some(reader);
                 Ok(image)
-            });
+            }));
             match result {
                 Ok(image) => {
+                    let image = Arc::new(image);
                     self.frames.push_back((index, image.clone()));
                     while self.frames.len() > crate::constants::FOOTAGE_DECODE_FRAMES { self.frames.pop_front(); }
                     return Ok(image);
                 }
                 Err(error) => {
+                    loss.check()?;
                     self.nvidia = None;
                     eprintln!("movie {} frame {index}: using software decoder ({error:#})", self.path.display());
                 }
@@ -767,7 +862,7 @@ impl Video {
             other => other,
         }
     }
-    fn read_frame_at(&mut self,index:usize,from_start:bool)->Result<image::DynamicImage> {
+    fn read_frame_at(&mut self,index:usize,from_start:bool)->Result<Arc<image::DynamicImage>> {
         let previous=self.last_request.replace(index);
         if let Some((_,frame)) = self.frames.iter().find(|(cached,_)|*cached==index) {return Ok(frame.clone());}
         // For a reverse walk retain the next predicted request too. The existing
@@ -792,7 +887,7 @@ impl Video {
             #[cfg(test)] {self.decoded+=1;}
             if session.next==index || preceding==Some(session.next) {
                 let pixels=bytes.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect();
-                let image=image::DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(self.size[0],self.size[1],pixels).context("video frame size")?);
+                let image=Arc::new(image::DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(self.size[0],self.size[1],pixels).context("video frame size")?));
                 if session.next==index {result=Some(image.clone());}
                 self.frames.push_back((session.next,image));
                 while self.frames.len()>crate::constants::FOOTAGE_DECODE_FRAMES {self.frames.pop_front();}
@@ -1277,6 +1372,49 @@ mod tests {
     }
 
     #[test]
+    fn canvas_graph_frame_uses_upright_axes_and_keeps_float_colour() -> Result<()> {
+        use vork_scene::v2::WorkingColorSpace;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("frame1.png");
+        let mut png = png::Info::with_size(2, 1);
+        png.color_type = png::ColorType::Rgb;
+        // Big-endian TIFF with the orientation tag set to 6 (90° clockwise).
+        png.exif_metadata = Some(std::borrow::Cow::Borrowed(
+            b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0",
+        ));
+        let mut writer = png::Encoder::with_info(std::fs::File::create(&path)?, png)?.write_header()?;
+        writer.write_chunk(png::chunk::ChunkType(*b"cICP"), &[12, 13, 0, 1])?;
+        writer.write_image_data(&[255, 0, 0, 0, 0, 255])?;
+        writer.finish()?;
+
+        let mut source = Source::open(&dir.path().join("frame%d.png"))?;
+        let time = vork_time::Request::Numeric(0.).exact()?;
+        let fps = vork_time::Time::integer(24);
+        let frame = source.frame_with_color(&time, fps, 2, None, WorkingColorSpace::Srgb, FrameColor::CanvasGraph)?;
+        assert_eq!([frame.width(), frame.height()], source.dimensions()?);
+        assert_eq!([frame.width(), frame.height()], [1, 2]);
+        let pixels = frame.into_rgba32f();
+        let red = pixels.get_pixel(0, 0).0;
+        let blue = pixels.get_pixel(0, 1).0;
+        assert!(red[0] > 1. && red[1] < 0., "{red:?}");
+        assert!(blue[2] > 1. && blue[0].abs() < 1e-5, "{blue:?}");
+        assert!(source.frame_with_color(&time, fps, 1, None, WorkingColorSpace::Srgb, FrameColor::CanvasGraph).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_field_width_accepts_limit_and_refuses_one_more() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let width = MAX_SEQUENCE_FIELD_DIGITS;
+        let frame = dir.path().join(format!("{:0width$}.png", 1));
+        std::fs::write(&frame, [])?;
+        assert_eq!(sequence(&dir.path().join(format!("%0{width}d.png")))?, [frame]);
+        let error = sequence(&dir.path().join(format!("%0{}d.png", width + 1))).unwrap_err();
+        assert_eq!(error.to_string(), format!("sequence field width exceeds {width} digits"));
+        Ok(())
+    }
+
+    #[test]
     fn sequences_start_at_first_disk_frame_hold_ends_and_reject_holes() -> Result<()> {
         let root = std::env::temp_dir().join(format!("vork-footage-sequence-{}",std::process::id()));
         std::fs::create_dir_all(&root)?;
@@ -1296,43 +1434,146 @@ mod tests {
     }
 }
 
-/// One resident texture, updated by ordered encoder copies rather than queue
-/// writes so several shutter samples can coexist in one command submission.
+pub(crate) mod movie_upload;
+
+/// One resident texture, updated in encoder order so several shutter samples
+/// can coexist in one command submission.
 pub(crate) struct Installed {
     pub name: String,
     pub time: Option<vork_time::Clock>,
     pub per_sample: bool,
     pub final_compositor: bool,
     pub view: wgpu::TextureView,
-    source: Option<std::sync::Arc<std::sync::Mutex<Source>>>,
+    file: Option<FileInput>,
     /// A picture of a canvas node (`images.X.render.root` names a 2D composition): drawn by Moda's engine at the
     /// node's local time instead of read from a file.
     pub canvas: Option<crate::canvas_world::Picture>,
     texture: wgpu::Texture,
+    movie: Option<movie_upload::Conversion>,
     mips: crate::materials::MipChain,
-    /// The encoding the colour decoder is asked for.
-    upload: vork_scene::v2::WorkingColorSpace,
-    /// Whether an sRGB-encoded upload is decoded to linear light for the texture: a world reads scene-linear
-    /// texels. A canvas's image graph reads the encoding the canvas blends in, which the decoder delivers as it
-    /// is.
-    linear: bool,
-    color_space: Option<vork_scene::v2::ColorSpace>,
 }
-/// The opened decoder and the extent validated by the serial installation.
+
+enum UploadSource {
+    Movie {
+        index: Arc<vork_media::PictureIndex>,
+        timebase: Rational,
+        reader: Mutex<Option<FrameWorker<wgpu::Buffer>>>,
+        color: movie_upload::Color,
+        rows_per_binding: u32,
+    },
+    Sequence(Mutex<Source>),
+}
+
+fn movie_frame_index(index: &vork_media::PictureIndex, timebase: &Rational, time: &Germ) -> Result<usize> {
+    index.select(|pts, origin| displayed_by(time, pts, origin, timebase))
+}
+
+/// The shared input and its validated extent. Each render lane has its own resident texture.
 #[derive(Clone)]
 pub(crate) struct FileInput {
-    source: std::sync::Arc<std::sync::Mutex<Source>>,
+    source: Arc<UploadSource>,
+    upload: Upload,
+}
+
+#[derive(Clone, Copy)]
+struct Upload {
     size: wgpu::Extent3d,
-    upload: vork_scene::v2::WorkingColorSpace,
-    linear: bool,
+    max_side: u32,
+    encoding: vork_scene::v2::WorkingColorSpace,
+    policy: FrameColor,
     color_space: Option<vork_scene::v2::ColorSpace>,
 }
+
+fn stage_movie_rows(device: &wgpu::Device, pitch: u32, rgba: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>) -> wgpu::Buffer {
+        let _stage = moda_engine::prof::span("footage.stage");
+        let pitch = pitch as usize;
+        let row_bytes = rgba.width() as usize * 8;
+        let pixels: &[u8] = bytemuck::cast_slice(rgba.as_raw());
+        crate::gpu_memory::buffer_init_with(device, "decoded movie upload", pitch * rgba.height() as usize,
+            wgpu::BufferUsages::STORAGE, crate::upload::CHUNK_BYTES / pitch * pitch, |start, data| {
+                let first = start / pitch * row_bytes;
+                let len = data.len() / pitch * row_bytes;
+                let pixels = &pixels[first..first + len];
+                if row_bytes == pitch {
+                    data.copy_from_slice(pixels);
+                } else {
+                    for (row, pixels) in pixels.chunks_exact(row_bytes).enumerate() {
+                        let offset = row * pitch;
+                        data.slice(offset..offset + row_bytes).copy_from_slice(pixels);
+                    }
+                }
+            })
+}
+
+impl Upload {
+    fn pitch(self) -> u32 {
+        (self.size.width * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+    }
+
+    fn read(self, source: &mut Source, index: usize) -> Result<image::DynamicImage> {
+        let _decode = moda_engine::prof::span("canvas.input_decode");
+        source.frame_color_at(index, self.max_side, self.color_space, self.encoding, self.policy)
+    }
+
+    fn stage_movie(self, device: &wgpu::Device, frame: image::DynamicImage) -> Result<wgpu::Buffer> {
+        ensure!(frame.width() == self.size.width && frame.height() == self.size.height,
+            "media frame dimensions changed; re-export every frame at the same resolution");
+        let image::DynamicImage::ImageRgba16(rgba) = frame else {
+            anyhow::bail!("movie decoder did not supply its RGBA16 intermediate");
+        };
+        Ok(stage_movie_rows(device, self.pitch(), &rgba))
+    }
+
+    fn stage(self, device: &wgpu::Device, frame: image::DynamicImage) -> Result<wgpu::Buffer> {
+        ensure!(frame.width() == self.size.width && frame.height() == self.size.height,
+            "media frame dimensions changed; re-export every frame at the same resolution");
+        let _stage = moda_engine::prof::span("footage.stage");
+        let rgba = frame.into_rgba32f();
+        let pitch = self.pitch() as usize;
+        let linearize = self.policy == FrameColor::Surface && !self.encoding.is_linear();
+        let row_values = self.size.width as usize * 4;
+        let mut packed = vec![[0u8; 2]; row_values];
+        let staging = crate::gpu_memory::buffer_init_with(device, "footage upload", pitch * self.size.height as usize,
+            wgpu::BufferUsages::COPY_SRC, crate::upload::CHUNK_BYTES / pitch * pitch, |start, data| {
+                let first = start / pitch * row_values;
+                let len = data.len() / pitch * row_values;
+                for (row, pixels) in rgba.as_raw()[first..first + len].chunks_exact(row_values).enumerate() {
+                    for (i, (&value, output)) in pixels.iter().zip(&mut packed).enumerate() {
+                        let value = if linearize && i % 4 != 3 { crate::texture_source::decode_srgb(value) } else { value };
+                        *output = half::f16::from_f32(value).to_bits().to_le_bytes();
+                    }
+                    let offset = row * pitch;
+                    data.slice(offset..offset + row_values * 2).copy_from_slice(bytemuck::cast_slice(&packed));
+                }
+            });
+        Ok(staging)
+    }
+}
+
+impl FileInput {
+    fn index(&self, time: &Germ, fps: vork_time::Time) -> Result<usize> {
+        match self.source.as_ref() {
+            UploadSource::Movie { index, timebase, .. } => movie_frame_index(index, timebase, time),
+            UploadSource::Sequence(source) => source.lock().unwrap().frame_index_exact(time, fps),
+        }
+    }
+
+    fn staging(&self, device: &wgpu::Device, index: usize) -> Result<wgpu::Buffer> {
+        match self.source.as_ref() {
+            UploadSource::Movie { reader, .. } => {
+                let _wait = moda_engine::prof::span("footage.wait");
+                reader.lock().unwrap().as_mut().context("movie input already finished")?.frame(index)
+            }
+            UploadSource::Sequence(source) => self.upload.stage(device, self.upload.read(&mut source.lock().unwrap(), index)?),
+        }
+    }
+}
+
 impl Installed {
     /// End external input work while the completed shot still owns GPU resources.
     pub(crate) fn finish(&mut self) {
-        if let Some(source) = &self.source && let Source::Video(video) = &mut *source.lock().unwrap() {
-            #[cfg(vork_nvdecode)] { video.deep = None; }
-            video.session = None; // Session kills and reaps before closing its reader.
+        if let Some(file) = &self.file && let UploadSource::Movie { reader, .. } = file.source.as_ref() {
+            reader.lock().unwrap().take();
         }
     }
     /// The texture a canvas's picture is drawn into each frame: its size, scene-linear with associated alpha.
@@ -1347,44 +1588,104 @@ impl Installed {
         });
         let (pipelines,sampler)=crate::materials::mip_resources(r);
         let mips=crate::materials::MipChain::new(&r.device,&texture,None,&pipelines[2],sampler);
-        Ok(Self {name:name.into(),time:None,per_sample:true,final_compositor:false,view:texture.create_view(&Default::default()),texture,mips,source:None,canvas:Some(picture),upload:vork_scene::v2::WorkingColorSpace::LinearRec709,linear:true,color_space:None})
+        Ok(Self {name:name.into(),time:None,per_sample:true,final_compositor:false,view:texture.create_view(&Default::default()),texture,movie:None,mips,file:None,canvas:Some(picture)})
     }
     /// A world's media image: scene-linear texels.
     pub(crate) fn new(r:&crate::Renderer,name:&str,path:&Path,time:Option<vork_time::Clock>,srgb:bool,color_space:Option<vork_scene::v2::ColorSpace>,fps:vork_time::Time,opened:&Opened)->Result<Self> {
-        Self::from_source(r,name,opened.source(path)?,time,crate::texture_source::upload(srgb),true,color_space,fps)
+        Self::from_source(r,name,opened.source(path)?,time,crate::texture_source::upload(srgb),FrameColor::Surface,color_space,fps)
     }
-    /// The resident texture of `source`. `upload`: the encoding the colour decoder is asked for. `linear`: an
-    /// sRGB-encoded upload is decoded to linear light (`Installed::linear`).
-    pub(crate) fn from_source(r:&crate::Renderer,name:&str,mut source:Source,time:Option<vork_time::Clock>,upload:vork_scene::v2::WorkingColorSpace,linear:bool,color_space:Option<vork_scene::v2::ColorSpace>,fps:vork_time::Time)->Result<Self> {
+    pub(crate) fn from_canvas_source(
+        r: &crate::Renderer, name: &str, source: Source, time: Option<vork_time::Clock>,
+        working: vork_scene::v2::WorkingColorSpace, color_space: Option<vork_scene::v2::ColorSpace>, fps: vork_time::Time,
+    ) -> Result<Self> {
+        Self::from_source(r, name, source, time, working, FrameColor::CanvasGraph, color_space, fps)
+    }
+
+    /// The decoded first upload supplies the resident extent. For a canvas graph these are the displayed axes.
+    fn from_source(
+        r: &crate::Renderer, name: &str, mut source: Source, time: Option<vork_time::Clock>,
+        upload: vork_scene::v2::WorkingColorSpace, color_policy: FrameColor,
+        color_space: Option<vork_scene::v2::ColorSpace>, fps: vork_time::Time,
+    ) -> Result<Self> {
         source.prepare_gpu(r);
         let instant=time.as_ref().map(vork_time::Request::from).unwrap_or(vork_time::Request::Numeric(0.)).exact()?;
-        let frame=source.frame_color_exact(&instant,fps,r.device.limits().max_texture_dimension_2d,color_space,upload,false)
-            .map_err(|error|crate::texture_source::for_image(error,name))?;
-        let file = FileInput {
+        let max_side = r.device.limits().max_texture_dimension_2d;
+        let (first, frame, color) = (|| {
+            let _decode = moda_engine::prof::span("canvas.input_decode");
+            let first = source.frame_index_exact(&instant, fps)?;
+            let (frame, color) = match &mut source {
+                Source::Video(video) => {
+                    let color = movie_upload::Color::new(video.color_encoding(color_space)?, upload, color_policy);
+                    (video.frame_at(first, max_side)?, Some(color))
+                }
+                Source::Sequence { .. } => (
+                    source.frame_color_at(first, max_side, color_space, upload, color_policy)?, None,
+                ),
+            };
+            Ok((first, frame, color))
+        })().map_err(|error| crate::texture_source::for_image(error, name))?;
+        let upload = Upload {
             size: wgpu::Extent3d { width: frame.width(), height: frame.height(), depth_or_array_layers: 1 },
-            source: std::sync::Arc::new(std::sync::Mutex::new(source)), upload, linear, color_space,
+            max_side, encoding: upload, policy: color_policy, color_space,
         };
+        let source = match &source {
+            Source::Video(video) => {
+                let rows_per_binding = movie_upload::rows_per_binding(
+                    &r.device.limits(), upload.pitch(), upload.size.height,
+                ).map_err(|error| crate::texture_source::for_image(error, name))?;
+                let index = video.index.clone();
+                let available = index.clone();
+                let timebase = video.timebase.clone();
+                let device = r.device.clone();
+                let mut first_frame = Some(frame);
+                let reader = FrameWorker::spawn(
+                    "movie texture", Some(first), None,
+                    move |index| {
+                        let Source::Video(video) = &mut source else { unreachable!() };
+                        let frame = first_frame.take().map_or_else(|| {
+                            let _decode = moda_engine::prof::span("canvas.input_decode");
+                            video.frame_at(index, upload.max_side)
+                        }, Ok)?;
+                        upload.stage_movie(&device, frame)
+                    },
+                    move |index| available.pts(index).is_ok_and(|pts| pts.is_some()),
+                )?;
+                UploadSource::Movie { index, timebase, reader: Mutex::new(Some(reader)), color: color.unwrap(), rows_per_binding }
+            }
+            Source::Sequence { .. } => UploadSource::Sequence(Mutex::new(source)),
+        };
+        let file = FileInput { source: Arc::new(source), upload };
         Ok(Self::from_file(r, name, time, &file))
     }
 
     pub(crate) fn file_input(&self) -> FileInput {
-        FileInput { source: self.source.as_ref().expect("a file input").clone(), size: self.texture.size(),
-            upload: self.upload, linear: self.linear, color_space: self.color_space }
+        self.file.as_ref().expect("a file input").clone()
     }
 
-    /// A private upload texture for this lane. No probing, initial decode, or new decoder process.
+    /// A private upload texture for this lane. The lanes share prepared frames.
     pub(crate) fn from_file(r: &crate::Renderer, name: &str, time: Option<vork_time::Clock>, file: &FileInput) -> Self {
-        let size = file.size;
+        let size = file.upload.size;
+        let color = match file.source.as_ref() {
+            UploadSource::Movie { color, rows_per_binding, .. } => Some((*color, *rows_per_binding)),
+            UploadSource::Sequence(_) => None,
+        };
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if color.is_some() {
+            usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
         let texture=crate::gpu_memory::texture(&r.device,&wgpu::TextureDescriptor {
             label:Some("footage image"),size,mip_level_count:32-size.width.max(size.height).leading_zeros(),sample_count:1,
             dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,
-            usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             view_formats:&[],
         });
         let (pipelines,sampler)=crate::materials::mip_resources(r);
         let mips=crate::materials::MipChain::new(&r.device,&texture,None,&pipelines[2],sampler);
+        let movie = color.map(|(color, rows_per_binding)| {
+            movie_upload::Conversion::new(r, &texture, color, file.upload.pitch(), rows_per_binding)
+        });
         Self {name:name.into(),time,per_sample:true,final_compositor:false,view:texture.create_view(&Default::default()),
-            texture,mips,source:Some(file.source.clone()),canvas:None,upload:file.upload,linear:file.linear,color_space:file.color_space}
+            texture,movie,mips,file:Some(file.clone()),canvas:None}
     }
     /// Resolve a canvas's owning node before either sample or compositor publication.
     pub(crate) fn canvas_instant(&self,s:&crate::InstalledScene,samples:&crate::animation::Samples,request:&Germ)->Result<Option<Germ>> {
@@ -1399,18 +1700,24 @@ impl Installed {
     pub(crate) fn sample_key(&self,time:Option<&Germ>,fps:vork_time::Time)->Result<Vec<u8>> {
         let Some(time)=time else {return Ok(vec![0])};
         let mut key=Vec::new();
-        match &self.source {
-            Some(source)=>{
+        match &self.file {
+            Some(file)=>{
                 key.push(1);
-                key.extend_from_slice(&(source.lock().unwrap().frame_index_exact(time,fps)? as u64).to_le_bytes());
+                key.extend_from_slice(&(file.index(time, fps)? as u64).to_le_bytes());
             }
-            None=>{key.push(2);time.append_key(&mut key);}
+            None=>{
+                key.push(2);
+                if let Some(samples) = self.canvas.as_ref().and_then(|picture| picture.sample_budget()) {
+                    key.extend_from_slice(&samples.to_le_bytes());
+                }
+                time.append_key(&mut key);
+            }
         }
         Ok(key)
     }
     /// `errors` is the owning frame's shader diagnostics: a canvas picture's view reports a non-finite result
     /// there, so the frame refuses it where it is collected and the picture needs no read-back of its own.
-    pub(crate) fn encode(&self,r:&crate::Renderer,encoder:&mut wgpu::CommandEncoder,time:Option<&Germ>,fps:vork_time::Time,errors:Option<&wgpu::Buffer>)->Result<()> {
+    pub(crate) fn encode(&self,r:&crate::Renderer,encoder:&mut wgpu::CommandEncoder,time:Option<&Germ>,fps:vork_time::Time,errors:Option<&wgpu::Buffer>)->Result<Option<crate::canvas::FramePaintErrors>> {
         let Some(time)=time else {
             for mip in 0..self.texture.mip_level_count() {
                 let view=self.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -1424,34 +1731,36 @@ impl Installed {
                     })],..Default::default()
                 });
             }
-            return Ok(());
+            return Ok(None);
         };
         if let Some(picture)=&self.canvas {
             let level_zero=self.texture.create_view(&wgpu::TextureViewDescriptor {mip_level_count:Some(1),..Default::default()});
-            picture.encode(r,encoder,&vork_time::Request::Exact(time.clone()),&level_zero,errors)?;
+            let paints = picture.encode(r,encoder,&vork_time::Request::Exact(time.clone()),&level_zero,errors)?;
             self.mips.encode(encoder,None);
-            return Ok(());
+            return Ok(paints);
         }
-        let _decode = moda_engine::prof::span("canvas.input_decode");
-        let source=self.source.as_ref().expect("a file source");
-        let frame=source.lock().unwrap().frame_color_exact(time,fps,r.device.limits().max_texture_dimension_2d,self.color_space,self.upload,false)
-            .map_err(|error|crate::texture_source::for_image(error,&self.name))?;
-        ensure!(frame.width()==self.texture.width() && frame.height()==self.texture.height(),"image {}: media frame dimensions changed; re-export every frame at the same resolution",self.name);
-        let rgba=frame.into_rgba32f();
-        let pitch=(self.texture.width()*8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)*wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let mut data=vec![0u8;pitch as usize*self.texture.height() as usize];
-        for (row,pixels) in rgba.as_raw().chunks_exact(self.texture.width() as usize*4).enumerate() {
-            for (i,&value) in pixels.iter().enumerate() {
-                let value=if self.linear && !self.upload.is_linear() && i%4!=3 {crate::texture_source::decode_srgb(value)} else {value};
-                let at=row*pitch as usize+i*2;
-                data[at..at+2].copy_from_slice(&half::f16::from_f32(value).to_bits().to_le_bytes());
-            }
+        let file = self.file.as_ref().expect("a file source");
+        let index = file.index(time, fps)?;
+        let staging = file.staging(&r.device, index)
+            .map_err(|error| crate::texture_source::for_image(error, &self.name))?;
+        // Publish at the sample that consumes the picture. A queue write would
+        // publish future pictures too early when several shutter samples share a submit.
+        if let Some(movie) = &self.movie {
+            movie.encode(&r.device, encoder, &staging);
+        } else {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0, bytes_per_row: Some(file.upload.pitch()), rows_per_image: Some(self.texture.height()),
+                    },
+                },
+                self.texture.as_image_copy(),
+                self.texture.size(),
+            );
         }
-        use wgpu::util::DeviceExt;
-        let staging=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("footage upload"),contents:&data,usage:wgpu::BufferUsages::COPY_SRC});
-        encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo {buffer:&staging,layout:wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(pitch),rows_per_image:Some(self.texture.height())}},self.texture.as_image_copy(),self.texture.size());
         self.mips.encode(encoder,None);
-        Ok(())
+        Ok(None)
     }
 }
 

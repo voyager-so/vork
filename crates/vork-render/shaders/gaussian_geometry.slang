@@ -34,12 +34,12 @@ public bool gaussian_accept<G:IHitGeometry>(G g,uint instance,uint primitive,uin
     [unroll] for(uint i=0u;i<3u;i++) {hash=pixel_hash(hash^asuint(origin[i]));hash=pixel_hash(hash^asuint(direction[i]));}
     return h.found && float(hash>>8u)*(1./16777216.)<h.opacity;
 }
-public HitTriangle gaussian_triangle<G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 world_to_object,float3 world) {
+public HitTriangle gaussian_local_triangle<G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 world_to_object,float3 local) {
     let record=g.word(instance*REG_RAY_SLOT_WORDS+2u);let buffer=g.word(record);
     let at=g.word(record+1u)+primitive*g.word(record+2u);
     HitTriangle t={};t.object=object;t.primitive_offset=g.word(record+10u);t.normal_matrix=(float3x3)world_to_object;
     t.face=gaussian_normal(hit_vec3<G>(g,buffer,at+4u),hit_vec4<G>(g,buffer,at+8u));
-    HitCorner c={};c.POSITION=mul(world_to_object,float4(world,1.));c.rest=c.POSITION;c.NORMAL=t.face;c.COLOR_0=float4(1.);
+    HitCorner c={};c.POSITION=local;c.rest=c.POSITION;c.NORMAL=t.face;c.COLOR_0=float4(1.);
 #if VORK_ATTRIBUTES > 0
     let offsets=g.word(record+3u);
     [unroll] for(uint k=0u;k<VORK_ATTRIBUTES;k++) {
@@ -51,7 +51,21 @@ public HitTriangle gaussian_triangle<G:IHitGeometry>(G g,uint instance,uint prim
         c.attributes[k]=value;
     }
 #endif
+#ifdef VORK_MESH_SURFACE_CALLS
+    // Vulkan instance indices use at most 24 bits. Carry geometry kind to the callable.
+    t.instance=instance|0x80000000u;
+#endif
+#ifdef VORK_HIT_ATTRIBUTE_TABLE
+    // The high bit identifies packed point channels with per-slot width and offset.
+    t.attribute_count=g.word(record+4u);
+    t.attribute_buffer=buffer|0x80000000u;
+    t.attribute_corner=uint3(at,g.word(record+3u),0u);
+#endif
     t.c[0]=c;t.c[1]=c;t.c[2]=c;return t;
+}
+
+public HitTriangle gaussian_triangle<G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 inverse,float3 world) {
+    return gaussian_local_triangle<G>(g,instance,primitive,object,inverse,mul(inverse,float4(world,1.)));
 }
 
 public HitSurface gaussian_surface<V:IVariant,P:IProgram,G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 inverse,float3 world,float3 direction,float2 pixel,Lobe lobe) {

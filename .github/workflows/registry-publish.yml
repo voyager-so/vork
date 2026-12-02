@@ -1,8 +1,9 @@
 # Publishes the tested registry files of a published GitHub release to npm and
 # PyPI through OIDC trusted publishing. No tokens, passwords or logins.
 #
-# Publication requires tested file digests, approval of the npm / pypi
-# environments, and npm dependency visibility before dependant uploads.
+# Publication requires all registry packages, tested file digests, approval of the npm / pypi
+# environments, and npm dependency visibility before dependant uploads. GitHub archive availability
+# is independent of registry publication.
 # dry_run (the default) verifies and prints the plan, then stops before upload.
 #
 # Dispatch in the public repository at a published release tag, or select main
@@ -58,7 +59,7 @@ jobs:
           gh release download "$TAG" --repo "$REPO" --dir registry-dist \
             --pattern '*.tgz' --pattern '*.whl' --pattern tested-manifest.json
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      - name: Refuse unless the files are the tested files; print the plan
+      - name: Verify the complete set of tested registry files
         env:
           VERSION: ${{ steps.release.outputs.version }}
         run: python3 scripts/registry_plan.py --dist registry-dist --manifest registry-dist/tested-manifest.json --version "$VERSION"

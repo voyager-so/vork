@@ -1,0 +1,138 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 960, 540]},
+  "render": {"resolution": [960, 540], "fps": 24, "duration": 4, "background": "#35252b"},
+  "nodes": [
+    {"name": "backdrop", "type": "path", "d": "M0 0h960v540h-960Z", "fill": "linear-gradient(110deg, #48312f, #221d2b)"},
+    {
+      "name": "highlight-mask",
+      "type": "path",
+      "d": "M20 0h344q20 0 20 20v342q0 20 -20 20h-344q-20 0 -20 -20v-342q0 -20 20 -20Z",
+      "fill": "white"
+    },
+    {
+      "name": "card",
+      "type": "node",
+      "children": [
+        {
+          "name": "paper",
+          "type": "path",
+          "d": "M22 0h748q22 0 22 22v370q0 22 -22 22h-748q-22 0 -22 -22v-370q0 -22 22 -22Z",
+          "fill": "#f6ead3",
+          "filter": "drop-shadow(0 16px 22px rgba(15, 8, 23, 0.6))"
+        },
+        {
+          "name": "photo-bed",
+          "type": "path",
+          "d": "M36 16h344q20 0 20 20v342q0 20 -20 20h-344q-20 0 -20 -20v-342q0 -20 20 -20Z",
+          "fill": "linear-gradient(120deg, #b66250, #e6ab78 58%, #8a4b4e)"
+        },
+        {
+          "name": "surface-light",
+          "type": "node",
+          "children": [
+            {
+              "name": "light-sweep",
+              "type": "path",
+              "d": "M-176 0h736v382h-736Z",
+              "fill": "linear-gradient(110deg, transparent 18%, rgba(255, 218, 159, 0.72) 51%, transparent 78%)"
+            }
+          ],
+          "translation": [16, 16, 0],
+          "mask": "highlight-mask",
+          "mask-type": "alpha"
+        },
+        {
+          "name": "contact-shadow",
+          "type": "path",
+          "d": "M94 343C94 327 315 322 364 345C352 360 160 372 94 343Z",
+          "fill": "#572c3f",
+          "opacity": 0.65,
+          "filter": "blur(12px)"
+        },
+        {
+          "name": "lamp-base",
+          "type": "path",
+          "d": "M108 329C110 316 230 314 232 328V341C227 353 114 353 108 341Z",
+          "fill": "linear-gradient(to bottom, #a14e3b, #492b32)"
+        },
+        {
+          "name": "lamp-arm",
+          "type": "path",
+          "d": "M169 330V172Q169 152 189 152H224",
+          "fill": "none",
+          "stroke": "#59343a",
+          "stroke-width": 14,
+          "stroke-linecap": "round"
+        },
+        {
+          "name": "arm-glint",
+          "type": "path",
+          "d": "M166 321V173Q166 153 188 149",
+          "fill": "none",
+          "stroke": "#e2a27a",
+          "stroke-width": 3,
+          "stroke-linecap": "round"
+        },
+        {
+          "name": "lamp-shade",
+          "type": "path",
+          "d": "M205 148C218 99 268 69 325 87L341 94L289 213L205 167Z",
+          "fill": "linear-gradient(145deg, #f3be83, #d07450 50%, #833a35)"
+        },
+        {"name": "shade-lip", "type": "path", "d": "M205 165C222 169 272 196 291 212C290 227 224 206 205 165Z", "fill": "#ffde96"},
+        {"name": "shade-highlight", "type": "path", "d": "M219 145C232 108 279 87 316 94C272 91 233 117 219 145Z", "fill": "#ffe6b4"},
+        {
+          "name": "category",
+          "type": "text",
+          "content": "DESK LIGHTING",
+          "font": "../assets/Aileron-Bold.otf",
+          "translation": [435, 51, 0],
+          "fill": "#8a6358",
+          "font-size": 15,
+          "letter-spacing": 2.6
+        },
+        {
+          "name": "title",
+          "type": "text",
+          "content": "Arc 01",
+          "font": "../assets/Aileron-Bold.otf",
+          "translation": [429, 118, 0],
+          "fill": "#382629",
+          "font-size": 86
+        },
+        {
+          "name": "description",
+          "type": "text",
+          "content": "A warm light for late work.",
+          "font": "../assets/Aileron-Regular.otf",
+          "translation": [435, 233, 0],
+          "fill": "#684842",
+          "font-size": 24
+        },
+        {"name": "rule", "type": "path", "d": "M435 307H745", "fill": "none", "stroke": "#ceab94", "stroke-width": 1},
+        {"name": "swatch", "type": "path", "d": "M435 342a9 9 0 1 0 18 0a9 9 0 1 0 -18 0Z", "fill": "#b66250"},
+        {
+          "name": "finish",
+          "type": "text",
+          "content": "Terracotta finish",
+          "font": "../assets/Aileron-Regular.otf",
+          "translation": [463, 330, 0],
+          "fill": "#684842",
+          "font-size": 20
+        }
+      ],
+      "translation": [84, 82, 0],
+      "opacity": 0
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [
+        {"path": ["nodes", "card", "translation"], "keys": [[0, [84, 82, 0]], [0.8, [84, 63, 0]]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "card", "opacity"], "keys": [[0, 0], [0.65, 1]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "light-sweep", "translation"], "keys": [[0.55, [-225, 0, 0]], [2.65, [137, 0, 0]]], "interpolation": "CUBICSPLINE"}
+      ]
+    }
+  ]
+}

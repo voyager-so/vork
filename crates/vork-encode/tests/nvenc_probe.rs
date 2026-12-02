@@ -26,3 +26,24 @@ fn nvenc_probe_preserves_driver_diagnosis() {
     std::fs::remove_dir_all(root).unwrap();
     assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
 }
+
+#[test]
+fn later_probe_success_preserves_an_earlier_device_disappearance() {
+    const CHILD: &str = "VORK_TEST_NVENC_MULTIPLE_ADAPTERS";
+    if std::env::var_os(CHILD).is_some() {
+        let error = vork_encode::probe_ffmpeg_nvenc(320, 192).unwrap_err();
+        assert!(error.is::<vork_encode::gpu_memory::GpuLost>());
+        assert!(format!("{error:#}").contains("NVENC status 5"));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    test_support::write_executable(&dir.path().join("ffmpeg"), br#"#!/bin/sh
+echo '[h264_nvenc @ a] OpenEncodeSessionEx failed: unsupported device (2)' >&2
+echo '[h264_nvenc @ b] InitializeEncoder failed: device does not exist (5): (no details)' >&2
+exit 0
+"#).unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "later_probe_success_preserves_an_earlier_device_disappearance", "--nocapture"])
+        .env(CHILD, "1").env("PATH", dir.path()).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}

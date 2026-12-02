@@ -18,7 +18,9 @@ float2 microfacet_alpha(Closure c) {
     return max(float2(ax,ratio*ax),float2(specular_alpha(0.)));
 }
 float microfacet_distribution(Closure c, float3 h) {
-    if (c.specular_roughness_anisotropy<=0.) {return distribution(max(dot(c.geometry_normal,h),0.),specular_alpha(c.specular_roughness));}
+    if (c.specular_roughness_anisotropy<=0.) {
+        return distribution(c.geometry_normal,h,specular_alpha(c.specular_roughness));
+    }
     let local=mul(h,microfacet_frame(c));let a=microfacet_alpha(c);
     let q=float3(local.xy/a,local.z);let d=dot(q,q);
     return 1./(REG_PI*a.x*a.y*d*d);

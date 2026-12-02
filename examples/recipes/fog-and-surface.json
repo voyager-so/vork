@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "render": {"resolution": [640,420]},
+  "programs": {
+    "stripes": {"file": "fog-and-surface.slang"},
+    "fog": {"file": "../fog-constant.slang"}
+  },
+  "nodes": [
+    {"type": "camera", "translation": [0,0,6.5]},
+    {"type": "mesh", "name": "striped-wall", "geometry": {"std": "box", "size": [7,4.5,0.15]},
+     "translation": [0,0,-0.8], "materials": [{"program": "stripes"}]},
+    {"type": "mesh", "name": "fog-carrier", "geometry": {"std": "sphere", "radius": 1.25, "segments": 48, "rings": 24},
+     "translation": [-0.4,0,0.65],
+     "materials": [{"program": "fog", "inputs": {"scattering": [0.6,0.6,0.6], "absorption": [0.2,0.1,0.02]}}]},
+    {"type": "light", "shape": "environment", "color": [0.6,0.7,1], "energy": 0.45},
+    {"type": "light", "shape": "rectangle", "translation": [-2,2.6,2], "target": [-0.3,0,0.1],
+     "size": 2, "energy": 180, "color": [0.65,0.8,1]}
+  ]
+}

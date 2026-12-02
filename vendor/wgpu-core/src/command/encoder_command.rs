@@ -161,6 +161,11 @@ pub enum Command<R: ReferenceType> {
     PopDebugGroup,
     InsertDebugMarker(String),
     SubmissionBoundary,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    TracePath {
+        launches: Vec<hal::PathTraceLaunch>,
+        groups: [R::BindGroup; 3],
+    },
     RunComputePass {
         pass: crate::command::BasePass<crate::command::ComputeCommand<R>, Infallible>,
         timestamp_writes: Option<crate::command::PassTimestampWrites<R::QuerySet>>,

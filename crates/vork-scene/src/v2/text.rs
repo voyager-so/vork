@@ -55,10 +55,10 @@ pub struct Run {
     #[schemars(extend("x-source" = "CSS letter-spacing", "x-help-path" = "run.letter-spacing", "x-help" = "number; px; default the node's"))]
     pub letter_spacing: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<canvas::TextPaint>", extend("x-source" = "SVG 2 fill; CSS Color 4", "x-help-path" = "run.fill", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit}; default the node's"))]
+    #[schemars(extend("x-source" = "SVG 2 fill; CSS Color 4", "x-help-path" = "run.fill", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's"))]
     pub fill: Option<Paint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<canvas::TextPaint>", extend("x-source" = "SVG 2 stroke; CSS Color 4", "x-help-path" = "run.stroke", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit}; default the node's"))]
+    #[schemars(extend("x-source" = "SVG 2 stroke; CSS Color 4", "x-help-path" = "run.stroke", "x-help" = "\"none\"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's"))]
     pub stroke: Option<Paint>,
 }
 
@@ -70,7 +70,7 @@ fn validate_paint(value: &Paint) -> Result<()> {
 }
 
 /// `font`: a font file (.ttf/.otf), or a list of files.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FontFiles {
     File(String),
@@ -84,12 +84,12 @@ impl FontFiles {
         match self { Self::File(file) => vec![file], Self::List(files) => files.iter_mut().collect() }
     }
 }
-/// CSS `font-weight`: a number from 1 to 1000, `normal` (400) or `bold` (700).
+/// CSS `font-weight`: a numeric weight, `normal` (400) or `bold` (700).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FontWeight {
     Keyword(FontWeightKeyword),
-    Number(f32),
+    Number(#[schemars(range(min = vork_limits::MIN_FONT_WEIGHT, max = vork_limits::MAX_FONT_WEIGHT))] f32),
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -258,6 +258,10 @@ pub enum TextUnit {
     Lines,
 }
 impl TextUnit {
+    pub(super) fn index(segment: &str) -> Option<usize> {
+        segment.parse().ok()
+    }
+
     pub fn segment(self) -> &'static str {
         match self { Self::Glyphs => "glyphs", Self::Words => "words", Self::Lines => "lines" }
     }
@@ -397,8 +401,9 @@ impl Scene {
         let check_font = |here: &str, font: &FontFiles, font_size: f32, font_weight: FontWeight, letter_spacing: f32| -> Result<()> {
             ensure!(!font.files().is_empty(), "{here}: font names no file; give a .ttf or .otf file");
             ensure!(font_size.is_finite() && font_size > 0., "{here}: font-size must be a positive number of px");
+            use vork_limits::{MAX_FONT_WEIGHT, MIN_FONT_WEIGHT};
             let weight = font_weight.value();
-            ensure!(weight.is_finite() && (1. ..=1000.).contains(&weight), "{here}: font-weight must be from 1 to 1000, normal or bold");
+            ensure!(weight.is_finite() && (MIN_FONT_WEIGHT..=MAX_FONT_WEIGHT).contains(&weight), "{here}: font-weight must be from {MIN_FONT_WEIGHT} to {MAX_FONT_WEIGHT}, normal or bold");
             ensure!(letter_spacing.is_finite(), "{here}: letter-spacing must be a finite number of px");
             Ok(())
         };
@@ -428,7 +433,6 @@ impl Scene {
         }
         ensure!(stroke_width.is_finite() && *stroke_width >= 0., "node {name:?}: stroke-width must be a nonnegative number of px");
         for value in [fill, stroke].into_iter().chain(content.runs().iter().flat_map(|run| run.fill.iter().chain(&run.stroke))) {
-            ensure!(!matches!(value, Paint::Material(_)), "node {name:?}: program paint is supported on paths only");
             if let Paint::Image(image) = value {
                 ensure!(images.contains_key(&image.image), "node {name:?}: paint names image {:?}, which is not in images", image.image);
             }

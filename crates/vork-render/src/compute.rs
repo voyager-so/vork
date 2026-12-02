@@ -2057,6 +2057,57 @@ mod atomic_contract_tests {
 }
 
 #[cfg(test)]
+fn read_words(
+    r: &Renderer,
+    buffer: &wgpu::Buffer,
+    byte_offset: u64,
+    word_count: usize,
+) -> Result<Vec<u32>> {
+    // GPU-produced counts can be invalid (including UINT_MAX sentinels).
+    // Validate the source range before allocating or recording a readback.
+    let bytes = u64::try_from(word_count)?
+        .checked_mul(4)
+        .context("compute readback size overflow")?;
+    ensure!(
+        byte_offset % wgpu::COPY_BUFFER_ALIGNMENT == 0,
+        "compute readback offset is unaligned"
+    );
+    ensure!(
+        byte_offset.checked_add(bytes).is_some_and(|end| end <= buffer.size()),
+        "compute readback range exceeds source buffer: offset={byte_offset}, words={word_count}, size={}",
+        buffer.size()
+    );
+    if bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let read = crate::gpu_memory::buffer(
+        &r.device,
+        &wgpu::BufferDescriptor {
+            label: Some("compute test readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    );
+    let mut encoder = r.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, byte_offset, &read, 0, bytes);
+    let submission = r.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    r.device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: None,
+    })?;
+    rx.recv()??;
+    let result = bytemuck::cast_slice(&read.slice(..).get_mapped_range()).to_vec();
+    read.unmap();
+    Ok(result)
+}
+
+#[cfg(test)]
 #[path = "cloth_tests.rs"]
 mod cloth_rim_tests;
 

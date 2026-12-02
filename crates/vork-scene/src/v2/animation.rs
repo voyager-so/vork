@@ -69,7 +69,7 @@ struct AuthoredTrack {
     /// Segments naming the keyed property, e.g. ["nodes","Bone.001","rotation"].
     #[serde(deserialize_with = "path_segments")]
     #[schemars(with = "Vec<PathSegment>")]
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "animation.track.path", "x-help" = "(string|index)[]; [\"nodes\",node,property...] | [\"nodes\",asset,\"nodes\",imported-name|#index,property...] | [\"materials\",material,\"inputs\",input] | [\"animation\",layer,\"weight\"] | [\"render\",property...] | [\"nodes\",text-node,\"glyphs\"|\"words\"|\"lines\",index,translation|rotation|scale|opacity|fill|stroke|transform-origin]", "x-help-extra" = "animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible\nanimation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter\nanimation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image paint; transform-origin CSS, default the ink box centre"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "animation.track.path", "x-help" = "(string|index)[]; [\"nodes\",node,property...] | [\"nodes\",asset,\"nodes\",imported-name|#index,property...] | [\"materials\",material,\"inputs\",input] | [\"animation\",layer,\"weight\"] | [\"render\",property...] | [\"nodes\",text-node,\"glyphs\"|\"words\"|\"lines\",index,translation|rotation|scale|opacity|fill|stroke|transform-origin]", "x-help-extra" = "animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible\nanimation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter\nanimation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image or material paint; transform-origin CSS, default the ink box centre"))]
     path: Vec<String>,
     #[schemars(extend("x-source" = "vork; glTF 2.0 animation samplers", "x-help-path" = "animation.track.keys", "x-help" = "[[time, value], ...] | {times: buffer, values: buffer}; time increasing; CUBICSPLINE [time, value, in_tangent, out_tangent] (tangents per second) or [time, value] (zero tangents); rotation values as in node.rotation"))]
     keys: Keys,
@@ -87,11 +87,18 @@ enum PathSegment {
 }
 /// Path segments as strings; an index segment is kept as its decimal digits.
 fn path_segments<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<String>, D::Error> {
-    Vec::<serde_json::Value>::deserialize(deserializer)?.into_iter().map(|segment| match segment {
-        serde_json::Value::String(name) => Ok(name),
-        serde_json::Value::Number(index) if index.is_u64() => Ok(index.to_string()),
-        other => Err(serde::de::Error::custom(format!("a track path segment is a name or a zero-based index, not {other}"))),
+    Vec::<serde_json::Value>::deserialize(deserializer)?.iter().map(|segment| {
+        path_segment(segment).map(|s| s.into_owned()).ok_or_else(|| serde::de::Error::custom(
+            format!("a track path segment is a name or a zero-based index, not {segment}")))
     }).collect()
+}
+
+pub(super) fn path_segment(segment: &serde_json::Value) -> Option<std::borrow::Cow<'_, str>> {
+    match segment {
+        serde_json::Value::String(name) => Some(name.as_str().into()),
+        serde_json::Value::Number(index) if index.is_u64() => Some(index.to_string().into()),
+        _ => None,
+    }
 }
 /// Keyframes inline as `[time, value]` pairs, or two buffers for bulk data.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

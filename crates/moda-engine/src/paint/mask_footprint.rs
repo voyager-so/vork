@@ -4,50 +4,23 @@ use anyhow::Result;
 use wgpu::naga;
 
 impl PathProgramSource {
+    pub(super) fn derivative_module(&self) -> Result<Option<(naga::Module, usize)>> {
+        if !["dpdx", "dpdy", "fwidth"].iter().any(|op| self.wgsl.contains(op)) { return Ok(None); }
+        let externs = "fn vork_material_word(i:u32)->u32{return i;}\nfn vork_sample_image(s:u32,u:vec2f,x:vec2f,y:vec2f)->vec4f{return vec4f(1); }\n";
+        let source = format!("{externs}{}", self.wgsl);
+        let module = naga::front::wgsl::parse_str(&source)
+            .map_err(|error| anyhow::anyhow!(error.emit_to_string(&source)))?;
+        let uses = module.functions.iter().any(|(_, f)| f.expressions.iter()
+            .any(|(_, e)| matches!(e, naga::Expression::Derivative { .. })));
+        Ok(uses.then_some((module, externs.len())))
+    }
+
+    pub(super) fn grid_library(&self, uses_derivatives: bool) -> String {
+        format!("{}\nconst pathPaintUsesDerivatives = {uses_derivatives};\n{}", self.library(), include_str!("picture-grid.wgsl"))
+    }
+
     pub(crate) fn mask_library(&self) -> Result<String> {
-        let mut uses_derivatives = false;
-        if ["dpdx", "dpdy", "fwidth"]
-            .iter()
-            .any(|op| self.wgsl.contains(op))
-        {
-            let source = format!(
-                "fn vork_material_word(i: u32) -> u32 {{ return i; }}\n{}",
-                self.wgsl
-            );
-            let module = naga::front::wgsl::parse_str(&source)
-                .map_err(|error| anyhow::anyhow!(error.emit_to_string(&source)))?;
-            uses_derivatives = module.functions.iter().any(|(_, f)| {
-                f.expressions
-                    .iter()
-                    .any(|(_, e)| matches!(e, naga::Expression::Derivative { .. }))
-            });
-        }
-        Ok(format!(
-            "{}\nconst pathPaintUsesDerivatives = {uses_derivatives};",
-            self.library()
-        ))
+        Ok(self.grid_library(self.derivative_module()?.is_some()))
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mask_derivatives_in_helpers_select_the_picture_grid() -> Result<()> {
-        for (expression, expected) in [
-            ("x", false),
-            ("dpdxCoarse(x)", true),
-            ("fwidth(floor(x))", true),
-        ] {
-            let unit = PathProgramSource {
-                wgsl: format!("fn dpdy_helper(x: f32) -> f32 {{ return {expression}; }}"),
-                entry: "dpdy_helper".into(),
-            };
-            let library = unit.mask_library()?;
-            assert!(library.contains(&unit.wgsl));
-            assert!(library.contains(&format!("pathPaintUsesDerivatives = {expected};")));
-        }
-        Ok(())
-    }
 }

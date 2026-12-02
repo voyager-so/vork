@@ -65,19 +65,14 @@ static const AVCodec *hardware_decoder(Decoder *d, enum AVCodecID id) {
   return NULL;
 }
 
-#ifdef VORK_DIST_AVFORMAT_MAJOR
-_Static_assert(LIBAVFORMAT_VERSION_MAJOR == VORK_DIST_AVFORMAT_MAJOR, "unexpected release FFmpeg headers");
-#endif
-
-#include "mac_avformat.h"
-Decoder *vork_decode_open(int input_fd, int width, int height) {
+Decoder *vork_decode_open(int input_fd, const VideoParameters *params, int width, int height) {
   Decoder *d = calloc(1, sizeof(*d));
   if (!d) {
     return NULL;
   }
   d->width = width;
   d->height = height;
-  if (open_demux(&d->media, input_fd, open_mac_avformat()) < 0)
+  if (open_video_demux(&d->media, input_fd, params) < 0)
     goto fail;
 #define FIND_AV(fn) if (!(d->fn = dlsym(d->media.format_lib, #fn))) goto fail;
   AVFUNCS(FIND_AV)
@@ -85,15 +80,15 @@ Decoder *vork_decode_open(int input_fd, int width, int height) {
   AVStream *stream = d->media.input->streams[d->media.stream];
   const AVCodec *codec = hardware_decoder(d, stream->codecpar->codec_id);
   if (!codec || !(d->codec = d->avcodec_alloc_context3(codec)) ||
-      d->avcodec_parameters_to_context(d->codec, stream->codecpar) < 0)
+      video_result(d->avcodec_parameters_to_context(d->codec, stream->codecpar)) < 0)
     goto fail;
-  if (d->av_hwdevice_ctx_create(&d->codec->hw_device_ctx, HW_DEVICE, NULL, NULL, 0) < 0)
+  if (video_result(d->av_hwdevice_ctx_create(&d->codec->hw_device_ctx, HW_DEVICE, NULL, NULL, 0)) < 0)
     goto fail;
   d->codec->get_format = select_hardware;
 #if LIBAVUTIL_VERSION_MAJOR >= 60
   d->codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 #endif
-  if (d->avcodec_open2(d->codec, d->codec->codec, NULL) < 0)
+  if (video_result(d->avcodec_open2(d->codec, d->codec->codec, NULL)) < 0)
     goto fail;
   d->frame = d->av_frame_alloc();
   if (!d->frame)
@@ -105,7 +100,7 @@ fail:
 }
 
 int vork_decode_seek(Decoder *d, int64_t timestamp) {
-  if (d->media.av_seek_frame(d->media.input, d->media.stream, timestamp, AVSEEK_FLAG_BACKWARD) <
+  if (video_result(d->media.av_seek_frame(d->media.input, d->media.stream, timestamp, AVSEEK_FLAG_BACKWARD)) <
       0)
     return -1;
   d->avcodec_flush_buffers(d->codec);
@@ -118,7 +113,7 @@ int vork_decode_seek(Decoder *d, int64_t timestamp) {
 int vork_decode_next(Decoder *d, int64_t *position, int64_t *timestamp) {
   d->av_frame_unref(d->frame);
   for (;;) {
-    int rc = d->avcodec_receive_frame(d->codec, d->frame);
+    int rc = video_result(d->avcodec_receive_frame(d->codec, d->frame));
     if (rc == 0) {
 #if LIBAVUTIL_VERSION_MAJOR >= 60
       *position = -1;
@@ -132,7 +127,7 @@ int vork_decode_next(Decoder *d, int64_t *position, int64_t *timestamp) {
     }
     if (rc != AVERROR(EAGAIN) || d->media.draining)
       return -1;
-    rc = read_video_packet(&d->media);
+    rc = video_result(read_video_packet(&d->media));
     if (rc < 0 && rc != AVERROR_EOF)
       return -1;
     d->media.draining = rc == AVERROR_EOF;
@@ -145,7 +140,7 @@ int vork_decode_next(Decoder *d, int64_t *position, int64_t *timestamp) {
       memcpy(d->media.packet->opaque_ref->data, &d->media.packet->pos, sizeof(d->media.packet->pos));
     }
 #endif
-    if (d->avcodec_send_packet(d->codec, d->media.draining ? NULL : d->media.packet) < 0)
+    if (video_result(d->avcodec_send_packet(d->codec, d->media.draining ? NULL : d->media.packet)) < 0)
       return -1;
   }
 }

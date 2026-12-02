@@ -41,7 +41,7 @@ use crate::{dispatch::DispatchAdapter, util::Mutex};
 mod thread_id;
 
 #[derive(Clone)]
-pub struct ContextWgpuCore(Arc<wgc::global::Global>);
+pub struct ContextWgpuCore(pub(crate) Arc<wgc::global::Global>);
 
 impl Drop for ContextWgpuCore {
     fn drop(&mut self) {
@@ -527,13 +527,13 @@ pub struct CoreQuerySet {
 #[derive(Debug)]
 pub struct CorePipelineLayout {
     pub(crate) context: ContextWgpuCore,
-    id: wgc::id::PipelineLayoutId,
+    pub(crate) id: wgc::id::PipelineLayoutId,
 }
 
 #[derive(Debug)]
 pub struct CorePipelineCache {
     pub(crate) context: ContextWgpuCore,
-    id: wgc::id::PipelineCacheId,
+    pub(crate) id: wgc::id::PipelineCacheId,
 }
 
 #[derive(Debug)]
@@ -600,6 +600,19 @@ pub struct CoreCommandEncoder {
 }
 
 impl CoreCommandEncoder {
+    pub(crate) fn trace_path(&self, groups: [&crate::BindGroup; 3], launches: alloc::vec::Vec<hal::PathTraceLaunch>) {
+        let ids = groups.map(|group| {
+            let group = group.inner.as_core();
+            assert_eq!(group.context, self.context, "path bind group belongs to another instance");
+            group.id
+        });
+        if let Err(cause) = unsafe { self.context.0.command_encoder_trace_path(
+            self.id, ids, launches,
+        ) } {
+            self.context.handle_error_nolabel(&self.error_sink, cause, "CommandEncoder::trace_path");
+        }
+    }
+
     pub(crate) fn build_tlas_from_buffer(
         &self, tlas: &crate::Tlas, buffer: &crate::Buffer, offset: u64, count: u32, blas: &[&crate::Blas], force_rebuild: bool,
     ) {
@@ -780,32 +793,46 @@ impl Drop for CoreBufferMappedRange {
 }
 
 crate::cmp::impl_eq_ord_hash_arc_address!(ContextWgpuCore => .0);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreAdapter => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreDevice => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreQueue => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreShaderModule => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBindGroupLayout => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBindGroup => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreTextureView => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreSampler => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBuffer => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreTexture => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreExternalTexture => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreBlas => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreTlas => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreQuerySet => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CorePipelineLayout => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderPipeline => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreComputePipeline => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CorePipelineCache => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreCommandEncoder => .id);
+// Core registry IDs are allocated independently by each instance.
+macro_rules! impl_core_handle_identity {
+    ($type:ty, $id:ident : $id_type:ty) => {
+        impl $type {
+            fn identity(&self) -> (&ContextWgpuCore, $id_type) {
+                (&self.context, self.$id)
+            }
+        }
+        crate::cmp::impl_eq_ord_hash_proxy!($type => .identity());
+    };
+}
+
+impl_core_handle_identity!(CoreAdapter, id: wgc::id::AdapterId);
+impl_core_handle_identity!(CoreDevice, id: wgc::id::DeviceId);
+impl_core_handle_identity!(CoreQueue, id: wgc::id::QueueId);
+impl_core_handle_identity!(CoreShaderModule, id: wgc::id::ShaderModuleId);
+impl_core_handle_identity!(CoreBindGroupLayout, id: wgc::id::BindGroupLayoutId);
+impl_core_handle_identity!(CoreBindGroup, id: wgc::id::BindGroupId);
+impl_core_handle_identity!(CoreTextureView, id: wgc::id::TextureViewId);
+impl_core_handle_identity!(CoreSampler, id: wgc::id::SamplerId);
+impl_core_handle_identity!(CoreBuffer, id: wgc::id::BufferId);
+impl_core_handle_identity!(CoreTexture, id: wgc::id::TextureId);
+impl_core_handle_identity!(CoreExternalTexture, id: wgc::id::ExternalTextureId);
+impl_core_handle_identity!(CoreBlas, id: wgc::id::BlasId);
+impl_core_handle_identity!(CoreTlas, id: wgc::id::TlasId);
+impl_core_handle_identity!(CoreQuerySet, id: wgc::id::QuerySetId);
+impl_core_handle_identity!(CorePipelineLayout, id: wgc::id::PipelineLayoutId);
+impl_core_handle_identity!(CoreRenderPipeline, id: wgc::id::RenderPipelineId);
+impl_core_handle_identity!(CoreComputePipeline, id: wgc::id::ComputePipelineId);
+impl_core_handle_identity!(CorePipelineCache, id: wgc::id::PipelineCacheId);
+impl_core_handle_identity!(CoreCommandEncoder, id: wgc::id::CommandEncoderId);
+impl_core_handle_identity!(CoreCommandBuffer, id: wgc::id::CommandBufferId);
+impl_core_handle_identity!(CoreRenderBundle, id: wgc::id::RenderBundleId);
+impl_core_handle_identity!(CoreSurface, id: wgc::id::SurfaceId);
+impl_core_handle_identity!(CoreSurfaceOutputDetail, surface_id: wgc::id::SurfaceId);
+
+// Passes and bundle encoders use globally allocated Identifiers.
 crate::cmp::impl_eq_ord_hash_proxy!(CoreComputePass => .id);
 crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderPass => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreCommandBuffer => .id);
 crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderBundleEncoder => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreRenderBundle => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreSurface => .id);
-crate::cmp::impl_eq_ord_hash_proxy!(CoreSurfaceOutputDetail => .surface_id);
 crate::cmp::impl_eq_ord_hash_proxy!(CoreQueueWriteBuffer => .mapping.ptr);
 crate::cmp::impl_eq_ord_hash_proxy!(CoreBufferMappedRange => .ptr);
 
@@ -1048,6 +1075,36 @@ impl Drop for CoreAdapter {
 }
 
 impl CoreDevice {
+    pub(crate) fn bind_group_layout_with_allocation(
+        &self,
+        desc: &crate::BindGroupLayoutDescriptor<'_>,
+        variable_texture_count: bool,
+    ) -> dispatch::DispatchBindGroupLayout {
+        let descriptor = wgc::binding_model::BindGroupLayoutDescriptor {
+            label: desc.label.map(Borrowed),
+            entries: Borrowed(desc.entries),
+            variable_texture_count,
+        };
+        let (id, error) =
+            self.context
+                .0
+                .device_create_bind_group_layout(self.id, &descriptor, None);
+        if let Some(cause) = error {
+            self.context.handle_error(
+                &self.error_sink,
+                cause,
+                desc.label,
+                "Device::create_bind_group_layout",
+            );
+        }
+        CoreBindGroupLayout {
+            context: self.context.clone(),
+            id,
+        }
+        .into()
+    }
+
+
     pub(crate) fn is_lost(&self) -> bool { self.context.0.device_is_lost(self.id) }
 
     pub(crate) fn texture_binding_size(&self, desc: &crate::TextureDescriptor<'_>) -> Option<u64> {
@@ -1181,27 +1238,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         &self,
         desc: &crate::BindGroupLayoutDescriptor<'_>,
     ) -> dispatch::DispatchBindGroupLayout {
-        let descriptor = wgc::binding_model::BindGroupLayoutDescriptor {
-            label: desc.label.map(Borrowed),
-            entries: Borrowed(desc.entries),
-        };
-        let (id, error) =
-            self.context
-                .0
-                .device_create_bind_group_layout(self.id, &descriptor, None);
-        if let Some(cause) = error {
-            self.context.handle_error(
-                &self.error_sink,
-                cause,
-                desc.label,
-                "Device::create_bind_group_layout",
-            );
-        }
-        CoreBindGroupLayout {
-            context: self.context.clone(),
-            id,
-        }
-        .into()
+        self.bind_group_layout_with_allocation(desc, false)
     }
 
     fn create_bind_group(
@@ -1959,7 +1996,14 @@ impl dispatch::DeviceInterface for CoreDevice {
                 }
                 // vork patch: a lost device is a reportable error, not a panic.
                 if let wgc::device::WaitIdleError::Device(device) = &err {
-                    return Err(crate::PollError::DeviceLost(device.to_string()));
+                    use wgc::device::DeviceError;
+                    let reason = match device {
+                        DeviceError::Lost => wgt::DeviceLostReason::Parent,
+                        DeviceError::OutOfMemory => wgt::DeviceLostReason::OutOfMemory,
+                        DeviceError::MetalCommandBuffer(code, _) => wgt::DeviceLostReason::MetalCommandBuffer(*code),
+                        _ => wgt::DeviceLostReason::Unknown,
+                    };
+                    return Err(crate::PollError::DeviceLost(reason, device.to_string()));
                 }
 
                 self.context.handle_error_fatal(err, "Device::poll")

@@ -836,7 +836,7 @@ mod tests {
     }
     fn compile_in(dir: &std::path::Path, scene: serde_json::Value) -> Result<Plan> {
         let scene = open(scene)?;
-        let mut plan = Plan::compile_with_buffers(&scene, dir, None)?;
+        let mut plan = Plan::compile(&scene, dir)?;
         let mut nodes = Vec::new();
         fn flatten(input: &[v2::Node], parent: Option<usize>, nodes: &mut Vec<crate::install::EvalNode>) {
             for n in input {
@@ -1054,8 +1054,8 @@ pub(super) fn scene_tables(scene: &v2::Scene, base: &std::path::Path, opened: &c
     fn visit(scene: &v2::Scene, media: &v2::MediaReaders<'_>, base: &std::path::Path, list: &[v2::Node], path: &mut Vec<usize>, samplers: &mut std::collections::BTreeMap<String, Vec<Vec<usize>>>, lengths: &mut std::collections::BTreeMap<Vec<usize>, Rational>, opened: &crate::footage::Opened) -> Result<()> {
         for (index, node) in list.iter().enumerate() {
             path.push(index);
-            for image in media.node_media(node) {
-                let entry = samplers.entry(image).or_default();
+            for image in media.pixel_media(node) {
+                let entry = samplers.entry(image.clone()).or_default();
                 if !entry.contains(path) { entry.push(path.clone()); }
             }
             if node.has_clock() && node.time.as_ref().is_none_or(|time| time.duration.is_none()) {

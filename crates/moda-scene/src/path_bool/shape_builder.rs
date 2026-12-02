@@ -46,11 +46,12 @@
 //!
 //! Every geometric step is the checked boolean / pathfinder solver (exact lane
 //! cross-checked by the polygon lane), so this module adds no kernel of its own:
-//! only picking (flattened polygons) and bookkeeping.
+//! only picking and bookkeeping.
 
 use crate::value::{json, Value};
 
-use super::convert::{flatten_subpath, points_to_subpaths};
+use super::convert::{is_elevated_line, points_to_subpaths};
+use crate::path_geom::bounds::AxisBezier;
 use super::pathfinder::{
     pathfinder_paths, OperandPaint, PathfinderOp, PathfinderOutcome, PathfinderRequest,
 };
@@ -60,8 +61,6 @@ use super::{
     BooleanOutcome, BooleanRequest, Bounds, FillRule, PathPoint,
 };
 
-/// Samples per curve when flattening for picking and cover tests.
-const FLATTEN: usize = 16;
 /// Cap on the pick points one request may carry.
 pub const MAX_PICKS: usize = 10_000;
 
@@ -140,21 +139,20 @@ pub fn shape_builder_regions(
         PathfinderOutcome::Pieces(pieces) => pieces,
         PathfinderOutcome::Empty => return Ok(Vec::new()),
     };
-    let shapes: Vec<Polygons> = operands
+    let shapes: Vec<FaceEdges> = operands
         .iter()
-        .map(|o| Polygons::new(&o.points, o.fill_rule))
+        .map(|o| FaceEdges::new(&o.points, o.fill_rule))
         .collect();
     let mut out = Vec::with_capacity(pieces.len());
     for piece in pieces {
-        let polys = Polygons::new(&piece.points, FillRule::EvenOdd);
+        let polys = FaceEdges::new(&piece.points, FillRule::EvenOdd);
         let Some(sample) = polys.interior_sample(&piece.bounds) else {
             continue;
         };
         let mut cover: Vec<usize> = (0..operands.len())
             .filter(|&i| shapes[i].contains(sample))
             .collect();
-        // A sample on an operand's edge (can't happen for a proper face, but
-        // flattening is approximate): Divide's own answer is the fallback.
+        // Fall back to Divide’s source if the sample lands on a shared edge.
         if cover.is_empty() {
             cover.push(piece.source);
         }
@@ -193,9 +191,9 @@ pub fn shape_builder_build(
         ));
     }
     let regions = shape_builder_regions(operands, painted, accuracy)?;
-    let polys: Vec<Polygons> = regions
+    let polys: Vec<FaceEdges> = regions
         .iter()
-        .map(|r| Polygons::new(&r.points, FillRule::EvenOdd))
+        .map(|r| FaceEdges::new(&r.points, FillRule::EvenOdd))
         .collect();
     let mut picked: Vec<usize> = Vec::new();
     for &p in picks {
@@ -329,42 +327,84 @@ fn inside_bounds(b: &Bounds, (x, y): (f64, f64)) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Flattened polygons: containment and interior samples
+// Curve crossings for point containment and interior samples
 // ---------------------------------------------------------------------------
 
-struct Polygons {
-    rings: Vec<Vec<(f64, f64)>>,
+struct FaceEdges {
+    edges: Vec<ScanEdge>,
     fill_rule: FillRule,
 }
 
-impl Polygons {
-    fn new(points: &[PathPoint], fill_rule: FillRule) -> Polygons {
-        let rings = points_to_subpaths(points, 1e-9)
-            .iter()
-            .map(|sp| flatten_subpath(sp, FLATTEN))
-            .filter(|r| r.len() >= 3)
-            .collect();
-        Polygons { rings, fill_rule }
+struct ScanEdge {
+    x: AxisBezier,
+    y: AxisBezier,
+    start: f64,
+    end: f64,
+    y0: f64,
+    y1: f64,
+}
+
+impl ScanEdge {
+    fn crossing(&self, py: f64) -> Option<(f64, i32)> {
+        let increasing = self.y0 <= py && py < self.y1;
+        let decreasing = self.y1 <= py && py < self.y0;
+        if !increasing && !decreasing {
+            return None;
+        }
+        let t = match self.y {
+            AxisBezier::Line(_) => (py - self.y0) / (self.y1 - self.y0),
+            _ => {
+                let (mut lo, mut hi) = (self.start, self.end);
+                // Split at y extrema when building the edge, so each bracket
+                // has one crossing. The half-open y range handles shared ends.
+                for _ in 0..53 {
+                    let mid = lo.midpoint(hi);
+                    if (self.y.at(mid) < py) == increasing {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.midpoint(hi)
+            }
+        };
+        Some((self.x.at(t), if increasing { 1 } else { -1 }))
+    }
+}
+
+impl FaceEdges {
+    fn new(points: &[PathPoint], fill_rule: FillRule) -> Self {
+        let mut edges = Vec::new();
+        let mut add = |x, y: AxisBezier| {
+            let mut start = 0.0;
+            for end in y.extrema().chain(std::iter::once(1.0)) {
+                let (y0, y1) = (y.at(start), y.at(end));
+                if y0 != y1 {
+                    edges.push(ScanEdge { x, y, start, end, y0, y1 });
+                }
+                start = end;
+            }
+        };
+        for (start, segments) in points_to_subpaths(points, 1e-9) {
+            let mut from = start;
+            for (a, b, to) in segments {
+                if is_elevated_line(from, a, b, to) {
+                    add(AxisBezier::Line([from.0, to.0]), AxisBezier::Line([from.1, to.1]));
+                } else {
+                    add(AxisBezier::Cubic([from.0, a.0, b.0, to.0]), AxisBezier::Cubic([from.1, a.1, b.1, to.1]));
+                }
+                from = to;
+            }
+            add(AxisBezier::Line([from.0, start.0]), AxisBezier::Line([from.1, start.1]));
+        }
+        Self { edges, fill_rule }
     }
 
-    /// Winding number of `p` over every ring.
     fn winding(&self, (px, py): (f64, f64)) -> i32 {
-        let mut w = 0;
-        for ring in &self.rings {
-            let n = ring.len();
-            for k in 0..n {
-                let (x0, y0) = ring[k];
-                let (x1, y1) = ring[(k + 1) % n];
-                if y0 <= py {
-                    if y1 > py && cross(x0, y0, x1, y1, px, py) > 0.0 {
-                        w += 1;
-                    }
-                } else if y1 <= py && cross(x0, y0, x1, y1, px, py) < 0.0 {
-                    w -= 1;
-                }
-            }
-        }
-        w
+        self.edges.iter().filter_map(|edge| edge.crossing(py))
+            .filter(|&(x, _)| x > px)
+            .map(|(_, winding)| winding)
+            .sum()
     }
 
     fn contains(&self, p: (f64, f64)) -> bool {
@@ -375,7 +415,7 @@ impl Polygons {
         }
     }
 
-    /// A point well inside the (even-odd) polygons: across several horizontal
+    /// A point well inside the even-odd region: across several horizontal
     /// scanlines, the middle of the widest inside run. `None` for no area.
     fn interior_sample(&self, bounds: &Bounds) -> Option<(f64, f64)> {
         let h = bounds.max_y - bounds.min_y;
@@ -388,17 +428,9 @@ impl Polygons {
             // Offset from the exact fractions so a scanline rarely passes
             // through a vertex.
             let y = bounds.min_y + h * ((k as f64 + 0.5) / LINES as f64 + 0.000_137);
-            let mut xs: Vec<f64> = Vec::new();
-            for ring in &self.rings {
-                let n = ring.len();
-                for i in 0..n {
-                    let (x0, y0) = ring[i];
-                    let (x1, y1) = ring[(i + 1) % n];
-                    if (y0 <= y) != (y1 <= y) {
-                        xs.push(x0 + (y - y0) / (y1 - y0) * (x1 - x0));
-                    }
-                }
-            }
+            let mut xs: Vec<f64> = self.edges.iter()
+                .filter_map(|edge| edge.crossing(y).map(|(x, _)| x))
+                .collect();
             xs.sort_by(f64::total_cmp);
             for pair in xs.chunks_exact(2) {
                 let w = pair[1] - pair[0];
@@ -411,10 +443,6 @@ impl Polygons {
         }
         best.map(|(p, _)| p)
     }
-}
-
-fn cross(x0: f64, y0: f64, x1: f64, y1: f64, px: f64, py: f64) -> f64 {
-    (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)
 }
 
 // ---------------------------------------------------------------------------

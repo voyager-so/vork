@@ -93,7 +93,8 @@ struct Varying {
     // The decoupled visibility pass's sample (decoupled_visibility.slang masked_vs), for hashed alpha.
     [[vk::location(20+(VORK_ATTRIBUTES>8 ? VORK_ATTRIBUTES-8 : 0))]] nointerpolation uint sample : VISIBILITY_SAMPLE;
     [[vk::location(19+(VORK_ATTRIBUTES>8 ? VORK_ATTRIBUTES-8 : 0))]] nointerpolation uint primitive : AUTHORED_PRIMITIVE;
-    [[vk::location(18+(VORK_ATTRIBUTES>8 ? VORK_ATTRIBUTES-8 : 0))]] nointerpolation uint curve_strand : CURVE_STRAND;
+    // Transformed tangent orientation/strand flag, and generated strand index.
+    [[vk::location(18+(VORK_ATTRIBUTES>8 ? VORK_ATTRIBUTES-8 : 0))]] nointerpolation float2 tangent_metadata : CURVE_STRAND;
     [[vk::location(17+(VORK_ATTRIBUTES>8 ? VORK_ATTRIBUTES-8 : 0))]] float3 rest : REST;
     float4 position : SV_Position;
     [[vk::location(0)]] float3 world : WORLD;
@@ -104,7 +105,7 @@ struct Varying {
     [[vk::location(4)]] float4 previous_clip : PREVIOUS;
     [[vk::location(8+VORK_ATTRIBUTES)]] float4 next_clip : NEXT;
     [[vk::location(5)]] float4 COLOR_0 : COLOR_0;
-    [[vk::location(6)]] float4 TANGENT : TANGENT;
+    [[vk::location(6)]] float3 TANGENT : TANGENT;
 #if VORK_ATTRIBUTES > 0
     [[vk::location(8)]] float4 attr0 : VARYING_ATTRIBUTE0;
 #endif
@@ -335,9 +336,9 @@ Varying varying(VertexIn v, uint object, float4 position, float3 world) {
     Varying o={};o.position=position;o.world=world;o.rest=v.rest;
     if (motion_required()) {o.previous_clip=mul(float4(collapsed_endpoint(objects[object].previous_model) ? v.POSITION : v.previous_p,1.),mul(object_previous_model(object),frame.previous_vp));o.next_clip=mul(float4(collapsed_endpoint(objects[object].next_model) ? v.POSITION : v.next_p,1.),mul(object_next_model(object),frame.next_vp));}
     let model=object_model(object);
-    o.TANGENT=float4(mul(float4(v.TANGENT.xyz,0.),model).xyz,v.TANGENT.w*sign(dot(cross(model[0].xyz,model[1].xyz),model[2].xyz)));
-    o.curve_strand=abs(v.TANGENT.w)>=2. ? uint(v.TEXCOORD_1.x) : 0u;
-    o.NORMAL=mul(float4(v.NORMAL,0.),object_normal(object)).xyz;o.TEXCOORD_0=v.TEXCOORD_0;o.TEXCOORD_1=v.TEXCOORD_1;o.COLOR_0=v.COLOR_0;o.object=object;
+    o.TANGENT=mul(float4(v.TANGENT.xyz,0.),model).xyz;
+    o.tangent_metadata=float2(v.TANGENT.w*sign(dot(cross(model[0].xyz,model[1].xyz),model[2].xyz)),abs(v.TANGENT.w)>=2. ? v.TEXCOORD_1.x : 0.);
+    o.NORMAL=mul(float4(v.NORMAL,0.),object_normal(object)).xyz;o.TEXCOORD_0=v.TEXCOORD_0;o.TEXCOORD_1=abs(v.TANGENT.w)>=2. ? float2(0.) : v.TEXCOORD_1;o.COLOR_0=v.COLOR_0;o.object=object;
 #if VORK_ATTRIBUTES > 0
     o.attr0=v.attr0;
 #endif
@@ -391,12 +392,7 @@ Varying shadow_vertex(VertexIn v, uint object) {
 
 uint camera_object(uint direct,uint mapped) {return mapped!=0u ? mapped-1u : direct;}
 
-// Opaque double-sided depth coverage reads the position-only stream.
-float4 opaque_depth(float3 p, uint object) {
-    if ((objects[object].metadata.y&REG_RAY_CAMERA)==0u) {return REG_CULLED_CLIP;}
-    return clip_position(object,p);
-}
-// Single-sided opaque depth needs position and winding, not material/UV shading.
+// Both opaque depth passes share the vertex stage. Single-sided coverage consumes winding.
 struct OpaqueDepth {
     float4 position : SV_Position;
     [[vk::location(0)]] nointerpolation uint mirrored : MIRRORED;

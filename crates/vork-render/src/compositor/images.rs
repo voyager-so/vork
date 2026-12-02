@@ -6,20 +6,20 @@ use super::*;
 pub(super) enum Sources<'a> {
     World(&'a InstalledScene, &'a crate::view::Targets),
     /// Each image input's texture, and whether its colour is associated.
-    Canvas(&'a std::collections::BTreeMap<String, (wgpu::TextureView, bool)>),
+    Canvas { images: &'a std::collections::BTreeMap<String, (wgpu::TextureView, bool)>, group_picture: bool },
 }
 impl<'a> Sources<'a> {
     fn world(self, channel: &str) -> Result<(&'a InstalledScene, &'a crate::view::Targets)> {
         match self {
             Self::World(scene, targets) => Ok((scene, targets)),
-            Self::Canvas(_) => anyhow::bail!("compositor channel {channel} is a 3D world's; a 2D canvas has color"),
+            Self::Canvas { .. } => anyhow::bail!("compositor channel {channel} is a 3D world's; a 2D canvas has color"),
         }
     }
     /// An image input's texture and whether its colour is associated. File and video textures carry straight
     /// alpha; render images and OpenEXR files hold associated RGBA.
     fn image(self, name: &str) -> Result<(&'a wgpu::TextureView, bool)> {
         match self {
-            Self::Canvas(images) => images.get(name).map(|(view, associated)| (view, *associated)).context("uninstalled compositor image"),
+            Self::Canvas { images, .. } => images.get(name).map(|(view, associated)| (view, *associated)).context("uninstalled compositor image"),
             Self::World(s, _) => {
                 let view = if let Some(view) = s.file_images.get(name) { view } else {
                     &s.graph.views.entries.iter().find_map(|entry| match &entry.kind {
@@ -35,19 +35,52 @@ impl<'a> Sources<'a> {
 pub(super) fn associated_file(image: &vork_scene::v2::Image) -> bool {
     image.file.as_ref().is_some_and(|path| Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("exr")))
 }
-fn buffer<'a>(
+/// A world supplies its own backing. A canvas supplies the physical buffer
+/// for each planned slot only when this dispatch is encoded.
+#[derive(Clone)]
+pub(super) enum Storage {
+    Bound(wgpu::Buffer),
+    Slot(usize),
+}
+#[derive(Clone)]
+enum Binding {
+    Storage(Storage),
+    Texture(wgpu::TextureView),
+}
+pub(super) struct Pass {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    groups: [u32; 3],
+    bindings: Vec<(u32, Binding)>,
+}
+impl Pass {
+    pub(super) fn bind(&self, device: &wgpu::Device, slots: &[wgpu::Buffer]) -> graph::Dispatch {
+        let entries: Vec<_> = self.bindings.iter().map(|(i, resource)| entry(*i, match resource {
+            Binding::Storage(Storage::Bound(buffer)) => buffer.as_entire_binding(),
+            Binding::Storage(Storage::Slot(slot)) => slots[*slot].as_entire_binding(),
+            Binding::Texture(view) => wgpu::BindingResource::TextureView(view),
+        })).collect();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("compositor image pass"), layout: &self.layout, entries: &entries,
+        });
+        graph::Dispatch::new(&self.pipeline, group, self.groups)
+    }
+}
+impl From<&wgpu::Buffer> for Storage {
+    fn from(value: &wgpu::Buffer) -> Self { Self::Bound(value.clone()) }
+}
+impl From<&Storage> for Storage {
+    fn from(value: &Storage) -> Self { value.clone() }
+}
+fn buffer(
     layout: &mut Vec<wgpu::BindGroupLayoutEntry>,
-    bindings: &mut Vec<wgpu::BindGroupEntry<'a>>,
+    bindings: &mut Vec<(u32, Binding)>,
     at: u32,
-    value: &'a wgpu::Buffer,
+    value: impl Into<Storage>,
     kind: wgpu::BufferBindingType,
 ) {
-    layout.push(pipelines::buffer_entry(
-        at,
-        wgpu::ShaderStages::COMPUTE,
-        kind,
-    ));
-    bindings.push(entry(at, value.as_entire_binding()));
+    layout.push(pipelines::buffer_entry(at, wgpu::ShaderStages::COMPUTE, kind));
+    bindings.push((at, Binding::Storage(value.into())));
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pass(
@@ -56,17 +89,17 @@ pub(super) fn pass(
     uniform: &wgpu::Buffer,
     program: &Program,
     words: &wgpu::Buffer,
-    source: &wgpu::Buffer,
+    source: &Storage,
     full: [u32; 2],
     size: [u32; 2],
     source_size: [u32; 2],
     accumulated: Normalization,
     entry_name: &str,
-    output: &wgpu::Buffer,
-    nodes: &std::collections::BTreeMap<String, (wgpu::Buffer, [u32; 2])>,
-    original: &wgpu::Buffer,
+    output: &Storage,
+    nodes: &std::collections::BTreeMap<String, (Storage, [u32; 2])>,
+    original: &Storage,
     original_normalization: Normalization,
-) -> Result<graph::Dispatch> {
+) -> Result<Pass> {
     use wgpu::BufferBindingType::{Storage, Uniform as UniformBinding};
     let [w, h] = size;
     let extent = size;
@@ -165,7 +198,7 @@ pub(super) fn pass(
             if new {
                 let mut item=pipelines::texture_entry(binding,wgpu::TextureSampleType::Float {filterable:false},false);
                 item.visibility=wgpu::ShaderStages::COMPUTE;
-                layout.push(item);bindings.push(entry(binding,wgpu::BindingResource::TextureView(view)));
+                layout.push(item);bindings.push((binding,Binding::Texture(view.clone())));
             }
             // Associate each straight-alpha texel before interpolation, so hidden RGB cannot bleed into edges.
             let result=if associated {"value"} else {"vec4(value.rgb*value.a,value.a)"};
@@ -215,7 +248,7 @@ pub(super) fn pass(
             if new {
                 texture.visibility = wgpu::ShaderStages::COMPUTE;
                 layout.push(texture);
-                bindings.push(entry(binding, wgpu::BindingResource::TextureView(view)));
+                bindings.push((binding, Binding::Texture(view.clone())));
             }
             let load = match channel.as_str() {
                 "depth" => {
@@ -276,7 +309,7 @@ pub(super) fn pass(
     let step = word(std::mem::offset_of!(Uniform, composite_step));
     let display = word(std::mem::offset_of!(Uniform, display));
     let frame_hi = match sources {
-        Sources::Canvas(_) => format!("frame.words[{scene}].z"),
+        Sources::Canvas { .. } => format!("frame.words[{scene}].z"),
         Sources::World(..) => "0.".to_owned(),
     };
     let context = format!(
@@ -306,8 +339,16 @@ pub(super) fn pass(
     let code = if entry_name == "vork_copy" {
         "fn vork_copy(uv:vec2<f32>,size:vec2<f32>,time:f32,base:u32,r:ptr<function,array<vec4<f32>,1>>) { (*r)[0]=vork_sample_image(0u,uv,vec2(0.),vec2(0.)); }"
     } else { &program.compiled.wgsl };
+    // Division by the extent and multiplication back into texel space need
+    // not round-trip. Sample an exactly addressed canvas texel directly so
+    // nested group publications preserve aligned edges. A root graph uses its
+    // existing bilinear sampler, including its rounding at nominal centers.
+    let exact_center = match sources {
+        Sources::World(..) | Sources::Canvas { group_picture: false, .. } => "",
+        Sources::Canvas { group_picture: true, .. } => "let extent=composite_extent(slot);let center=floor(uv*extent);if all(uv==(center+.5)/extent){return composite_channel_load(slot,vec2<i32>(center));}",
+    };
     let shader = format!(
-        "struct CompositeFrame{{words:array<vec4<f32>,{frame_words}>}};\n{}\n@group(0) @binding(0) var<storage,read> words:array<u32,{input_words}>;@group(0) @binding(1) var<storage,read> source:array<vec4<f32>>;@group(0) @binding(3) var<uniform> frame:CompositeFrame;{destination}{declarations}{material}fn composite_load(p:vec2<i32>)->vec4<f32>{{let q=vec2<u32>(clamp(p,vec2(0),vec2<i32>(image_sizes[1].zw)-1));{color_read}}}fn composite_channel_load(slot:u32,p:vec2<i32>)->vec4<f32>{{let q=clamp(p,vec2(0),vec2<i32>(image_sizes[1].xy)-1);switch slot{{case 0u:{{{colour}}}{loads}default:{{return vec4(0.);}}}}}}fn composite_extent(slot:u32)->vec2<f32>{{switch slot{{case 0u:{{return vec2<f32>(image_sizes[1].zw);}}{extents}default:{{return vec2(1.);}}}}}}fn vork_compositor_size(slot:u32)->vec2<f32>{{return composite_extent(slot);}}fn vork_compositor_load(slot:u32,p:vec2<i32>)->vec4<f32>{{return composite_channel_load(slot,p);}}fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>{{let p=uv*composite_extent(slot)-.5;let q=vec2<i32>(floor(p));let f=fract(p);return mix(mix(composite_channel_load(slot,q),composite_channel_load(slot,q+vec2(1,0)),f.x),mix(composite_channel_load(slot,q+vec2(0,1)),composite_channel_load(slot,q+vec2(1,1)),f.x),f.y);}}{context}@compute @workgroup_size({},{})fn main(@builtin(global_invocation_id)gid:vec3<u32>,@builtin(workgroup_id)group:vec3<u32>,@builtin(local_invocation_id)local:vec3<u32>){{{call}}}",
+        "struct CompositeFrame{{words:array<vec4<f32>,{frame_words}>}};\n{}\n@group(0) @binding(0) var<storage,read> words:array<u32,{input_words}>;@group(0) @binding(1) var<storage,read> source:array<vec4<f32>>;@group(0) @binding(3) var<uniform> frame:CompositeFrame;{destination}{declarations}{material}fn composite_load(p:vec2<i32>)->vec4<f32>{{let q=vec2<u32>(clamp(p,vec2(0),vec2<i32>(image_sizes[1].zw)-1));{color_read}}}fn composite_channel_load(slot:u32,p:vec2<i32>)->vec4<f32>{{let q=clamp(p,vec2(0),vec2<i32>(image_sizes[1].xy)-1);switch slot{{case 0u:{{{colour}}}{loads}default:{{return vec4(0.);}}}}}}fn composite_extent(slot:u32)->vec2<f32>{{switch slot{{case 0u:{{return vec2<f32>(image_sizes[1].zw);}}{extents}default:{{return vec2(1.);}}}}}}fn vork_compositor_size(slot:u32)->vec2<f32>{{return composite_extent(slot);}}fn vork_compositor_load(slot:u32,p:vec2<i32>)->vec4<f32>{{return composite_channel_load(slot,p);}}fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>{{{exact_center}let p=uv*composite_extent(slot)-.5;let q=vec2<i32>(floor(p));let f=fract(p);return mix(mix(composite_channel_load(slot,q),composite_channel_load(slot,q+vec2(1,0)),f.x),mix(composite_channel_load(slot,q+vec2(0,1)),composite_channel_load(slot,q+vec2(1,1)),f.x),f.y);}}{context}@compute @workgroup_size({},{})fn main(@builtin(global_invocation_id)gid:vec3<u32>,@builtin(workgroup_id)group:vec3<u32>,@builtin(local_invocation_id)local:vec3<u32>){{{call}}}",
         code,
         group[0],
         group[1]
@@ -363,7 +404,7 @@ pub(super) fn pass(
         // automatic shader remapping applies to Naga modules, not passthrough.
         let mut authored:Vec<_>=layout.iter().map(|entry|entry.binding).collect();authored.sort_unstable();
         let slots:Vec<_>=authored.into_iter().enumerate().map(|(physical,authored)|(0,authored,physical as u32)).collect();
-        let mut hash=blake3::Hasher::new();hash.update(b"native-image-hlsl-9");let compiler=Compiler::discover();
+        let mut hash=blake3::Hasher::new();hash.update(b"native-image-10");let compiler=Compiler::discover();
         hash.update(programs::admit(&|key|r.disk_cache.path("slang-input",1,key),&compiler)?.version().as_bytes());hash.update(&serde_json::to_vec(&slots)?);hash.update(shader.as_bytes());
         let code:Vec<u8>=programs::cached_generated(r,hash.finalize(),||compiler.compile_image_spirv(&shader,&slots))?;
         crate::native::module(d,"compositor image pass",Some(&code),None,(group[0],group[1],1))
@@ -387,10 +428,5 @@ pub(super) fn pass(
         compilation_options: Default::default(),
         cache: r.cache.as_ref(),
     });
-    let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("compositor image pass"),
-        layout: &bindings_layout,
-        entries: &bindings,
-    });
-    Ok(graph::Dispatch::new(&pipeline, bind, groups))
+    Ok(Pass { layout: bindings_layout, pipeline, groups, bindings })
 }

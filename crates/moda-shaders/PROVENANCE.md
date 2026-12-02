@@ -15,10 +15,9 @@ Ported from Moda's `moda-shaders` crate: the extracted production WGSL and the p
 - Not ported: `examples/`, `tests/`.
 - `wgsl/layer-filter-shadow.wgsl`: `fs_source` is added: the capture drawn source-over on its filter shadows
   (moda-engine `layer_blur/exec.rs` `shadows_of`). The other entry points are unchanged.
-- `STROKE_DEPTH_OFFSET` is `-0.000001490116119384765625` (25 levels of the 24-bit depth attachment: 5/8 of vork's
-  render-z slot, `moda_text_draw::depth`) instead of `-0.00001` (5/8 of Moda's slot) in the 53 path modules that
-  declare it and in `manifest.json`'s `pinned_constants`; `src/lib.rs`'s `pinned_constants_hold` expects it and
-  `stroke_depth_offset_is_the_pinned_one_in_every_module` is added.
+- `manifest.json` pins `STROKE_DEPTH_OFFSET` to −25 levels of the 24-bit depth attachment
+  (5/8 of vork's render-z slot, `moda_text_draw::depth`). The build generates the WGSL declaration from
+  that value for `path-gradient`, `path-pattern` and `path-solid`.
 - `wgsl/vector-text-analytic.wgsl` serves both ordinary and additive draws. It centres the text stroke's signed-distance
   band on the glyph outline, with half its width on each side, and tests overlapping-contour interior edges across
   that full radius. Shadow and glow silhouette coverage is unchanged.
@@ -30,3 +29,8 @@ Ported from Moda's `moda-shaders` crate: the extracted production WGSL and the p
   `mask-coverage` passes a rendered mask's picture through `workingToSrgb` before CSS luminance. An sRGB engine
   compiles the two identity definitions, so its arithmetic is unchanged; an engine in another encoding replaces
   them (`working_color::specialize`). `build.rs` validates every spliced module in both forms.
+
+- `path-gradient`, `shape-gradient`, `mask-coverage` and `vector-text-analytic-gradient` share the stop
+  encoding in `wgsl/include/gradient-stops.wgsl`. Each draw points to a variable-length range of stops in
+  read-only storage, where each offset and RGBA channel occupies its own f32. The vector text uniform size
+  is pinned in `manifest.json`.

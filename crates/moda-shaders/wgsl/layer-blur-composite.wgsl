@@ -84,12 +84,19 @@ fn compositeVertex(vid: u32, item: LayerBlurCompositeUniforms, record: u32) -> V
     case 4u: { corner = vec2<f32>(1.0, 0.0); }
     default: { corner = vec2<f32>(1.0, 1.0); }
   }
-  let world = item.rect.xy + corner * item.rect.zw;
+  var world = item.rect.xy + corner * item.rect.zw;
+  var uv = corner;
+  // Adjacent cores share a rasterized edge. Samples on that edge belong
+  // to one quad under the triangle top-left rule, including under MSAA.
+  if (item.params.w != 0.0) {
+    world = clamp(world, item.clip.xy, item.clip.xy + item.clip.zw);
+    uv = (world - item.rect.xy) / item.rect.zw;
+  }
   var clip = frameUniforms * vec4<f32>(world, 0.0, 1.0);
   clip.z = item.params.x; // precomputed linear depth for the node's z
   var out: VSOut;
   out.position = clip;
-  out.uv = corner;
+  out.uv = uv;
   out.worldPos = world;
   out.record = record;
   return out;

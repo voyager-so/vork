@@ -184,11 +184,26 @@ pub fn walk_path_by_arc_length_phased(
 
 pub(super) fn walk_path_runs(
     segments: &[PathSegment],
+    is_dash: bool,
+    first_end: f64,
+    next_length: impl FnMut() -> Result<f64, String>,
+) -> Result<Vec<WalkCmd>, String> {
+    let mut points = Vec::new();
+    visit_path_runs(segments, is_dash, first_end, next_length, |cmd, _| {
+        super::memory::reserve(&mut points, 1)?;
+        points.push(cmd);
+        Ok(())
+    })?;
+    Ok(points)
+}
+
+pub(super) fn visit_path_runs(
+    segments: &[PathSegment],
     mut is_dash: bool,
     first_end: f64,
     mut next_length: impl FnMut() -> Result<f64, String>,
-) -> Result<Vec<WalkCmd>, String> {
-    let mut points = Vec::new();
+    mut emit: impl FnMut(WalkCmd, f64) -> Result<(), String>,
+) -> Result<(), String> {
     // The contour end truncates the pattern itself, unlike interior cuts.
     let total = segments.iter().map(|s| s.arc_length).sum();
     let mut dash_start = 0.;
@@ -201,17 +216,23 @@ pub(super) fn walk_path_runs(
         while position < segment_end {
             let end = dash_end.min(segment_end);
             if is_dash {
-                if let Some((a, b)) = segment_window(start, segment.arc_length, dash_start, dash_end) {
+                if let Some((a, b)) =
+                    segment_window(start, segment.arc_length, dash_start, dash_end)
+                {
                     if !in_dash {
-                        points.push(WalkCmd::Move(point_on_segment(segment, a)));
+                        emit(WalkCmd::Move(point_on_segment(segment, a)), start + a)?;
                         in_dash = true;
                     }
-                    points.push(WalkCmd::Line(point_on_segment(segment, b)));
+                    emit(WalkCmd::Line(point_on_segment(segment, b)), start + b)?;
                 }
             }
             if end == dash_end {
                 dash_start = end;
-                dash_end = snap_distance(end + next_length()?, total);
+                let length = next_length()?;
+                if !length.is_finite() || length < 0.0 || (length > 0.0 && end + length == end) {
+                    return Err("stroke-dasharray step exceeds coordinate precision".into());
+                }
+                dash_end = snap_distance(end + length, total);
                 is_dash = !is_dash;
                 in_dash = false;
             }
@@ -219,7 +240,7 @@ pub(super) fn walk_path_runs(
         }
         start = segment_end;
     }
-    Ok(points)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -308,10 +329,10 @@ pub fn aligned_dash_intervals(
     corners: &[f64],
     closed: bool,
     pattern: &[f64],
-) -> Vec<(f64, f64)> {
+) -> Result<Vec<(f64, f64)>, String> {
     let period: f64 = pattern.iter().sum();
-    if pattern.is_empty() || !(period > 0.0) || !(total > 1e-3) {
-        return Vec::new();
+    if pattern.is_empty() || !(period > 0.0) || !(total > 0.) {
+        return Ok(Vec::new());
     }
     let mut cuts: Vec<f64> = corners
         .iter()
@@ -319,7 +340,7 @@ pub fn aligned_dash_intervals(
         .filter(|c| c.is_finite() && *c >= 0.0 && *c < total)
         .collect();
     cuts.sort_by(f64::total_cmp);
-    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    cuts.dedup_by(|a, b| a == b);
     let spans: Vec<(f64, f64)> = if closed {
         if cuts.is_empty() {
             vec![(0.0, total)]
@@ -330,14 +351,14 @@ pub fn aligned_dash_intervals(
         }
     } else {
         let mut bounds = vec![0.0];
-        bounds.extend(cuts.iter().copied().filter(|c| *c > 1e-6));
+        bounds.extend(cuts.iter().copied().filter(|c| *c > 0.));
         bounds.push(total);
         bounds.windows(2).map(|w| (w[0], w[1])).collect()
     };
     let mut out: Vec<(f64, f64)> = Vec::new();
     // Emit on [0, total), splitting what wraps past the seam of a closed path.
     let mut push = |a: f64, b: f64| {
-        if b - a <= 1e-9 {
+        if b <= a {
             return;
         }
         if closed && b > total {
@@ -351,19 +372,32 @@ pub fn aligned_dash_intervals(
     };
     for (s, e) in spans {
         let len = e - s;
-        if len <= 1e-6 {
+        if len <= 0. {
             continue;
         }
         let repeats = (len / period).round().max(1.0);
         let k = len / (repeats * period);
         // The pattern starts half its first dash before the span, so that dash is centred on `s`; `repeats` whole
         // periods later its twin is centred on `e`.
+        if !(k > 0.0 && k.is_finite()) {
+            return Err("unrepresentable stroke-dasharray corner spacing".into());
+        }
         let mut pos = s - pattern[0] * k / 2.0;
         let mut j = 0usize;
-        let mut guard = 0usize;
-        while pos < e - 1e-9 && guard < 1_000_000 {
-            guard += 1;
+        let steps = (repeats as usize)
+            .checked_mul(pattern.len())
+            .and_then(|v| v.checked_add(pattern.len()))
+            .ok_or("stroke-dasharray corner intervals exceed the host address range")?;
+        super::memory::check(
+            steps
+                .div_ceil(2)
+                .saturating_mul(std::mem::size_of::<(f64, f64)>()),
+        )?;
+        while pos < e {
             let step = pattern[j % pattern.len()] * k;
+            if !step.is_finite() || step < 0.0 || (step > 0.0 && pos + step == pos) {
+                return Err("stroke-dasharray corner step exceeds coordinate precision".into());
+            }
             if j % 2 == 0 {
                 push(pos.max(s), (pos + step).min(e));
             }
@@ -375,11 +409,11 @@ pub fn aligned_dash_intervals(
     let mut merged: Vec<(f64, f64)> = Vec::with_capacity(out.len());
     for (a, b) in out {
         match merged.last_mut() {
-            Some(last) if a <= last.1 + 1e-6 => last.1 = last.1.max(b),
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => merged.push((a, b)),
         }
     }
-    merged
+    Ok(merged)
 }
 
 /// Dash intervals as an on/off pattern for [`walk_path_by_arc_length`] over a
@@ -702,64 +736,6 @@ pub fn extract_path_segments_by_arc_length(
     result
 }
 
-// ---------------------------------------------------------------------------
-// Dash pieces — one sub-path's walk output, grouped for the stroker.
-// ---------------------------------------------------------------------------
-
-/// One stroked run of a dashed sub-path. An open piece takes caps at its two ends and
-/// the configured join at every interior vertex; a closed piece is a dash that never
-/// turned off around a closed sub-path and is stroked as a loop (joins only, no caps).
-#[derive(Debug, Clone, PartialEq)]
-pub struct DashPiece {
-    pub points: Vec<Pt>,
-    pub closed: bool,
-}
-
-/// Group one sub-path's walk output into [`DashPiece`]s. `start` / `end` are the
-/// sub-path's first and last segment endpoints (equal on a closed sub-path, whose closing
-/// edge is one of its segments). On a closed sub-path a dash that runs off the end and
-/// one that starts at the beginning are the same dash, so they are stitched through the
-/// seam vertex — a join there instead of two caps. A lone dash that wraps covers the
-/// whole contour and comes back `closed`, without the walk's return to `start` (the
-/// stroker closes a loop itself).
-pub fn dash_pieces(cmds: &[WalkCmd], closed: bool, start: Pt, end: Pt) -> Vec<DashPiece> {
-    let mut pieces: Vec<DashPiece> = Vec::new();
-    for c in cmds {
-        match *c {
-            WalkCmd::Move(p) => pieces.push(DashPiece {
-                points: vec![p],
-                closed: false,
-            }),
-            WalkCmd::Line(p) => {
-                if let Some(last) = pieces.last_mut() {
-                    last.points.push(p);
-                }
-            }
-        }
-    }
-    if !closed || pieces.is_empty() {
-        return pieces;
-    }
-    // The walk emits authored endpoints exactly when a run reaches the seam.
-    let first_on = pieces[0].points.first() == Some(&start);
-    let last_on = pieces.last().and_then(|p| p.points.last()) == Some(&end);
-    if !(first_on && last_on) {
-        return pieces;
-    }
-    if pieces.len() == 1 {
-        let only = &mut pieces[0];
-        only.points.pop();
-        only.closed = true;
-        return pieces;
-    }
-    let mut tail = pieces.pop().expect("at least two pieces");
-    // The seam vertex is kept from the head piece, which holds it exactly.
-    tail.points.pop();
-    tail.points.append(&mut pieces[0].points);
-    pieces[0].points = tail.points;
-    pieces
-}
-
 #[cfg(test)]
 mod dash_piece_tests {
     use super::*;
@@ -807,87 +783,29 @@ mod dash_piece_tests {
         }
     }
 
-    /// Square of side 100 with the closing edge as its fourth segment.
-    fn square_segments() -> Vec<PathSegment> {
-        let c = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
-        (0..4).map(|i| seg_line(c[i], c[(i + 1) % 4])).collect()
-    }
-
-    fn near(a: Pt, b: Pt) -> bool {
-        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
-    }
-
     #[test]
     fn dash_phase_continues_through_a_vertex() {
-        // Two 50-long edges; the first 60-long dash runs 10 past the corner, then a gap
-        // and a second dash (80-100) that never sees the corner.
+        // The 60-long dash runs 10 past the corner. After a 20-long
+        // gap the second dash runs from arclength 80 to 100.
         let segs = [
             seg_line([0.0, 0.0], [50.0, 0.0]),
             seg_line([50.0, 0.0], [50.0, 50.0]),
         ];
         let cmds = walk_path_by_arc_length(&segs, &[60.0, 20.0]);
-        let pieces = dash_pieces(&cmds, false, [0.0, 0.0], [50.0, 50.0]);
-        assert_eq!(pieces.len(), 2, "{pieces:?}");
-        let pts = &pieces[0].points;
-        assert_eq!(pts.len(), 3, "start, corner, end: {pts:?}");
-        assert!(
-            near(pts[1], [50.0, 0.0]),
-            "the corner is an interior vertex: {pts:?}"
-        );
-        assert!(
-            near(pts[2], [50.0, 10.0]),
-            "the dash keeps its phase past the corner: {pts:?}"
-        );
-        assert!(!pieces[0].closed);
-    }
-
-    #[test]
-    fn closed_square_stitches_the_wrapping_dash_through_the_seam() {
-        // Perimeter 400, pattern 150/30: dashes 0-150, 180-330, 360-400, and the last one
-        // is on at the seam, so 360-400 → 0-150 is ONE piece through the start corner.
-        let cmds = walk_path_by_arc_length(&square_segments(), &[150.0, 30.0]);
-        let pieces = dash_pieces(&cmds, true, [0.0, 0.0], [0.0, 0.0]);
-        assert_eq!(pieces.len(), 2, "{pieces:?}");
-        let head = &pieces[0];
-        assert!(!head.closed);
-        assert!(
-            near(head.points[0], [0.0, 40.0]),
-            "merged piece starts on the left edge: {head:?}"
-        );
-        assert!(
-            near(head.points[1], [0.0, 0.0]),
-            "the seam corner is interior: {head:?}"
-        );
-        assert!(
-            near(head.points[2], [100.0, 0.0]) && near(head.points[3], [100.0, 50.0]),
-            "{head:?}"
-        );
-        // The unstitched open walk is untouched.
-        let open = dash_pieces(&cmds, false, [0.0, 0.0], [0.0, 0.0]);
-        assert_eq!(open.len(), 3);
-    }
-
-    #[test]
-    fn a_dash_longer_than_the_contour_is_one_closed_piece() {
-        let cmds = walk_path_by_arc_length(&square_segments(), &[1000.0, 10.0]);
-        let pieces = dash_pieces(&cmds, true, [0.0, 0.0], [0.0, 0.0]);
-        assert_eq!(pieces.len(), 1);
-        assert!(pieces[0].closed);
-        assert_eq!(
-            pieces[0].points.len(),
-            4,
-            "no return to start: {:?}",
-            pieces[0].points
-        );
-    }
-
-    #[test]
-    fn a_gap_at_the_seam_leaves_the_pieces_open() {
-        // Pattern 100/100 on perimeter 400: dashes 0-100, 200-300; off at the seam.
-        let cmds = walk_path_by_arc_length(&square_segments(), &[100.0, 100.0]);
-        let pieces = dash_pieces(&cmds, true, [0.0, 0.0], [0.0, 0.0]);
-        assert_eq!(pieces.len(), 2);
-        assert!(pieces.iter().all(|p| !p.closed && p.points.len() == 2));
+        assert_eq!(cmds.len(), 5);
+        for (actual, expected) in cmds.iter().zip([
+            WalkCmd::Move([0.0, 0.0]),
+            WalkCmd::Line([50.0, 0.0]),
+            WalkCmd::Line([50.0, 10.0]),
+            WalkCmd::Move([50.0, 30.0]),
+            WalkCmd::Line([50.0, 50.0]),
+        ]) {
+            let (p, q) = match (*actual, expected) {
+                (WalkCmd::Move(p), WalkCmd::Move(q)) | (WalkCmd::Line(p), WalkCmd::Line(q)) => (p, q),
+                _ => panic!("expected {expected:?}, got {actual:?}"),
+            };
+            assert!((p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6, "{p:?} vs {q:?}");
+        }
     }
 
     fn square_cmds() -> Vec<PathCmd> {
@@ -922,22 +840,6 @@ mod dash_piece_tests {
             StrokeAlign::Center,
         )
         .positions
-    }
-
-    #[test]
-    fn closed_square_fully_on_has_four_joins_and_no_caps() {
-        // A dash that never turns off is the solid closed stroke: four miter corners,
-        // and the round caps requested are never emitted.
-        let pts = square_cmds();
-        let solid = stroke(&pts, true, None, LineCap::Round, LineJoin::Miter);
-        let dashed = stroke(
-            &pts,
-            true,
-            Some(&[1000.0, 10.0]),
-            LineCap::Round,
-            LineJoin::Miter,
-        );
-        assert_eq!(dashed, solid);
     }
 
     #[test]

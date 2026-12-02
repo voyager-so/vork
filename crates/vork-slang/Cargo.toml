@@ -5,13 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vork-limits = { path = "../vork-limits" }
 vork-inputs = { path = "../vork-inputs" }
 anyhow = "1"
 blake3 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { package = "vork-json", path = "../vork-json" }
-naga = { version = "29", features = ["wgsl-in", "hlsl-out"] }
+naga = { version = "29", features = ["wgsl-in", "hlsl-out", "spv-out"] }
 libloading = "0.8"
+spirv = "0.4"
 vork-scene = { path = "../vork-scene" }
 
 [target.'cfg(unix)'.dependencies]
@@ -23,3 +25,6 @@ features = ["test-support"]
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }

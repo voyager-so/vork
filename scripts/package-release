@@ -13,7 +13,8 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
-from shader_bundle import package as package_shaders
+from shader_bundle import package as package_shaders, verify_archive_seeds
+from release_inventory import archive_inputs, example_payload
 from runtime_platform import check_runtime_platform, macos_manifest
 
 def digest(path):
@@ -30,10 +31,7 @@ p.add_argument('--shader-cache', type=Path, help='Portable bundle from scripts/p
 p.add_argument('--slang-toolchain', type=Path, required=True, help='Pinned Slang toolchain directory; its compiler, runtime libraries and notices ship')
 p.add_argument('--oidn-toolchain', type=Path, required=True, help='Pinned OIDN distribution from scripts/install-oidn; its runtime libraries and notices ship')
 p.add_argument('--msvc-runtime', type=Path, help='windows-x64: Visual Studio redist folder (VC\\Redist\\MSVC\\<version>\\x64\\Microsoft.VC14x.CRT); the VC++ runtime DLLs that shipped DLLs import are copied beside them')
-p.add_argument('--sign-windows', action='store_true', help='Sign and verify every staged PE before archiving (Windows host only)')
 a = p.parse_args()
-if a.sign_windows and (a.platform != 'windows-x64' or sys.platform != 'win32'):
-    p.error('--sign-windows requires a Windows host and windows-x64')
 subprocess.run([sys.executable, str(ROOT / 'scripts/sync-version'), '--check'], check=True)
 cargo_version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 try:
@@ -160,6 +158,18 @@ a.output.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     stage = Path(tmp)
     shutil.copy2(a.binary, stage / ('vork.exe' if windows else 'vork'))
+    if a.platform == 'linux-x64':
+        build_receipt = a.binary.resolve().with_name('vork-build.json')
+        try:
+            receipt = json.loads(build_receipt.read_text())
+        except (OSError, ValueError) as error:
+            p.error(f'Linux distribution requires a build receipt: {error}')
+        if receipt['binary_sha256'] != digest(stage / 'vork'):
+            p.error('Linux build receipt does not match the staged executable')
+        required = json.loads((ROOT / 'dist/linux-build.json').read_text())['native_footage_reader']
+        if required and receipt['native_footage_reader'] != required:
+            p.error(f'Linux distribution requires a {required} build receipt')
+        shutil.copy2(build_receipt, stage / build_receipt.name)
     adapter_name = 'vork-slang-filesystem.exe' if windows else 'vork-slang-filesystem'
     adapter = a.binary.resolve().parent / adapter_name
     if not adapter.is_file():
@@ -168,7 +178,8 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     shaders = a.shader_cache or a.binary.resolve().parent / 'shaders'
     if not shaders.is_dir():
         p.error('portable shaders are required: run scripts/prepare-shaders with this binary before packaging')
-    package_shaders(a.binary, shaders, stage / 'shaders')
+    package_shaders(stage / ('vork.exe' if windows else 'vork'), shaders, stage / 'shaders')
+    expected_seeds = {p.name: digest(p) for p in (stage / 'shaders/pipeline-seeds').glob('*.vorkseed')}
     for source, name, patterns in [(a.slang_toolchain, 'slang', SLANG[a.platform]), (a.oidn_toolchain, 'oidn', OIDN[a.platform])]:
         copy_selected(source, stage / name, patterns)
     if windows:
@@ -184,7 +195,7 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     if not (sdk / 'dist/index.js').exists():
         p.error('Build the vendored SDK first: cd packages/ts && npm ci && npm run build')
     # This manifest also owns release carry-over's shipped source inventory.
-    for entry in json.loads((ROOT / 'dist/archive-inputs.json').read_text()):
+    for entry in archive_inputs():
         source = ROOT / entry['source']
         target = stage / entry['destination']
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -194,9 +205,7 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
         else:
             shutil.copy2(source, target)
     # Match the public source payload, never sweep the private checkout or downloads.
-    for relative in (ROOT / 'dist/example-payload.txt').read_text().splitlines():
-        if not relative or relative.startswith('#'):
-            continue
+    for relative in example_payload():
         path = Path(relative)
         if path.is_absolute() or '..' in path.parts or not (path.parts[0] == 'examples' or path.parts[:2] == ('skills', 'vork')):
             p.error(f'invalid example payload path: {relative}')
@@ -222,13 +231,6 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
         p.error('release archive must not include integrations/')
     if a.platform == 'darwin-arm64':
         (stage / 'macos-runtime.json').write_text(json.dumps(macos_manifest(stage), indent=2) + '\n')
-    if a.sign_windows:
-        prepared_digest = digest(stage / 'vork.exe')
-        subprocess.run(['pwsh', '-NoProfile', '-File', str(ROOT / 'scripts/sign-windows.ps1'),
-                        '-Root', str(stage.resolve()), '-NoticeFile',
-                        str((stage / 'licenses/windows-signing.txt').resolve())], check=True)
-        if digest(stage / 'vork.exe') != prepared_digest:
-            p.error('sign vork.exe before preparing shaders; signing changed the prepared binary')
     archive = a.output / f'vork-{cargo_version}-{a.platform}.{"zip" if windows else "tar.gz"}'
     if windows:
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
@@ -246,6 +248,11 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
         with gzip.open(archive, 'rb') as source, lzma.open(compact, 'wb', preset=9) as target:
             shutil.copyfileobj(source, target, 1 << 20)
         archives.append(compact)
+        if expected_seeds:
+            for path in archives:
+                verify_archive_seeds(path, expected_seeds)
+        else:
+            print(f'WARNING: {a.platform} archive has no native pipeline seed', file=sys.stderr)
     sums = a.output / 'SHA256SUMS'
     rows = sums.read_text(encoding='utf-8').splitlines() if sums.exists() else []
     names = {archive.name for archive in archives}

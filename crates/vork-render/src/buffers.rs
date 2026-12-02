@@ -2,13 +2,13 @@
 use super::*;
 use crate::install::{Draw, EvalNode, MeshRoot};
 use serde_json::json;
+use vork_limits::{MAX_INSTALL_TRIANGLE_INSTANCES, MAX_OBJECT_ID, MIN_OBJECT_ID};
 
 pub(crate) fn admit_triangle_instances(triangles: u64, instances: u64, total: &mut u64) -> Result<()> {
-    let limit = constants::MAX_INSTALL_TRIANGLE_INSTANCES;
     let expanded = triangles.checked_mul(instances).context("expanded triangle instance count overflow")?;
     *total = total.checked_add(expanded).context("expanded triangle instance count overflow")?;
-    ensure!(*total <= limit,
-        "scene expands to {total} triangle instances, exceeding the install-time work limit of {limit}; reduce geometry density or instance count");
+    ensure!(*total <= MAX_INSTALL_TRIANGLE_INSTANCES,
+        "scene expands to {total} triangle instances, exceeding the install-time work limit of {MAX_INSTALL_TRIANGLE_INSTANCES}; reduce geometry density or instance count");
     Ok(())
 }
 
@@ -135,6 +135,7 @@ pub(crate) fn instances(
                 instance_index: Some(i as u32),
                 imported_visibility: constants::RAY_VISIBILITY_ALL,
                 imported_pose: None,
+                closed_solid: false,
             });
         }
         let stride = source_draws.len();
@@ -182,11 +183,9 @@ impl AttributeData {
         );
         let file = crate::source_file(&path)
             .with_context(|| format!("open buffer {}", path.display()))?;
-        let available = file
-            .metadata()?
-            .len()
-            .checked_sub(buffer.offset)
-            .context("buffer offset exceeds file")?;
+        let file_size = file.metadata()?.len();
+        let available = file_size.checked_sub(buffer.offset)
+            .with_context(|| format!("expected a byte offset at most {file_size}, found {}", buffer.offset))?;
         let stride = buffer.element_type.width()
             .checked_mul(std::mem::size_of::<u32>())
             .context("buffer stride overflow")?;
@@ -197,12 +196,12 @@ impl AttributeData {
         } else {
             ensure!(
                 available % stride as u64 == 0,
-                "buffer file has a partial element"
+                "expected a whole number of {stride}-byte elements, found {available} bytes after the offset"
             );
             available
         };
-        ensure!(length <= available, "buffer file is too short");
-        ensure!(length > 0, "buffer is empty");
+        ensure!(length <= available, "buffer file is too short: expected at least {length} bytes after the offset, found {available}");
+        ensure!(length > 0, "expected at least one {stride}-byte element, found zero elements");
         Ok((file, length))
     }
 
@@ -246,7 +245,7 @@ impl AttributeData {
         } else if buffer.dims.is_some() && buffer.file.is_none() {
             vec![0; buffer.len().context("dense grid size overflow")?.checked_mul(width).context("dense grid size overflow")?]
         } else {
-            let path = base.join(buffer.file.as_ref().context("buffer requires a file")?);
+            let path = base.join(buffer.file.as_ref().context("expected inline data or a file, found neither")?);
             use std::io::{Read, Seek, SeekFrom};
             let (mut file, length) = Self::file(buffer, base)?;
             let mut bytes = vec![0; usize::try_from(length)?];
@@ -263,7 +262,7 @@ impl AttributeData {
             ) {
                 ensure!(
                     words.iter().all(|v| f32::from_bits(*v).is_finite()),
-                    "buffer contains nonfinite f32"
+                    "expected finite f32 values, found a nonfinite value"
                 );
             }
             words
@@ -317,17 +316,17 @@ impl SceneBuffers {
                 grids.insert(name.clone(), crate::vdb::Grid { words: Vec::new(), bounds: (Vec3::splat(-1.), Vec3::ONE), range: (0., 0.) });
             }
             if buffer.grid.is_some() {
-                grids.insert(name.clone(), crate::vdb::Grid::load(buffer, base)
-                    .with_context(|| format!("buffer {name}"))?);
+                grids.insert(name.clone(), crate::vdb::Grid::load(buffer, base)?);
                 return Ok(());
             }
             data.insert(
                 name.clone(),
-                AttributeData::decode(buffer, base).with_context(|| format!("buffer {name}"))?,
+                AttributeData::decode(buffer, base)?,
             );
             Ok(())
             })();
             if let Err(error) = result {
+                let error = buffer_source_error(scene, name, base, error);
                 errors.push(format!("{error:#}; restore the buffer/grid file or correct its data, offset and count"));
             }
         }
@@ -346,15 +345,34 @@ impl SceneBuffers {
     }
 }
 
+pub(crate) fn buffer_source_error(scene: &Scene, name: &str, base: &Path, error: anyhow::Error) -> anyhow::Error {
+    use vork_scene::v2::diagnostics::{file_reference, member, scene_buffer_reference};
+    let buffer = &scene.buffers[name];
+    let reference = scene_buffer_reference(scene, name);
+    match &buffer.file {
+        Some(file) => crate::source_error(error,
+            || {
+                let resolved = file_reference(&format!("{}.file", member("buffers", name)), file, &base.join(file));
+                format!("{reference}: expected a readable buffer file, found no file ({resolved})")
+            },
+            |error| error.context(reference.clone())),
+        None => error.context(reference),
+    }
+}
+
 /// Install standard vertex channels directly from the v2 geometry table.
 pub(crate) fn geometry_v2(
+    scene: &Scene,
+    geometry_name: &str,
     attributes: &SceneBuffers,
-    source: &::vork_scene::v2::Geometry,
     names: &[String],
     curve_sides: usize,
     cache: Option<&crate::disk_cache::Store>,
 ) -> Result<crate::geometry::Geometry> {
-    use ::vork_scene::v2::BufferType;
+    use ::vork_scene::v2::{BufferType, diagnostics::buffer_reference};
+    let source = &scene.geometry[geometry_name];
+    let reference = |name: &str| buffer_reference(name, &scene.buffers[name]);
+    let position_reference = || reference(&source.attributes["POSITION"]);
     if matches!(source.topology, ::vork_scene::v2::Topology::Implicit) {
         // Installation bounds only. Never submitted as visible triangles.
         return Ok(crate::vdb::bounds_geometry((Vec3::splat(-1.),Vec3::ONE)));
@@ -385,27 +403,35 @@ pub(crate) fn geometry_v2(
     );
     let positions = positions.floats::<3>()?;
     if matches!(source.topology, ::vork_scene::v2::Topology::Points) {
-        let widths = attributes.data.get(source.widths.as_ref().context("points require widths")?)
+        let widths_name = source.widths.as_ref().context("points require widths")?;
+        let widths = attributes.data.get(widths_name)
             .context("unknown point widths buffer")?;
         ensure!(widths.element_type == BufferType::F32, "point widths require f32");
         let widths: Vec<_> = widths.floats::<1>()?.into_iter().map(|v| v[0]).collect();
-        let mut geometry = crate::points::cached_spheres(&positions, &widths, curve_sides, cache)?;
+        let mut geometry = crate::points::cached_spheres(&positions, &widths, curve_sides, cache)
+            .with_context(|| format!("geometry {geometry_name:?}, widths {} (POSITION {})", reference(widths_name), position_reference()))?;
         geometry.point_centers = positions.clone();
         geometry.point_widths = widths;
         let point_vertices = geometry.vertices.len() / positions.len();
         geometry.primitive_ids=geometry.indices.chunks_exact(3).map(|tri|tri[0]/point_vertices as u32).collect();
-        apply_point_attributes(attributes, source, names, positions.len(), point_vertices, &mut geometry)?;
+        apply_point_attributes(scene, geometry_name, attributes, names, positions.len(), point_vertices, &mut geometry)?;
         return Ok(geometry);
     }
     if matches!(source.topology, ::vork_scene::v2::Topology::Curves) {
-        let counts = &attributes.data[source.curve_vertex_counts.as_ref().context("curves require curve_vertex_counts")?];
-        let widths = &attributes.data[source.widths.as_ref().context("curves require widths")?];
+        let counts_name = source.curve_vertex_counts.as_ref().context("curves require curve_vertex_counts")?;
+        let widths_name = source.widths.as_ref().context("curves require widths")?;
+        let counts = &attributes.data[counts_name];
+        let widths = &attributes.data[widths_name];
         ensure!(counts.element_type == BufferType::U32 && widths.element_type == BufferType::F32,
             "curves require u32 counts and f32 widths");
         let widths: Vec<_> = widths.floats::<1>()?.into_iter().map(|v| v[0]).collect();
-        let mut geometry = crate::curves::cached_tubes(&positions, &widths, &counts.words, curve_sides, cache)?;
+        // Each control point gets one octagonal ring, shared by every view.
+        let curve_sides = 8;
+        let mut geometry = crate::curves::cached_tubes(&positions, &widths, &counts.words, curve_sides, cache)
+            .with_context(|| format!("geometry {geometry_name:?}, curve_vertex_counts {}, widths {} (POSITION {})",
+                reference(counts_name), reference(widths_name), position_reference()))?;
         geometry.primitive_ids=geometry.indices.chunks_exact(3).map(|tri|geometry.vertices[tri[0] as usize].TEXCOORD_1[0] as u32).collect();
-        apply_point_attributes(attributes, source, names, positions.len(), curve_sides + 1, &mut geometry)?;
+        apply_point_attributes(scene, geometry_name, attributes, names, positions.len(), curve_sides + 1, &mut geometry)?;
         return Ok(geometry);
     }
     let indices = if let Some(name) = &source.indices {
@@ -421,19 +447,30 @@ pub(crate) fn geometry_v2(
     } else {
         (0..u32::try_from(positions.len())?).collect()
     };
+    let index_reference = || reference(source.indices.as_ref().unwrap_or(&source.attributes["POSITION"]));
     let indices = if let Some(sizes) = &source.face_vertex_counts {
-        crate::polygon::triangulate(&positions, &indices, sizes)?
+        crate::polygon::triangulate(&positions, &indices, sizes)
+            .with_context(|| format!("geometry {geometry_name:?}, {} (POSITION {})", index_reference(), position_reference()))?
     } else {
         indices
     };
     ensure!(
-        indices.len() % 3 == 0 && indices.iter().all(|i| (*i as usize) < positions.len()),
-        "indices require in-range triangle triples"
+        indices.len() % 3 == 0,
+        "geometry {geometry_name:?}, {}: expected an index count divisible by 3, found {}",
+        index_reference(), indices.len()
     );
+    if let Some((slot, index)) = indices.iter().enumerate().find(|(_, index)| (**index as usize) >= positions.len()) {
+        anyhow::bail!(
+            "geometry {geometry_name:?}, {}: expected triangle indices in 0..{} from POSITION {}, found index {index} at element {slot}",
+            index_reference(), positions.len(), position_reference()
+        );
+    }
     for (name, buffer) in &source.attributes {
+        let found = attributes.data[buffer].count();
         ensure!(
-            attributes.data[buffer].count() == positions.len(),
-            "attribute {name}: count must match vertices"
+            found == positions.len(),
+            "geometry {geometry_name:?}, {}: expected {} {name} elements to match POSITION {}, found {found}",
+            reference(buffer), positions.len(), position_reference()
         );
     }
     let normals = if source.attributes.contains_key("NORMAL") {
@@ -475,23 +512,26 @@ pub(crate) fn geometry_v2(
             vertex.TANGENT = value;
         }
     }
-    apply_point_attributes(attributes, source, names, geometry.vertices.len(), 1, &mut geometry)?;
+    apply_point_attributes(scene, geometry_name, attributes, names, geometry.vertices.len(), 1, &mut geometry)?;
     if !source.attributes.contains_key("NORMAL") && source.subdivision.as_ref().is_none_or(|s|s.render_levels==0) {geometry.flat_normals()?;}
     Ok(geometry)
 }
 
 pub(crate) fn apply_point_attributes(
+    scene: &Scene,
+    geometry_name: &str,
     attributes: &SceneBuffers,
-    source: &::vork_scene::v2::Geometry,
     names: &[String],
     point_count: usize,
     repeats: usize,
     geometry: &mut crate::geometry::Geometry,
 ) -> Result<()> {
-    use ::vork_scene::v2::BufferType;
-    for (name, buffer) in &source.attributes {
+    use ::vork_scene::v2::{BufferType, diagnostics::buffer_reference};
+    for (name, buffer) in &scene.geometry[geometry_name].attributes {
         let data = &attributes.data[buffer];
-        ensure!(data.count() == point_count, "attribute {name}: count must match points");
+        ensure!(data.count() == point_count,
+            "geometry {geometry_name:?}, {}: expected {point_count} {name} elements, found {}",
+            buffer_reference(buffer, &scene.buffers[buffer]), data.count());
         if !names.contains(name) && name != "COLOR_0" {
             continue;
         }
@@ -639,8 +679,8 @@ impl SegmentationIds {
         let mut reserved = std::collections::HashSet::new();
         fn reserve(reserved: &mut std::collections::HashSet<u32>, id: u32) -> Result<()> {
             ensure!(
-                (1..=constants::MAX_OBJECT_ID as u32).contains(&id),
-                "object ID must be 1..=65535; 0 is background"
+                (MIN_OBJECT_ID..=MAX_OBJECT_ID).contains(&id),
+                "object ID must be {MIN_OBJECT_ID}..={MAX_OBJECT_ID}; 0 is background"
             );
             reserved.insert(id);
             Ok(())
@@ -695,7 +735,7 @@ impl SegmentationIds {
             assigned: Default::default(),
             metadata: Default::default(),
             owners: Default::default(),
-            next: 1,
+            next: MIN_OBJECT_ID,
         })
     }
     fn automatic(&mut self, owner: usize, imported: Option<usize>) -> Result<u32> {
@@ -707,7 +747,7 @@ impl SegmentationIds {
             self.next += 1;
         }
         ensure!(
-            self.next as usize <= constants::MAX_OBJECT_ID,
+            self.next <= MAX_OBJECT_ID,
             "16-bit object ID limit exceeded"
         );
         let id = self.next;

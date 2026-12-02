@@ -25,6 +25,12 @@ fn lerp(a: (f64, f64), b: (f64, f64), t: f64) -> Coord2 {
     Coord2(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
 }
 
+pub(super) fn is_elevated_line(p0: Coord2, c1: Coord2, c2: Coord2, p3: Coord2) -> bool {
+    let from = (p0.0, p0.1);
+    let to = (p3.0, p3.1);
+    c1 == lerp(from, to, 1.0 / 3.0) && c2 == lerp(from, to, 2.0 / 3.0)
+}
+
 fn near(a: Coord2, b: Coord2) -> bool {
     (a.0 - b.0).abs() <= COINCIDENT_EPS && (a.1 - b.1).abs() <= COINCIDENT_EPS
 }
@@ -206,7 +212,7 @@ fn finish_subpath(
     if kept.is_empty() {
         return None;
     }
-    let area = subpath_signed_area(&(start, kept.clone()));
+    let area = signed_area(start, &kept);
     // A loop that crosses itself can enclose area whose signed parts cancel (a balanced figure-8 or bowtie: its
     // lobes wind opposite ways, and both are filled), so a zero net area only drops a subpath that encloses
     // nothing once its crossings are resolved (a spur, a doubled-back line).
@@ -220,9 +226,10 @@ fn finish_subpath(
 /// both count), from a flattening (16 chords per cubic). Only used to tell a self-crossing loop from a degenerate
 /// one, so the flattening error doesn't matter.
 fn enclosed_area(start: Coord2, segments: &[Segment]) -> f64 {
-    let mut ring: Vec<[f64; 2]> = vec![[start.0, start.1]];
-    let mut p0 = start;
+    let mut ring: Vec<[f64; 2]> = vec![[0.0, 0.0]];
+    let mut p0 = Coord2(0.0, 0.0);
     for &(c1, c2, p3) in segments {
+        let (c1, c2, p3) = (c1 - start, c2 - start, p3 - start);
         for i in 1..=16 {
             let t = i as f64 / 16.0;
             let mt = 1.0 - t;
@@ -260,16 +267,18 @@ fn enclosed_area(start: Coord2, segments: &[Segment]) -> f64 {
 /// analytically over each Bezier — no flattening error). Positive for a
 /// counter-clockwise loop in a y-down space.
 pub(crate) fn subpath_signed_area(path: &SimpleBezierPath) -> f64 {
-    let (start, segments) = path;
-    let mut p0 = *start;
+    signed_area(path.0, &path.1)
+}
+
+fn signed_area(start: Coord2, segments: &[Segment]) -> f64 {
+    // The closing chord to the local origin contributes zero. Rebasing
+    // before the integral keeps a small ring's area at large translations.
+    let mut p0 = Coord2(0.0, 0.0);
     let mut total = 0.0;
-    for (c1, c2, p3) in segments {
-        total += cubic_area_term(p0, *c1, *c2, *p3);
-        p0 = *p3;
-    }
-    // Close with a straight chord if the subpath does not already return home.
-    if !near(p0, *start) {
-        total += (p0.0 * start.1 - start.0 * p0.1) / 2.0;
+    for &(c1, c2, p3) in segments {
+        let end = p3 - start;
+        total += cubic_area_term(p0, c1 - start, c2 - start, end);
+        p0 = end;
     }
     total
 }

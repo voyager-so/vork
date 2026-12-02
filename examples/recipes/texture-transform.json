@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "render": {"resolution": [680,680], "background": [0.035,0.045,0.065]},
+  "images": {
+    "tiles": {"file": "tile.png", "wrap_s": "repeat", "wrap_t": "repeat"},
+    "ribs": {"file": "ribs-normal.png", "color_space": "Non-Color",
+             "wrap_s": "repeat", "wrap_t": "repeat"}
+  },
+  "programs": {"mapped": {"file": "texture-transform.slang"}},
+  "geometry": {"panel": {"std": "box", "size": [1.75,1.75,0.08]}},
+  "nodes": [
+    {"type": "camera", "translation": [0,0,5.8]},
+    {"type": "light", "shape": "rectangle", "size": 1.5, "energy": 170,
+     "translation": [-2,2,2], "target": [0,0,0]},
+    {"type": "light", "shape": "environment", "color": [0.65,0.8,1], "energy": 0.35},
+    {"type": "mesh", "name": "color-original", "geometry": "panel", "translation": [-0.95,0.95,0],
+     "materials": [{"program": "mapped", "inputs": {"map": {"image": "tiles"}}}]},
+    {"type": "mesh", "name": "color-transformed", "geometry": "panel", "translation": [0.95,0.95,0],
+     "materials": [{"program": "mapped", "inputs": {"map": {"image": "tiles"}, "repeat": [3,5], "angle": 0.5}}]},
+    {"type": "mesh", "name": "normal-original", "geometry": "panel", "translation": [-0.95,-0.95,0],
+     "materials": [{"program": "mapped", "inputs": {"map": {"image": "ribs"}, "normal_map": true, "repeat": [2,2]}}]},
+    {"type": "mesh", "name": "normal-rotated", "geometry": "panel", "translation": [0.95,-0.95,0],
+     "materials": [{"program": "mapped", "inputs": {"map": {"image": "ribs"}, "normal_map": true, "repeat": [2,2], "angle": 0.785398}}]}
+  ]
+}

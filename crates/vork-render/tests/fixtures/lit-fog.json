@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "composition": {"space": "3d"},
+  "render": {"resolution": [48, 48], "camera": "camera"},
+  "geometry": {
+    "quad": {"attributes": {"POSITION": {"type": "vec3", "data": [[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]]}}, "indices": {"type": "u32", "data": [0,1,2,0,2,3]}}
+  },
+  "programs": {
+    "reflector": {"source": "import vork;\nstruct Inputs {};\nClosure surface(ShadingContext ctx, Inputs i) { Closure c = {}; c.base_color = float3(.8); c.specular_weight = 0.; return c; }\nClosure lit(ShadingContext ctx, Inputs i, Lighting light) { return surface(ctx, i); }"},
+    "fog": {"source": "import vork;\nstruct Inputs { float density = 0.5; float falloff = 2.; };\nMediumCoefficients medium(MediumContext ctx, Inputs i) { MediumCoefficients m = {}; m.absorption = float3(i.density * exp(-i.falloff * ctx.world_position.y)); return m; }"}
+  },
+  "materials": {"receiver": {"program": "reflector"}, "mist": {"program": "fog"}},
+  "nodes": [
+    {"type": "mesh", "geometry": "quad", "materials": ["receiver"], "translation": [0,5,0]},
+    {"type": "camera", "name": "camera", "translation": [0,5,2], "material": {"program": "std/camera","inputs": {"projection": "ortho", "ortho_scale": 1.5}}},
+    {"type": "light", "shape": "point", "translation": [0,-1,4], "energy": 500},
+    {"type": "light", "shape": "environment", "energy": 0, "medium": "mist"}
+  ]
+}

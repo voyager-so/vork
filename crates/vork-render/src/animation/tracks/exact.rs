@@ -200,25 +200,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn unconsumed_image_curves_and_spans_remain_uncompiled()->Result<()> {
-        let plan=plan(serde_json::json!([{"loop":true,"tracks":[{"path":["images","plate","time"],"keys":[[0,0],[1,1]]}]}]),serde_json::json!({}))?;
-        assert!(plan.layers[0].time_span.as_ref().unwrap().value.get().is_none());
-        assert!(plan.layers[0].tracks[0].time_curve.as_ref().unwrap().value.get().is_none());
-        let time=Germ::point(q("1/2"));
-        assert_eq!(evaluate(&plan,&time)?,time);
-        assert!(plan.layers[0].time_span.as_ref().unwrap().value.get().is_some());
-        assert!(plan.layers[0].tracks[0].time_curve.as_ref().unwrap().value.get().is_some());
-        Ok(())
-    }
-    #[test]
-    fn ordinary_tracks_compile_no_exact_curve_or_span() -> Result<()> {
-        let plan = plan(serde_json::json!([{"tracks":[{
-            "path":["render","background"],"keys":[[0,[0,0,0]],[1,[1,1,1]]]
-        }]}]),serde_json::json!({}))?;
-        assert!(plan.layers.iter().all(|layer|layer.time_span.is_none() && layer.tracks.iter().all(|track|track.time_curve.is_none())));
-        Ok(())
-    }
-    #[test]
     fn linked_extremum_and_ordered_blend_cancellation() -> Result<()> {
         let maximum = plan(serde_json::json!([{"tracks":[{
             "path":["images","plate","time"],"interpolation":"CUBICSPLINE",

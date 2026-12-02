@@ -1,0 +1,121 @@
+{
+  "version": 2,
+  "render": {
+    "resolution": [
+      64,
+      64
+    ],
+    "background": "environment"
+  },
+  "geometry": {
+    "triangle": {
+      "topology": "triangles",
+      "attributes": {
+        "POSITION": {
+          "type": "vec3",
+          "data": [
+            [
+              -1,
+              -1,
+              0
+            ],
+            [
+              1,
+              -1,
+              0
+            ],
+            [
+              0,
+              1,
+              0
+            ]
+          ]
+        },
+        "_Tint": {
+          "type": "f32",
+          "data": [
+            0.3,
+            0.6,
+            0.9
+          ]
+        }
+      }
+    }
+  },
+  "materials": {
+    "probe": {
+      "program": "probe",
+      "inputs": {
+        "tint": {
+          "attribute": "_Tint"
+        }
+      },
+      "opacity": "coverage"
+    },
+    "fog": {
+      "program": "authored_fog",
+      "inputs": {
+        "density": 0.065,
+        "scattering": [
+          0.8,
+          0.85,
+          0.95
+        ],
+        "absorption": [
+          0.19999999,
+          0.14999998,
+          0.050000012
+        ],
+        "anisotropy": 0.25,
+        "height_falloff": 0.12
+      }
+    }
+  },
+  "nodes": [
+    {
+      "type": "camera",
+      "name": "camera",
+      "translation": [
+        0,
+        0,
+        5
+      ],
+      "material": {
+        "program": "gate",
+        "inputs": {
+          "start": 0,
+          "width": 50
+        }
+      }
+    },
+    {
+      "type": "mesh",
+      "geometry": "triangle",
+      "materials": [
+        "probe"
+      ]
+    },
+    {
+      "type": "light",
+      "shape": "environment",
+      "medium": "fog",
+      "material": {
+        "program": "sky"
+      }
+    }
+  ],
+  "programs": {
+    "probe": {
+      "source": "import vork;\nstruct Inputs { Attribute<float> tint; };\nClosure surface(ShadingContext ctx, Inputs i) {\n    float tint = read_attribute(i.tint, ctx).value;\n    Closure c = {};\n    c.base_color = float3(tint);\n    c.geometry_opacity = tint;\n    c.emission_color = float3(tint, .5, .25);\n    c.emission_luminance = 1.;\n    return c;\n}\nClosure lit(ShadingContext ctx, Inputs i, Lighting light) {\n    return unlit(light.direct * read_attribute(i.tint, ctx).value);\n}\n"
+    },
+    "authored_fog": {
+      "source": "import vork;\nstruct Inputs {\n    float3 absorption = float3(0.0);\n    float3 scattering = float3(0.5);\n    float density = 1.0;\n    float anisotropy = 0.0;\n    float3 emission = float3(0.0);\n    float height_falloff = 0.0;\n};\nMediumCoefficients medium(MediumContext ctx, Inputs inputs) {\n    float density = max(inputs.density, 0.0) * exp(-inputs.height_falloff * ctx.position.y);\n    MediumCoefficients m;\n    m.absorption = density * max(inputs.absorption, 0.0);\n    m.scattering = density * max(inputs.scattering, 0.0);\n    m.emission = inputs.emission;\n    m.anisotropy = inputs.anisotropy;\n    return m;\n}\n"
+    },
+    "gate": {
+      "source": "import vork;\nstruct Inputs {float start=9.8;float width=.6;};\nfloat3 sensor(SensorContext c,Inputs i) {\n    return c.path_length>=i.start && c.path_length<i.start+i.width ? float3(.3,.8,.5) : float3(.7,.2,.9);\n}\n\nCameraRay camera(CameraContext c, Inputs i) {\n    let aspect=c.film_size.x/c.film_size.y;\n    let film=(c.uv*float2(2.,-2.)+float2(-1.,1.))*float2(aspect,1.)*(18./45.0)/max(aspect,1.);\n    CameraRay r;r.origin=c.origin;r.direction=normalize(c.forward+film.x*c.right+film.y*c.up);\n    r.t_min=0.05/dot(r.direction,c.forward);r.t_max=1000.0/dot(r.direction,c.forward);return r;\n}\n"
+    },
+    "sky": {
+      "source": "import vork;\nstruct Inputs {};\nfloat3 environment(EnvironmentContext ctx, Inputs i) {\n    return float3(.2 + .1 * ctx.direction.y);\n}\n"
+    }
+  }
+}

@@ -4,6 +4,8 @@ mod test_support;
 
 use std::process::Command;
 
+mod support;
+
 #[test]
 fn png_frame_patterns_are_usage_errors_even_for_one_still() {
     let dir = std::env::temp_dir().join(format!("vork-output-patterns-{}", std::process::id()));
@@ -341,7 +343,7 @@ fn ffmpeg_clock_probe_is_reused_across_processes_and_invalidated() {
 #[test]
 #[ignore = "renders a canvas compositor; requires a supported GPU and pinned Slang"]
 fn numbered_still_and_compositor_share_the_exact_frame() {
-    let binary = std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into());
+    let binary = support::binary();
     let dir = std::env::temp_dir().join(format!("vork-still-frame-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let scene = dir.join("scene.json");

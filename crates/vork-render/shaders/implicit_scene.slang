@@ -37,7 +37,7 @@ struct FieldHit {bool found;float t;float3 local;float3 normal;float3 shading_no
 [noinline]
 #endif
 FieldHit field_intersection<G:IHitGeometry>(G g,uint descriptor,uint object,float3 origin,float3 direction,float minimum,float maximum) {
-#if defined(VORK_CAMERA_FUSED) || defined(VORK_NO_IMPLICIT)
+#if defined(VORK_NO_IMPLICIT)
     // Triangle-only scenes never query a field. Keep unreachable traversal
     // out of the driver compiler, including retained classification kernels.
     FieldHit absent={};return absent;
@@ -72,25 +72,39 @@ FieldHit field_crossing<G:IHitGeometry>(G g,uint descriptor,uint object,uint pri
     }
     return hit;
 }
+Varying field_varying(uint object,FieldHit hit) {
+    Varying v={};
+    v.object=object;v.rest=hit.local;
+    v.world=mul(float4(hit.local,1.),object_model(object)).xyz;
+    v.NORMAL=hit.shading_normal;v.COLOR_0=float4(1.);v.position=float4(0.,0.,0.,1.);
+    return v;
+}
 #ifdef VORK_FIELD_OUTLINE
 [noinline]
 #endif
-HitSurface field_surface<V:IVariant,P:IProgram>(uint object,FieldHit hit,float3 direction,float2 pixel,Lobe lobe) {
+HitSurface field_point(uint object,FieldHit hit,float3 direction,float2 pixel,bool gradient) {
     HitSurface h={};
-    h.v.object=object;h.v.rest=hit.local;
-    h.v.world=mul(float4(hit.local,1.),object_model(object)).xyz;
-    h.v.NORMAL=hit.shading_normal;h.v.COLOR_0=float4(1.);h.v.position=float4(0.,0.,0.,1.);
+    h.v=field_varying(object,hit);
     h.face=hit.normal;h.entering=dot(direction,h.face)<0.;
     h.k.incoming=-direction;
     let clip=mul(float4(h.v.world,1.),frame.vp);
     let denominator=dot(direction,h.face);
     if(abs(denominator)>1e-6) {
-        let dx=camera_pixel_offset(h.v.world,clip,pixel,0u);let dy=camera_pixel_offset(h.v.world,clip,pixel,1u);
+        let dx=camera_pixel_offset(h.v.world,clip,pixel,0u,direction,gradient);let dy=camera_pixel_offset(h.v.world,clip,pixel,1u,direction,gradient);
         h.k.position_dx=dx-direction*(dot(dx,h.face)/denominator);
         h.k.position_dy=dy-direction*(dot(dy,h.face)/denominator);
         let inverse=(float3x3)object_normal(object);
         h.k.rest_dx=mul(inverse,h.k.position_dx);h.k.rest_dy=mul(inverse,h.k.position_dy);
     }
+#ifdef VORK_MESH_SURFACE_CALLS
+    h.k.triangle_id=uint2(~0u,~0u);
+    h.k.bary_pixel=float4(0.,0.,pixel);
+    h.k.normal_matrix=float3x3(hit.local,hit.normal,hit.shading_normal);
+#endif
+    return h;
+}
+HitSurface field_surface<V:IVariant,P:IProgram>(uint object,FieldHit hit,float3 direction,float2 pixel,Lobe lobe) {
+    var h=field_point(object,hit,direction,pixel,P.gradient_material(object));
     h.s=surface_at<V,P>(h.v,h.entering,-direction,h.k,lobe);
     if(!h.entering) h.face=-h.face;
     return h;

@@ -13,12 +13,12 @@ unsafe extern "C" {
     fn vork_decode_next(decoder: *mut c_void, position: *mut i64, pts: *mut i64) -> i32;
     fn vork_decode_close(decoder: *mut c_void);
 }
-pub(super) struct Native(pub(super) NonNull<c_void>);
+pub(super) struct Native(pub(super) NonNull<c_void>, pub(super) crate::failure::SessionLoss);
 // The session is used exclusively. The worker owns the decoder after initialization.
 unsafe impl Send for Native {}
 impl Drop for Native {
     fn drop(&mut self) {
-        unsafe { vork_decode_close(self.0.as_ptr()) };
+        let _ = self.1.native(|| { unsafe { vork_decode_close(self.0.as_ptr()) }; Ok(()) });
     }
 }
 pub(super) fn select_frame(
@@ -47,6 +47,9 @@ pub(super) fn select_frame(
                 0 => {}
                 -2 => anyhow::bail!("NVDEC reference failed after three submissions before picture {}", *next),
                 _ => anyhow::bail!("native decoder ended before picture {}", *next),
+            }
+            if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
+                eprintln!("canvas movie native decode ordinal={}", *next);
             }
             let stamp = if *sought || (cfg!(vork_nvdecode) && position >= 0) {
                 vork_media::PictureStamp::PacketPosition(position)
@@ -80,73 +83,33 @@ pub(super) fn admit(video: &Video) -> Result<()> {
     );
     Ok(())
 }
-/// Overlap the next contiguous decode with drawing the displayed texture. Only
-/// a second sequential request starts prediction. The worker owns all decoder
-/// and transfer state, and can hold at most one unrequested frame.
-pub(super) struct Reader {
-    requests: Option<std::sync::mpsc::Sender<usize>>,
-    frames: std::sync::mpsc::Receiver<Result<wgpu::Texture>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
+pub(super) struct Reader(crate::footage::frame_worker::FrameWorker<wgpu::Texture>);
+
 impl Reader {
     pub(super) fn open(gpu: &wgpu::Device, queue: &wgpu::Queue, video: &Video) -> Result<Self> {
         admit(video)?;
-        let mut session = Session::open(gpu, queue, video)?;
+        let health = crate::gpu_memory::device_health(gpu);
+        let loss = health.session.clone();
+        let mut session = health.checked(loss.native(|| Session::open(gpu, queue, video)))?;
         let pictures = video.index.clone();
+        let available = pictures.clone();
         let mut next = 0;
         let mut sought = false;
-        let (requests, input) = std::sync::mpsc::channel::<usize>();
-        let (output, frames) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("hardware footage".into())
-            .spawn(move || {
-                let mut read = |index| -> Result<wgpu::Texture> {
-                    let matrix = pictures.native_matrix_at(index)?.context("unsupported pixel format or colour matrix")?;
-                    select_frame(session.decoder(), &pictures, &mut next, &mut sought, index)?;
-                    session.convert(matrix.av_colorspace())
-                };
-                let mut previous = None;
-                let mut predicted = None;
-                for index in input {
-                    let frame = match predicted.take() {
-                        Some((i, result)) if i == index => result,
-                        _ => read(index),
-                    };
-                    let ok = frame.is_ok();
-                    if output.send(frame).is_err() || !ok {
-                        break;
-                    }
-                    if index.checked_sub(1).is_some_and(|i| Some(i) == previous)
-                        && pictures.pts(index + 1).is_ok_and(|pts| pts.is_some())
-                    {
-                        predicted = Some((index + 1, read(index + 1)));
-                    }
-                    previous = Some(index);
-                }
-            })?;
-        Ok(Self {
-            requests: Some(requests),
-            frames,
-            thread: Some(thread),
-        })
+        Ok(Self(crate::footage::frame_worker::FrameWorker::spawn(
+            "hardware footage",
+            None,
+            Some(loss),
+            move |index| health.checked(health.session.native(|| {
+                let matrix = pictures.native_matrix_at(index)?.context("unsupported pixel format or colour matrix")?;
+                select_frame(session.decoder(), &pictures, &mut next, &mut sought, index)?;
+                session.convert(matrix.av_colorspace())
+            })),
+            move |index| available.pts(index).is_ok_and(|pts| pts.is_some()),
+        )?))
     }
+
     pub(super) fn frame(&mut self, index: usize) -> Result<wgpu::Texture> {
-        self.requests
-            .as_ref()
-            .unwrap()
-            .send(index)
-            .context("hardware footage reader stopped")?;
-        self.frames
-            .recv()
-            .context("hardware footage reader stopped")?
-    }
-}
-impl Drop for Reader {
-    fn drop(&mut self) {
-        self.requests.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.0.frame(index)
     }
 }
 
@@ -154,6 +117,26 @@ impl Drop for Reader {
 mod tests {
     use super::*;
     use crate::{footage::Source, footage_canvas::CanvasDecoder};
+
+    #[cfg(vork_nvdecode)]
+    #[test]
+    #[ignore = "requires NVDEC, FFmpeg with libx264 and the Vulkan wait-injection layer"]
+    fn nvdec_interop_reports_hung_fence() -> Result<()> {
+        let gpu = crate::test_renderer()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("interop.mp4");
+        ensure!(std::process::Command::new("ffmpeg").args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=12:duration=1",
+            "-c:v", "libx264", "-threads", "2", "-colorspace", "bt709", "-color_range", "tv",
+        ]).arg(&path).status()?.success(), "encode NVDEC fixture");
+        let Source::Video(video) = Source::open(&path)? else { unreachable!() };
+        std::fs::File::create("inject-wait-hang")?;
+        let mut reader = Reader::open(&gpu.device, &gpu.queue, &video)?;
+        let error = reader.frame(0).expect_err("the hung transfer must fail");
+        assert!(error.is::<crate::failure::GpuLost>(), "{error:#}");
+        assert!(gpu.errors.health().session.is_lost());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires native hardware footage decode"]
@@ -226,7 +209,7 @@ mod tests {
         // Both streams have bottom macroblock padding. The original has a zero
         // origin and must exercise the native reader on this device.
         let mut control = Source::open(&full)?;
-        let frame = device.decoder().canvas_frame(&mut control, 0, false, 320, [320, 180])?;
+        let frame = device.decoder().canvas_frame(&mut control, 0, false, 320, [320, 180], None)?;
         ensure!(matches!(frame, AssetEntry::DeviceFrame(..)), "expected native control");
 
         // Use the same compressed pictures without the offset metadata and
@@ -244,7 +227,7 @@ mod tests {
         assert_eq!(source.dimensions()?, [316, 176]);
         let mut reader = device.decoder();
         for i in (0..16).chain([0, 9, 15]) {
-            let AssetEntry::Loaded(image) = reader.canvas_frame(&mut source, i, false, 320, [316, 176])?
+            let AssetEntry::Loaded(image) = reader.canvas_frame(&mut source, i, false, 320, [316, 176], None)?
             else { anyhow::bail!("expected portable frame {i} for offset crop") };
             ensure!(image.rgba_premul[..] == expected[i * stride..(i + 1) * stride],
                 "offset crop differs from the exact reference at frame {i}");
@@ -492,7 +475,7 @@ mod tests {
                 // Keep the next pixel read contiguous across the damaged packet.
                 continue;
             }
-            let frame = reader.canvas_frame(&mut source, ordinal, false, 320, [320, 180])?;
+            let frame = reader.canvas_frame(&mut source, ordinal, false, 320, [320, 180], None)?;
             if tick == 0 {
                 ensure!(matches!(frame, AssetEntry::DeviceFrame(..)), "exercise native playback");
             }
@@ -535,7 +518,7 @@ mod tests {
         source.prepare_gpu(&gpu);
         let mut reader = crate::footage_canvas::CanvasDevice::new(&gpu, false).decoder();
         for (request, i) in (0..24).chain([0, 17, 12, 23]).enumerate() {
-            let frame = reader.canvas_frame(&mut source, i, false, 384, [320, 192])?;
+            let frame = reader.canvas_frame(&mut source, i, false, 384, [320, 192], None)?;
             match frame {
                 moda_assets::AssetEntry::DeviceFrame(_, texture) if request < 12 => {
                     compare_texture(&gpu, &texture, &reference[i].rgba_premul)?;

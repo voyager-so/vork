@@ -25,7 +25,7 @@ impl Plan {
     pub(crate) fn new(r:&Renderer,base:u32,count:u32)->Result<Option<Self>> {
         if count==0 {return Ok(None);}
         let leaves=count.checked_next_power_of_two().context("too many mesh-source triangles")?;
-        let bytes=u64::from(leaves)*8;
+        let bytes=u64::from(leaves)*8*6;
         let limits=r.device.limits();
         ensure!(bytes<=limits.max_buffer_size && bytes<=u64::from(limits.max_storage_buffer_binding_size),
             crate::gpu_memory::device_limit("mesh-source area tree", format_args!("{bytes} bytes"), format_args!("storage binding={} bytes, buffer={} bytes",limits.max_storage_buffer_binding_size,limits.max_buffer_size), "reduce emissive mesh geometry"));

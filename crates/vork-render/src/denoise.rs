@@ -51,7 +51,7 @@ macro_rules! api {
                 let loaded = unsafe { libloading::os::windows::Library::load_with_flags(path, 0x1100) }.map(Into::into);
                 #[cfg(not(target_os="windows"))]
                 let loaded = unsafe { libloading::Library::new(path) };
-                let library: libloading::Library = loaded.with_context(|| format!("load OIDN runtime {} (set VORK_OIDN to its library path)", path.display()))?;
+                let library: libloading::Library = loaded.with_context(|| format!("load OIDN runtime {}", path.display()))?;
                 Ok(Self { $($(#[$meta])* $name: *unsafe { library.get::<unsafe extern "C" fn($($arg),*) -> $ret>(concat!($symbol, "\0").as_bytes()) }?,)* _library: library })
             }
         }
@@ -92,6 +92,7 @@ api! {
     boolean: "oidnSetFilterBool" (Handle, *const c_char, bool) -> ();
     float: "oidnSetFilterFloat" (Handle, *const c_char, f32) -> ();
     integer: "oidnSetFilterInt" (Handle, *const c_char, i32) -> ();
+    filter_int: "oidnGetFilterInt" (Handle, *const c_char) -> i32;
     commit_filter: "oidnCommitFilter" (Handle) -> ();
     execute: "oidnExecuteFilter" (Handle) -> ();
 }
@@ -140,11 +141,19 @@ impl Device {
                     })
                     .join(filename)
             });
-        unsafe { Api::load(&path) }
+        unsafe { Api::load(&path) }.with_context(|| {
+            format!(
+                "Install OIDN from the source checkout with `python3 scripts/install-oidn target/release/oidn` \
+                 (use the oidn directory beside your vork executable for custom build paths), \
+                 or set VORK_OIDN to the absolute path of {filename} in a complete OIDN runtime. \
+                 For a packaged build, reinstall the complete archive"
+            )
+        })
     }
     fn open_for(renderer: Option<&Renderer>) -> Result<Self> {
         let api = Self::load_api()?;
         let selected = renderer.and_then(|r| gpu::select(&api, r).ok());
+        if let Some(renderer) = renderer { renderer.errors.check()?; }
         let device = selected.unwrap_or_else(|| unsafe { (api.new_device)(1) });
         Self::adopt(api, device, selected.is_some())
     }
@@ -174,7 +183,7 @@ impl Device {
                 unsafe { CStr::from_ptr(message) }.to_string_lossy()
             };
             if code == 4 { return Err(OutOfMemory(format!("OIDN ({code}): {message}")).into()); }
-            anyhow::bail!("OIDN ({code}): {message}");
+            return Err(anyhow::Error::new(vork_encode::gpu_memory::NativeStatus::Oidn(code)).context(message.into_owned()));
         }
         Ok(())
     }
@@ -488,10 +497,12 @@ pub(crate) fn open_fast(r: &Renderer) -> std::result::Result<(), String> {
 
 /// Apply the default denoising choice for this device at render start. Called only
 /// for a library draft or final profile whose call did not ask for denoising itself.
-pub(crate) fn resolve_default(r: &Renderer, scene: &mut vork_scene::Scene, profile: &str, level: u8, keep_samples: bool) {
-    let Some(reason) = resolve_default_with(&mut scene.render.settings, level, keep_samples, || open_fast(r)) else { return };
+pub(crate) fn resolve_default(r: &Renderer, settings: &mut vork_scene::Settings, profile: &str, level: u8, keep_samples: bool) -> Result<()> {
+    let Some(reason) = resolve_default_with(settings, level, keep_samples, || open_fast(r)) else { return Ok(()) };
+    r.errors.check()?;
     eprintln!("No fast GPU denoiser for {} ({reason}): {profile} renders {} samples without denoising. --set denoise=true uses the slow CPU denoiser anyway; --set samples=N sets the budget.",
-        r.adapter_info.name, scene.render.settings.samples);
+        r.adapter_info.name, settings.samples);
+    Ok(())
 }
 
 /// Capability-result injection keeps simulated failures out of device discovery
@@ -685,7 +696,7 @@ impl Stage {
                 p[c] = rgb[c];
             }
         }
-        r.queue
+        r.uploads
             .write_buffer(&self.output, 0, bytemuck::cast_slice(&associated));
         // Bloom and compositor consume the accumulated sum and divide by samples.
         for p in &mut associated {
@@ -693,7 +704,7 @@ impl Stage {
                 *value *= samples as f32;
             }
         }
-        r.queue
+        r.uploads
             .write_buffer(&self.accumulation, 0, bytemuck::cast_slice(&associated));
         timing.pack_ms += pack_ms;
         timing.filter_ms += filter_ms;

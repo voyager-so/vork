@@ -66,7 +66,7 @@ impl Images {
     pub(super) fn upload(&self,r:&Renderer,buffer:&wgpu::Buffer,sizes:&[[u32;2]],data:&[u32])->Result<()> {
         ensure!(sizes==self.sizes(data),"environment footage dimensions must remain constant");
         ensure!((data.len()*4) as u64<=buffer.size(),"environment image frame exceeds its installed storage");
-        r.queue.write_buffer(buffer,0,bytemuck::cast_slice(data));
+        r.uploads.write_buffer(buffer,0,bytemuck::cast_slice(data));
         Ok(())
     }
     /// Native image handles address descriptors in the ordinary material word
@@ -94,7 +94,7 @@ impl Images {
             // so images of another size use the same text.
             write!(loads,"case {k}u: {{let base=environment_images[{k}u];let pixel=u32(p.y)*environment_images[base]+u32(p.x);var bits:vec4<u32>;for(var c=0u;c<4u;c++) {{let descriptor=environment_images[base+6u+c];if (environment_images[base+5u]&(1u<<c))!=0u {{bits[c]=descriptor;}} else {{bits[c]=environment_images[base+descriptor+pixel];}}}}return bitcast<vec4<f32>>(bits);}}").unwrap();
             write!(sizes,"case {k}u: {{let base=environment_images[{k}u];return vec2<i32>(i32(environment_images[base]),i32(environment_images[base+1u]));}}").unwrap();
-            write!(modes,"case {k}u: {{return vec3<u32>({}u,{}u,{}u);}}",wrap(source.definition.wrap_s),wrap(source.definition.wrap_t),u32::from(matches!(source.definition.mag_filter,v2::MagFilter::Nearest))).unwrap();
+            write!(modes,"case {k}u: {{return vec3<u32>({}u,{}u,{}u);}}",wrap(source.definition.wrap_s.unwrap_or_default()),wrap(source.definition.wrap_t.unwrap_or_default()),u32::from(matches!(source.definition.mag_filter,v2::MagFilter::Nearest))).unwrap();
         }
         writeln!(shader,"fn environment_image_extent(slot:u32)->vec2<i32> {{switch slot {{{sizes} default: {{return vec2(1);}}}}}}\nfn environment_image_modes(slot:u32)->vec3<u32> {{switch slot {{{modes} default: {{return vec3(0u);}}}}}}\nfn environment_image_texel(slot:u32,p:vec2<i32>)->vec4<f32> {{switch slot {{{loads} default: {{return vec4(1.);}}}}}}").unwrap();
         shader.push_str(&sampling_shader());shader
@@ -146,7 +146,7 @@ fn encode(definition:&v2::Image,srgb:bool,image:image::DynamicImage)->Vec<u32> {
     let planes:[Vec<u32>;4]=std::array::from_fn(|c|image.pixels().map(|p| {
         let v=p.0[c];if c<3 && srgb {crate::texture_source::decode_srgb(v)} else {v}
     }).map(f32::to_bits).collect());
-    let mut words=vec![image.width(),image.height(),wrap(definition.wrap_s),wrap(definition.wrap_t),u32::from(matches!(definition.mag_filter,v2::MagFilter::Nearest)),0,0,0,0,0];
+    let mut words=vec![image.width(),image.height(),wrap(definition.wrap_s.unwrap_or_default()),wrap(definition.wrap_t.unwrap_or_default()),u32::from(matches!(definition.mag_filter,v2::MagFilter::Nearest)),0,0,0,0,0];
     for c in 0..4 {
         if planes[c].iter().all(|v|*v==planes[c][0]) {
             words[5]|=1<<c;words[6+c]=planes[c][0];

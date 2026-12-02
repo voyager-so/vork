@@ -82,18 +82,6 @@
           return gaussianBlurSample(uv, blur.params.zw, blur, inputSampler, inputTexture);
         }
 
-        fn shade_fs_border(in: VSOut, blur: BlurUniforms, inputSampler: sampler, inputTexture: texture_2d<f32>) -> vec4<f32> {
-          let p = vec2<i32>(in.position.xy) + vec2<i32>(i32(blur.params.y));
-          if (any(p < vec2<i32>(0)) || any(p >= vec2<i32>(textureDimensions(inputTexture)))) {
-            return vec4<f32>(0.0);
-          }
-          return textureLoad(inputTexture, p, 0);
-        }
-
-@fragment
-fn fs_border(in: VSOut) -> @location(0) vec4<f32> {
-  return shade_fs_border(in, blur, inputSampler, inputTexture);
-}
 @fragment
 fn fs(in: VSOut) -> @location(0) vec4<f32> {
   return shade_fs(in, blur, inputSampler, inputTexture);

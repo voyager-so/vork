@@ -153,7 +153,7 @@
         }
         let json=br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}]}"#;
         let path=root.join("valid.glb");std::fs::write(&path,container(&[(b"JSON",json),(b"BIN\0",&[0;4])]))?;
-        assert!(validate_file(&path,&root)?.is_empty());
+        assert!(validate_file(&path,&root,|path| crate::source_file(path))?.is_empty());
         std::fs::remove_dir_all(root)?;Ok(())
     }
 

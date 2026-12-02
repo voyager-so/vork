@@ -341,11 +341,17 @@ impl GpuContext {
             .max_texture_dimension_2d
             .max(16384.min(adapter.limits().max_texture_dimension_2d));
         limits.max_multiview_view_count = adapter.limits().max_multiview_view_count;
+        let paint_arrays = wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+        let paint = if adapter.features().contains(paint_arrays) {
+            limits.max_binding_array_elements_per_shader_stage = adapter.limits().max_binding_array_elements_per_shader_stage;
+            paint_arrays
+        } else { wgpu::Features::empty() };
         let timestamps =
             profile || std::env::var("MODA_GPU_TIMESTAMPS").is_ok_and(|value| value == "1") || crate::prof::gpu();
         wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: (adapter.features() & (wgpu::Features::MULTIVIEW | wgpu::Features::MULTISAMPLE_ARRAY)) | Self::timestamp_features(
+            required_features: paint | (adapter.features() & (wgpu::Features::MULTIVIEW | wgpu::Features::MULTISAMPLE_ARRAY | wgpu::Features::DUAL_SOURCE_BLENDING)) | Self::timestamp_features(
                 adapter.get_info().backend,
                 adapter.features(),
                 timestamps,

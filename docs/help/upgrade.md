@@ -2,6 +2,42 @@ UPGRADE
 Breaking changes, newest first. Rewrite scenes and scripts for the current API.
 Use matching SDK and executable versions; regenerate SDK-written scenes after upgrading.
 
+0.7.0 (from 0.6.3)
+- SDK TextPaint was renamed to Paint in 0.7.0 (text now takes material paints too).
+  Use Paint in TypeScript and Python.
+- In a new session, open validates and publishes the scene. The first render installs it for the
+  selected profile and delivery and reports installation errors. A failed install leaves the revision
+  current. After a successful render, open prepares edits using the last successful delivery.
+- Setup warms the std/final starter and shared path shaders and checks the compiler. Path renders compile and cache missing
+  staged shader units on first use. Allow for compilation in first-render timeouts. Setup can defer
+  warmup at the 10-minute deadline. Warmup failures, including compiler crashes, exit 4.
+- Finite fog paths and authored propagation and trace work can finish past the old work budget.
+  Check terminated_medium_paths in the frame sidecar for stalled fog intervals and
+  subsurface_walk_cap in render warnings for capped subsurface walks.
+- Custom propagation and scene queries preserve crossings and output state. Callable signatures
+  are checked during shader preparation.
+- Recheck path lighting, hair, subsurface, glass and fog, especially nested glass, cameras inside
+  solids and transparent outputs with fog. Glass can block direct light. To let a lamp light through
+  its housing, leave the housing's tag out of the lamp's shadowed_by.
+- Recheck adaptive path renders with rare bright paths or defocused details. Finite fog can now render
+  alongside authored surfaces, and more spatial math and animated inputs can be bounded.
+- Recheck raster GI, reflections and layered transparency, and recheck focus and blur on animated or
+  close-focus cameras. Recheck imported glTF materials, Blender camera, sky and material ports, and
+  cloth with small constraints.
+- Raster profiles refuse path-only effects during installation. Retry with --profile std/path
+  or remove the named effects. See vork help profiles.
+- Sized point and spot emitters and sun discs are hidden from the camera by default.
+  Set visible_camera: true to keep an emitter directly visible.
+- Recheck canvas clips, masks, filters, shadows, gradients and stroke ends. Recheck text and path paint,
+  including keyed image references, colour, orientation and still, sequence and movie timing. Recheck
+  mattes after material or footage edits in kept sessions. Non-finite paint on covered pixels refuses
+  the render and names the node and program.
+- Independent renders can share a directory if their output names, generated frames and sidecars are
+  disjoint. Recheck encoded video timing and uppercase EXR frame replacement in output scripts.
+- vork std environment now writes image and sequence references relative to the working directory.
+  For a scene saved elsewhere, pass its existing directory as scene_dir in CLI JSON or Python,
+  or sceneDir in TypeScript.
+
 0.6.3 (from 0.6.2)
 - Numeric key, cut, activation and footage times now mean the simplest fraction that rounds to the same
   binary64 value, so full-precision decimals such as 0.06666666666666667 land on their frame. Frames where a

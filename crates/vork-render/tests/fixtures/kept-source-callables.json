@@ -1,0 +1,180 @@
+{
+  "version": 2,
+  "render": {
+    "resolution": [
+      48,
+      32
+    ],
+    "fps": 24,
+    "duration": 2,
+    "aovs": [
+      {
+        "name": "fixed_budget",
+        "type": "value"
+      }
+    ]
+  },
+  "geometry": {
+    "strand": {
+      "topology": "curves",
+      "attributes": {
+        "POSITION": {
+          "type": "vec3",
+          "data": [
+            [
+              -0.8,
+              -0.8,
+              1
+            ],
+            [
+              -0.7,
+              0.6,
+              1
+            ]
+          ]
+        }
+      },
+      "widths": {
+        "type": "f32",
+        "data": [
+          0.1,
+          0.1
+        ]
+      },
+      "curve_vertex_counts": {
+        "type": "u32",
+        "data": [
+          2
+        ]
+      }
+    }
+  },
+  "materials": {
+    "mat": {
+      "inputs": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.15
+        ],
+        "specular_roughness": 0.4
+      }
+    },
+    "hero": {
+      "program": "hero"
+    },
+    "fog": {
+      "program": "authored_fog",
+      "inputs": {
+        "density": 0.065,
+        "scattering": [
+          0.8,
+          0.85,
+          0.95
+        ],
+        "absorption": [
+          0.19999999,
+          0.14999998,
+          0.050000012
+        ],
+        "anisotropy": 0.25,
+        "height_falloff": 0.12
+      }
+    },
+    "hair": {
+      "program": "std/hair"
+    },
+    "lit": {
+      "program": "lit"
+    }
+  },
+  "nodes": [
+    {
+      "type": "camera",
+      "name": "camera",
+      "translation": [
+        0,
+        0,
+        5
+      ],
+      "material": {
+        "program": "gate",
+        "inputs": {
+          "start": 0,
+          "width": 50
+        }
+      }
+    },
+    {
+      "type": "mesh",
+      "name": "hero",
+      "geometry": {
+        "std": "sphere",
+        "radius": 1
+      },
+      "materials": [
+        "hero"
+      ]
+    },
+    {
+      "type": "light",
+      "name": "sun",
+      "shape": "sun",
+      "energy": 2,
+      "rotation": [
+        -0.3,
+        0.2,
+        0,
+        0.9327379
+      ]
+    },
+    {
+      "type": "light",
+      "name": "env",
+      "shape": "environment",
+      "energy": 0.15,
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "medium": "fog"
+    },
+    {
+      "type": "mesh",
+      "geometry": "strand",
+      "materials": [
+        "hair"
+      ]
+    },
+    {
+      "type": "mesh",
+      "translation": [
+        1,
+        0,
+        0
+      ],
+      "geometry": {
+        "std": "sphere",
+        "radius": 0.4
+      },
+      "materials": [
+        "lit"
+      ]
+    }
+  ],
+  "programs": {
+    "hero": {
+      "source": "import vork;\nstruct Inputs {float unused=0.;};\nClosure surface(ShadingContext ctx, Inputs inputs) {Closure c={}; c.base_color=float3(.45,.32,.21)*0.93817*(0.8+0.2*frac(ctx.POSITION.x*1.314+0.0370000)); return c;}"
+    },
+    "authored_fog": {
+      "source": "import vork;\nstruct Inputs {\n    float3 absorption = float3(0.0);\n    float3 scattering = float3(0.5);\n    float density = 1.0;\n    float anisotropy = 0.0;\n    float3 emission = float3(0.0);\n    float height_falloff = 0.0;\n};\nMediumCoefficients medium(MediumContext ctx, Inputs inputs) {\n    float density = max(inputs.density, 0.0) * exp(-inputs.height_falloff * ctx.position.y);\n    MediumCoefficients m;\n    m.absorption = density * max(inputs.absorption, 0.0);\n    m.scattering = density * max(inputs.scattering, 0.0);\n    m.emission = inputs.emission;\n    m.anisotropy = inputs.anisotropy;\n    return m;\n}\n"
+    },
+    "gate": {
+      "source": "import vork;\nstruct Inputs {float start=9.8;float width=.6;};\nfloat3 sensor(SensorContext c,Inputs i) {\n    return c.path_length>=i.start && c.path_length<i.start+i.width ? float3(.3,.8,.5) : float3(.7,.2,.9);\n}\n\nCameraRay camera(CameraContext c, Inputs i) {\n    let aspect=c.film_size.x/c.film_size.y;\n    let film=(c.uv*float2(2.,-2.)+float2(-1.,1.))*float2(aspect,1.)*(18./45.0)/max(aspect,1.);\n    CameraRay r;r.origin=c.origin;r.direction=normalize(c.forward+film.x*c.right+film.y*c.up);\n    r.t_min=0.05/dot(r.direction,c.forward);r.t_max=1000.0/dot(r.direction,c.forward);return r;\n}\n"
+    },
+    "lit": {
+      "source": "import vork; struct Inputs {}; Closure surface(ShadingContext c, Inputs i){Closure m={}; m.base_color=float3(.5); return m;} Closure lit(ShadingContext c,Inputs i,Lighting l){return unlit(l.direct);}"
+    }
+  }
+}

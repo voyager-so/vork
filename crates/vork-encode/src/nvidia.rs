@@ -57,7 +57,7 @@ unsafe extern "C" {
     fn vork_nv_finish(session: *mut c_void, diagnostics: i32) -> i32;
     fn vork_nv_drop(session: *mut c_void);
 }
-struct Native(*mut c_void);
+struct Native(*mut c_void, gpu_memory::SessionLoss);
 // SAFETY: preparation has no context; attached entry points bind/unbind it on
 // the calling thread. Exclusive Session access prevents moving during a call.
 unsafe impl Send for Native {}
@@ -66,7 +66,10 @@ unsafe impl Send for Native {}
 unsafe impl Sync for Native {}
 impl Drop for Native {
     fn drop(&mut self) {
-        unsafe { vork_nv_drop(self.0) }
+        let _ = self.1.native(|| {
+            unsafe { vork_nv_drop(self.0) };
+            Ok(())
+        });
     }
 }
 
@@ -74,11 +77,16 @@ impl Drop for Native {
 /// Attachment still selects the device by the renderer's Vulkan UUID.
 pub(super) struct Prepared(Native);
 impl Prepared {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new(loss: &gpu_memory::SessionLoss) -> Result<Self> {
         let mut error = 0;
-        let native = unsafe { vork_nv_prepare(&mut error) };
-        ensure!(!native.is_null(), "CUDA driver initialization status {error}");
-        Ok(Self(Native(native)))
+        loss.native(|| {
+            let native = unsafe { vork_nv_prepare(&mut error) };
+            ensure!(
+                !native.is_null(),
+                "CUDA driver initialization status {error}"
+            );
+            Ok(Self(Native(native, loss.clone())))
+        })
     }
     fn into_raw(mut self) -> *mut c_void {
         std::mem::replace(&mut self.0.0, std::ptr::null_mut())
@@ -86,6 +94,7 @@ impl Prepared {
 }
 
 pub(super) struct Session {
+    health: crate::gpu_memory::DeviceHealth,
     // Drop CUDA import before Vulkan memory. Neither can outlive the wgpu device.
     native: std::sync::Arc<Native>,
     sync: Option<Timeline>,
@@ -114,13 +123,18 @@ pub(super) struct Surface {
 // CUDA import is dropped before this exported Vulkan payload. At teardown,
 // wait for any signals queued before an error interrupted native submission.
 struct Timeline {
+    health: crate::gpu_memory::DeviceHealth,
     semaphore: vk::Semaphore,
     raw_device: ash::Device,
     device: wgpu::Device,
 }
 impl Drop for Timeline {
     fn drop(&mut self) {
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if self.health.session.is_lost() { return; }
+        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            self.health.observe_poll(&error);
+            return;
+        }
         unsafe {
             self.raw_device.destroy_semaphore(self.semaphore, None);
         }
@@ -143,10 +157,12 @@ impl Drop for Allocation {
 impl Session {
     pub(super) fn open(
         gpu: &DeviceInfo,
+        health: crate::gpu_memory::DeviceHealth,
         prepared: Prepared,
         width: u32,
         height: u32,
         fps: Time,
+        frames: u64,
         bitrate: u32,
         gop_frames: u32,
         // The H.273 code of the frames' primaries, written to the stream's VUI.
@@ -154,6 +170,7 @@ impl Session {
         path: &Path,
         ring_depth: usize,
     ) -> Result<Self> {
+        let mut mux = crate::ffmpeg::mux_command(fps, frames, path)?;
         // SAFETY: guards retain wgpu's device throughout native allocation/import.
         let hal = unsafe { gpu.device.as_hal::<Vulkan>() }.context("NVENC requires Vulkan")?;
         ensure!(
@@ -186,7 +203,7 @@ impl Session {
             .size(bytes)
             .usage(vk::BufferUsageFlags::TRANSFER_DST)
             .push_next(&mut external);
-        let raw_buffer = unsafe { device.create_buffer(&info, None) }?;
+        let raw_buffer = health.api(unsafe { device.create_buffer(&info, None) })?;
         let mut allocation = Allocation {
             device: device.clone(),
             buffer: raw_buffer,
@@ -213,8 +230,8 @@ impl Session {
             .memory_type_index(memory_type)
             .push_next(&mut export)
             .push_next(&mut dedicated);
-        allocation.memory = unsafe { device.allocate_memory(&allocate, None) }?;
-        unsafe { device.bind_buffer_memory(raw_buffer, allocation.memory, 0) }?;
+        allocation.memory = health.api(unsafe { device.allocate_memory(&allocate, None) })?;
+        health.api(unsafe { device.bind_buffer_memory(raw_buffer, allocation.memory, 0) })?;
         // Fully initialize before importing into wgpu (including row padding). Native
         // recording uses wgpu's queue submission, preserving its queue synchronization.
         let mut initialize = gpu.device.create_command_encoder(&Default::default());
@@ -223,42 +240,43 @@ impl Session {
                 device.cmd_fill_buffer(encoder.unwrap().raw_handle(), raw_buffer, 0, bytes, 0);
             })
         };
+        health.check()?;
         gpu.queue.submit([initialize.finish()]);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        health.api(gpu.device.poll(wgpu::PollType::wait_indefinitely()))?;
+        health.check()?;
         let export_api = external_memory_fd::Device::new(instance, device);
-        let fd = unsafe {
+        let fd = health.api(unsafe {
             export_api.get_memory_fd(
                 &vk::MemoryGetFdInfoKHR::default()
                     .memory(allocation.memory)
                     .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD),
             )
-        }?;
+        })?;
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut error = 0;
         // CUDA consumes fd, including on failure. Native initialization owns its cleanup.
-        let native = unsafe {
-            vork_nv_open(
-                prepared.into_raw(),
-                fd.into_raw_fd(),
-                requirements.size,
-                ids.device_uuid.as_ptr(),
-                width,
-                height,
-                pitch,
-                fps.numerator() as u32,
-                fps.denominator() as u32,
-                bitrate,
-                gop_frames,
-                primaries,
-                capacity,
-                &mut error,
-            )
-        };
-        ensure!(
-            !native.is_null(),
-            "CUDA/NVENC initialization status {error}"
-        );
-        let native = std::sync::Arc::new(Native(native));
+        let native = health.session.native(|| {
+            let raw = unsafe {
+                vork_nv_open(
+                    prepared.into_raw(),
+                    fd.into_raw_fd(),
+                    requirements.size,
+                    ids.device_uuid.as_ptr(),
+                    width,
+                    height,
+                    pitch,
+                    fps.numerator() as u32,
+                    fps.denominator() as u32,
+                    bitrate,
+                    gop_frames,
+                    primaries,
+                    capacity,
+                    &mut error,
+                )
+            };
+            ensure!(!raw.is_null(), "CUDA/NVENC initialization status {error}");
+            Ok(std::sync::Arc::new(Native(raw, health.session.clone())))
+        })?;
         let sync = if hal
             .enabled_device_extensions()
             .contains(&external_semaphore_fd::NAME)
@@ -267,38 +285,42 @@ impl Session {
                 .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
             let mut timeline =
                 vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let semaphore = unsafe {
+            let semaphore = health.api(unsafe {
                 device.create_semaphore(
                     &vk::SemaphoreCreateInfo::default()
                         .push_next(&mut export)
                         .push_next(&mut timeline),
                     None,
                 )
-            }?;
+            })?;
             let signal = Timeline {
+                health: health.clone(),
                 semaphore,
                 raw_device: device.clone(),
                 device: gpu.device.clone(),
             };
             let api = external_semaphore_fd::Device::new(instance, device);
-            let fd = unsafe {
+            let fd = health.api(unsafe {
                 api.get_semaphore_fd(
                     &vk::SemaphoreGetFdInfoKHR::default()
                         .semaphore(semaphore)
                         .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD),
                 )
-            }?;
-            let status = unsafe { vork_nv_sync(native.0, fd) };
-            ensure!(
-                status == 0,
-                "CUDA timeline semaphore import status {status}"
-            );
+            })?;
+            health.session.native(|| {
+                let status = unsafe { vork_nv_sync(native.0, fd) };
+                ensure!(
+                    status == 0,
+                    "CUDA timeline semaphore import status {status}"
+                );
+                Ok(())
+            })?;
             eprintln!("NVENC copy synchronization: Vulkan timeline → CUDA stream");
             Some(signal)
         } else {
             None
         };
-        let mut child = crate::ffmpeg::mux_command(fps, path)?
+        let mut child = mux
             .stdin(Stdio::piped())
             .spawn()
             .context("start ffmpeg H.264 MP4 muxer: Linux MP4 requires ffmpeg on PATH even with NVENC; install with sudo apt install ffmpeg")?;
@@ -329,6 +351,7 @@ impl Session {
         allocation.buffer = vk::Buffer::null();
         allocation.memory = vk::DeviceMemory::null();
         Ok(Self {
+            health,
             native,
             sync,
             buffer,
@@ -454,24 +477,29 @@ impl Session {
                 unsafe { gpu.queue.as_hal::<Vulkan>() }.context("Vulkan queue unavailable")?;
             queue.add_thread_signal_semaphore(sync.semaphore, Some(index + 1));
         }
+        self.health.check()?;
         let submission = gpu.queue.submit(commands);
         if self.sync.is_none() {
-            gpu.device.poll(wgpu::PollType::Wait {
+            self.health.api(gpu.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
                 timeout: None,
-            })?;
+            }))?;
         }
         self.copy_wait_ms += copy_start.elapsed().as_secs_f64() * 1000.;
         surface.external = true;
-        let status = unsafe {
-            vork_nv_push(
-                self.native.0,
-                index,
-                i32::from(texture.format() == wgpu::TextureFormat::Bgra8Unorm),
-                index + 1,
-            )
-        };
-        ensure!(status == 0, "NVENC frame {index} status {status}");
+        self.health.check()?;
+        self.health.session.native(|| {
+            let status = unsafe {
+                vork_nv_push(
+                    self.native.0,
+                    index,
+                    i32::from(texture.format() == wgpu::TextureFormat::Bgra8Unorm),
+                    index + 1,
+                )
+            };
+            ensure!(status == 0, "NVENC frame {index} status {status}");
+            Ok(())
+        })?;
         self.drain_jobs
             .as_ref()
             .context("closed drain worker")?
@@ -500,8 +528,11 @@ impl Session {
                 .join()
                 .map_err(|_| anyhow::anyhow!("NVENC drain worker panicked"))??;
         }
-        let status = unsafe { vork_nv_finish(self.native.0, i32::from(diagnostics)) };
-        ensure!(status == 0, "NVENC EOS status {status}");
+        self.health.session.native(|| {
+            let status = unsafe { vork_nv_finish(self.native.0, i32::from(diagnostics)) };
+            ensure!(status == 0, "NVENC EOS status {status}");
+            Ok(())
+        })?;
         let mux_start = std::time::Instant::now();
         ensure!(self.child.wait()?.success(), "NVENC MP4 muxer failed");
         if diagnostics {
@@ -519,7 +550,11 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
         drop(self.drain_jobs.take());
-        if let Some(worker) = self.drain_thread.take() {
+        if self.health.session.is_lost() {
+            // The bitstream thread may be in the driver and still owns these inputs.
+            std::mem::forget(self.native.clone());
+            std::mem::forget(self.buffer.clone());
+        } else if let Some(worker) = self.drain_thread.take() {
             let _ = worker.join();
         }
         let _ = self.child.wait();
@@ -538,14 +573,20 @@ fn drain_bitstreams(
     for slot in jobs {
         let mut data = std::ptr::null();
         let mut size = 0;
-        let status = unsafe { vork_nv_read(native.0, slot as u32, &mut data, &mut size) };
-        ensure!(status == 0, "NVENC bitstream read status {status}");
+        native.1.native(|| {
+            let status = unsafe { vork_nv_read(native.0, slot as u32, &mut data, &mut size) };
+            ensure!(status == 0, "NVENC bitstream read status {status}");
+            Ok(())
+        })?;
         let start = std::time::Instant::now();
         let result = input.write_all(unsafe { std::slice::from_raw_parts(data, size as usize) });
         mux_write_ms += start.elapsed().as_secs_f64() * 1000.;
-        let status = unsafe { vork_nv_unlock(native.0, slot as u32) };
+        native.1.native(|| {
+            let status = unsafe { vork_nv_unlock(native.0, slot as u32) };
+            ensure!(status == 0, "NVENC bitstream unlock status {status}");
+            Ok(())
+        })?;
         result?;
-        ensure!(status == 0, "NVENC bitstream unlock status {status}");
         if credits.send(slot).is_err() {
             break;
         }

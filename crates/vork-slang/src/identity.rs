@@ -4,6 +4,8 @@
 use super::*;
 
 pub struct PreparedModules {
+    root_tokens_used: bool,
+    captured_code: Option<Vec<u8>>,
     work: Workspace,
     executable: PathBuf,
     main: PathBuf,
@@ -95,6 +97,8 @@ impl InputIdentity {
         self.observations.extend(alias.observations);
         Ok(())
     }
+
+    pub(super) fn supplied_only(&self) -> bool { self.supplied_only }
 
     pub fn valid(&self) -> bool { self.current() }
     fn current(&self) -> bool {
@@ -308,7 +312,7 @@ impl Snapshot {
         Ok(filesystem::compile(command, Some(&self.observations))?.0)
     }
 
-    fn receipt(&self, work: &Workspace, identity: Vec<u8>) -> InputIdentity {
+    pub(super) fn receipt(&self, work: &Workspace, identity: Vec<u8>) -> InputIdentity {
         InputIdentity {
             identity,
             supplied_only: self.supplied_only,
@@ -324,6 +328,60 @@ impl Snapshot {
 
 }
 
+#[derive(Debug)]
+pub struct MissingDependency(String);
+impl std::fmt::Display for MissingDependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Slang identity: {}", self.0)
+    }
+}
+impl std::error::Error for MissingDependency {}
+
+/// Report Slang's absent dependency at its referring source location, using
+/// the failed lookups from this compile instead of guessing the search path.
+fn missing_dependencies(work: &Path, diagnostics: &str, observations: &filesystem::Observations) -> Option<String> {
+    let compact = |block: &str| -> Option<String> {
+        let mut lines = block.lines();
+        let header = lines.next()?;
+        let location = lines.next()?.trim().strip_prefix("--> ")?;
+        let file = if header == "error[E15300]: include file not found" {
+            lines.find_map(|line| line.split_once("failed to find include file '").and_then(|(_, tail)| tail.strip_suffix("'")))?
+        } else {
+            header.strip_prefix("error[E00001]: cannot open file '")?.strip_suffix("'")?
+        };
+        let spelling = PathBuf::from(file.replace('\\', "/"));
+        let paths: BTreeSet<_> = observations.iter()
+            .filter(|(query, value)| value.is_none() && matches!(query.op, 0 | 2)
+                && query.path.ends_with(&spelling) && !query.path.starts_with(work))
+            .map(|(query, _)| &query.path)
+            .collect();
+        // Slang can also issue E00001 for other failures. Only replace a
+        // diagnostic when it matches an actual failed dependency lookup.
+        if paths.is_empty() { return None; }
+        let label = format!("{location}: Slang dependency");
+        let message = if paths.len() == 1 {
+            vork_scene::v2::diagnostics::file_reference(&label, file, paths.first()?)
+        } else {
+            let tried = paths.iter().map(|path| format!("{path:?}")).collect::<Vec<_>>().join(", ");
+            format!("{label}: file {file:?} (tried {tried})")
+        };
+        Some(format!("{message}: restore the file or correct the include/import"))
+    };
+    let mut text = String::new();
+    let mut matched = false;
+    for block in diagnostics.split_inclusive("--'") {
+        let body = block.trim_start();
+        if let Some(message) = compact(body) {
+            text.push_str(&block[..block.len() - body.len()]);
+            text.push_str(&message);
+            matched = true;
+        } else {
+            text.push_str(block);
+        }
+    }
+    matched.then(|| text.trim_end().to_owned())
+}
+
 /// Compile with Slang's filesystem interface, retaining the bytes actually
 /// returned and every lookup result. The same callbacks serve repeat reads from
 /// memory during this pass, so its output is already tied to retained inputs.
@@ -332,7 +390,16 @@ pub(super) fn capture_command(
     command: &mut Command,
     depfile: &Path,
 ) -> Result<(std::process::Output, Snapshot)> {
-    let (output, observations) = filesystem::compile(command, None)?;
+    capture_unit_command(work, command, depfile, None)
+}
+
+pub(super) fn capture_unit_command(
+    work: &Workspace,
+    command: &mut Command,
+    depfile: &Path,
+    checked_import: Option<filesystem::CheckedImport<'_>>,
+) -> Result<(std::process::Output, Snapshot)> {
+    let (output, observations) = filesystem::compile_unit(command, None, checked_import)?;
     if !output.status.success() {
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         // Slang owns import resolution, including nested imports and preprocessing.
@@ -343,6 +410,15 @@ pub(super) fn capture_command(
                 && let Some(message) = vork_scene::libraries::removed_module(name) {
                 bail!("{message}");
             }
+        }
+        if let Some(message) = missing_dependencies(&work.0, &diagnostics, &observations) {
+            return Err(MissingDependency(message).into());
+        }
+        // Successful identity checks skip AST dumps. Recover the declarations only
+        // when a failed member lookup needs the compiler's supported-name list.
+        if diagnostics.contains("error[E30027]") && !command.get_args().any(|arg| arg == "-dump-ast") {
+            command.arg("-dump-ast");
+            filesystem::compile(command, None)?;
         }
         if let Some(message) = enums::missing_members(&work.0, &diagnostics)? {
             bail!("Slang identity: {message}");
@@ -478,7 +554,16 @@ impl Compiler {
         normalize_root: Option<bool>,
         identities: &BTreeMap<String, Vec<u8>>,
     ) -> Result<PreparedModules> {
-        let _progress = crate::progress::Job::front_end().named(main);
+        let metal = args.windows(2).any(|pair| pair == ["-target", "metal"]);
+        let capture_code = (metal && entries == [("path_material", "compute")])
+            || (entries == [("path_material", "callable")]
+                && args.windows(2).any(|pair| pair == ["-target", "spirv"]));
+        let job = if capture_code {
+            crate::progress::Job::start(false)
+        } else {
+            crate::progress::Job::front_end()
+        };
+        let _progress = job.named(main);
         self.version()?;
         let cwd = vork_inputs::current_dir()?;
         let mut include = false;
@@ -506,7 +591,18 @@ impl Compiler {
             .arg(&work.0);
         // The API reports dependencies without emitting code or a serialized
         // module. Resolve/type-check once before looking up the native artifact.
-        command.args(args).args(["-no-codegen", "-dump-ast"]);
+        command.args(args);
+        let native = work.0.join(if metal { "callable.metal" } else { "callable.spv" });
+        if capture_code {
+            if metal && !args.contains(&"-line-directive-mode") {
+                command.args(["-line-directive-mode", "none"]);
+            }
+            command.arg("-o").arg(&native);
+        } else if normalize_root.is_some() {
+            command.arg("-no-codegen");
+        } else {
+            command.args(["-no-codegen", "-dump-ast"]);
+        }
         for (entry, stage) in entries {
             command.args(["-entry", entry, "-stage", stage]);
         }
@@ -514,7 +610,13 @@ impl Compiler {
                 .args(["-notes-disable", "88"])
                 .arg("-depfile")
                 .arg(&depfile);
-        let (output, mut snapshot) = capture_command(&work, &mut command, &depfile)?;
+        let mode = filesystem::CheckedImport::for_identity_request(
+            capture_code,
+            identities,
+            normalize_root,
+            modules,
+        );
+        let (output, mut snapshot) = capture_unit_command(&work, &mut command, &depfile, mode)?;
         // Exact supplied filenames also exclude case-folded or parent-path
         // aliases whose resolution could differ on the installed filesystem.
         let supplied:BTreeSet<_>=modules.iter().map(|(name,_)|work.0.join(format!("{name}.slang"))).collect();
@@ -546,6 +648,7 @@ impl Compiler {
             part(&mut identity, entry.as_bytes());
             part(&mut identity, stage.as_bytes());
         }
+        let mut root_tokens_used = false;
         for path in dependencies {
             let bytes = snapshot
                 .files
@@ -604,6 +707,7 @@ impl Compiler {
                     String::from_utf8_lossy(&tokens.stderr)
                 );
                 if tokens.stderr.is_empty() {
+                    root_tokens_used |= root;
                     part(&mut identity, &tokens.stdout);
                 } else {
                     part(&mut identity, bytes);
@@ -628,6 +732,12 @@ impl Compiler {
             part(&mut identity, target.to_string_lossy().as_bytes());
         }
         Ok(PreparedModules {
+            root_tokens_used,
+            captured_code: if capture_code {
+                let code = fs::read(native)?;
+                if metal { crate::metal_source::validate(std::str::from_utf8(&code)?)?; }
+                Some(crate::metal_source::finalize(args, code)?)
+            } else { None },
             work,
             executable: self.executable.clone(),
             main,
@@ -658,30 +768,16 @@ impl Compiler {
     pub fn prepare_bound_program(
         &self, abi: &Abi, source: &str, origin: &Path, bindings: &str,
     ) -> Result<PreparedProgram> {
-        let work = Workspace::new()?;
-        self.write_program_modules(&work, abi, source)?;
-        let mut modules = Vec::new();
-        fn visit(root: &Path, path: &Path, modules: &mut Vec<(String, String)>) -> Result<()> {
-            for entry in fs::read_dir(path)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    visit(root, &path, modules)?;
-                } else {
-                    modules.push((
-                        path.strip_prefix(root)?
-                            .with_extension("")
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                        fs::read_to_string(path)?,
-                    ));
-                }
-            }
-            Ok(())
+        reject_reserved(source, "program")?;
+        let mut root = abi.module();
+        if let Some((_, module)) = self.stage_module {
+            writeln!(root, "\n{module}")?;
         }
-        visit(&work.0, &work.0, &mut modules)?;
+        let constants = renderer_registry::generate(true);
+        let mut modules: Vec<_> = program_modules(&root, &constants).collect();
         let program=program_text(source,origin);
         let program=if bindings.is_empty() {program} else {format!("import vork;\n{bindings}\n{program}")};
-        modules.push(("program".into(), program));
+        modules.push(("program", &program));
         let includes = include_paths(origin);
         let mut args = vec!["-target", "wgsl"];
         let include_strings: Vec<_> = includes
@@ -691,12 +787,8 @@ impl Compiler {
         for include in &include_strings {
             args.extend(["-I", include]);
         }
-        let refs: Vec<_> = modules
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.as_str()))
-            .collect();
         let prepared = self.prepare_identity(
-            &refs,
+            &modules,
             "program",
             &[],
             &args,
@@ -722,6 +814,16 @@ pub struct PreparedProgram {
     prepared: PreparedModules,
 }
 impl PreparedProgram {
+    /// A diagnostic filename can be omitted only for a clean token identity
+    /// over supplied modules. Reject path-sensitive macros and token assembly.
+    pub fn can_relocate_origin(&self) -> bool {
+        self.prepared.root_tokens_used && self.prepared.snapshot.supplied_only
+            && self.prepared.snapshot.files.values().all(|bytes| {
+                ![b"__FILE".as_slice(), b"__BASE_FILE", b"##", b"\\\n", b"\\\r"].iter()
+                    .any(|needle| bytes.windows(needle.len()).any(|part| part == *needle))
+            })
+    }
+
     pub fn identity(&self) -> &[u8] {
         self.prepared.identity()
     }
@@ -741,6 +843,7 @@ impl PreparedModules {
         self.snapshot.receipt(&self.work, self.identity.clone())
     }
     pub fn compile(&self) -> Result<Vec<u8>> {
+        if let Some(code) = &self.captured_code { return Ok(code.clone()); }
         let _progress = crate::progress::Job::start(false).named(&self.main.file_stem().unwrap_or_default().to_string_lossy());
         let output = self.work.0.join("out");
         let mut command = Command::new(&self.executable);
@@ -842,6 +945,27 @@ mod tests {
                 .env("TEMP", &directory).env("TMP", &directory).output()?;
             ensure!(output.status.success(), "workspace path length {length}: {}{}",
                 String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_slang_dependency_names_the_observed_path() -> Result<()> {
+        let compiler = Compiler::discover();
+        let external = Workspace::new()?;
+        let include_root = external.0.to_str().context("UTF-8 test path")?;
+        for (source, file) in [
+            ("#include \"missing/header.slang\"\n", "missing/header.slang"),
+            ("import absent_module;\n", "absent_module.slang"),
+        ] {
+            let error = compiler.prepare_modules(&[("main", source)], "main", &[], &["-I", include_root])
+                .err().context("accepted a missing Slang dependency")?;
+            let text = format!("{error:#}");
+            assert!(error.is::<MissingDependency>(), "{text}");
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(text.contains(&format!("{file:?}")), "{text}");
+            let observed_path = filesystem::compiler_path(&external.0.join(file));
+            assert!(text.contains(&format!("{observed_path:?}")), "{text}");
         }
         Ok(())
     }
@@ -1473,3 +1597,6 @@ mod closed_input_tests {
         fs::remove_dir_all(root)?;Ok(())
     }
 }
+
+#[cfg(test)]
+mod checked_import_parity;

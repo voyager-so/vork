@@ -1,5 +1,7 @@
 use std::process::Command;
 
+mod support;
+
 fn decode_rgba(path: &std::path::Path) -> Vec<u8> {
     let output=Command::new("ffmpeg").args(["-v","error","-i"]).arg(path)
         .args(["-f","rawvideo","-pix_fmt","rgba","pipe:1"]).output().unwrap();
@@ -80,7 +82,7 @@ fn failed_producer_stops_the_range_without_publishing_successors() {
         "render":{"fps":4,"duration":0.75,"resolution":[8,8],"background":"environment"}
     }).to_string()).unwrap();
     let frames = dir.join("frames");
-    let output = Command::new(std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into()))
+    let output = Command::new(support::binary())
         .arg("render").arg(&scene).args(["--profile", "std/path", "--set", "samples=1", "--set", "denoise=false", "--out"])
         .arg(&frames).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -111,12 +113,18 @@ fn dropped_light_samples_warn_and_publish_without_diagnostics() {
         let frames = dir.join(format!("{}-{diagnostics}",profile.replace('/',"-")));
         let video=dir.join("marker.mp4");
         let exr=dir.join("linear-%06d.exr");
-        let mut command = Command::new(std::env::var_os("VORK_BIN").unwrap_or_else(||env!("CARGO_BIN_EXE_vork").into()));
+        let mut command = Command::new(support::binary());
         command.arg("render").arg(&scene).args(["--profile", profile, "--set", "samples=1", "--out"]).arg(&frames);
         if diagnostics { command.args(["--diagnostics","--png-depth","16"]); }
-        if profile=="std/final" && diagnostics {command.arg("--out").arg(&video).arg("--out").arg(&exr);}
+        if profile=="std/path" && diagnostics {command.arg("--out").arg(&video).arg("--out").arg(&exr);}
         let output = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if profile != "std/path" {
+            // The uncalibrated camera needs path transport: raster profiles refuse it.
+            assert_eq!(output.status.code(), Some(3), "{stderr}");
+            assert!(stderr.contains("raster transport cannot draw"), "{stderr}");
+            continue;
+        }
         assert!(output.status.success(), "{stderr}");
         let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(frames.join("meta.json")).unwrap()).unwrap();
         assert_eq!(metadata["frames"][0]["dropped_light_samples"], 64, "{metadata}");
@@ -130,7 +138,7 @@ fn dropped_light_samples_warn_and_publish_without_diagnostics() {
         assert!(stderr.contains("64 pixels") && stderr.contains("marked magenta"),"{stderr}");
         assert!(decode_rgba(&frames.join("000000.png")).chunks_exact(4).all(|p|p==[255,0,255,255]));
         assert!(decode_rgba(&frames.join("000001.png")).chunks_exact(4).all(|p|p!=[255,0,255,255]));
-        if profile=="std/final" && diagnostics {
+        if profile=="std/path" && diagnostics {
             assert!(decode_rgba(&dir.join("linear-000000.exr")).chunks_exact(4).all(|p|p==[255,0,255,255]));
             let decoded=decode_rgba(&video);
             assert_eq!(decoded.len(),8*8*4*2);
@@ -233,7 +241,7 @@ fn finite_fog_cutouts_render_without_lost_paths() {
         std::fs::write(&path, scene.to_string()).unwrap();
         for sequence in [false, true] {
             let destination = dir.join(if sequence {"frames"} else {"still.png"});
-            let output = Command::new(std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into()))
+            let output = Command::new(support::binary())
                 .arg("render").arg(&path).args(["--profile", "std/path", "--set", "samples=1", "--set", "denoise=false", "--out"])
                 .arg(&destination).output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -274,7 +282,7 @@ fn nonfinite_path_warnings_match_actual_drops_and_reset_between_frames() {
     }).to_string()).unwrap();
     for sequence in [false, true] {
         let destination = dir.join(if sequence {"frames"} else {"still.png"});
-        let output = Command::new(std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into()))
+        let output = Command::new(support::binary())
             .arg("render").arg(&scene).args(["--profile", "std/path", "--set", if sequence {"samples=4"} else {"samples=1"}, "--set", if sequence {"denoise=true"} else {"denoise=false"}, "--channels", "all", "--out"])
             .arg(&destination).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -329,8 +337,9 @@ fn invalid_capture_pixels_keep_named_coordinates_after_filtering() {
         "composition":{"space":"3d","view":{"program":"std/standard","inputs":{}},"compositor":[{"program":"copy","inputs":{"source":{"image":"feed"}}}]},"render":{"camera":"main","fps":4,"duration":0.5,"resolution":[16,8]}
     }).to_string()).unwrap();
     let frames=dir.join("frames");
-    let output=Command::new(std::env::var_os("VORK_BIN").unwrap_or_else(||env!("CARGO_BIN_EXE_vork").into()))
-        .arg("render").arg(&scene).args(["--profile","std/final","--set","samples=1","--out"]).arg(&frames).output().unwrap();
+    // The uncalibrated capture camera needs path transport.
+    let output=Command::new(support::binary())
+        .arg("render").arg(&scene).args(["--profile","std/path","--set","samples=1","--out"]).arg(&frames).output().unwrap();
     let stderr=String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(),"{stderr}");
     let metadata:serde_json::Value=serde_json::from_slice(&std::fs::read(frames.join("meta.json")).unwrap()).unwrap();
@@ -365,7 +374,7 @@ fn canvas_text_stroke_is_centred_and_paints_over_fill() {
             {"type":"text","name":"filled","content":"I","font":font,"font-size":200,"fill":"black","stroke":"red","stroke-width":10,"translation":[200,20,0]},
             {"type":"text","name":"outline","content":"I","font":font,"font-size":200,"fill":"none","stroke":"red","stroke-width":10,"translation":[350,20,0]}
         ]}).to_string()).unwrap();
-    let output = Command::new(std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into()))
+    let output = Command::new(support::binary())
         .arg("render").arg(&scene).arg("--out").arg(&image).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let rgba = decode_rgba(&image);
@@ -412,10 +421,10 @@ fn previs_emitter_approximation_renders_and_warns_once() {
         let output=command.output().unwrap();
         let stderr=String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success() && image.exists(),"{stderr}");
-        assert_eq!(stderr.matches("WARNING: std/previs approximates material-emitter lighting").count(),usize::from(lit),"{stderr}");
+        assert_eq!(stderr.matches("WARNING: previs approximates material-emitter lighting").count(),usize::from(lit),"{stderr}");
         assert_eq!(stderr.matches("WARNING:").count(),usize::from(lit),"{stderr}");
         if lit {
-            assert!(stderr.contains("std/final for delivery or std/path for more complete light transport"),"{stderr}");
+            assert!(stderr.contains("Render at a delivery quality, or with path transport for more complete light transport"),"{stderr}");
             let pixels=decode_rgba(&image);
             // Away from the directly visible source, a receiver with no analytic
             // or environment lights must receive material emission.

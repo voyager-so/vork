@@ -16,6 +16,7 @@
 //! sensible solid.
 
 use crate::ops::{parse_gradient_stops, GradientSpec, TextGradientUniforms};
+use moda_scene::paint::pack_gradient_stops;
 use serde_json::Value;
 
 /// The CSS property.
@@ -135,7 +136,7 @@ pub fn parse_text_fill(value: &str) -> Option<GradientSpec> {
         stops = flat.chunks(2).map(|pair| {
             let color = parse_gradient_stops(Some(&vec![Value::from(0), pair[1].clone()]))[0].1;
             (pair[0].as_f64().unwrap_or(0.0), color)
-        }).take(8).collect();
+        }).collect();
     }
     Some(GradientSpec {
         fill_type,
@@ -148,15 +149,8 @@ pub fn parse_text_fill(value: &str) -> Option<GradientSpec> {
 }
 
 /// The gradient's shader uniforms over a `box_w` × `box_h` text box
-/// (`packTextGradientUniformFloats`; the node-level gradient packs the same way).
+/// Shared by node and run fills.
 pub fn gradient_uniforms(g: &GradientSpec, box_w: f64, box_h: f64) -> TextGradientUniforms {
-    const MAX_STOPS: usize = 8;
-    let num_stops = g.stops.len().min(MAX_STOPS);
-    let mut stops = [[0.0f32; 4]; 8];
-    for (i, (off, c)) in g.stops.iter().take(MAX_STOPS).enumerate() {
-        let packed = (c[2] * 255.0).floor() + c[3] * 0.99999;
-        stops[i] = [*off as f32, c[0] as f32, c[1] as f32, packed as f32];
-    }
     TextGradientUniforms {
         text_bounds: [0.0, 0.0, box_w as f32, box_h as f32],
         params: [
@@ -166,12 +160,12 @@ pub fn gradient_uniforms(g: &GradientSpec, box_w: f64, box_h: f64) -> TextGradie
             g.end.1 as f32,
         ],
         config: [
-            num_stops as f32,
+            0.0,
             g.fill_type as f32,
             g.rotation as f32,
             g.flags,
         ],
-        stops,
+        stops: pack_gradient_stops(g.stops.iter().copied()),
     }
 }
 
@@ -288,7 +282,14 @@ mod tests {
         let g = grad[0].gradient.as_ref().expect("the range's own uniforms");
         assert_eq!(g.text_bounds, [0.0, 0.0, 400.0, 96.0]);
         assert_eq!(g.params, [0.0, 0.0, 100.0, 0.0]);
-        assert_eq!(g.config[..2], [2.0, 1.0]);
+        assert_eq!(g.config, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(
+            g.stops.as_ref(),
+            &[
+                [0.0, 167.0 / 255.0, 139.0 / 255.0, 250.0 / 255.0, 1.0],
+                [1.0, 244.0 / 255.0, 114.0 / 255.0, 182.0 / 255.0, 1.0],
+            ]
+        );
         // The range's glyphs sit right of the solid ones.
         let max_solid = solid[0]
             .records

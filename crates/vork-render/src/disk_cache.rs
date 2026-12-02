@@ -1,5 +1,9 @@
 //! The renderer's single persistent store. Callers own content keys and payload
 //! formats; this module owns location, integrity, atomic publication and eviction.
+mod image_id;
+mod pipeline_seed;
+pub(crate) use pipeline_seed::{NativeWriter, PipelineFamily};
+
 use crate::constants::{DISK_CACHE_BUDGET, DISK_CACHE_HEADROOM_DIVISOR};
 use std::{
     fs,
@@ -12,15 +16,16 @@ use std::{
 pub struct Store {
     root: PathBuf,
     identity: blake3::Hash,
+    native: Option<std::sync::Arc<pipeline_seed::NativeWriter>>,
 }
 impl Store {
     #[cfg(test)]
     pub(crate) fn for_test(root: PathBuf) -> Self {
-        Self { root, identity: blake3::hash(b"isolated-test-store") }
+        Self { native: None, root, identity: blake3::hash(b"isolated-test-store") }
     }
     /// Host preprocessing shares the renderer's store, checksums and eviction.
     pub fn host() -> Self {
-        let store=Self {root:std::env::var_os("VORK_CACHE_DIR").map(PathBuf::from).unwrap_or_else(default_root),identity:blake3::hash(b"host-preprocessing")};
+        let store=Self {native: None,root:std::env::var_os("VORK_CACHE_DIR").map(PathBuf::from).unwrap_or_else(default_root),identity:blake3::hash(b"host-preprocessing")};
         store.trim();store
     }
     pub fn new(adapter: &wgpu::AdapterInfo) -> Self {
@@ -29,6 +34,7 @@ impl Store {
         identity.update(env!("VORK_BUILD_ID").as_bytes());
         identity.update(device_identity.as_bytes());
         let store = Self {
+            native: None,
             identity: identity.finalize(),
             root: std::env::var_os("VORK_CACHE_DIR")
                 .map(PathBuf::from)
@@ -46,7 +52,7 @@ impl Store {
             // Slang emits native source/IR, not device machine code. Generated
             // scene text is the caller's key; embedded modules, generators and
             // pinned compiler inputs have their own content identity.
-            "slang-variant" => {
+            "slang-variant" | "path-stage" | "path-engine" => {
                 key.update(env!("VORK_SHADER_ID").as_bytes());
             }
             "slang-program" | "slang-resolve" | "aov-resolve" => {
@@ -75,7 +81,30 @@ impl Store {
         })();
     }
     fn make_room(&self, incoming: u64) -> std::io::Result<bool> {
+        self.make_room_for(incoming, &[], &[])
+    }
+    /// Reserve the final stored size under the writer lock.
+    /// Replaced entries give credit without being unlinked. Protected entries
+    /// still count toward the budget and cannot be chosen for eviction.
+    fn make_room_for(
+        &self,
+        incoming: u64,
+        replaced: &[&Path],
+        protected: &[&Path],
+    ) -> std::io::Result<bool> {
+        self.reserve(incoming, replaced, protected, true)
+    }
+    fn reserve(
+        &self,
+        incoming: u64,
+        replaced: &[&Path],
+        protected: &[&Path],
+        evict: bool,
+    ) -> std::io::Result<bool> {
         let mut files = Vec::new();
+        let mut bytes = 0u64;
+        let mut credit = 0;
+        let mut pinned = 0;
         for entry in fs::read_dir(&self.root)?.flatten() {
             let path = entry.path();
             // Every writer holds the store lock from creating its temporary file to renaming it, and
@@ -94,10 +123,21 @@ impl Store {
                 continue;
             };
             if metadata.is_file() {
-                files.push((metadata.modified()?, metadata.len(), path));
+                let size = metadata.len();
+                if pipeline_seed::rejection_entry(&path, size) {
+                    continue;
+                }
+                bytes += size;
+                if replaced.contains(&path.as_path()) {
+                    credit += size;
+                } else if protected.contains(&path.as_path()) {
+                    pinned += size;
+                } else if evict {
+                    files.push((metadata.modified()?, size, path));
+                }
             }
         }
-        let bytes = files.iter().map(|(_, len, _)| len).sum::<u64>();
+
         let configured = std::env::var("VORK_CACHE_BYTES")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
@@ -105,10 +145,13 @@ impl Store {
         let budget = available_space(&self.root).map_or(configured, |free| {
             configured.min(bytes.saturating_add(free) / DISK_CACHE_HEADROOM_DIVISOR)
         });
-        if incoming > budget {
+        if incoming > budget || pinned > budget - incoming {
             return Ok(false);
         }
-        let remaining = self.trim_to_budget(files, bytes, budget - incoming);
+        if !evict {
+            return Ok(bytes - credit <= budget - incoming);
+        }
+        let remaining = self.trim_to_budget(files, bytes - credit, budget - incoming);
         Ok(remaining <= budget - incoming)
     }
     fn trim_to_budget(
@@ -120,7 +163,10 @@ impl Store {
         if bytes <= budget {
             return bytes;
         }
-        files.sort_unstable_by_key(|(used, _, _)| *used);
+        // Advisory records never take precedence over a driver archive or shader payload.
+        files.sort_unstable_by_key(|(used, _, path)| {
+            (!(pipeline_seed::advisory_entry(path) || image_id::advisory_entry(path)), *used)
+        });
         for (_, len, path) in files {
             if bytes <= budget {
                 break;
@@ -286,7 +332,7 @@ fn entry_hasher(path: &Path) -> blake3::Hasher {
 
 /// A damaged, absent or oversized entry is an ordinary cache miss.
 pub fn read(path: &Path) -> Option<Vec<u8>> {
-    read_with_shaders(path, shipped_shaders().as_deref())
+    read_with_shaders(path, shipped_shaders)
 }
 
 /// Release assets are an immutable base of the same content-addressed store.
@@ -299,16 +345,13 @@ pub fn read(path: &Path) -> Option<Vec<u8>> {
 /// store entry. A verified asset is then published to the store like any entry
 /// this machine compiled, so it is expanded once, not at every read or probe;
 /// a store that cannot take it (read-only, over budget) just expands it again.
-fn read_with_shaders(path: &Path, shaders: Option<&Path>) -> Option<Vec<u8>> {
+fn read_with_shaders<'a>(path: &Path, shaders: impl FnOnce() -> Option<&'a Path>) -> Option<Vec<u8>> {
     read_bounded(path, usize::MAX as u64).or_else(|| {
         let name = path.file_name()?.to_str()?;
-        let (key, kind) = name.split_once('.')?;
-        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit())
-            || !matches!(kind, "slang-variant-v1.entry" | "slang-program-v2.entry"
-                | "slang-resolve-v2.entry" | "aov-resolve-v1.entry" | "slang-closed-input-v1.entry") {
+        if !portable_name(name) {
             return None;
         }
-        let packed = fs::read(shaders?.join(format!("{name}.xz"))).ok()?;
+        let packed = fs::read(shaders()?.join(format!("{name}.xz"))).ok()?;
         let mut entry = Vec::new();
         lzma_rs::xz_decompress(&mut packed.as_slice(), &mut entry).ok()?;
         let (digest, payload) = entry.split_at_checked(blake3::OUT_LEN)?;
@@ -322,9 +365,20 @@ fn read_with_shaders(path: &Path, shaders: Option<&Path>) -> Option<Vec<u8>> {
     })
 }
 
-fn shipped_shaders() -> Option<PathBuf> {
-    static DIRECTORY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIRECTORY.get_or_init(|| Some(std::env::current_exe().ok()?.canonicalize().ok()?.parent()?.join("shaders"))).clone()
+fn portable_name(name: &str) -> bool {
+    let Some((key, kind)) = name.split_once('.') else { return false; };
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(kind, "path-engine-v1.entry" | "slang-variant-v1.entry" | "slang-program-v2.entry"
+            | "slang-resolve-v2.entry" | "aov-resolve-v1.entry" | "slang-closed-input-v1.entry")
+}
+
+fn shipped_shaders() -> Option<&'static Path> {
+    static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = DIRECTORY.get() {
+        return Some(path);
+    }
+    let path = std::env::current_exe().ok()?.canonicalize().ok()?.parent()?.join("shaders");
+    Some(DIRECTORY.get_or_init(|| path))
 }
 
 /// Immutable cache entries are atomically published and never modified in place.
@@ -449,6 +503,10 @@ pub(crate) fn read_pipeline(path: &Path) -> Option<MappedPayload> {
 
 /// Report whether publication committed; budget refusal is not a saved entry.
 pub(crate) fn write_entry(path: &Path, payload: &[u8]) -> std::io::Result<bool> {
+    if let Some(ledger) = pipeline_seed::ledger_path(path) {
+        // A direct replacement has no compiler-owned keys to carry across.
+        return pipeline_seed::write_blob(path, &ledger, payload, &[]).map(|digest| digest.is_some());
+    }
     publish_parts(path, &[payload])
 }
 
@@ -469,12 +527,20 @@ fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
         .try_fold(blake3::OUT_LEN as u64, |n, p| n.checked_add(p.len() as u64))
         .ok_or_else(|| std::io::Error::other("cache payload overflow"))?;
     let store = Store {
+        native: None,
         root: root.to_owned(),
         identity: blake3::hash(b""),
     };
     if !store.make_room(incoming)? {
         return Ok(false);
     }
+    publish_locked(path, parts)?;
+    Ok(true)
+}
+
+// Caller holds the store lock and has reserved room for all entries in the publication.
+fn publish_locked(path: &Path, parts: &[&[u8]]) -> std::io::Result<blake3::Hash> {
+    let root = path.parent().unwrap();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (temporary, mut file) = loop {
         let temporary = root.join(format!("store-{}-{}-{}.tmp", std::process::id(),
@@ -493,7 +559,8 @@ fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
         for part in parts {
             digest.update(part);
         }
-        file.write_all(digest.finalize().as_bytes())?;
+        let digest = digest.finalize();
+        file.write_all(digest.as_bytes())?;
         for part in parts {
             file.write_all(part)?;
         }
@@ -504,10 +571,11 @@ fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
         // an L4 host, and a short render exited before its entry was published; on macOS the flush
         // is a full device flush.
         drop(file);
-        fs::rename(&temporary, path)
+        fs::rename(&temporary, path)?;
+        Ok(digest)
     })();
     let _ = fs::remove_file(temporary);
-    result.map(|_| true)
+    result
 }
 
 #[cfg(test)]
@@ -659,10 +727,12 @@ mod tests {
     #[test]
     fn portable_artifacts_share_content_across_builds_and_devices() {
         let a = Store {
+            native: None,
             root: PathBuf::from("cache"),
             identity: blake3::hash(b"build A device A"),
         };
         let b = Store {
+            native: None,
             root: a.root.clone(),
             identity: blake3::hash(b"build B device B"),
         };
@@ -703,18 +773,18 @@ mod tests {
         fs::create_dir_all(&shaders).unwrap();
         let packed = include_bytes!(concat!("../tests/fixtures/shipped-shader/", "5555555555555555555555555555555555555555555555555555555555555555.slang-variant-v1.entry.xz"));
         fs::write(shaders.join(format!("{NAME}.xz")), packed).unwrap();
-        assert_eq!(read_with_shaders(&cache.join(NAME), Some(&shaders)).as_deref(), Some(payload.as_slice()));
+        assert_eq!(read_with_shaders(&cache.join(NAME), || Some(&shaders)).as_deref(), Some(payload.as_slice()));
         // The same valid stream under another entry's name fails that entry's digest.
         let other = NAME.replace('5', "6");
         fs::write(shaders.join(format!("{other}.xz")), packed).unwrap();
-        assert!(read_with_shaders(&cache.join(&other), Some(&shaders)).is_none());
+        assert!(read_with_shaders(&cache.join(&other), || Some(&shaders)).is_none());
         // A damaged stream is a miss.
         let mut damaged = packed.to_vec();
         let middle = damaged.len() / 2;
         damaged[middle] ^= 0x55;
         let _ = fs::remove_file(cache.join(NAME));
         fs::write(shaders.join(format!("{NAME}.xz")), damaged).unwrap();
-        assert!(read_with_shaders(&cache.join(NAME), Some(&shaders)).is_none());
+        assert!(read_with_shaders(&cache.join(NAME), || Some(&shaders)).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -735,11 +805,15 @@ mod tests {
             fs::write(&shipped, &packed).unwrap();
             fs::remove_file(&entry).unwrap();
             let portable = matches!(kind, "slang-variant" | "slang-program" | "slang-resolve" | "aov-resolve" | "slang-closed-input");
-            assert_eq!(read_with_shaders(&path, Some(&shaders)), portable.then(|| b"shipped".to_vec()));
+            assert_eq!(read_with_shaders(&path, || Some(&shaders)), portable.then(|| b"shipped".to_vec()));
             write(&path, b"local").unwrap();
-            assert_eq!(read_with_shaders(&path, Some(&shaders)).unwrap(), b"local");
+            assert_eq!(read_with_shaders(&path, || panic!("local hit resolved a package path")).unwrap(), b"local");
+            if !portable {
+                fs::remove_file(&path).unwrap();
+                assert!(read_with_shaders(&path, || panic!("nonportable miss resolved a package path")).is_none());
+            }
             fs::write(&path, b"corrupt").unwrap();
-            assert_eq!(read_with_shaders(&path, Some(&shaders)), portable.then(|| b"shipped".to_vec()));
+            assert_eq!(read_with_shaders(&path, || Some(&shaders)), portable.then(|| b"shipped".to_vec()));
             // The asset was published to the store: the next read expands nothing.
             assert_eq!(read_bounded(&path, u64::MAX), portable.then(|| b"shipped".to_vec()));
             let _ = fs::remove_file(&path);
@@ -747,9 +821,9 @@ mod tests {
             let mut other = Vec::new();
             lzma_rs::xz_compress(&mut [0u8; 64].as_slice(), &mut other).unwrap();
             fs::write(&shipped, &other).unwrap();
-            assert!(read_with_shaders(&path, Some(&shaders)).is_none());
+            assert!(read_with_shaders(&path, || Some(&shaders)).is_none());
             fs::write(&shipped, b"corrupt").unwrap();
-            assert!(read_with_shaders(&path, Some(&shaders)).is_none());
+            assert!(read_with_shaders(&path, || Some(&shaders)).is_none());
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -807,6 +881,7 @@ mod tests {
     fn opened_reader_survives_eviction_and_hits_refresh_lru() {
         let root = std::env::temp_dir().join(format!("vork-reader-test-{}", std::process::id()));
         let store = Store {
+            native: None,
             root: root.clone(),
             identity: blake3::hash(b"test"),
         };
@@ -879,6 +954,7 @@ mod tests {
     fn atomic_writers_and_corrupt_entry_recovery() {
         let root = std::env::temp_dir().join(format!("vork-store-test-{}", std::process::id()));
         let store = Store {
+            native: None,
             root: root.clone(),
             identity: blake3::hash(b"build + adapter"),
         };
@@ -939,6 +1015,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vork-trim-test-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let store = Store {
+            native: None,
             root: root.clone(),
             identity: blake3::hash(b"build + adapter"),
         };

@@ -132,47 +132,13 @@ pub fn render_mask_raster(
         }
     }
 
-    // Q-69 parity (`detectMixedAlpha`, alpha.ts:29-39): uniform-alpha TEXT
-    // rasterizes OPAQUE in the browser's standalone Canvas2D texture —
-    // aggregate translucency ships in `fill_alpha`, a display-quad concern
-    // masks never sample — while mixed-alpha runs bake their per-run alpha
-    // into the texture. Detect over the PARSED runs (whitespace-only runs
-    // included: a styled space is a layout segment the browser's detector
-    // sees, but it emits no glyph op — detecting over ops would miss it and
-    // wrongly force translucent glyphs opaque). Always from the parsed HTML:
-    // the Canvas2D standalone path draws only htmlContent (fill_override was
-    // cleared above to match).
-    let mixed = {
-        let mut first_alpha: Option<f64> = None;
-        let mut mixed = false;
-        for para in crate::parser::parse_rich_text_to_paragraphs(&tex_spec.html) {
-            for run in &para.runs {
-                if run.text.is_empty() {
-                    continue;
-                }
-                let a = crate::color::css_color_to_normalized_rgba(&run.style.color)
-                    .map(|c| c[3].clamp(0.0, 1.0))
-                    .unwrap_or(1.0);
-                match first_alpha {
-                    None => first_alpha = Some(a),
-                    Some(f) if (a - f).abs() > crate::degraded::MIXED_ALPHA_TOLERANCE => {
-                        mixed = true;
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        mixed
-    };
-
-    rasterize(&ops, logical_w, logical_h, mixed)
+    rasterize(&ops, logical_w, logical_h)
 }
 
 fn rasterize(
     ops: &VectorNodeOps,
     logical_w: f64,
     logical_h: f64,
-    mixed: bool,
 ) -> Result<DegradedRaster, String> {
     // Same canvas sizing as `DegradedEngine::render_node`.
     let scale = QUALITY_SCALE;
@@ -202,12 +168,7 @@ fn rasterize(
         // opacity — that multiplies into the visible DISPLAY quad only — and
         // the Degraded raster likewise excludes it, so a 50%-opacity node
         // still clips at full mask strength on every arm.
-        let a = if matches!(op.pipeline, VectorOpPipeline::Analytic) && !mixed {
-            // Uniform-alpha glyphs rasterize opaque (Q-69).
-            1.0
-        } else {
-            op.color[3].clamp(0.0, 1.0)
-        };
+        let a = op.color[3].clamp(0.0, 1.0);
         paint.set_color(
             tiny_skia::Color::from_rgba(
                 op.color[0].clamp(0.0, 1.0),
@@ -231,7 +192,7 @@ fn rasterize(
         }
     }
 
-    Ok(DegradedRaster {
+    Ok(DegradedRaster { paint: None, working_half: false,
         rgba,
         width: canvas_w,
         height: canvas_h,
@@ -240,9 +201,6 @@ fn rasterize(
         quality_scale: scale,
         pad_top: 0.0,
         pad_bottom: 0.0,
-        // Masks ignore `fill_alpha` (display-quad concern) — see the seam doc
-        // on `MaskText`.
-        fill_alpha: 1.0,
     })
 }
 
@@ -437,30 +395,24 @@ mod tests {
         );
     }
 
-    /// Q-69: uniform-alpha text rasterizes OPAQUE (translucency ships in
-    /// `fill_alpha`, which masks ignore) — rgba(...,0.5) text must produce the
-    /// same mask pixels as opaque text.
+    /// A mask reads the source alpha at the glyph, including for a one-color title.
     #[test]
-    fn uniform_alpha_rasterizes_opaque() {
+    fn translucent_fill_dims_mask_coverage() {
         let (store, catalog) = store_and_catalog();
         let opaque = render_mask_raster(&spec(MODA_HTML), 700.0, 200.0, &store, &catalog).unwrap();
         let translucent_html =
             "<p style=\"font-family: Inter; font-size: 160px; font-weight: 800; color: rgba(0, 0, 0, 0.5)\">MODA</p>";
         let translucent =
             render_mask_raster(&spec(translucent_html), 700.0, 200.0, &store, &catalog).unwrap();
-        assert_eq!(
-            opaque.rgba, translucent.rgba,
-            "uniform 0.5-alpha text must clip at full coverage (Q-69)"
-        );
+        let peak = |r: &DegradedRaster| r.rgba.chunks_exact(4).map(|p| p[3]).max();
+        assert_eq!(peak(&opaque), Some(255));
+        assert_eq!(peak(&translucent), Some(128));
     }
 
-    /// Styled WHITESPACE participates in `detectMixedAlpha` (it is a layout
-    /// segment in the browser) even though it emits no glyph op: translucent
-    /// visible text + an opaque styled space is MIXED, so the glyphs keep
-    /// their translucent alpha instead of being forced opaque.
+    /// A styled space cannot change the visible run's alpha.
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
-    fn styled_whitespace_counts_toward_mixed_alpha() {
+    fn styled_whitespace_preserves_fill_alpha() {
         let (store, catalog) = store_and_catalog();
         let html = "<p style=\"font-family: Inter; font-size: 160px; font-weight: 800\">\
                     <span style=\"color: rgba(0, 0, 0, 0.5)\">MODA</span>\
@@ -469,8 +421,7 @@ mod tests {
         let max_a = r.rgba.chunks_exact(4).map(|px| px[3]).max().unwrap_or(0);
         assert!(
             (110..=145).contains(&max_a),
-            "translucent glyphs must keep ~0.5 alpha under mixed detection \
-             (opaque styled space); max alpha {max_a}"
+            "an opaque styled space changed the translucent glyph alpha: max alpha {max_a}"
         );
     }
 

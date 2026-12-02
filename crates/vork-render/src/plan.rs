@@ -152,6 +152,18 @@ pub(crate) fn sampling_counts(render: &vork_scene::Render, allow_shutter: bool) 
 }
 
 impl ScenePlan {
+    pub(crate) fn sample_reservations(render: &vork_scene::Render, path: bool, animated_shutter: bool) -> (u32, u32, u64) {
+        let (mut exposure, mut visibility) = sampling_counts(render, true);
+        // A shutter track can require either recorded visibility layout later.
+        if animated_shutter {
+            exposure = render.settings.samples;
+            if !path { visibility = render.settings.samples; }
+        }
+        let shutter = render.motion_blur.as_ref().is_some_and(|m| m.shutter > 0.) || animated_shutter;
+        let passes = u64::from(exposure) + u64::from(nominal_control_pass(exposure, false, shutter));
+        (exposure, visibility, passes)
+    }
+
     pub(crate) fn new(
         effects: EffectPlan,
         render: &vork_scene::Render,
@@ -207,19 +219,13 @@ impl ScenePlan {
         }
         let deform = draws.iter().any(|d| d.evaluated());
         let transparent = flags.iter().any(|f| f.transparent);
-        let (mut exposure_samples, mut visibility_samples) = sampling_counts(render, true);
-        // These are install-time reservations, not the current exposure choice.
-        // A shutter track can require either recorded visibility layout later.
-        if animation.has_shutter_animation() {
-            exposure_samples = render.settings.samples;
-            if !effects.path { visibility_samples = render.settings.samples; }
-        }
+        let (exposure_samples, visibility_samples, samples) =
+            Self::sample_reservations(render, effects.path, animation.has_shutter_animation());
         Self {
             exposure_samples,
             visibility_samples,
+            samples,
             aovs: !render.aovs.is_empty(),
-            samples: u64::from(exposure_samples)
-                + u64::from(nominal_control_pass(exposure_samples, false, render.motion_blur.as_ref().is_some_and(|m| m.shutter > 0.) || animation.has_shutter_animation())),
             decoupled: !effects.path,
             screen_refraction: !effects.path && render.settings.integrator.raster().is_some_and(|r| match r.refraction {
                 vork_scene::Refraction::Screen => draws.iter().any(|draw| materials[draw.material].transmissive),

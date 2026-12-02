@@ -1,6 +1,6 @@
 //! Moda's text engine (crate `moda-text`) hosted on a scene's own font files: the one font host and
 //! layout helpers that the 2D canvas's text (vork-render) and std/text's 3D outlines share.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -34,17 +34,14 @@ pub fn family(index: usize) -> String {
 }
 
 /// Each list's font files, read.
-pub fn read(lists: &[Vec<PathBuf>], source: impl Fn(&Path) -> (PathBuf, std::io::Result<Vec<u8>>)) -> Result<Vec<Vec<Face>>> {
+pub fn read(lists: &[Vec<PathBuf>], source: impl Fn(&Path) -> (PathBuf, Result<Vec<u8>>)) -> Result<Vec<Vec<Face>>> {
     lists
         .iter()
         .map(|list| {
             list.iter()
                 .map(|path| {
                     let (path, bytes) = source(path);
-                    let bytes = bytes.with_context(|| {
-                        format!("font {}: restore a readable .ttf or .otf file or correct its path", path.display())
-                    })?;
-                    Ok(Face { label: path.display().to_string(), bytes })
+                    Ok(Face { label: path.display().to_string(), bytes: bytes? })
                 })
                 .collect()
         })
@@ -250,10 +247,15 @@ pub fn css_color(text: &str) -> Result<[f32; 4]> {
     Ok([color.red, color.green, color.blue, color.alpha].map(|v| f32::from(v) / 255.))
 }
 
+/// Canonical 8-bit paint channels used by both path writers.
+pub fn color_bytes(color: [f32; 4]) -> [u8; 4] {
+    color.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
+}
+
 /// Straight sRGB-encoded RGBA in 0..1 as the `#rrggbbaa` string Moda's colour parser reads.
-pub fn moda_color([r, g, b, a]: [f32; 4]) -> String {
-    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
-    format!("#{:02x}{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b), byte(a))
+pub fn moda_color(color: [f32; 4]) -> String {
+    let [r, g, b, a] = color_bytes(color);
+    format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
 }
 
 #[cfg(test)]

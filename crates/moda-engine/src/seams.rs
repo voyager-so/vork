@@ -178,14 +178,15 @@ pub struct TessellatedGeometry {
     /// reaches anyone. Every lane draws the rest of the page and reports the
     /// node (`moda-render`: stderr + the resource report's `fills_dropped`).
     pub fill_dropped: Option<String>,
-    /// `Some(reason)` when the stroke was refused: its stream would be over
-    /// `tess::tessellator::MAX_STROKE_STREAM_VERTICES`. The stream carries the
-    /// fill only; the plan builder reports it through `PlanWarnings::dropped`.
+    /// A stroke that exceeds available memory, precision, or address space keeps
+    /// its fill and reports the reason through `PlanWarnings::dropped`.
     pub stroke_dropped: Option<String>,
-    /// Stroke gradient coordinates (E8.18, `tess::stroke_param`): two floats
-    /// per vertex, `(along, across)`, for a stroke whose gradient lies along
-    /// or across it; fill vertices carry zeros. Empty when not needed (the
-    /// frame uploads zeros). Only the path-gradient pipeline reads them.
+    /// The stroke rendered with approximate coverage when overlap resolution ran out of budget.
+    pub(crate) stroke_warning: Option<&'static str>,
+    /// Encoded stroke coordinates (`tess::stroke_param`): two floats per vertex,
+    /// `(along, across)`, for gradients and paint programs that need them.
+    /// Closed seam triangles carry negative along values. Fill vertices carry
+    /// zeros. Empty when the paint does not use stroke coordinates.
     pub stroke_uv: Vec<f32>,
 }
 
@@ -227,10 +228,7 @@ pub struct MaskRef {
     /// Key into the frame's mask-texture table (built in a pre-pass) —
     /// index into `CoveragePlan::masks`.
     pub mask_id: u64,
-    /// Canvas-space origin of the mask texture.
-    pub origin: [f32; 2],
-    /// 1 / size in canvas units.
-    pub inv_size: [f32; 2],
+
 }
 
 /// M3d interface-change note (SEAMS.md change log): the GPU-free description
@@ -242,6 +240,10 @@ pub struct MaskRef {
 /// (`effects::mask::coverage_placement`).
 #[derive(Clone, PartialEq)]
 pub struct MaskPlan {
+    pub(crate) visible_grid: Option<crate::effects::mask::CoveragePlacement>,
+    /// Placement inputs for an emitted local path whose coverage and paint vertices
+    /// coincide. Local paint/geometry validity comes from the source row's version.
+    pub(crate) path_placement: Option<crate::effects::mask::PathPlacement>,
     /// The row whose coverage this mask reads. Unlike the owner, this names the source of a group mask
     /// or a clip-to-below mask. Retained dependency membership stands only while this binding stands.
     pub source_node_id: String,
@@ -340,7 +342,6 @@ pub enum MaskPaint {
     Program {
         body: ProgramBody,
         opacity: f32,
-        stroke: bool,
         stroke_uv: std::sync::Arc<[f32]>,
     },
     /// A constant straight colour; `a` carries layer × node opacity. A vector
@@ -354,8 +355,7 @@ pub enum MaskPaint {
         start: [f32; 2],
         end: [f32; 2],
         rotation: f32,
-        num_stops: u32,
-        stops: [[f32; 4]; 8],
+        stops: moda_scene::paint::GradientStops,
         bounds: [f32; 4],
         opacity: f32,
     },
@@ -395,18 +395,44 @@ pub(crate) struct MaskObservation {
     pub preparation_revision: std::sync::atomic::AtomicU64,
 }
 
-pub struct RenderedMask {
+impl MaskPlan {
+    pub fn reads_group_publication(&self) -> bool {
+        self.image.as_ref().is_some_and(|image|
+            image.surface.as_deref().is_some_and(|key| key.starts_with(crate::effects::PIXEL_SINK_SRC_PREFIX))
+            || image.rendered.as_ref().is_some_and(|source| !source.publications.is_empty()))
+    }
+}
+
+/// The isolated source is common to every reader in this scene revision. Its
+/// consumer chooses the coverage mode, ancestor, inversion and feather.
+pub struct MatteSource {
     pub document: std::sync::Arc<moda_scene::types::SceneDocument>,
-    pub(crate) prepared: std::sync::Mutex<Option<crate::residency::PublishedPlan>>,
     pub node_id: String,
-    pub shader_time_s: f64,
     pub source_fingerprint: u64,
-    /// Key of the isolated source and its camera inputs.
+    /// Group pictures read when this mask source is captured.
+    pub publications: std::collections::BTreeSet<String>,
+    pub(crate) named_source: Option<(u64, [u64; 6])>,
+    pub(crate) paint_bindings: Vec<moda_scene::paint::PathProgram>,
     pub cache_key: Option<u64>,
+    pub(crate) rows: Vec<u32>,
+    pub(crate) projection: Option<std::sync::Arc<crate::effects::mask::MatteProjection>>,
+    pub(crate) projected_at: u64,
+    pub(crate) bounds: [f64; 4],
+}
+
+pub struct RenderedMask {
+    pub(crate) source: std::sync::Arc<MatteSource>,
+    pub(crate) prepared: std::sync::Mutex<Option<crate::residency::PublishedPlan>>,
+    pub shader_time_s: f64,
     /// A fact of this immutable capture, established by its ordinary prepared plan. Unknown means
     /// clock-dependent until the executor proves otherwise; preparing a new source starts unknown.
     pub(crate) shader_clock: std::sync::OnceLock<bool>,
     pub(crate) asset_reads: std::sync::OnceLock<MaskAssetReads>,
+}
+
+impl std::ops::Deref for RenderedMask {
+    type Target = MatteSource;
+    fn deref(&self) -> &MatteSource { &self.source }
 }
 
 impl std::fmt::Debug for RenderedMask {
@@ -690,25 +716,31 @@ pub enum CoverageSource {
 ///
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgramBody {
+    pub stroke: bool,
     pub binding: moda_scene::paint::PathProgram,
     pub bounds: [f32; 4],
 }
 
 /// M3b interface-change note (SEAMS.md change log): `Gradient` and `Pattern`
-/// now CARRY their packed instance payloads (`PathGradientData` 1552 B /
+/// now CARRY their packed instance payloads (`PathGradientData` 1312 B /
 /// `PathPatternData` 432 B mirrors of the extracted WGSL structs, plus the
 /// decoded pattern texture). Payloads are GPU-free, so `CoveragePlan` remains
 /// consumable by a CPU backend. `instance.path_info[0..2]`
 /// (vertexOffset/vertexCount) are executor-time values fixed up at upload.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BodyPaint {
+    Instances {
+        run: std::sync::Arc<moda_scene::path_instances::PathInstances>,
+        /// Composed before each local origin rounds to its GPU translation.
+        parent: [f64; 2],
+    },
     Program(ProgramBody),
     /// path-solid module; instance = `SolidPathInstance`.
     Solid,
     /// path-gradient module (M3b): packed `PathGradientData` (fill gradient,
     /// gradient stroke, or stroke-only overlay over a PATTERN fill — pattern
     /// overlays draw in the regular gradient slot, before custom shaders).
-    Gradient(Box<crate::paint::GradientInstance>),
+    Gradient(Box<crate::paint::gradient::GradientBody>),
 
     /// path-pattern module (M3b): packed `PathPatternData` + decoded texture
     /// + sampler choice (texture bind group rides group 2; mask group 3).
@@ -797,6 +829,7 @@ pub enum DrawItem {
         phase: Phase,
         opaque_sdf_covers_shadow: bool,
         instance: Box<crate::paint::shape_sdf::ShapeGradientSdfInstance>,
+        stops: moda_scene::paint::GradientStops,
     },
     /// Layer blur (SEAMS.md change log; additive, native-only — no TS
     /// counterpart): the node's own draw items are diverted into `group` and
@@ -850,12 +883,7 @@ pub struct ClipRRect {
 /// `layer_blur::plan`; execution in `layer_blur::exec` + `frame.rs`.
 #[derive(Clone)]
 pub struct LayerBlurGroup {
-    /// The node's own draw items in their normal relative order (shadow →
-    /// body → inner shadow → shape text) — a group's or a frame's: its whole
-    /// subtree's —, canvas-absolute space, page clip kept as planned. Nested
-    /// `LayerBlurComposite`s are shadow captures only, one level deep (the
-    /// mini-plan builder asserts it).
-    pub items: Vec<DrawItem>,
+    pub(crate) content: std::sync::Arc<CaptureContent>,
     /// Padded capture rect in canvas-absolute units [x, y, w, h]: the node's
     /// canvas AABB expanded by the blur bleed (≈ radius) + stroke + shadow
     /// reach.
@@ -879,6 +907,26 @@ pub struct LayerBlurGroup {
     /// result across frames (`layer_blur::cache`) instead of re-rendering it.
     /// `None` = render every time (exports, shader-clock content).
     pub cache_key: Option<u64>,
+
+}
+
+/// The drawable inputs of one isolation. Bindings are compiled lazily because
+/// pages without installed programs never need the index. Every mutable access
+/// to the draw lists invalidates it, including nested copy-on-write edits.
+#[derive(Clone)]
+pub struct CaptureContent {
+    draws: CaptureDraws,
+    programs: std::sync::OnceLock<Vec<moda_scene::paint::PathProgram>>,
+}
+
+#[derive(Clone)]
+pub struct CaptureDraws {
+    /// The node's own draw items in their normal relative order (shadow →
+    /// body → inner shadow → shape text) — a group's or a frame's: its whole
+    /// subtree's —, canvas-absolute space, page clip kept as planned. Nested
+    /// `LayerBlurComposite`s are shadow captures only, one level deep (the
+    /// mini-plan builder asserts it).
+    pub items: Vec<DrawItem>,
     /// The node's shape silhouette (at its opacity), captured like `items`
     /// into a second texture that clips the noise: grain covers the shape
     /// even where its paint is transparent or absent, as in Figma. Empty = the
@@ -893,11 +941,51 @@ pub struct LayerBlurGroup {
     pub masks: std::sync::Arc<Vec<MaskPlan>>,
 }
 
+impl CaptureContent {
+    pub(crate) fn new(items: Vec<DrawItem>, coverage: Vec<DrawItem>, masks: std::sync::Arc<Vec<MaskPlan>>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { draws: CaptureDraws { items, coverage, masks }, programs: Default::default() })
+    }
+
+    pub(crate) fn programs(&self) -> &[moda_scene::paint::PathProgram] {
+        self.programs.get_or_init(|| {
+            let mut bindings = Vec::new();
+            for mask in self.draws.masks.iter() {
+                bindings.extend(mask.paint_bindings().copied());
+            }
+            for draw in self.draws.items.iter().chain(&self.draws.coverage) {
+                match draw {
+                    DrawItem::Body { paint: BodyPaint::Program(program), .. } => bindings.push(program.binding),
+                    DrawItem::Text(batch) => bindings.extend(batch.paint_bindings().copied()),
+                    DrawItem::LayerBlurComposite { group, .. } => bindings.extend_from_slice(group.content.programs()),
+                    _ => {}
+                }
+            }
+            bindings
+        })
+    }
+
+    pub(crate) fn binding_bytes(&self) -> usize {
+        self.programs.get().map_or(0, |bindings| bindings.capacity() * std::mem::size_of::<moda_scene::paint::PathProgram>())
+    }
+}
+
+impl std::ops::Deref for LayerBlurGroup {
+    type Target = CaptureDraws;
+    fn deref(&self) -> &Self::Target { &self.content.draws }
+}
+
+impl std::ops::DerefMut for LayerBlurGroup {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let content = std::sync::Arc::make_mut(&mut self.content);
+        content.programs.take();
+        &mut content.draws
+    }
+}
+
 /// Debug leaves out derived execution metadata: `cache_key` (retained lanes
 /// set it, one-shot builds do not) and `reach_canvas` (a conservative capture
 /// scissor margin derived from the filters and geometry already printed).
-/// Plans that draw the same thing print — and fingerprint
-/// (`residency::plan_items_fingerprint`) — the same.
+/// Plans that draw the same thing print the same.
 impl std::fmt::Debug for LayerBlurGroup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LayerBlurGroup")
@@ -925,6 +1013,11 @@ pub struct CaptureRaster {
 /// feather (the TS `effect.ts` doc). Identity mask captures may have none.
 #[derive(Clone, PartialEq, Default)]
 pub struct LayerFilters {
+    pub(crate) physical_tile: bool,
+    /// Identity source of a filter that needs the original geometric coverage.
+    pub(crate) preserve_coverage: bool,
+    /// Canvas translation from the output lattice to a tile's source raster.
+    pub(crate) source_shift: [f64; 2],
     /// Four RGBA coefficient rows followed by four offsets, in CSS sRGB.
     pub color_matrices: Vec<[f32; 20]>,
     /// The node's canvas AABB origin in capture px: the grain lattice anchor.
@@ -937,16 +1030,13 @@ pub struct LayerFilters {
     /// The filter shadows are the only filter and the layer's items hold no
     /// capture of their own: the result is the shadows ALONE, composited
     /// before the layer's own items, which draw directly as they would
-    /// unfiltered. The layer's picture then never passes through the capture,
-    /// whose size limits soften only the shadows. With another filter (a blur
+    /// unfiltered. With another filter (a blur
     /// over the picture and its shadows), or around a descendant's capture
     /// (which a copy would hold twice), the capture is the picture, as for
     /// every other filter.
     pub shadows_alone: bool,
     pub texture: Option<TextureFilter>,
     pub blur: Option<BlurFilter>,
-    /// Transparent border supplied after reduction, in reduced texels.
-    pub blur_border: u32,
     pub source_raster: Option<Box<CaptureRaster>>,
     pub noise: Vec<NoiseFilter>,
     /// Illustrator's Feather, last: the edges fade inside the outline.
@@ -976,8 +1066,9 @@ impl std::fmt::Debug for LayerFilters {
             .field("shadow", &self.shadow)
             .field("composite_blend", &self.composite_blend);
 
+        if self.preserve_coverage { d.field("preserve_coverage", &true); }
+        if self.source_shift != [0.; 2] { d.field("source_shift", &self.source_shift); }
         if let Some(grid) = &self.source_raster { d.field("source_raster", &grid); }
-        if self.blur_border != 0 { d.field("blur_border", &self.blur_border); }
         if !self.color_matrices.is_empty() { d.field("color_matrices", &self.color_matrices); }
         if !self.drop_shadows.is_empty() {
             d.field("drop_shadows", &self.drop_shadows);
@@ -1051,7 +1142,7 @@ impl CaptureBlend {
 }
 
 /// One shadow of a [`ShadowFilter`], in capture px.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct ShadowPass {
     /// Straight RGB in the frame's encoding; alpha = the shadow's opacity ×
     /// the node's (effective) opacity.
@@ -1059,12 +1150,35 @@ pub struct ShadowPass {
     pub offset_px: [f32; 2],
     /// Gaussian reach 3σ (σ = blur / 2), the `progressive-blur` radius.
     pub radius_px: f32,
+    /// For a projected CSS shadow with unequal principal stretches.
+    pub(crate) ellipse: Option<ShadowEllipse>,
     /// Drop shadows only: not knocked out under the node.
     pub show_behind: bool,
     /// Inner glows from the centre (Illustrator's Center): the source is the
     /// coverage itself, not its outside, so the glow is brightest in the
     /// middle and fades toward the edge.
     pub center: bool,
+}
+
+impl std::fmt::Debug for ShadowPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("ShadowPass");
+        d.field("color", &self.color)
+            .field("offset_px", &self.offset_px)
+            .field("radius_px", &self.radius_px)
+            .field("show_behind", &self.show_behind)
+            .field("center", &self.center);
+        if let Some(ellipse) = self.ellipse {
+            d.field("ellipse", &ellipse);
+        }
+        d.finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShadowEllipse {
+    pub major: [f32; 2],
+    pub reaches: [f32; 2],
 }
 
 /// A layer blur in capture px: `radius_px` is the 3σ reach (a node's blur
@@ -1355,7 +1469,51 @@ pub struct CoveragePlan {
     pub region_viewport: Option<RegionViewport>,
 }
 
+impl DrawItem {
+    pub(crate) fn picture_key(&self) -> Option<&str> {
+        match self {
+            Self::Body { paint: BodyPaint::Pattern(p), .. } => p.texture.image.external.as_ref().map(|s| s.key.as_str()),
+            _ => None,
+        }
+    }
+}
+
 impl CoveragePlan {
+    /// A span ends after a draw that consumes a picture. Later siblings can
+    /// prepare their sources after this span has submitted its final reads.
+    pub(crate) fn publication_spans(&self, pending: &std::collections::HashMap<String, usize>) -> Vec<Self> {
+        let mut spans = Vec::new();
+        let mut items = Vec::new();
+        for item in self.ordered_items() {
+            let mut consumes = matches!(item, DrawItem::LayerBlurComposite { .. })
+                || item.picture_key().is_some_and(|key| pending.contains_key(key));
+            let mut mask = crate::camera_slot::item_mask_id(item).map(|id| id as usize);
+            while let Some(i) = mask {
+                let source = &self.masks[i];
+                consumes |= source.image.as_ref().is_some_and(|m| m.rendered.is_some()
+                    || m.surface.as_ref().is_some_and(|key| pending.contains_key(key)));
+                mask = source.ancestor;
+            }
+            items.push(item.clone());
+            if consumes { spans.push(self.painter_span(std::mem::take(&mut items))); }
+        }
+        if !items.is_empty() || spans.is_empty() { spans.push(self.painter_span(items)); }
+        spans
+    }
+
+    /// Keep the masks of the active painter rows and remap their ancestors.
+    pub(crate) fn painter_span(&self, items: Vec<DrawItem>) -> Self {
+        let mut plan = self.with_items(items);
+        plan.item_order = None;
+        if !self.masks.is_empty() {
+            let ids = plan.items.iter().filter_map(crate::camera_slot::item_mask_id).collect::<std::collections::BTreeSet<_>>();
+            let (table, masks) = crate::frame::subtree_mask_table(&self.masks, ids.into_iter().collect(), |_| true);
+            crate::frame::capture_child_masks(&mut plan.items, &[], &table);
+            plan.masks = std::sync::Arc::new(masks);
+        }
+        plan
+    }
+
     pub(crate) fn with_items(&self, items: Vec<DrawItem>) -> Self {
         Self {
             page_id: self.page_id.clone(), page_index: self.page_index,
@@ -1482,16 +1640,6 @@ mod tests {
     }
 
     #[test]
-    fn mask_bind_group_indices_match_manifest() {
-        let c = &moda_shaders::manifest().pinned_constants;
-        assert_eq!(c.mask_bind_group_index.default, MASK_BIND_GROUP_INDEX);
-        assert_eq!(
-            c.mask_bind_group_index.image_backed,
-            MASK_BIND_GROUP_INDEX_IMAGE_BACKED
-        );
-    }
-
-    #[test]
     fn blend_modes_exist_in_manifest_as_data() {
         let m = moda_shaders::manifest();
         for mode in BlendMode::ALL {
@@ -1510,22 +1658,5 @@ mod tests {
         assert_eq!(BlendMode::from_node_value(None), BlendMode::Normal);
         // The S10/DECISION catch: overlay is NOT normal.
         assert_eq!(m.blend_modes["overlay"].color.src_factor, "src-alpha");
-    }
-}
-
-#[cfg(test)]
-mod retained_native_regressions {
-    use super::*;
-
-    #[test]
-    fn native_paint_header_offsets() {
-        // The retained CPU paint header keeps its existing native packing prefix.
-        assert_eq!(core::mem::size_of::<PaintInstance>(), 144);
-        assert_eq!(core::mem::offset_of!(PaintInstance, model_matrix), 0);
-        assert_eq!(core::mem::offset_of!(PaintInstance, fill_color), 16 * 4);
-        assert_eq!(core::mem::offset_of!(PaintInstance, stroke_color), 20 * 4);
-        assert_eq!(core::mem::offset_of!(PaintInstance, path_info), 24 * 4);
-        assert_eq!(core::mem::offset_of!(PaintInstance, bounds), 28 * 4);
-        assert_eq!(core::mem::offset_of!(PaintInstance, page_clip_bounds), 32 * 4);
     }
 }

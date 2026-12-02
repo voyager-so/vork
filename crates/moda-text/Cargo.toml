@@ -12,6 +12,9 @@ bench = false
 doctest = false
 
 [dependencies]
+moda-assets = { path = "../moda-assets", default-features = false }
+half = "2"
+moda-shaders = { path = "../moda-shaders" }
 moda-scene = { path = "../moda-scene" }
 vork-inputs = { path = "../vork-inputs" }
 blake3 = "1"

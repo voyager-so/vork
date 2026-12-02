@@ -1,6 +1,63 @@
 //! Camera ray and per-contribution detector stages share ordinary Inputs and effects.
 use super::*;
 
+pub const CAMERA_CALIBRATION_FIELDS: [[&str; 4]; 4] = [
+    ["screen.x", "screen.y", "screen.z", "screen.w"],
+    ["clip_start", "clip_end", "projection", "clip.w"],
+    ["aperture radius", "focus depth", "aperture_blades", "aperture_rotation"],
+    ["aperture_ratio", "shape.y", "shape.z", "shape.w"],
+];
+
+// Matches CameraCalibrationStatus in camera_calibration.slang.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CalibrationRefusal {
+    Lens,
+    SensorWidth,
+    SensorHeight,
+    OrthoScale,
+    Projection,
+    FocusDistance,
+    FocusObjectDepth,
+    ApertureFstop,
+    ApertureBlades,
+    ApertureRatio,
+}
+
+impl CalibrationRefusal {
+    pub(super) fn decode(status: i64) -> Result<Option<Self>> {
+        Ok(Some(match status {
+            0 => return Ok(None),
+            1 => Self::Lens,
+            2 => Self::SensorWidth,
+            3 => Self::SensorHeight,
+            4 => Self::OrthoScale,
+            5 => Self::Projection,
+            6 => Self::FocusDistance,
+            7 => Self::FocusObjectDepth,
+            8 => Self::ApertureFstop,
+            9 => Self::ApertureBlades,
+            10 => Self::ApertureRatio,
+            _ => bail!("invalid projective camera calibration: status = {status}, expected a known CameraCalibrationStatus"),
+        }))
+    }
+
+    pub(super) fn error(self, value: f32) -> anyhow::Error {
+        let (field, limit) = match self {
+            Self::Lens => ("lens", "> 0 mm"),
+            Self::SensorWidth => ("sensor_width", "> 0 mm"),
+            Self::SensorHeight => ("sensor_height", "> 0 mm"),
+            Self::OrthoScale => ("ortho_scale", "> 0 m"),
+            Self::Projection => ("projection", "0 (persp) when use_dof is true"),
+            Self::FocusDistance => ("focus_distance", "> 0 m"),
+            Self::FocusObjectDepth => ("focus_object depth", "> 0 m"),
+            Self::ApertureFstop => ("aperture_fstop", "> 0"),
+            Self::ApertureBlades => ("aperture_blades", "0 or 3 through 16"),
+            Self::ApertureRatio => ("aperture_ratio", "0.01 through 100"),
+        };
+        anyhow::anyhow!("invalid projective camera calibration: {field} = {value}, expected {limit}")
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CameraProgram {
     #[serde(skip)]
@@ -31,7 +88,7 @@ impl Compiler {
                 writeln!(wrapper, "export void vork_sensor_{tag}(SensorContext ctx,uint base,out float4 r[1]) {{ {decode} r[0]=float4(sensor(ctx,inputs),0.); }}")?;
             }
             if declarations.contains("camera_calibration") {
-                writeln!(wrapper, "export void vork_camera_calibration_{tag}(float aspect,float focus,float time,uint base,out float4 r[4]) {{ {decode} let c=camera_calibration(aspect,focus,time,inputs);r[0]=c.screen;r[1]=c.clip;r[2]=c.aperture;r[3]=c.shape; }}")?;
+                writeln!(wrapper, "export void vork_camera_calibration_{tag}(float aspect,float focus,float time,uint base,out float4 r[4],out uint status,out float invalid_value) {{ {decode} let c=camera_calibration(aspect,focus,time,inputs);r[0]=c.screen;r[1]=c.clip;r[2]=c.aperture;r[3]=c.shape;status=uint(c.status);invalid_value=c.invalid_value; }}")?;
             }
             Ok(wrapper)
         })?;

@@ -761,6 +761,7 @@ fn dump_vector_layout(
                 line,
                 line.line_height_px,
                 para.font_size,
+                para.marker_style.as_ref().filter(|_| spec.line_height_policy == crate::types::LineHeightPolicy::Css),
                 &metrics_provider,
             );
             let line_top = slot.map(|s| s.top()).unwrap_or(pen_y);

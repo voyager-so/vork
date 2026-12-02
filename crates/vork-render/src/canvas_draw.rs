@@ -16,9 +16,9 @@
 //!   deviation and Moda's blur and radius are twice it. A CSS drop shadow is the picture's own alpha, offset,
 //!   blurred and tinted, drawn under the picture: Moda's `filter-shadow`, not its `drop-shadow` (Figma's,
 //!   cast from the opaque shape).
-//! - `clip-path` and `mask` wrap the node in a Moda clip-mask group whose mask child is a copy of the named
-//!   node in the node's coordinates: a vector mask (its fill geometry) for `clip-path`, a luminance mask for
-//!   `mask`. SVG's order holds: filter, then clip, then mask, then opacity.
+//! - `clip-path` and `mask` wrap the node in a Moda clip-mask group that reads a named source in the consumer's
+//!   coordinates. A clip reads vector geometry and a matte reads alpha or luminance. Readers with the same
+//!   placement share the lowered source. SVG's order holds: filter, then clip, then mask, then opacity.
 //! - a `text` node is a Moda richtext node of its laid-out box, which Moda's frame walk draws through the
 //!   builder vork installs (`moda_engine::text_draw::install_text_builder`): vork's text spec, drawn by
 //!   moda-text-draw at the model matrix, z and clip Moda computes. Its `filter` is on a group around it.
@@ -31,6 +31,14 @@ use moda_scene::value::{K, Map, Number, RecordLayout, Value, json};
 use std::sync::Arc;
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, rc::Rc};
 use vork_scene::v2;
+
+#[path = "canvas_packing.rs"]
+mod packing;
+
+#[cfg(any(test, feature = "packing-oracle"))]
+pub(super) fn packing_enabled() -> bool {
+    std::env::var_os("VORK_TEST_DISABLE_PATH_PACKING").is_none()
+}
 
 /// A canvas node as Moda draws it at one sampled instant.
 #[derive(Clone, PartialEq)]
@@ -48,7 +56,7 @@ pub(crate) struct Node {
 pub(crate) enum Kind {
     Group,
     /// The laid-out box (px).
-    Text { size: [f64; 2] },
+    Text { size: [f64; 2], programmed: bool },
     Path(std::sync::Arc<PathItem>),
     /// A world (`composition: {space: "3d"}`): its picture fills this box `[x0, y0, x1, y1]`, the canvas's box.
     World { bounds: [f64; 4] },
@@ -65,7 +73,7 @@ pub(crate) struct Values {
     pub texts: usize,
     pub text_composition: Vec<TextPart>,
     /// A world's picture at this instant: the image source Moda reads it from, and its size in px.
-    pub world: Option<(String, [u32; 2])>,
+    pub world: Option<Picture>,
     /// Content identity for the host's external text specs; Moda includes it in its text cache key.
     pub text_revision: u64,
     /// Picture revision for externally held paint values, independent of glyph geometry.
@@ -78,6 +86,14 @@ pub(crate) enum TextPart {
     Batch(usize),
     Paint { sub: usize, paint: Value, size: [f64; 2], bounds: [f64; 4] },
     Group { opacity: f32, children: Vec<TextPart> },
+}
+impl TextPart {
+    pub(super) fn from_paint(sub: usize, paint: Option<Value>, size: [f64; 2]) -> Self {
+        match paint {
+            Some(paint) => Self::Paint { sub, paint, size, bounds: [0., 0., size[0], size[1]] },
+            None => Self::Batch(sub),
+        }
+    }
 }
 /// A path's keyed fields at one instant.
 #[derive(Clone, Copy, PartialEq)]
@@ -125,7 +141,7 @@ impl PartialEq for Points {
 
 /// A path's static data: Moda's points and the resolved paints.
 #[derive(Clone, PartialEq)]
-pub(crate) struct PathItem {
+pub(crate) struct PathGeometry {
     points: Points,
     closed: Value,
     /// The geometric bounds `[x0, y0, x1, y1]` of the path (Moda's `tess::path_bounds`), the box a gradient or
@@ -133,6 +149,11 @@ pub(crate) struct PathItem {
     bounds: Option<[f64; 4]>,
     /// Measured contour length in local units for SVG `pathLength` calibration.
     length: f64,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct PathItem {
+    geometry: Arc<PathGeometry>,
     fill: PaintSource,
     stroke: PaintSource,
     fill_rule: v2::FillRule,
@@ -147,6 +168,11 @@ pub(crate) struct PathItem {
     /// The static values the tracks key from.
     pub values: PathValues,
 }
+impl std::ops::Deref for PathItem {
+    type Target = PathGeometry;
+    fn deref(&self) -> &PathGeometry { &self.geometry }
+}
+
 impl PathItem {
     pub(crate) fn measured_length(&self) -> f64 {
         if self.path_length.is_some() {
@@ -180,7 +206,7 @@ pub(crate) enum PaintSource {
     None,
     Color([f32; 4]),
     Program(moda_scene::paint::PathProgram),
-    Moda(Value),
+    Moda(Arc<Value>),
 }
 
 /// What a paint keeps while its values change: a solid colour, or a gradient of one type, repeat mode,
@@ -227,7 +253,7 @@ impl PaintSource {
         Self::None => None,
         Self::Color(c) => Some(json!({"type": "solid", "color": vork_std::moda::moda_color(*c)})),
         Self::Program(binding) => Some(program_record(*binding)),
-        Self::Moda(p) => Some(p.clone()),
+        Self::Moda(p) => Some(p.as_ref().clone()),
     } }
 }
 
@@ -245,14 +271,56 @@ pub(crate) fn resolve_paint(images: &v2::Table<v2::Image>, base: &Path, paint: &
         v2::Paint::Material(p) => media.program(&p.material)?,
         v2::Paint::Css(text) if text.contains("gradient(") => {
             let Some(bounds) = bounds else { return Ok(PaintSource::None) };
-            PaintSource::Moda(gradient_paint(text, bounds).with_context(|| here.to_string())?)
+            PaintSource::Moda(Arc::new(gradient_paint(text, bounds).with_context(|| here.to_string())?))
         }
         v2::Paint::Css(text) => v2::text::paint(text).with_context(|| here.to_string())?.map_or(PaintSource::None, PaintSource::Color),
         v2::Paint::Image(image) => {
             let Some(bounds) = bounds else { return Ok(PaintSource::None) };
-            PaintSource::Moda(image_paint(images, base, image, bounds, media).with_context(|| format!("{here} image {:?}", image.image))?)
+            PaintSource::Moda(Arc::new(image_paint(images, base, image, bounds, media).with_context(|| format!("{here} image {:?}", image.image))?))
         }
     })
+}
+
+/// Pack the same gradient stops or decoded pattern used by paths. A bitmap draw
+/// samples these in node coordinates before filtering the composited glyphs.
+pub(super) fn bitmap_brush(brushes: &mut moda_text::ops::BitmapBrushes, value: &Value, size: [f64; 2], images: &BitmapImages) -> Result<()> {
+    use moda_scene::paint::Paint;
+    let paint = moda_scene::value::from_value_ref(value)?;
+    let mut words = Vec::new();
+    if let Paint::Image(image) = &paint {
+        if image.src.as_deref().is_some_and(|src| media_key(src)
+            && !brushes.images.iter().any(|(key, index)| key == src && index.is_some())) {
+            // The media clock has no published frame at this instant.
+            brushes.descriptors.push(vec![0, 1, 1, 1, 0, 0, 1f32.to_bits(), 1f32.to_bits(), 0, u32::MAX]);
+            return Ok(());
+        }
+        let key = image.src.as_deref().map(|src| raster_key(src, images.working != v2::WorkingColorSpace::Srgb));
+        let texture = moda_engine::paint::resolve_pattern_source(key.as_deref());
+        let texels = &texture.image;
+        let placement = image.placement.resolve([0., 0., size[0], size[1]],
+            Some((texels.width as f64 / texture.scale_factor.0, texels.height as f64 / texture.scale_factor.1)));
+        let natural = image.placement.natural_size.as_ref();
+        let extent = [natural.map_or(texels.width as f64, |s| s.width) * placement.scale.0,
+                      natural.map_or(texels.height as f64, |s| s.height) * placement.scale.1];
+        let sampler = image.sampler.unwrap_or_else(|| moda_engine::paint::draw::placement_sampler(image.placement.mode() != "tile"));
+        let flags = crate::canvas_images::sampler_flags(sampler);
+        words.extend([0, texels.width, texels.height, u32::from(placement.repeat == "repeat"),
+            (placement.offset.0 as f32).to_bits(), (placement.offset.1 as f32).to_bits(),
+            (extent[0] as f32).to_bits(), (extent[1] as f32).to_bits(), flags]);
+        let frame = images.frame(texels)?;
+        let index = match brushes.frames.iter().position(|old| Arc::ptr_eq(old, &frame)) {
+            Some(index) => index,
+            None => { brushes.frames.push(frame); brushes.frames.len()-1 }
+        };
+        words.push(u32::try_from(index)?);
+    } else {
+        let gradient = moda_engine::paint::gradient::fill_gradient_paint(Some(&paint), false);
+        words.extend([gradient.fill_type as u32, u32::try_from(gradient.gradient_stops.len())?, gradient.gradient_rotation.to_bits(), gradient.gradient_flags.to_bits()]);
+        words.extend(gradient.gradient_start.into_iter().chain(gradient.gradient_end).map(f32::to_bits));
+        words.extend(gradient.gradient_stops.iter().flatten().map(|v| v.to_bits()));
+    }
+    brushes.descriptors.push(words);
+    Ok(())
 }
 
 /// Keep a paint in its authored box while its coverage (stroke or animated glyphs) extends beyond it.
@@ -464,6 +532,7 @@ impl Position {
 /// conic gradient, of a turn) after CSS Images 3 §3.5.1's fix-up.
 fn color_stops(stops: &[String], unit: f64, conic: bool, text: &str) -> Result<Vec<(f64, [f32; 4])>> {
     let mut list: Vec<(Option<f64>, [f32; 4])> = Vec::new();
+    let stop_length = if unit > 0.0 { unit } else { 1e-9 };
     for stop in stops {
         let tokens = split_top_level(stop, ' ');
         let (color, positions) = tokens.split_first().with_context(|| format!("{text:?}: an empty colour stop"))?;
@@ -478,14 +547,12 @@ fn color_stops(stops: &[String], unit: f64, conic: bool, text: &str) -> Result<V
                     css_angle(position).with_context(|| format!("{text:?}: a conic stop's position is an angle or a percentage"))? / 360.
                 }
             } else {
-                Position::parse(position).with_context(|| format!("{text:?}: a stop's position is a length in px or a percentage"))?.resolve(unit) / unit.max(1e-9)
+                Position::parse(position).with_context(|| format!("{text:?}: a stop's position is a length in px or a percentage"))?.resolve(unit) / stop_length
             };
             list.push((Some(fraction), color));
         }
     }
     ensure!(list.len() >= 2, "{text:?}: a gradient takes at least two colour stops");
-    ensure!(list.len() <= moda_engine::paint::gradient::MAX_GRADIENT_STOPS,
-        "{text:?}: Moda's engine draws at most {} colour stops", moda_engine::paint::gradient::MAX_GRADIENT_STOPS);
     if list[0].0.is_none() {
         list[0].0 = Some(0.);
     }
@@ -551,7 +618,9 @@ pub(crate) fn gradient_paint(text: &str, bounds: [f64; 4]) -> Result<Value> {
     let close = matching_paren(trimmed, open).with_context(|| format!("{text:?}: unclosed gradient"))?;
     ensure!(trimmed[close + 1..].trim().is_empty(), "{text:?}: one gradient per paint");
     let args = split_top_level(&trimmed[open + 1..close], ',');
-    let (w, h) = ((bounds[2] - bounds[0]).max(1e-6), (bounds[3] - bounds[1]).max(1e-6));
+    // A collapsed axis needs a reference length to resolve CSS positions.
+    let extent = |size: f64| if size > 0.0 { size } else { 1e-6 };
+    let (w, h) = (extent(bounds[2] - bounds[0]), extent(bounds[3] - bounds[1]));
     // The first argument is the gradient's geometry when it does not start with a colour.
     let first_is_geometry = args.first().is_some_and(|a| {
         let first = split_top_level(a, ' ');
@@ -739,13 +808,82 @@ fn measure_path(cmds: &[vork_std::moda::PathCmd], closure: &Value) -> f64 {
 }
 
 /// A path node's data for Moda: its `d` as Moda's points, its paints resolved against its bounds.
+#[cfg(test)]
 pub(crate) fn path_item(images: &v2::Table<v2::Image>, base: &Path, node: &v2::Node, media: &Media) -> Result<PathItem> {
     sampled_path_item(images,base,node,None,media)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PaintKey<'a> {
+    None,
+    Css(&'a str),
+    Image(&'a str, Option<u8>),
+    Material(&'a str),
+}
+impl<'a> From<&'a v2::Paint> for PaintKey<'a> {
+    fn from(value: &'a v2::Paint) -> Self {
+        match value {
+            v2::Paint::None(_) => Self::None,
+            v2::Paint::Css(s) => Self::Css(s),
+            v2::Paint::Image(i) => Self::Image(&i.image, i.fit.map(|f| f as u8)),
+            v2::Paint::Material(m) => Self::Material(&m.material),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct PathStyleKey<'a> {
+    geometry: *const PathGeometry,
+    fill: PaintKey<'a>,
+    stroke: PaintKey<'a>,
+    fill_rule: u8,
+    cap: u8,
+    join: u8,
+    stroke_first: bool,
+    numbers: [u32; 5],
+    length: Option<u32>,
+    dashes: &'a [u32],
+    clock: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Paths<'a> {
+    geometry: std::collections::HashMap<(&'a str, bool, bool), Arc<PathGeometry>>,
+    styles: std::collections::HashMap<PathStyleKey<'a>, Arc<PathItem>>,
+}
+impl<'a> Paths<'a> {
+    pub fn intern(&mut self, images: &v2::Table<v2::Image>, base: &Path, node: &'a v2::Node, media: &Media, clock: u32) -> Result<Arc<PathItem>> {
+        let v2::NodeKind::Path { d, fill, fill_rule, fill_opacity, stroke, stroke_width, stroke_linecap, stroke_linejoin, stroke_miterlimit,
+            stroke_dasharray, stroke_dashoffset, stroke_opacity, path_length, paint_order } = &node.kind else { unreachable!() };
+        let needs_bounds = |paint: &v2::Paint| matches!(paint, v2::Paint::Image(_)) || matches!(paint,v2::Paint::Css(s) if s.contains("gradient("));
+        let key = (d.as_str(), needs_bounds(fill) || needs_bounds(stroke), path_length.is_some());
+        let geometry = match self.geometry.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(path_geometry(node, None)?),
+        };
+        let key = PathStyleKey {
+            geometry: Arc::as_ptr(geometry), fill: fill.into(), stroke: stroke.into(), fill_rule: *fill_rule as u8,
+            cap: *stroke_linecap as u8, join: *stroke_linejoin as u8, stroke_first: paint_order.stroke_first(),
+            numbers: [*fill_opacity, *stroke_width, *stroke_miterlimit, *stroke_dashoffset, *stroke_opacity].map(f32::to_bits),
+            length: path_length.map(f32::to_bits), dashes: bytemuck::cast_slice(stroke_dasharray.lengths()), clock,
+        };
+        Ok(match self.styles.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut path = path_style(images, base, node, media, geometry.clone())?;
+                path.paint_clock = clock;
+                e.insert(Arc::new(path))
+            }
+        }.clone())
+    }
+}
+
 pub(crate) fn sampled_path_item(images: &v2::Table<v2::Image>, base: &Path, node: &v2::Node, sampled: Option<&crate::animation::style::StyleValue>, media: &Media) -> Result<PathItem> {
-    let v2::NodeKind::Path { d, fill, fill_rule, fill_opacity, stroke, stroke_width, stroke_linecap, stroke_linejoin, stroke_miterlimit,
-        stroke_dasharray, stroke_dashoffset, stroke_opacity, path_length, paint_order } = &node.kind else { unreachable!() };
+    path_style(images, base, node, media, path_geometry(node, sampled)?)
+}
+
+fn path_geometry(node: &v2::Node, sampled: Option<&crate::animation::style::StyleValue>) -> Result<Arc<PathGeometry>> {
+    let v2::NodeKind::Path { d, fill, stroke, stroke_miterlimit, path_length, .. } = &node.kind else { unreachable!() };
     let name = &node.name;
     ensure!(stroke_miterlimit.is_finite() && *stroke_miterlimit>=1.,"path {name:?}: stroke-miterlimit must be at least 1");
     ensure!(path_length.is_none_or(|v|v.is_finite() && v>0.),"path {name:?}: pathLength must be positive");
@@ -757,17 +895,21 @@ pub(crate) fn sampled_path_item(images: &v2::Table<v2::Image>, base: &Path, node
     let bounds = if needs_bounds(fill) || needs_bounds(stroke) {moda_engine::tess::path_bounds(&cmds)} else {None};
     let closed = moda_engine::tess::PathClosure::to_field(closed);
     let length = if path_length.is_some() { measure_path(&cmds, &closed) } else { 0. };
-    let paint = |field: &str, value: &v2::Paint| resolve_paint(images, base, value, bounds, &format!("path {name:?}: {field}"), media);
+    Ok(Arc::new(PathGeometry { points, closed, bounds, length }))
+}
+
+fn path_style(images: &v2::Table<v2::Image>, base: &Path, node: &v2::Node, media: &Media, geometry: Arc<PathGeometry>) -> Result<PathItem> {
+    let v2::NodeKind::Path { fill, fill_rule, fill_opacity, stroke, stroke_width, stroke_linecap, stroke_linejoin, stroke_miterlimit,
+        stroke_dasharray, stroke_dashoffset, stroke_opacity, path_length, paint_order, .. } = &node.kind else { unreachable!() };
+    let name = &node.name;
+    let paint = |field: &str, value: &v2::Paint| resolve_paint(images, base, value, geometry.bounds, &format!("path {name:?}: {field}"), media);
     let fill = paint("fill", fill)?;
     let stroke = paint("stroke", stroke)?;
     let color = |paint: &PaintSource| match paint { PaintSource::Color(color) => Some(*color), _ => None };
     let fill_color = color(&fill);
     let stroke_color = color(&stroke);
     Ok(PathItem {
-        points,
-        closed,
-        bounds,
-        length,
+        geometry,
         fill,
         stroke,
         fill_rule: *fill_rule,
@@ -791,9 +933,27 @@ pub(crate) fn sampled_path_item(images: &v2::Table<v2::Image>, base: &Path, node
 
 const MEDIA_PREFIX: &str = "vork:canvas-media/";
 
+// A paint keeps its evaluated source. Each drawing scope binds the preparation
+// its engine reads, including copies of that paint in a named mask or text run.
+fn raster_key(src: &str, natural: bool) -> std::borrow::Cow<'_, str> {
+    let plain = moda_assets::natural_source(src);
+    if natural && plain.is_none() { moda_assets::natural_key(src).into() }
+    else if natural { src.into() } else { plain.unwrap_or(src).into() }
+}
+
+fn raster_paint(mut paint: Value, natural: bool) -> Value {
+    if paint["type"] == "image" && let Some(src) = paint["src"].as_str() {
+        let key = raster_key(src, natural);
+        if key.as_ref() != src { paint["src"] = key.into_owned().into(); }
+    }
+    paint
+}
+
+fn media_key(src: &str) -> bool { moda_assets::natural_source(src).unwrap_or(src).starts_with(MEDIA_PREFIX) }
+
 /// Movie and sequence paints bind by their publication key, including copies inside masks.
 fn missing_media(paint: &Value) -> bool {
-    paint["src"].as_str().is_some_and(|src| src.starts_with(MEDIA_PREFIX)
+    paint["src"].as_str().is_some_and(|src| media_key(src)
         && moda_assets::engine_seam::installed().is_none_or(|store| store.dimensions(src).is_none()))
 }
 
@@ -804,38 +964,51 @@ pub(super) enum MediaPublication { Frame, Missing }
 /// Image names own clocks and publication keys. Visible source pictures own decoders.
 pub(crate) struct Media {
     pub(super) files: crate::asset_revision::SourceFiles,
+    pub(super) publications: crate::canvas_images::Sources,
     /// Sound can resolve the same paints using metadata alone.
     pub(super) publish_assets: bool,
     pub(super) paints: Arc<crate::canvas_program::Paints>,
     images: Vec<MediaImage>,
     reader_items: Vec<usize>,
-    sources: Vec<crate::footage::Source>,
+    sources: Vec<crate::canvas_images::FrameReader>,
+    material_slots: crate::canvas_images::MaterialSlots,
+    _capture_sources: Vec<crate::canvas_images::FrameReader>,
     // (held source, displayed ordinal). Equal requests share immutable pixels.
     live: BTreeMap<(usize, usize), LivePicture>,
     device: crate::footage_canvas::CanvasDevice,
+    paint_device: Option<crate::footage::movie_upload::PaintDevice>,
     fps: vork_time::Time,
     max_side: u32,
-    /// Whether the canvas takes an image as its decoded texels, straight alpha, at its natural size: so for a
-    /// canvas that blends in another encoding than sRGB. For an sRGB canvas Moda's asset store prepares an
-    /// image as a browser prepares a bitmap: associated in 8 bits, and a still sized (a small or an oversized
-    /// one resampled on its sRGB bytes). A canvas in another encoding converts, associates and resamples in
-    /// that encoding, so nothing may round or filter the image's sRGB bytes first: a still is stored under
-    /// its natural key (`moda_assets::natural_key`), a footage frame unassociated.
+    /// A non-sRGB canvas converts straight source texels into its working
+    /// encoding before association. An sRGB canvas associates on preparation.
     decoded_texels: bool,
 }
 struct MediaImage {
     name: String,
     path: PathBuf,
+    color_space: Option<v2::ColorSpace>,
     src: Rc<String>,
     source: usize,
     size: [u32; 2],
     time: Option<vork_time::Clock>,
     frame: Option<usize>,
+    // A differently encoded capture can read this movie at the same sampled ordinal.
+    alternate: Option<(usize, Arc<crate::canvas_images::DirectFrame>)>,
+}
+impl MediaImage {
+    fn preparation_limit(&self, straight: bool, device_limit: u32) -> Result<u32> {
+        if !straight && crate::footage::is_sequence(&self.path) {
+            return Ok(device_limit.min(moda_assets::constants::live_max_texture_dimension()));
+        }
+        ensure!(self.size.iter().all(|&side| side <= device_limit),
+            crate::gpu_memory::DeviceLimit(format!("image {:?}: {}x{} exceeds this device's {device_limit} px texture limit; resize the source", self.name, self.size[0], self.size[1])));
+        Ok(device_limit)
+    }
 }
 #[derive(Clone)]
 struct LivePicture {
     decoder: Rc<RefCell<crate::footage_canvas::CanvasDecoder>>,
-    entry: moda_assets::AssetEntry,
+    frame: Arc<crate::canvas_images::DirectFrame>,
 }
 impl Drop for Media {
     fn drop(&mut self) {
@@ -843,20 +1016,60 @@ impl Drop for Media {
         if let Some(installed) = moda_assets::engine_seam::installed() {
             let mut store = (*installed).clone();
             for image in &self.images {
-                if Rc::strong_count(&image.src) == 1 { store.remove(&image.src); }
+                if Rc::strong_count(&image.src) == 1 {
+                    store.remove(&image.src);
+                    store.remove(&raster_key(&image.src, !self.decoded_texels));
+                }
             }
             moda_assets::engine_seam::install_store(std::sync::Arc::new(store));
         }
     }
 }
 /// Whether a canvas paint's image is sRGB as Moda's decoders read it: an sRGB upload that declares no other
-/// space. Canvas paints do not go through the colour decoder yet, so an embedded description is not read.
+/// space. A still or sequence frame can supply its own colour description.
 /// The decoded image is sRGB code values whatever encoding the canvas blends in: Moda's engine uploads it in
 /// that encoding (`working_color`).
 fn paint_is_srgb(image: &v2::Image) -> bool {
     image.is_srgb() && matches!(image.color_space, None | Some(v2::ColorSpace::Srgb))
 }
+pub(super) struct BitmapImages {
+    publications: crate::canvas_images::Sources,
+    paint_device: Option<crate::footage::movie_upload::PaintDevice>,
+    working: v2::WorkingColorSpace,
+}
+
+impl BitmapImages {
+    fn frame(&self, image: &moda_engine::paint::DecodedImage) -> Result<Arc<moda_assets::ImageFrame>> {
+        self.publications.brush(image, self.working, || if let Some(external) = &image.external {
+            let texture = external.texture.as_ref().context("missing published glyph brush texture")?;
+            self.paint_device.as_ref().context("missing canvas movie device")?.publish(
+                crate::footage::movie_upload::PaintPixels::Canvas(texture), Some(v2::WorkingColorSpace::Srgb), self.working, true)
+        } else {
+            let working = working_color(self.working);
+            let level = image::Rgba32FImage::from_fn(image.width, image.height, |x,y| {
+                let at = (y as usize * image.width as usize + x as usize)*4;
+                let rgba = image.rgba_premultiplied[at..at+4].try_into().unwrap();
+                image::Rgba(moda_engine::paint::draw::associated_texel(rgba, image.straight, working.as_ref()))
+            });
+            Ok(moda_assets::ImageFrame::new([image.width, image.height], crate::canvas_images::pack_levels(level,true)))
+        })
+    }
+
+}
+
 impl Media {
+    pub(super) fn bitmap_images(&self, working: v2::WorkingColorSpace) -> BitmapImages {
+        BitmapImages { publications: self.publications.clone(), paint_device: self.paint_device.clone(), working }
+    }
+
+    fn image_for_src(&self, src: &str) -> Option<&MediaImage> {
+        self.images.iter().find(|i| i.src.as_str() == src)
+    }
+
+    pub(super) fn frame_for_src(&self, src: &str) -> Option<usize> {
+        self.image_for_src(src).and_then(|image| image.frame)
+    }
+
     fn program(&self, name: &str) -> Result<PaintSource> {
         let binding = self.paints.bindings.get(name).with_context(|| format!("unknown path material {name:?}"))?;
         Ok(PaintSource::Program(*binding))
@@ -867,41 +1080,57 @@ impl Media {
     pub(crate) fn is_empty(&self) -> bool { self.images.is_empty() }
     #[cfg(test)]
     pub(crate) fn new(scene: &vork_scene::Scene, base: &Path) -> Result<Self> {
-        Self::with_readers(scene, base, None, &Default::default(), None)
+        Self::with_readers(scene, base, None, &Default::default(), None).map(|(media, _)| media)
     }
 
+    /// Bind the drawing's footage handles and return the path programs still
+    /// to install against its animation plan. Picture stages bind their own inputs.
     pub(super) fn with_readers(scene: &vork_scene::Scene, base: &Path,
         wanted: Option<&std::collections::HashSet<&str>>, opened: &crate::footage::Opened,
-        previous: Option<(&Self, &BTreeSet<&Path>)>) -> Result<Self> {
+        previous: Option<(&Self, &BTreeSet<&Path>)>) -> Result<(Self, BTreeSet<String>)> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut names = std::collections::BTreeSet::new();
+        let mut names = BTreeSet::new();
+        let mut materials = BTreeSet::new();
         let mut reader_items = Vec::new();
-        fn visit(media: &v2::MediaReaders<'_>, nodes: &[v2::Node], at: &mut usize,
-                 names: &mut std::collections::BTreeSet<String>, items: &mut Vec<usize>) {
-            for node in nodes {
-                let media_names = media.node_media(node);
-                if !media_names.is_empty() {
-                    items.push(*at);
-                    names.extend(media_names);
+        let readers = scene.media_readers();
+        let decoded_texels = scene.composition.as_ref().is_some_and(|c| c.working_space() != v2::WorkingColorSpace::Srgb);
+        let mut capture_names = BTreeSet::new();
+        let mut item = 0;
+        scene.visit_space_nodes(|node, _| {
+            if wanted.is_none_or(|set| set.contains(node.name.as_str())) {
+                let reads = scene.paint_reads();
+                let row = reads.stored_row(node);
+                for read in reads.for_row(row) {
+                    if let v2::PaintInput::Material(name) = &read.input { materials.insert(name.clone()); }
                 }
-                *at += 1;
-                visit(media, &node.children, at, names, items);
+                if wanted.is_none() {
+                    if node.composition.as_ref().is_some_and(|c| c.space == v2::Space::Canvas && !c.compositor.is_empty()
+                        && (c.working_space() != v2::WorkingColorSpace::Srgb) != decoded_texels) {
+                        // Includes keyed paints and named masks, even if this group first appears on a held ordinal.
+                        capture_names.extend(readers.media_sources(node));
+                    }
+                    let media = readers.direct_paint_media(row);
+                    if !media.is_empty() { names.extend(media); reader_items.push(item); }
+                }
             }
-        }
-        if wanted.is_none() {
-            visit(&scene.media_readers(), &scene.nodes, &mut 0, &mut names, &mut reader_items);
-        }
+            item += 1;
+        });
         let mut images = Vec::new();
         let mut sources = Vec::new();
-        let decoded_texels = scene.composition.as_ref().is_some_and(|composition| composition.working_space() != v2::WorkingColorSpace::Srgb);
+        let mut capture_sources = Vec::new();
         let previous = previous.filter(|(old, _)| old.decoded_texels == decoded_texels);
         let mut live = BTreeMap::new();
-        let mut by_path = BTreeMap::new();
+        let mut by_path = std::collections::HashMap::new();
         for name in names {
             let image = &scene.images[&name];
             ensure!(paint_is_srgb(image), "image {name:?}: a 2D paint reads sRGB images; an image in another colour space is not built yet");
-            let path = base.join(image.file.as_ref().expect("media file"));
+            let file = image.file.as_deref().expect("media file");
+            let path = base.join(file);
+            let media_error = |error| crate::source_error(error, || {
+                use vork_scene::v2::diagnostics::{file_reference, member};
+                file_reference(&format!("{}.file", member("images", &name)), file, &path)
+            }, |error| error);
             // A staged document owns its frame stamps. Its unchanged bindings can keep the
             // publication key and the immutable picture, including the decoder that can continue it.
             let held = previous.filter(|(_, files)| files.contains(path.as_path())).and_then(|(old, _)| {
@@ -909,49 +1138,63 @@ impl Media {
                 let img = &old.images[index];
                 (img.path == path && img.time == image.time).then_some((old, img))
             });
-            let key = if crate::footage::is_sequence(&path) { path.clone() } else { opened.revision(&path)?.original().to_owned() };
-            // Equal clocks can share pixels only when the canvas decodes them the same way.
-            // An explicit sRGB declaration can give a tagged HDR movie two different pictures.
-            let bind = |probed: &crate::footage::Source| -> Result<_> {
-                let map_hdr = probed.canvas_maps_hdr(image.color_space);
-                let binding = match by_path.entry((key, map_hdr)) {
-                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let size = match held { Some((_, img)) => img.size, None => probed.dimensions()? };
-                        let index = sources.len();
-                        sources.push(probed.canvas_copy(map_hdr));
-                        *entry.insert((index, size))
-                    }
-                };
-                let same_pixels = !matches!(probed, crate::footage::Source::Video(video) if video.map_hdr != map_hdr);
-                Ok((binding, same_pixels))
+            let owner = opened.paint_sources.bind(opened, &path, image.color_space,
+                held.map(|(old,img)| &old.sources[img.source].source)).map_err(media_error)?;
+            let held = held.filter(|(old, img)| Arc::ptr_eq(&old.sources[img.source].source, &owner));
+            let reader = owner.reader.lock().unwrap();
+            let color_space = image.color_space;
+            if capture_names.contains(&name) { capture_sources.push(owner.direct_reader(!decoded_texels, color_space)); }
+            let key = (Arc::as_ptr(&owner),color_space);
+            let (source,size) = match by_path.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let size = match held { Some((_, img)) => img.size, None => reader.dimensions().map_err(media_error)? };
+                    let source = sources.len();
+                    sources.push(owner.direct_reader(decoded_texels, color_space));
+                    *entry.insert((source,size))
+                }
             };
-            let ((source, size), same_pixels) = match held {
-                Some((old, img)) => bind(&old.sources[img.source]),
-                None => opened.read(&path, bind),
-            }?;
-            let (src, frame) = if let Some((old, img)) = held.filter(|_| same_pixels) {
+            drop(reader);
+            let (src, frame) = if let Some((old, img)) = held.filter(|(_, img)| img.color_space == color_space) {
                 if let Some(i) = img.frame && let Some(picture) = old.live.get(&(img.source, i)) {
                     live.entry((source, i)).or_insert_with(|| picture.clone());
                 }
                 (img.src.clone(), img.frame)
             } else {
-                (Rc::new(format!("{MEDIA_PREFIX}{id}/{}", images.len())), None)
+                (Rc::new(raster_key(&format!("{MEDIA_PREFIX}{id}/{}", images.len()), decoded_texels).into_owned()), None)
             };
-            images.push(MediaImage { src, name, path, source, size, time: image.time.clone(), frame });
+            images.push(MediaImage { src, name, path, color_space, source, size, time: image.time.clone(), frame, alternate: None });
         }
-        Ok(Self { paints: Default::default(), files: opened.files.clone(), publish_assets: wanted.is_none(), images, reader_items, sources, live,
-            device: Default::default(),
-            fps: scene.render.fps, max_side: u32::MAX, decoded_texels })
+        Ok((Self { paints: Default::default(), files: opened.files.clone(), publications: opened.paint_sources.clone(), publish_assets: wanted.is_none(), images, reader_items, sources, live,
+            device: Default::default(), paint_device: None, material_slots: Default::default(), _capture_sources: capture_sources,
+            fps: scene.render.fps, max_side: u32::MAX, decoded_texels }, materials))
+    }
+    pub(super) fn bind_materials(&mut self, scene: &v2::Scene, base: &Path, opened: &crate::footage::Opened, names: &[String]) -> Result<()> {
+        if self.publish_assets {
+            self.material_slots = crate::canvas_images::MaterialSlots::bind(scene,base,opened,names)?;
+        }
+        Ok(())
+    }
+    pub(super) fn adopt_materials(&mut self, next: &mut Self, renderer: &crate::Renderer) {
+        if self.paints.image_names != next.paints.image_names {
+            next.material_slots.prepare_gpu(renderer);
+            self.material_slots = std::mem::take(&mut next.material_slots);
+        }
+        self.paints = next.paints.clone();
+    }
+
+    pub(super) fn material_slots(&mut self, plan: &crate::animation::Plan, samples: &crate::animation::Samples,
+        time: &vork_time::exact::Germ, spaces: &[v2::WorkingColorSpace]) -> Result<Arc<crate::canvas_images::FrameImages>> {
+        self.material_slots.sample(plan, samples, time, self.fps, spaces, self.paint_device.as_ref())
     }
     pub(crate) fn prepare_gpu(&mut self, renderer: &crate::Renderer) -> Result<()> {
         let limit = renderer.device.limits().max_texture_dimension_2d;
         self.max_side = limit;
-        for image in &mut self.images {
-            ensure!(image.size.iter().all(|&side| side <= limit), crate::gpu_memory::DeviceLimit(format!("image {:?}: {}x{} exceeds this device's {limit} px texture limit; resize the source", image.name, image.size[0], image.size[1])));
-        }
-        for source in &mut self.sources { source.prepare_gpu(renderer); }
-        self.device = crate::footage_canvas::CanvasDevice::new(renderer, self.decoded_texels);
+        for image in &self.images { image.preparation_limit(self.decoded_texels, limit)?; }
+        for source in &self.sources { source.source.reader.lock().unwrap().prepare_gpu(renderer); }
+        self.material_slots.prepare_gpu(renderer);
+        self.device = crate::footage_canvas::CanvasDevice::new(renderer, false);
+        self.paint_device = Some(crate::footage::movie_upload::PaintDevice::new(renderer));
         Ok(())
     }
     /// Returns whether any publication appeared or disappeared (advancing its picture keeps the same binding).
@@ -962,15 +1205,16 @@ impl Media {
             if publication == MediaPublication::Missing && image.frame.is_some() { return Ok(image.frame); }
             if !needed(&image.src) { return Ok(None); }
             let time = plan.footage_time(samples, request, &image.name, image.time.as_ref())?;
-            time.map(|time| self.sources[image.source].frame_index_exact(&time, self.fps)).transpose()
+            time.map(|time| self.sources[image.source].source.reader.lock().unwrap().frame_index_exact(&time, self.fps)).transpose()
         }).collect::<Result<Vec<_>>>()?;
         if self.images.iter().zip(&wanted).all(|(image, &index)| image.frame == index) { return Ok(false); }
 
         // Reserve held pictures first. A moving clock cannot take the decoder of a frozen alias.
+        let mut available = self.live.clone();
         let mut next = BTreeMap::new();
         for (image, &index) in self.images.iter().zip(&wanted) {
             if let Some(key) = index.map(|i| (image.source, i))
-                && let Some(picture) = self.live.remove(&key) {
+                && let Some(picture) = available.remove(&key) {
                 next.insert(key, picture);
             }
         }
@@ -978,23 +1222,27 @@ impl Media {
             let Some(index) = index else { continue };
             let std::collections::btree_map::Entry::Vacant(slot) = next.entry((image.source, index)) else { continue };
             // Continue this clock's reader when possible, including across an alias handoff.
-            let old = image.frame.and_then(|i| self.live.remove(&(image.source, i))).or_else(|| {
-                let (&key, _) = self.live.range((image.source, 0)..=(image.source, usize::MAX)).next()?;
-                self.live.remove(&key)
+            let old = image.frame.and_then(|i| available.remove(&(image.source, i))).or_else(|| {
+                let (&key, _) = available.range((image.source, 0)..=(image.source, usize::MAX)).next()?;
+                available.remove(&key)
             });
-            let decoder = old.map(|picture| picture.decoder).unwrap_or_else(|| Rc::new(RefCell::new(self.device.decoder())));
-            let entry = decoder.borrow_mut().canvas_frame(&mut self.sources[image.source], index, self.decoded_texels,
-                self.max_side, image.size).with_context(|| format!("canvas image {:?}", image.name))?;
-            slot.insert(LivePicture { decoder, entry });
+            let decoder = old.map(|picture| picture.decoder).unwrap_or_else(|| Rc::new(RefCell::new(if self.decoded_texels { Default::default() } else { self.device.decoder() })));
+            let frame = self.sources[image.source].source.direct(Some(&mut decoder.borrow_mut()), index, self.decoded_texels,
+                image.preparation_limit(self.decoded_texels, self.max_side)?, image.size, image.color_space).with_context(|| format!("canvas image {:?}", image.name))?;
+            slot.insert(LivePicture { decoder, frame });
         }
         let bindings_changed = self.images.iter().zip(&wanted).any(|(img, next)| img.frame.is_some() != next.is_some());
         let mut store = moda_assets::engine_seam::installed().map(|s| (*s).clone()).unwrap_or_default();
         for (image, index) in self.images.iter_mut().zip(wanted) {
             if image.frame == index { continue; }
             if let Some(index) = index {
-                store.insert(image.src.as_ref().clone(), next[&(image.source, index)].entry.clone());
+                store.insert(image.src.as_ref().clone(), next[&(image.source, index)].frame.entry.clone());
             } else {
                 store.remove(&image.src);
+            }
+            if image.alternate.is_some() {
+                store.remove(&raster_key(&image.src, !self.decoded_texels));
+                if index.is_none() { image.alternate = None; }
             }
             image.frame = index;
         }
@@ -1002,6 +1250,51 @@ impl Media {
         self.live = next;
         Ok(bindings_changed)
     }
+
+    /// A different worker or an edited installation can replace the shared store.
+    /// Restore our held, immutable frames before planning a look at the same ordinal.
+    pub(super) fn restore_frames(&self) {
+        if self.live.is_empty() { return; }
+        let installed = moda_assets::engine_seam::installed();
+        let mut updates = None;
+        for image in &self.images {
+            let Some(index) = image.frame else { continue };
+            if installed.as_ref().is_some_and(|store| store.dimensions(&image.src).is_some()) { continue; }
+            let store = updates.get_or_insert_with(|| installed.as_deref().cloned().unwrap_or_default());
+            store.insert(image.src.as_ref().clone(), self.live[&(image.source, index)].frame.entry.clone());
+        }
+        if let Some(store) = updates { moda_assets::engine_seam::install_store(Arc::new(store)); }
+    }
+
+    /// Install only the other raster preparations a visible group actually samples.
+    pub(super) fn capture_rasters(&mut self, keys: &BTreeSet<String>, natural: bool) -> Result<()> {
+        let mut stills = BTreeSet::new();
+        let mut frames = Vec::new();
+        let installed = moda_assets::engine_seam::installed();
+        for key in keys {
+            let alternate = raster_key(key, natural).into_owned();
+            if !media_key(key) {
+                if !installed.as_ref().is_some_and(|store| store.dimensions(&alternate).is_some()) { stills.insert(alternate); }
+                continue;
+            }
+            let Some(image) = self.images.iter_mut().find(|image| image.src.as_str() == key) else { continue };
+            let Some(index) = image.frame else { continue };
+            if image.alternate.as_ref().is_some_and(|(i, _)| *i == index)
+                && installed.as_ref().is_some_and(|s| s.dimensions(&alternate).is_some()) { continue; }
+            let frame = self.sources[image.source].source.direct(None, index, natural, image.preparation_limit(natural, self.max_side)?, image.size, image.color_space)
+                .with_context(|| format!("canvas image {:?}", image.name))?;
+            frames.push((alternate, frame.entry.clone()));
+            image.alternate = Some((index, frame));
+        }
+        install_image_keys(&self.files, &self.publications, &stills)?;
+        if !frames.is_empty() {
+            let mut store = moda_assets::engine_seam::installed().map(|s| (*s).clone()).unwrap_or_default();
+            for (key, entry) in frames { store.insert(key, entry); }
+            moda_assets::engine_seam::install_store(Arc::new(store));
+        }
+        Ok(())
+    }
+
 }
 
 pub(crate) fn resolve_animated_paint(images: &v2::Table<v2::Image>, base: &Path, bounds: [f64;4], paint: &crate::animation::style::Paint, media: &Media) -> Result<PaintSource> {
@@ -1010,8 +1303,8 @@ pub(crate) fn resolve_animated_paint(images: &v2::Table<v2::Image>, base: &Path,
                 P::None => PaintSource::None,
                 P::Color(c) => PaintSource::Color(*c),
                 P::Material(name) => media.program(name)?,
-                P::Image(v) => PaintSource::Moda(image_paint(images,base,&serde_json::from_value(v.clone())?,bounds,media)?),
-                P::Gradient(s) => PaintSource::Moda(gradient_paint(s,bounds)?),
+                P::Image(v) => PaintSource::Moda(Arc::new(image_paint(images,base,&serde_json::from_value(v.clone())?,bounds,media)?)),
+                P::Gradient(s) => PaintSource::Moda(Arc::new(gradient_paint(s,bounds)?)),
                 P::Mix(a,b,t) => {
                     let value=if let (P::Gradient(a),P::Gradient(b))=(a.as_ref(),b.as_ref()) {
                         interpolate_gradient(a,b,*t,bounds)?
@@ -1019,7 +1312,7 @@ pub(crate) fn resolve_animated_paint(images: &v2::Table<v2::Image>, base: &Path,
                         let (PaintSource::Moda(a),PaintSource::Moda(b))=(resolve_animated_paint(images,base,bounds,a,media)?,resolve_animated_paint(images,base,bounds,b,media)?) else {unreachable!("only gradients form a paint mix")};
                         mix_gradient_values(&a,&b,*t,bounds)?
                     };
-                    PaintSource::Moda(value)
+                    PaintSource::Moda(Arc::new(value))
                 }
             })
         }
@@ -1040,10 +1333,10 @@ impl PathItem {
 }
 
 pub(crate) fn blend_paint(a:&PaintSource,b:&PaintSource,t:f32,bounds:[f64;4])->Result<PaintSource> {
-    if t<=0. || a==b {return Ok(a.clone())} if t>=1. {return Ok(b.clone())}
+    if t<=0. {return Ok(a.clone())} if t>=1. {return Ok(b.clone())} if a==b {return Ok(a.clone())}
     Ok(match (a,b) {
         (PaintSource::Color(a),PaintSource::Color(b))=>PaintSource::Color(crate::animation::style::color_mix(*a,*b,t)),
-        (PaintSource::Moda(a),PaintSource::Moda(b)) if a["stops"].is_array() && b["stops"].is_array()=>PaintSource::Moda(mix_gradient_values(a,b,t,bounds)?),
+        (PaintSource::Moda(a),PaintSource::Moda(b)) if a["stops"].is_array() && b["stops"].is_array()=>PaintSource::Moda(Arc::new(mix_gradient_values(a,b,t,bounds)?)),
         _=>if t<0.5 {a.clone()}else{b.clone()},
     })
 }
@@ -1159,8 +1452,7 @@ fn still_paint_source(key: &str) -> (&str, bool, bool) {
 }
 
 /// An image paint (`{image, fit}`) as Moda's: CSS `object-fit` in the path's box, or, without `fit`, the image at
-/// its natural size from the box's top-left corner, repeated (the image's `wrap_s` and `wrap_t`, glTF's
-/// `repeat` by default, as a CSS background repeats).
+/// its natural size from the box's top-left corner, addressed by the image's wraps.
 fn image_paint(images: &v2::Table<v2::Image>, base: &Path, paint: &v2::ImagePaint, bounds: [f64; 4], media: &Media) -> Result<Value> {
     let image = images.get(&paint.image).with_context(||format!("unknown image {:?}",paint.image))?;
     ensure!(image.render.is_none(), "a rendered image as a 2D paint is not built yet; give a file");
@@ -1198,16 +1490,20 @@ fn image_paint(images: &v2::Table<v2::Image>, base: &Path, paint: &v2::ImagePain
             let source = if image.color_space == Some(v2::ColorSpace::Srgb) {
                 format!("{EXPLICIT_SRGB_PAINT}{source}")
             } else { source };
-            let source = if media.decoded_texels { moda_assets::natural_key(&source) } else { source };
+            let source = raster_key(&source, media.decoded_texels).into_owned();
             (width, height, source)
         }
     };
+    let limit = moda_assets::constants::live_max_texture_dimension();
+    if !media.decoded_texels && !v2::is_movie_path(&path) && nw.max(nh) > limit {
+        crate::warnings::dropped("canvas_image_resized",
+            serde_json::json!({"file": path, "size": [nw, nh]}),
+            format!("resizing to the {limit} px texture cap before sampling; reduce the source dimensions to sample its original texels"));
+    }
     let (nw, nh) = (f64::from(nw), f64::from(nh));
     let [x0, y0, x1, y1] = bounds;
     let placement = match paint.fit {
         None => {
-            ensure!(image.wrap_s == v2::Wrap::Repeat && image.wrap_t == v2::Wrap::Repeat,
-                "an image paint without fit repeats; wrap_s and wrap_t other than repeat are not built yet");
             json!({"fit": "tile", "offset": {"x": x0, "y": y0}, "scale": {"x": 1, "y": 1}, "repeat": "repeat", "naturalSize": {"width": nw, "height": nh}})
         }
         Some(v2::Fit::None) => json!({"fit": "crop", "offset": {"x": x0 + (x1 - x0 - nw) / 2., "y": y0 + (y1 - y0 - nh) / 2.},
@@ -1215,12 +1511,27 @@ fn image_paint(images: &v2::Table<v2::Image>, base: &Path, paint: &v2::ImagePain
         Some(fit) => json!({"fit": match fit { v2::Fit::Contain => "contain", v2::Fit::Cover => "cover", _ => "fill" },
             "naturalSize": {"width": nw, "height": nh}}),
     };
-    Ok(json!({"type": "image", "src": src, "placement": placement}))
+    let wrap = if paint.fit.is_some() { v2::Wrap::ClampToEdge } else { v2::Wrap::Repeat };
+    let placement_default = v2::Sampler { wrap_s: wrap, wrap_t: wrap, ..Default::default() };
+    let sampler = v2::Sampler {
+        wrap_s: image.wrap_s.unwrap_or(wrap),
+        wrap_t: image.wrap_t.unwrap_or(wrap),
+        ..image.sampler()
+    };
+    let mut paint = json!({"type": "image", "src": src, "placement": placement});
+    if sampler != placement_default {
+        paint["sampler"] = json!(sampler);
+    }
+    Ok(paint)
 }
 
 /// The output's page: a Moda document page of `size` px with the canvas's background as its fill.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct Page {
+    /// Frequently updated leaves keep individual physical destinations.
+    pub keyed: Option<Arc<std::collections::HashSet<usize>>>,
+    #[cfg(any(test, feature = "packing-oracle"))]
+    pub packing: bool,
     pub size: [u32; 2],
     /// Canvas units to output px (per axis) and the offset, from `viewBox` and `preserveAspectRatio`.
     pub scale: [f64; 2],
@@ -1232,8 +1543,38 @@ pub(crate) struct Page {
     pub working: Option<moda_engine::working_color::WorkingColor>,
 }
 
+pub(crate) const MIN_PACKED_PATHS: usize = 32;
+
+impl Page {
+    /// Source revisions can reuse the output target across a change in which
+    /// leaves have animation tracks. Draw encoding is private to the recorder.
+    pub(super) fn same_output(&self, other: &Self) -> bool {
+        self.size == other.size && self.scale == other.scale && self.offset == other.offset
+            && self.background == other.background && self.working == other.working
+    }
+}
+
+/// Form and binding tables use compact slots. Draw, text and paint records
+/// continue to identify items by their original document index.
+enum RowItems {
+    Document(usize),
+    Scope(Vec<usize>),
+}
+impl RowItems {
+    fn len(&self) -> usize {
+        match self { Self::Document(len) => *len, Self::Scope(items) => items.len() }
+    }
+    fn slot(&self, item: usize) -> usize {
+        match self { Self::Document(_) => item, Self::Scope(items) => items.binary_search(&item).expect("row outside its scope") }
+    }
+    fn items(&self) -> impl Iterator<Item=usize> + '_ {
+        (0..self.len()).map(|slot| match self { Self::Document(_) => slot, Self::Scope(items) => items[slot] })
+    }
+}
+
 /// One frame's Moda nodes, typed: no JSON text or JSON tree is built for them.
 struct Lowered {
+    packing: packing::Packing,
     /// The document without its nodes: the page, the config and the layout fields.
     envelope: Map,
     /// Each Moda node's fields, with its path geometry when vork holds that compact (the fields then keep
@@ -1243,18 +1584,19 @@ struct Lowered {
     bindings: Vec<Bound>,
     /// Items whose painted body the writer emitted inside a mask source.
     mask_paint_items: Vec<usize>,
-    /// How many canvas items were lowered.
-    items: usize,
+    shared_mask_transforms: BTreeMap<usize, [u64; 5]>,
+    items: RowItems,
 }
 impl Lowered {
     /// The canvas emits supported nodes in installation order, so its row handles survive hydration.
-    fn load(self) -> Result<(moda_scene::Scene, Bindings)> {
+    fn load(self) -> Result<(moda_scene::Scene, Bindings, packing::Packing)> {
         let count = self.nodes.len();
         ensure!(u32::try_from(count).is_ok(), "canvas exceeds the scene row limit");
-        let scene = moda_scene::Scene::load_nodes(self.envelope, self.nodes)?;
+        let mut scene = moda_scene::Scene::load_nodes(self.envelope, self.nodes)?;
+        for range in self.packing.ranges.values() { scene.set_path_instances(range.row, range.run.clone()); }
         ensure!(scene.doc().nodes.len() == count, "canvas install dropped a lowered row");
-        let bindings = Bindings::new(self.bindings, self.items, self.mask_paint_items);
-        Ok((scene, bindings))
+        let bindings = Bindings::new(self.bindings, self.items, self.mask_paint_items, self.shared_mask_transforms);
+        Ok((scene, bindings, self.packing))
     }
     /// The nodes as Moda holds them before hydration.
     #[cfg(test)]
@@ -1274,7 +1616,10 @@ struct Bound {
 }
 /// Every binding of the installed scene, by item.
 struct Bindings {
+    items: RowItems,
     mask_paint_items: Vec<usize>,
+    /// Both placement chains that justified sharing, so a later move can split the source.
+    shared_mask_transforms: BTreeMap<usize, [u64; 5]>,
     /// Sorted by item; each item's bindings keep the order the writer made them in.
     list: Vec<Bound>,
     /// Item `i`'s bindings are `list[first[i]..first[i + 1]]`.
@@ -1285,16 +1630,17 @@ struct Bindings {
     fed: Vec<u32>,
 }
 impl Bindings {
-    fn new(mut list: Vec<Bound>, items: usize, mask_paint_items: Vec<usize>) -> Self {
+    fn new(mut list: Vec<Bound>, ids: RowItems, mask_paint_items: Vec<usize>, shared_mask_transforms: BTreeMap<usize, [u64; 5]>) -> Self {
         // Stable: an item's bindings stay in the writer's order.
+        let items = ids.len();
         list.sort_by_key(|bound| bound.item);
         let mut first = vec![0u32; items + 1];
-        for bound in &list { first[bound.item + 1] += 1; }
+        for bound in &list { first[ids.slot(bound.item) + 1] += 1; }
         for item in 0..items { first[item + 1] += first[item]; }
         let mut fed_first = vec![0u32; items + 1];
         for bound in &list {
             if let BoundField::Effects(effect) = &bound.field {
-                for &item in &effect.transforms { fed_first[item + 1] += 1; }
+                for &item in &effect.transforms { fed_first[ids.slot(item) + 1] += 1; }
             }
         }
         for item in 0..items { fed_first[item + 1] += fed_first[item]; }
@@ -1303,19 +1649,22 @@ impl Bindings {
         for (at, bound) in list.iter().enumerate() {
             if let BoundField::Effects(effect) = &bound.field {
                 for &item in &effect.transforms {
-                    fed[next[item] as usize] = at as u32;
-                    next[item] += 1;
+                    let slot = ids.slot(item);
+                    fed[next[slot] as usize] = at as u32;
+                    next[slot] += 1;
                 }
             }
         }
-        Self { list, first, fed_first, fed, mask_paint_items }
+        Self { items: ids, list, first, fed_first, fed, mask_paint_items, shared_mask_transforms }
     }
     /// Where `item`'s bindings sit in `list`.
     fn of(&self, item: usize) -> std::ops::Range<usize> {
+        let item = self.items.slot(item);
         self.first[item] as usize..self.first[item + 1] as usize
     }
     /// The effects bindings `item`'s transform feeds, as indices into `list`.
     fn fed_by(&self, item: usize) -> &[u32] {
+        let item = self.items.slot(item);
         &self.fed[self.fed_first[item] as usize..self.fed_first[item + 1] as usize]
     }
 }
@@ -1466,25 +1815,34 @@ impl Form {
 }
 
 /// One frame's Moda document.
-fn write_document(page: &Page, nodes: &[&Node], values: &[Values]) -> Result<Lowered> {
-    let items = nodes.len();
-    let mut out = Writer { nodes, values, list: Vec::new(), children: vec![Vec::new(); nodes.len()], bindings: Vec::new(), transform_path: Vec::new(), masks: 0, mask_paint_items: BTreeSet::new() };
-    for (i, node) in nodes.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            out.children[parent].push(i);
-        }
-    }
-    // A node named by clip-path or mask is not painted on its own (SVG: clipPath and mask contents).
+fn write_document(page: &Page, nodes: &[&Node], values: &[Values], old: Option<&packing::Packing>) -> Result<Lowered> {
+    let packing = packing::Packing::build(page, nodes, values, old);
+    let mut interior = vec![false; nodes.len()];
+    for (&first, range) in &packing.ranges { interior[first + 1..range.end].fill(true); }
+    let mut children = vec![Vec::new(); nodes.len()];
     let mut referenced = vec![false; nodes.len()];
-    for node in nodes {
-        for target in [node.clip_path, node.mask].into_iter().flatten() {
-            referenced[target] = true;
-        }
+    for (i, node) in nodes.iter().enumerate() {
+        if !interior[i] && let Some(parent) = node.parent { children[parent].push(i); }
+        for source in [node.clip_path, node.mask].into_iter().flatten() { referenced[source] = true; }
     }
+    let roots = (0..nodes.len()).filter(|&i| nodes[i].parent.is_none() && !interior[i]);
+    write_scope(page, &|i| nodes[i], values, RowItems::Document(nodes.len()), roots, &|i| &children[i], &referenced, packing)
+}
+
+fn write_scope<'a>(page: &Page, node: &dyn Fn(usize) -> &'a Node, values: &[Values], items: RowItems,
+    candidates: impl Iterator<Item=usize>, children: &dyn Fn(usize) -> &'a [usize], referenced: &[bool], mut packing: packing::Packing) -> Result<Lowered> {
+    let mut out = Writer {
+        packing: &mut packing, natural: page.working.is_some(), node, values, list: Vec::new(), children,
+        bindings: Vec::new(), transform_path: Vec::new(), mask_paint_items: BTreeSet::new(),
+        masks: Default::default(),
+        page_affine: moda_scene::transform::from_trs(moda_scene::types::Transform2D {
+            x: page.offset[0], y: page.offset[1], rotation: 0., scale_x: page.scale[0], scale_y: page.scale[1],
+        }),
+    };
     let mut roots = Vec::new();
-    for i in (0..nodes.len()).filter(|&i| nodes[i].parent.is_none() && !referenced[i]) {
+    for i in candidates.filter(|&i| !referenced[i]) {
         let id = format!("n{i}");
-        if out.node(i, &id, &referenced, &mut Vec::new(), glam::DMat2::from_diagonal(glam::DVec2::from_array(page.scale)))?.is_some() {
+        if out.node(i, &id, referenced, glam::DMat2::from_diagonal(glam::DVec2::from_array(page.scale)))?.is_some() {
             roots.push(id);
         }
     }
@@ -1507,23 +1865,47 @@ fn write_document(page: &Page, nodes: &[&Node], values: &[Values]) -> Result<Low
     let mut geometry: Vec<Option<Arc<CompactPoints>>> = vec![None; out.list.len()];
     for binding in &out.bindings {
         if !matches!(binding.field, BoundField::Path { .. } | BoundField::Geometry) { continue; }
-        let Kind::Path(path) = &nodes[binding.item].kind else { continue };
+        let Kind::Path(path) = &node(binding.item).kind else { continue };
         let row = binding.row as usize;
         if let Points::Compact(points) = &path.points {
             if out.list[row]["points"].is_null() { geometry[row] = Some(points.clone()); }
+        }
+    }
+    // Rows are written children first. Opacity can prune a subtree only when drawing it
+    // has no paint error side effect. Keep this property on the installed rows across edits.
+    if items.items().any(|item| match &node(item).kind {
+        Kind::Text { programmed, .. } => *programmed,
+        Kind::Path(path) => matches!(path.fill, PaintSource::Program(_)) || matches!(path.stroke, PaintSource::Program(_)),
+        _ => false,
+    }) {
+        let mut checked = BTreeSet::new();
+        for row in &mut out.list {
+            let text = row["vorkText"].as_array().and_then(|v| v.first()?.as_u64())
+                .is_some_and(|i| matches!(node(i as usize).kind, Kind::Text { programmed: true, .. }));
+            let path = ["fills", "strokes"].iter().any(|key| row[*key].as_array()
+                .is_some_and(|layers| layers.iter().any(|layer| layer["paint"]["type"].as_str() == Some("program"))));
+            let child = row["children"].as_array().is_some_and(|children| children.iter()
+                .filter_map(Value::as_str).any(|id| checked.contains(id)));
+            let mask = row["clipMaskNodeId"].as_str().is_some_and(|id| checked.contains(id));
+            if text || path || child || mask {
+                checked.insert(row["id"].as_str().unwrap().to_owned());
+                row["evaluatesPaint"] = true.into();
+            }
         }
     }
     let nodes = out.list.into_iter().zip(geometry).map(|(node, points)| match node {
         Value::Object(fields) => (fields, points),
         _ => unreachable!("every written node is an object"),
     }).collect();
-    Ok(Lowered { envelope, nodes, bindings: out.bindings, items, mask_paint_items: out.mask_paint_items.into_iter().collect() })
+    Ok(Lowered { envelope, nodes, bindings: out.bindings, items,
+        mask_paint_items: out.mask_paint_items.into_iter().collect(),
+        shared_mask_transforms: out.masks.shared_transforms, packing })
 }
 
 /// The frame's document as JSON, for tests that read what the writer lowers.
 #[cfg(test)]
 pub(super) fn document(page: &Page, nodes: &[&Node], values: &[Values]) -> Result<serde_json::Value> {
-    let lowered = write_document(page, nodes, values)?;
+    let lowered = write_document(page, nodes, values, None)?;
     let mut document = lowered.envelope;
     let nodes: Vec<Value> = Lowered::raw_nodes(lowered.nodes).map(|node| Value::Object(node.into_json_map())).collect();
     document.insert("nodes".into(), Value::Array(nodes));
@@ -1542,6 +1924,7 @@ static RETAINED_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// last frame to compare the next against. The evaluation names the items it changed; a field is compared, where
 /// it is compared at all, with the row that holds it.
 pub(crate) struct Retained {
+    packing: packing::Packing,
     background: Option<[f32;4]>,
     /// The form each item's Moda nodes were lowered in.
     forms: Vec<Form>,
@@ -1588,6 +1971,14 @@ impl Retained {
             let bounds = std::cell::OnceCell::new();
             let mut owner = moda_engine::residency::drawitem_node_id(draw)
                 .map(moda_engine::paint::layers::layer_owner_id);
+            if let Some(id) = owner
+                && let Some(first) = id.strip_prefix('n').and_then(|id| id.parse().ok())
+                && let Some(range) = self.packing.ranges.get(&first)
+                && let Some(parent) = self.scene.node_canvas_affine(id) {
+                let extent = packing::Packing::measure(range, first, [parent.e, parent.f], wanted, &mut boxes);
+                bounds.set(extent).unwrap();
+                owner = self.scene.parent_map().get(id).map(String::as_str);
+            }
             while let Some(id) = owner {
                 // Lowered authored items are n{index}. Paint wrappers and the page
                 // have other ids and contribute through their authored ancestors.
@@ -1604,12 +1995,16 @@ impl Retained {
     }
 
     pub fn new(page: &Page, nodes: &[&Node], values: &[Values]) -> Result<Self> {
-        let (mut scene, bindings) = write_document(page, nodes, values)?.load()?;
+        Self::from_lowered(page, write_document(page, nodes, values, None)?, |i| nodes[i], values)
+    }
+
+    fn from_lowered<'a>(page: &Page, lowered: Lowered, node: impl Fn(usize) -> &'a Node, values: &[Values]) -> Result<Self> {
+        let (mut scene, bindings, packing) = lowered.load()?;
         let hashes = Default::default();
         let moved = scene.subscribe(moda_scene::stamps::Group::Placement);
         let painted = scene.subscribe(moda_scene::stamps::Group::Paint);
         let content = scene.subscribe(moda_scene::stamps::Group::Content);
-        Ok(Self { background:page.background, forms: nodes.iter().zip(values).map(|(node, v)| Form::of(node, v)).collect(), scene, hashes, bindings, caches: Default::default(), id: RETAINED_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), plan_index: Default::default(),
+        Ok(Self { packing, background:page.background, forms: bindings.items.items().map(|i| Form::of(node(i), &values[i])).collect(), scene, hashes, bindings, caches: Default::default(), id: RETAINED_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), plan_index: Default::default(),
             planned_at: None, plan_revision: None, full_plans: 0, moved, painted, content,
             placeable: None, pending_placements: Vec::new(), placement_frames: 0, write_frames: 0, installs: 0 })
     }
@@ -1642,16 +2037,17 @@ impl Retained {
 
     /// Lower the canvas again and install the scene that makes: the path of the first install, with every row
     /// dirty. The new scene continues the old one's clock and dirty lists, and everything made before is stale.
-    fn install(&mut self, page: &Page, nodes: &[&Node], values: &[Values]) -> Result<()> {
+    fn install<'a>(&mut self, page: &Page, lowered: Lowered, node: impl Fn(usize) -> &'a Node, values: &[Values]) -> Result<()> {
         crate::canvas_host_memory::require_serial_growth()?;
-        let (mut scene, bindings) = write_document(page, nodes, values)?.load()?;
+        let (mut scene, bindings, packing) = lowered.load()?;
         scene.continue_stamps_from(&self.scene);
         self.scene = scene;
         self.hashes = Default::default();
+        self.packing = packing;
         self.bindings = bindings;
         self.placeable = None;
         self.background = page.background;
-        self.forms = nodes.iter().zip(values).map(|(node, v)| Form::of(node, v)).collect();
+        self.forms = self.bindings.items.items().map(|i| Form::of(node(i), &values[i])).collect();
         self.installs += 1;
         Ok(())
     }
@@ -1684,20 +2080,37 @@ impl Retained {
     /// Returns false, having changed nothing, when a changed item would be lowered in another form (which Moda
     /// nodes there are changes): the caller then calls [`Self::update`], which installs.
     pub fn write<'a>(&mut self, page: &Page, node: impl Fn(usize) -> &'a Node, values: &[Values], changed: &[(usize, u8)]) -> Result<bool> {
-        if self.background != page.background || self.forms.len() != values.len() { return Ok(false); }
+        if self.background != page.background || matches!(self.bindings.items, RowItems::Document(n) if n != values.len()) { return Ok(false); }
+        if changed.iter().any(|&(item, what)| what & change::TRANSFORM != 0
+            && self.bindings.shared_mask_transforms.get(&item).is_some_and(|old|
+                *old != placement_numbers(&values[item].transform).map(f64::to_bits))) {
+            return Ok(false);
+        }
         // A transform changes an item's form only through a zero scale: that alone is asked of a moved item.
         // Anything else of the item can change its form, and is asked whole.
         let zero = |v: &Values| v.transform.scale[0] == 0. || v.transform.scale[1] == 0.;
         if changed.iter().any(|&(item, what)| {
-            if what & (change::REST | change::FILTER) != 0 { !self.forms[item].holds(node(item), &values[item]) }
-            else { what & change::SCALE != 0 && self.forms[item].shape.zero_scale != zero(&values[item]) }
+            if what & (change::REST | change::FILTER) != 0 { !self.forms[self.bindings.items.slot(item)].holds(node(item), &values[item]) }
+            else { what & change::SCALE != 0 && self.forms[self.bindings.items.slot(item)].shape.zero_scale != zero(&values[item]) }
         }) {
             return Ok(false);
         }
+        let Some(edits) = self.packing.edits(page, &node, values, changed) else {
+            // Only the physical partition changed. Keep the session target and
+            // installation while replacing its rows, including unchanged pages.
+            let nodes: Vec<_> = (0..values.len()).map(node).collect();
+            self.install(page, write_document(page, &nodes, values, Some(&self.packing))?, |i| nodes[i], values)?;
+            return Ok(true);
+        };
         let _profile = moda_engine::prof::span("canvas.plan.update.writes");
         self.refresh_placeable();
         let (mut placements, mut rows) = (false, false);
         let before = self.scene.stamps().clock();
+        for (first, run) in edits {
+            let range = self.packing.ranges.get_mut(&first).unwrap();
+            rows |= self.scene.set_path_instances(range.row, run.clone());
+            range.run = run;
+        }
         // The effects bindings this batch touches, each written once after the items: an effect under several
         // moved ancestors reads all of their transforms as they now stand, whichever of them named it.
         let mut pending = std::mem::take(&mut self.pending_placements);
@@ -1802,8 +2215,8 @@ impl Retained {
                             }
                         }
                         BoundField::World => {
-                            let (src, size) = new.world.as_ref().expect("a world without a picture is another form");
-                            fields.set_known(K::Fills, world_fill(src, *size));
+                            let picture = new.world.as_ref().expect("a world without a picture is another form");
+                            fields.set_known(K::Fills, world_fill(&picture.src, picture.size));
                         }
                         BoundField::Text { sub } => {
                             let content = json!([item as u64, *sub as u64, new.text_revision]);
@@ -1822,7 +2235,7 @@ impl Retained {
                         BoundField::TextPaint { part } => {
                             if let Some(TextPart::Paint { paint, size, bounds, .. }) = text_part(&new.text_composition, part) {
                                 fields.set_known(K::Points, Value::Array(rect_points(*bounds)));
-                                fields.set_known(K::Fills, json!([{"id": "fill", "paint": expanded_paint(paint, [0., 0., size[0], size[1]], *bounds)}]));
+                                fields.set_known(K::Fills, json!([{"id": "fill", "paint": raster_paint(expanded_paint(paint, [0., 0., size[0], size[1]], *bounds), page.working.is_some())}]));
                             }
                         }
                         BoundField::TextFade { part } => {
@@ -1843,8 +2256,7 @@ impl Retained {
                                 }
                                 let v = new.path.unwrap_or(path.values);
                                 let (fill, stroke) = paints.get_or_insert_with(|| {
-                                    let writer = Writer { nodes: &[], values, list: Vec::new(), children: Vec::new(), bindings: Vec::new(), transform_path: Vec::new(), masks: 0, mask_paint_items: BTreeSet::new() };
-                                    writer.path_paints(item, path, &v)
+                                    Writer::path_paints(page.working.is_some(), item, path, &v)
                                 });
                                 // Each part's share of the paints, as `Writer::body_inner` gives it.
                                 match part {
@@ -1922,8 +2334,30 @@ impl Retained {
             if self.write(page, |item| nodes[item], values, &every)? { return Ok(()); }
         }
         let _install_profile = moda_engine::prof::span("canvas.plan.update.install");
-        self.install(page, nodes, values)
+        self.install(page, write_document(page, nodes, values, Some(&self.packing))?, |i| nodes[i], values)
     }
+
+    /// Bring just the group's drawing rows to this sample. Named sources can
+    /// have global indices outside the group's storage subtree.
+    pub(super) fn update_scope<'a>(slot: &mut Option<Self>, page: &Page, node: impl Fn(usize) -> &'a Node,
+        values: &[Values], items: &[usize], roots: &[usize], children: impl Fn(usize) -> &'a [usize], referenced: &[bool]) -> Result<()> {
+        if let Some(scene) = slot.as_mut()
+            && matches!(&scene.bindings.items, RowItems::Scope(old) if old == items) {
+            let changed: Vec<_> = items.iter().map(|&i| (i, change::ALL)).collect();
+            if scene.write(page, &node, values, &changed)? { return Ok(()); }
+        }
+        let lowered = write_scope(page, &node, values, RowItems::Scope(items.to_vec()), roots.iter().copied(), &children, referenced, Default::default())?;
+        match slot {
+            Some(scene) => scene.install(page, lowered, node, values),
+            None => { *slot = Some(Self::from_lowered(page, lowered, node, values)?); Ok(()) }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Picture {
+    pub src: String,
+    pub size: [u32; 2],
 }
 
 fn world_fill(src: &str, [w, h]: [u32; 2]) -> Value {
@@ -1931,17 +2365,83 @@ fn world_fill(src: &str, [w, h]: [u32; 2]) -> Value {
         "placement": {"fit": "fill", "naturalSize": {"width": w, "height": h}}}, "opacity": 1}])
 }
 
-struct Writer<'a> {
-    nodes: &'a [&'a Node],
-    values: &'a [Values],
+struct Writer<'frame, 'source> {
+    packing: &'frame mut packing::Packing,
+    natural: bool,
+    node: &'frame dyn Fn(usize) -> &'source Node,
+    values: &'frame [Values],
     list: Vec<Value>,
-    children: Vec<Vec<usize>>,
+    children: &'frame dyn Fn(usize) -> &'source [usize],
     bindings: Vec<Bound>,
     transform_path: Vec<usize>,
-    /// How many mask copies enclose the node being written. A node is written once outside masks, and once
-    /// for every node that names it (or an ancestor) as a clip or mask.
-    masks: usize,
+    page_affine: moda_scene::types::Affine,
+    masks: MaskSources,
     mask_paint_items: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MaskPlacement {
+    canvas: [u64; 6],
+    effect_linear: [u64; 4],
+}
+
+#[derive(Default)]
+struct MaskSources {
+    definitions: BTreeMap<(usize, bool, MaskPlacement), Option<MaskDefinition>>,
+    active: BTreeSet<(usize, bool)>,
+    shared_transforms: BTreeMap<usize, [u64; 5]>,
+    expansion: MaskExpansion,
+    next_id: usize,
+}
+
+struct MaskDefinition {
+    id: String,
+    transform_path: Vec<usize>,
+}
+
+struct MaskUse {
+    id: String,
+    owns_source: bool,
+}
+
+/// Distinct placements of nested sources can expand exponentially. Check the
+/// host while lowering them, using observed resident growth between checks.
+#[derive(Default)]
+struct MaskExpansion {
+    visits: usize,
+    memory: Option<MaskExpansionMemory>,
+}
+
+struct MaskExpansionMemory {
+    monitor: vork_slang::host_memory::Monitor,
+    first: vork_slang::host_memory::Sample,
+    previous: vork_slang::host_memory::Sample,
+}
+
+impl MaskExpansion {
+    fn check(&mut self, item: usize) -> Result<()> {
+        self.visits += 1;
+        // Sample at intervals so the host check stays off the ordinary draw path.
+        if self.visits % 256 != 0 { return Ok(()); }
+        if self.memory.is_none() {
+            self.memory = vork_slang::host_memory::Monitor::new().and_then(|monitor| {
+                let sample = monitor.sample()?;
+                Some(MaskExpansionMemory { monitor, first: sample, previous: sample })
+            });
+        }
+        let Some(memory) = &mut self.memory else { return Ok(()) };
+        let Some(sample) = memory.monitor.sample() else { return Ok(()) };
+        let mut available = sample.available;
+        if cfg!(target_os = "macos") {
+            // XNU can return cached free-page counts while our RSS has grown.
+            available = available.min(memory.first.available.saturating_sub(sample.rss.saturating_sub(memory.first.rss)));
+        }
+        let growth = sample.rss.saturating_sub(memory.previous.rss);
+        ensure!(available > 0 && growth <= available,
+            "clip-path and mask: host memory is low near node {item} ({available} bytes available, {growth} bytes of recent resident growth)");
+        memory.previous = sample;
+        Ok(())
+    }
 }
 
 /// A group carries its opacity directly. A collapsed body multiplies it by its paint opacity.
@@ -2037,6 +2537,10 @@ fn placement_fields(t: &v2::Transform) -> [(K, Value); 5] {
         (K::ScaleX, f32n(sx)), (K::ScaleY, f32n(sy))]
 }
 
+fn placement_numbers(t: &v2::Transform) -> [f64; 5] {
+    placement_fields(t).map(|(_, v)| v.as_f64().unwrap_or(f64::NAN))
+}
+
 pub(crate) fn placed_matrix(page: &Page, chain: &[&v2::Transform]) -> Result<[f64; 16]> {
     use moda_scene::{
         transform::{compose, from_trs},
@@ -2050,9 +2554,7 @@ pub(crate) fn placed_matrix(page: &Page, chain: &[&v2::Transform]) -> Result<[f6
         scale_y: page.scale[1],
     });
     for t in chain.iter().rev() {
-        let fields = placement_fields(t);
-        let [x, y, rotation, scale_x, scale_y] =
-            fields.map(|(_, v)| v.as_f64().unwrap_or(f64::NAN));
+        let [x, y, rotation, scale_x, scale_y] = placement_numbers(t);
         m = compose(
             m,
             from_trs(Transform2D {
@@ -2085,39 +2587,50 @@ fn transform_linear(t: &v2::Transform) -> glam::DMat2 {
     glam::DMat2::from_angle(angle) * glam::DMat2::from_diagonal(glam::DVec2::new(f64::from(t.scale[0]), f64::from(t.scale[1])))
 }
 
-impl Writer<'_> {
+impl Writer<'_, '_> {
     /// Write node `i` and its subtree with Moda id `id`. Return its root row when it draws.
-    /// `stack` holds the nodes being written as masks, to refuse a node that masks itself.
-    fn node(&mut self, i: usize, id: &str, referenced: &[bool], stack: &mut Vec<usize>, parent_linear: glam::DMat2) -> Result<Option<usize>> {
+    fn node(&mut self, i: usize, id: &str, referenced: &[bool], parent_linear: glam::DMat2) -> Result<Option<usize>> {
+        if !self.masks.active.is_empty() {
+            self.masks.expansion.check(i)?;
+        }
+        if let Some(range) = self.packing.ranges.get_mut(&i) {
+            let row = self.list.len();
+            range.row = u32::try_from(row)?;
+            self.list.push(json!({"id": id, "type": "path"}));
+            return Ok(Some(row));
+        }
         self.transform_path.push(i);
-        let result = self.node_inner(i, id, referenced, stack, parent_linear);
+        let result = self.node_inner(i, id, referenced, parent_linear);
         self.transform_path.pop();
         result
     }
 
-    fn node_inner(&mut self, i: usize, id: &str, referenced: &[bool], stack: &mut Vec<usize>, parent_linear: glam::DMat2) -> Result<Option<usize>> {
+    fn node_inner(&mut self, i: usize, id: &str, referenced: &[bool], parent_linear: glam::DMat2) -> Result<Option<usize>> {
         let values = &self.values[i];
         if !values.visible {
             return Ok(None);
         }
         let Some(mut outer) = transform_fields(&values.transform) else { return Ok(None) };
         let linear = parent_linear * transform_linear(&values.transform);
-        let node = &self.nodes[i];
+        let node = (self.node)(i);
         // The node's own picture at identity: its body and its children, under its filter.
         let mut content = Vec::new();
         if let Some(body) = self.body(i, &format!("{id}.body"))? {
-            if self.masks != 0 { self.mask_paint_items.insert(i); }
+            if !self.masks.active.is_empty() { self.mask_paint_items.insert(i); }
             content.push(body);
         }
         let body_row = self.list.len().checked_sub(1);
-        for &child in &self.children[i].clone() {
+        // A resolved picture is one body. Its original children remain addressable
+        // in this same table by a capture scope and by named mask/clip readers.
+        let children = if matches!(node.kind, Kind::World { .. }) { Vec::new() } else { (self.children)(i).to_vec() };
+        for &child in &children {
             if referenced[child] {
                 continue;
             }
             // Outside masks an item is written once, so its index names it: ids do not grow with depth.
-            // Inside a mask copy the id carries the copy's path, which tells the copies apart.
-            let child_id = if self.masks == 0 { format!("n{child}") } else { format!("{id}/{child}") };
-            if self.node(child, &child_id, referenced, stack, linear)?.is_some() {
+            // Within a source, qualify the child by its placement's definition.
+            let child_id = if self.masks.active.is_empty() { format!("n{child}") } else { format!("{id}/{child}") };
+            if self.node(child, &child_id, referenced, linear)?.is_some() {
                 content.push(child_id);
             }
         }
@@ -2125,7 +2638,7 @@ impl Writer<'_> {
             return Ok(None);
         }
         let wraps = node.clip_path.is_some() || node.mask.is_some();
-        let lone_body = content.len() == 1 && self.children[i].iter().all(|c| referenced[*c]) && !wraps;
+        let lone_body = content.len() == 1 && children.iter().all(|c| referenced[*c]) && !wraps;
         // Richtext opacity multiplies each glyph. A text body keeps node opacity and filter on a group even
         // for one batch: the group's captured picture is what fades and what is filtered.
         let text_body = lone_body && self.list[body_row.expect("written body")]["type"] == "richtext";
@@ -2182,14 +2695,13 @@ impl Writer<'_> {
                 inner = group;
             }
         }
-        for (target, kind) in [(node.clip_path, "vector"), (node.mask, node.mask.map_or("luminance", |target| match self.nodes[target].mask_type {
+        for (target, kind) in [(node.clip_path, "vector"), (node.mask, node.mask.map_or("luminance", |target| match (self.node)(target).mask_type {
             vork_scene::v2::MaskType::Alpha => "alpha",
             vork_scene::v2::MaskType::Luminance => "luminance",
         }))] {
             let Some(target) = target else { continue };
-            ensure!(!stack.contains(&target), "clip-path and mask: node {target} masks itself through the nodes that name it");
-            // Alpha masks cover the composited picture once. A luminance mask uses the existing mask plan.
-            if kind == "alpha" {
+            // A matte covers the composited picture once; its type only selects how to read coverage.
+            if kind != "vector" {
                 let picture = self.list.last().filter(|row| row["id"] == inner.as_str());
                 let single_paint = picture.is_some_and(|row| row["type"] == "path"
                     && ["fills", "strokes"].iter().map(|key| row[*key].as_array().map_or(0, Vec::len)).sum::<usize>() <= 1);
@@ -2202,21 +2714,21 @@ impl Writer<'_> {
             if let Some(picture) = self.list.iter_mut().rev().find(|row| row["id"] == inner.as_str()) {
                 Self::capture_mask_child(picture);
             }
-            stack.push(i);
-            let mask = self.mask(target, &format!("{id}.{kind}"), kind == "vector", referenced, stack, linear)?;
-            stack.pop();
+            let mask = self.mask(target, kind, referenced, linear)?;
             let group = format!("{id}.{kind}-group");
             match mask {
-                Some(row) => {
-                    // A group of shapes clips by its rendered coverage (Moda's alpha mask: every fill is opaque), as
-                    // Moda's vector mask reads one shape's outline only.
-                    let mask_id = self.set_mask_type(row, kind);
+                Some(mask) => {
+                    let mut children = vec![inner];
+                    if mask.owns_source { children.insert(0, mask.id.clone()); }
                     self.list.push(json!({"id": group, "type": "group", "x": 0, "y": 0, "rotation": 0, "scaleX": 1, "scaleY": 1,
-                        "children": [mask_id, inner], "clipMaskNodeId": mask_id}));
+                        "children": children, "clipMaskNodeId": mask.id}));
                     inner = group;
                 }
                 // A mask that draws nothing hides everything (SVG: an empty clip or a transparent mask).
-                None => return Ok(None),
+                None => {
+                    self.list.push(json!({"id": group, "type": "group", "opacity": 0, "children": [inner]}));
+                    inner = group;
+                }
             }
         }
         outer.insert("id".into(), json!(id));
@@ -2243,21 +2755,49 @@ impl Writer<'_> {
         node["id"].as_str().unwrap().to_owned()
     }
 
-    /// A copy of node `i`'s subtree as a mask, in the masked node's coordinates (its own transform kept). For a
-    /// clip (`vector`), every path keeps only its fill geometry: an opaque fill, no stroke, opacity or filter.
-    fn mask(&mut self, i: usize, id: &str, vector: bool, referenced: &[bool], stack: &mut Vec<usize>, parent_linear: glam::DMat2) -> Result<Option<usize>> {
-        self.masks += 1;
-        let result = self.mask_inner(i, id, vector, referenced, stack, parent_linear);
-        self.masks -= 1;
-        result
+    /// Resolve a named source in the consumer's coordinates. Give the definition
+    /// one transform parent and let the other consumers refer to it by ID.
+    fn mask(&mut self, i: usize, kind: &str, referenced: &[bool], parent_linear: glam::DMat2) -> Result<Option<MaskUse>> {
+        use moda_scene::{transform::{compose, from_trs}, types::Transform2D};
+        let vector = kind == "vector";
+        let affine = self.transform_path.iter().fold(self.page_affine, |above, &item| {
+            let [x, y, rotation, scale_x, scale_y] = placement_numbers(&self.values[item].transform);
+            compose(above, from_trs(Transform2D { x, y, rotation, scale_x, scale_y }))
+        });
+        let bits = |value: f64| if value == 0.0 { 0 } else { value.to_bits() };
+        let key = (i, vector, MaskPlacement {
+            canvas: [affine.a, affine.b, affine.c, affine.d, affine.e, affine.f].map(bits),
+            effect_linear: parent_linear.to_cols_array().map(bits),
+        });
+        if let Some(definition) = self.masks.definitions.get(&key) {
+            let Some(definition) = definition else { return Ok(None) };
+            for &item in definition.transform_path.iter().chain(&self.transform_path) {
+                self.masks.shared_transforms.entry(item).or_insert_with(||
+                    placement_numbers(&self.values[item].transform).map(f64::to_bits));
+            }
+            return Ok(Some(MaskUse { id: definition.id.clone(), owns_source: false }));
+        }
+        ensure!(self.masks.active.insert((i, vector)),
+            "clip-path and mask: node {i} masks itself through the nodes that name it");
+        let id = format!("mask-{}", self.masks.next_id);
+        self.masks.next_id += 1;
+        let row = self.mask_inner(i, &id, vector, referenced, parent_linear)?;
+        self.masks.active.remove(&(i, vector));
+        let definition = row.map(|row| {
+            self.list[row]["vorkMaskSource"] = json!((i as u64) * 2 + u64::from(vector));
+            MaskDefinition { id: self.set_mask_type(row, kind), transform_path: self.transform_path.clone() }
+        });
+        let read = definition.as_ref().map(|source| MaskUse { id: source.id.clone(), owns_source: true });
+        self.masks.definitions.insert(key, definition);
+        Ok(read)
     }
 
-    fn mask_inner(&mut self, i: usize, id: &str, vector: bool, referenced: &[bool], stack: &mut Vec<usize>, parent_linear: glam::DMat2) -> Result<Option<usize>> {
+    fn mask_inner(&mut self, i: usize, id: &str, vector: bool, referenced: &[bool], parent_linear: glam::DMat2) -> Result<Option<usize>> {
         if !vector {
-            if !matches!(self.nodes[i].kind, Kind::Text { .. } | Kind::World { .. }) {
-                return self.node(i, id, referenced, stack, parent_linear);
+            if !matches!((self.node)(i).kind, Kind::Text { .. } | Kind::World { .. }) {
+                return self.node(i, id, referenced, parent_linear);
             }
-            let Some(body) = self.node(i, &format!("{id}.picture"), referenced, stack, parent_linear)? else { return Ok(None) };
+            let Some(body) = self.node(i, &format!("{id}.picture"), referenced, parent_linear)? else { return Ok(None) };
             if self.list[body]["type"] == "group" {
                 return Ok(Some(body));
             }
@@ -2267,6 +2807,14 @@ impl Writer<'_> {
                 "children": [self.list[body]["id"]]}));
             return Ok(Some(self.list.len() - 1));
         }
+        self.masks.expansion.check(i)?;
+        self.transform_path.push(i);
+        let result = self.vector_mask(i, id, referenced, parent_linear);
+        self.transform_path.pop();
+        result
+    }
+
+    fn vector_mask(&mut self, i: usize, id: &str, referenced: &[bool], parent_linear: glam::DMat2) -> Result<Option<usize>> {
         let values = &self.values[i];
         if !values.visible {
             return Ok(None);
@@ -2277,8 +2825,8 @@ impl Writer<'_> {
             "fillRule": "nonzero", "fills": [{"id": "fill", "paint": {"type": "solid", "color": "#000000ff"}}]});
         // A lone path is the mask node itself, at its transform: Moda's vector mask (its outline at full coverage)
         // reads a shape node's geometry.
-        if let Kind::Path(path) = &self.nodes[i].kind {
-            if self.children[i].is_empty() && self.nodes[i].clip_path.is_none() {
+        if let Kind::Path(path) = &(self.node)(i).kind {
+            if (self.children)(i).is_empty() && (self.node)(i).clip_path.is_none() {
                 if path.points.is_empty() {
                     return Ok(None);
                 }
@@ -2291,7 +2839,7 @@ impl Writer<'_> {
             }
         }
         let mut children = Vec::new();
-        if let Kind::Path(path) = &self.nodes[i].kind {
+        if let Kind::Path(path) = &(self.node)(i).kind {
             if !path.points.is_empty() {
                 let body = format!("{id}.body");
                 self.list.push(solid(&body, path));
@@ -2299,7 +2847,7 @@ impl Writer<'_> {
                 children.push(body);
             }
         }
-        if let Kind::World { bounds: [x0, y0, x1, y1] } = &self.nodes[i].kind {
+        if let Kind::World { bounds: [x0, y0, x1, y1] } = &(self.node)(i).kind {
             let body = format!("{id}.picture-shape");
             self.list.push(json!({"id": body, "type": "path", "x": 0, "y": 0, "closed": true,
                 "points": [{"type": "move", "x": x0, "y": y0}, {"type": "line", "x": x1, "y": y0},
@@ -2309,19 +2857,19 @@ impl Writer<'_> {
         }
         // The clip glyphs follow the ordinary text batches when the evaluator built them.
         let sub = values.texts;
-        if let Kind::Text { size, .. } = &self.nodes[i].kind && let Some(&paint) = values.text_paint_revisions.get(sub) {
+        if let Kind::Text { size, .. } = &(self.node)(i).kind && let Some(&paint) = values.text_paint_revisions.get(sub) {
             let body = format!("{id}.glyphs");
             self.list.push(json!({"id": body, "type": "richtext", "x": 0, "y": 0,
                 "width": size[0], "height": size[1], "vorkText": [i, sub, values.text_revision], "vorkPaint": paint}));
             self.bindings.push(Bound { item: i, row: (self.list.len() - 1) as u32, field: BoundField::Text { sub } });
             children.push(body);
         }
-        for &child in &self.children[i].clone() {
+        for &child in &(self.children)(i).to_vec() {
             if referenced[child] {
                 continue;
             }
             let child_id = format!("{id}/{child}");
-            if self.mask(child, &child_id, true, referenced, stack, linear)?.is_some() {
+            if self.mask_inner(child, &child_id, true, referenced, linear)?.is_some() {
                 children.push(child_id);
             }
         }
@@ -2330,18 +2878,18 @@ impl Writer<'_> {
         }
         // The clip source's own clip intersects its fill geometry before its transform.
         // A group mask is rendered as alpha coverage, preserving nested intersections.
-        if let Some(target) = self.nodes[i].clip_path {
-            ensure!(target != i && !stack.contains(&target), "clip-path and mask: node {target} masks itself through the nodes that name it");
-            stack.push(i);
-            let mask = self.mask(target, &format!("{id}.clip"), true, referenced, stack, linear)?;
-            stack.pop();
-            let Some(mask) = mask else { return Ok(None) };
-            let mask = self.set_mask_type(mask, "vector");
-            let clipped = format!("{id}.clipped");
-            children.insert(0, mask.clone());
-            self.list.push(json!({"id": clipped, "type": "group", "x": 0, "y": 0, "rotation": 0,
-                "scaleX": 1, "scaleY": 1, "children": children, "clipMaskNodeId": mask}));
-            children = vec![clipped];
+        if let Some(target) = (self.node)(i).clip_path {
+            if let Some(mask) = self.mask(target, "vector", referenced, linear)? {
+                let clipped = format!("{id}.clipped");
+                if mask.owns_source { children.insert(0, mask.id.clone()); }
+                self.list.push(json!({"id": clipped, "type": "group", "x": 0, "y": 0, "rotation": 0,
+                    "scaleX": 1, "scaleY": 1, "children": children, "clipMaskNodeId": mask.id}));
+                children = vec![clipped];
+            } else {
+                // Other readers can use a definition under this transparent
+                // branch, so keep its transform parents in the scene.
+                fields.insert("opacity".into(), json!(0));
+            }
         }
         fields.insert("id".into(), json!(id));
         fields.insert("type".into(), json!("group"));
@@ -2357,12 +2905,12 @@ impl Writer<'_> {
         let result = self.body_inner(i, id)?;
         for (index, node) in self.list[start..].iter().enumerate() {
             let row = (start + index) as u32;
-            if matches!(self.nodes[i].kind, Kind::Path(_)) {
+            if matches!((self.node)(i).kind, Kind::Path(_)) {
                 if node["type"] == "path" {
                     let part = PathPart::of(node["id"].as_str().unwrap());
                     self.bindings.push(Bound { item: i, row, field: BoundField::Path { part } });
                 }
-            } else if matches!(self.nodes[i].kind, Kind::World { .. }) && node["type"] == "path" {
+            } else if matches!((self.node)(i).kind, Kind::World { .. }) && node["type"] == "path" {
                 self.bindings.push(Bound { item: i, row, field: BoundField::World });
             } else if node["type"] == "richtext" {
                 self.bindings.push(Bound { item: i, row,
@@ -2373,14 +2921,15 @@ impl Writer<'_> {
     }
 
     fn body_inner(&mut self, i: usize, id: &str) -> Result<Option<String>> {
-        match &self.nodes[i].kind {
+        match &(self.node)(i).kind {
             Kind::Group => Ok(None),
-            Kind::World { bounds: [x0, y0, x1, y1] } => {
-                let Some((src, [w, h])) = &self.values[i].world else { return Ok(None) };
-                let corner = |x: f64, y: f64| json!({"type": if x == *x0 && y == *y0 { "move" } else { "line" }, "x": x, "y": y});
+            Kind::World { bounds } => {
+                let Some(picture) = &self.values[i].world else { return Ok(None) };
+                let [x0, y0, x1, y1] = *bounds;
+                let corner = |x: f64, y: f64| json!({"type": if x == x0 && y == y0 { "move" } else { "line" }, "x": x, "y": y});
                 self.list.push(json!({"id": id, "type": "path", "x": 0, "y": 0,
-                    "points": [corner(*x0, *y0), corner(*x1, *y0), corner(*x1, *y1), corner(*x0, *y1)], "closed": true, "fillRule": "nonzero",
-                    "fills": world_fill(src, [*w, *h]), "strokes": []}));
+                    "points": [corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1)], "closed": true, "fillRule": "nonzero",
+                    "fills": world_fill(&picture.src, picture.size), "strokes": []}));
                 Ok(Some(id.to_string()))
             }
             Kind::Text { size, .. } => {
@@ -2392,7 +2941,7 @@ impl Writer<'_> {
                 if !self.values[i].text_composition.is_empty() {
                     // `at` is where `parts` sits in the item's composition: each paint's picture and each fading
                     // group is bound by its place there, so their values are fields of nodes that stay.
-                    fn write(list: &mut Vec<Value>, bindings: &mut Vec<Bound>, item: usize, at: &mut Vec<usize>, id: &str, parts: &[TextPart], richtext: &impl Fn(&str, usize) -> Value) {
+                    fn write(natural: bool, list: &mut Vec<Value>, bindings: &mut Vec<Bound>, item: usize, at: &mut Vec<usize>, id: &str, parts: &[TextPart], richtext: &impl Fn(&str, usize) -> Value) {
                         let mut children = Vec::new();
                         for (index, part) in parts.iter().enumerate() {
                             let child = format!("{id}.{index}");
@@ -2400,7 +2949,7 @@ impl Writer<'_> {
                             match part {
                                 TextPart::Batch(sub) => list.push(richtext(&child, *sub)),
                                 TextPart::Paint { sub, paint, size, bounds: [x0, y0, x1, y1] } => {
-                                    let paint = expanded_paint(paint, [0., 0., size[0], size[1]], [*x0, *y0, *x1, *y1]);
+                                    let paint = raster_paint(expanded_paint(paint, [0., 0., size[0], size[1]], [*x0, *y0, *x1, *y1]), natural);
                                     let glyphs = format!("{child}.glyphs");
                                     let mask = format!("{child}.mask");
                                     let picture = format!("{child}.paint");
@@ -2416,7 +2965,7 @@ impl Writer<'_> {
                                         "children": [mask, picture], "clipMaskNodeId": mask}));
                                 }
                                 TextPart::Group { opacity, children } => {
-                                    write(list, bindings, item, at, &child, children, richtext);
+                                    write(natural, list, bindings, item, at, &child, children, richtext);
                                     list.last_mut().unwrap()["opacity"] = json!(opacity);
                                     bindings.push(Bound { item, row: (list.len() - 1) as u32, field: BoundField::TextFade { part: at.clone() } });
                                 }
@@ -2427,7 +2976,7 @@ impl Writer<'_> {
                         list.push(json!({"id": id, "type": "group", "x": 0, "y": 0, "rotation": 0,
                             "scaleX": 1, "scaleY": 1, "children": children}));
                     }
-                    write(&mut self.list, &mut self.bindings, i, &mut Vec::new(), id, &self.values[i].text_composition, &richtext);
+                    write(self.natural, &mut self.list, &mut self.bindings, i, &mut Vec::new(), id, &self.values[i].text_composition, &richtext);
                     return Ok(Some(id.to_string()));
                 }
                 match texts {
@@ -2451,7 +3000,7 @@ impl Writer<'_> {
                     return Ok(None);
                 }
                 let v = self.values[i].path.unwrap_or(path.values);
-                let (fill, stroke) = self.path_paints(i, path, &v);
+                let (fill, stroke) = Self::path_paints(self.natural, i, path, &v);
                 static PATH: std::sync::LazyLock<RecordLayout<9>> = std::sync::LazyLock::new(|| RecordLayout::new([
                     K::Id, K::Type, K::X, K::Y, K::Points, K::Closed, K::FillRule, K::Fills, K::Strokes,
                 ]));
@@ -2505,7 +3054,7 @@ impl Writer<'_> {
         }
     }
 
-    fn path_paints(&self, item: usize, path: &PathItem, v: &PathValues) -> (Option<Value>, Option<Value>) {
+    fn path_paints(natural: bool, item: usize, path: &PathItem, v: &PathValues) -> (Option<Value>, Option<Value>) {
         static SOLID: std::sync::LazyLock<RecordLayout<2>> = std::sync::LazyLock::new(|| RecordLayout::new([K::Type, K::Color]));
         static FILL: std::sync::LazyLock<RecordLayout<3>> = std::sync::LazyLock::new(|| RecordLayout::new([K::Id, K::Paint, K::Opacity]));
         let [fill, stroke] = path.paints(v).map(|source| match source.as_ref() {
@@ -2514,7 +3063,7 @@ impl Writer<'_> {
                 clock: path.paint_clock, site: item as u32, ..*binding
             })),
             PaintSource::Moda(paint) if missing_media(paint) => Some(SOLID.record(["solid".into(), "#00000000".into()])),
-            PaintSource::Moda(paint) => Some(paint.clone()),
+            PaintSource::Moda(paint) => Some(raster_paint(paint.as_ref().clone(), natural)),
             PaintSource::None => None,
         });
         let fill = fill.map(|paint| FILL.record(["fill".into(), paint, json!(v.fill_opacity.clamp(0., 1.))]));
@@ -2585,8 +3134,8 @@ pub(crate) fn install_captures(captures: &[(String, [u32; 2], u64)]) {
 
 /// Every image the paths paint, read and decoded once into Moda's asset store (`moda_assets::engine_seam`),
 /// which Moda's frame walk reads them from. A paint's `src` is the store's key: a path, or the path's natural
-/// key for a canvas that takes decoded texels (`Media::decoded_texels`), which Moda's loader prepares so.
-pub(crate) fn install_images(files: &crate::asset_revision::SourceFiles, nodes: &[&Node], text_paints: &[&PaintSource]) -> Result<()> {
+/// key when the paint takes decoded texels at their source size.
+pub(crate) fn install_images(files: &crate::asset_revision::SourceFiles, publications: &crate::canvas_images::Sources, nodes: &[&Node], text_paints: &[&PaintSource]) -> Result<()> {
     let _decode = moda_engine::prof::span("canvas.input_decode");
     let installed=moda_assets::engine_seam::installed();
     let mut requests = BTreeSet::new();
@@ -2597,30 +3146,32 @@ pub(crate) fn install_images(files: &crate::asset_revision::SourceFiles, nodes: 
     for paint in paints {
         if let PaintSource::Moda(paint) = paint {
             if let Some(src) = paint.get("src").and_then(Value::as_str) {
-                if src.starts_with(MEDIA_PREFIX) { continue; }
+                if media_key(src) { continue; }
                 if installed.as_ref().is_some_and(|s|s.dimensions(src).is_some()){continue;}
                 requests.insert(src.to_string());
             }
         }
     }
-    if requests.is_empty() {
-        return Ok(());
-    }
-    let store = moda_assets::fetch::prefetch_canvas_rasters(&requests, still_paint_source, |src| {
+    install_image_keys(files, publications, &requests)
+}
+
+fn install_image_keys(files: &crate::asset_revision::SourceFiles, publications: &crate::canvas_images::Sources, requests: &BTreeSet<String>) -> Result<()> {
+    if requests.is_empty() { return Ok(()); }
+    let limit = moda_assets::constants::live_max_texture_dimension();
+    let store = moda_assets::fetch::prefetch_canvas_rasters(requests, still_paint_source, |src, natural, srgb| {
+        if src.starts_with("data:") { return Ok(None); }
+        let explicit = srgb.then_some(v2::ColorSpace::Srgb);
+        let Some(image) = publications.direct(&files.key(Path::new(src))?, explicit)? else { return Ok(None); };
+        moda_assets::decode::prepare_canvas_rgba(image.into_rgba8(), natural, limit).map(Some)
+    }, |src| {
         let input = files.source(Path::new(src));
         input.read().with_context(|| format!("read {}", input.name.display()))
     }, |src, bytes, natural, srgb| {
-        // The missing-file swatch is an untagged PNG embedded in the renderer.
-        if src.starts_with("data:") {
-            return if natural { moda_assets::decode::prepare_raster_natural(bytes) }
-                else { moda_assets::decode::prepare_raster(bytes) };
-        }
-        let input = files.source(Path::new(src));
-        let path = &input.name;
-        let decoded = crate::texture_source::decode_canvas_still(path, bytes, srgb.then_some(v2::ColorSpace::Srgb))
+        // The embedded missing-file swatch follows the same PNG preparation.
+        let path = Path::new(src);
+        let decoded = crate::texture_source::decode_canvas_paint(path, bytes, u32::MAX, srgb.then_some(v2::ColorSpace::Srgb))
             .map_err(|error| crate::texture_source::decode_context(error, "image decode", path))?;
-        let (width, height) = (decoded.width(), decoded.height());
-        moda_assets::decode::prepare_rgba(decoded.into_rgba8().into_raw(), width, height, !natural, false)
+        moda_assets::decode::prepare_canvas_rgba(decoded.into_rgba8(), natural, limit)
             .with_context(|| format!("prepare image {}", path.display()))
     })?;
     // Animated paints can discover different images on concurrent frame workers.
@@ -2661,7 +3212,7 @@ pub(crate) struct Plan {
     translation: Option<moda_engine::frame::GroupTranslation>,
     picture_text: std::rc::Weak<CanvasTextFn>,
     resources: [u64; 2],
-    coverage: std::sync::Arc<moda_engine::seams::CoveragePlan>,
+    pub(super) coverage: std::sync::Arc<moda_engine::seams::CoveragePlan>,
     /// How this plan came from the last one of its scene: the state that one was (`revision`), and what was
     /// done to it. `None` for a scene's first plan, and for the plan as it already stood.
     change: Option<(u64, Change)>,
@@ -2671,7 +3222,7 @@ pub(crate) struct Plan {
     record_budget: moda_engine::frame::RecordBudget,
     addresses: Option<std::sync::Arc<moda_engine::residency::ItemAddresses>>,
     options: moda_engine::RenderOptions,
-    text: moda_engine::text_draw::TextBuilder,
+    pub(super) text: moda_engine::text_draw::TextBuilder,
     /// Which installed scene this plan is of, and that scene's clock when it was planned: a picture drawn of the
     /// plan is the picture of that scene until its clock moves.
     scene: (u64, u64),
@@ -2719,14 +3270,17 @@ impl std::ops::Deref for Plan {
 /// one, on the page's four samples, and a blurred one, which Moda draws into a capture of one sample; a text
 /// pipeline is created per sample count (a shadowed node's capture has the page's four). `float`: on a float
 /// canvas's Rgba16Float picture instead of an 8-bit one.
-pub(crate) fn warm_text(renderer: &crate::Renderer, float: bool) -> Result<()> {
+pub(crate) fn warm_text(renderer: &crate::Renderer, float: bool, effects: bool) -> Result<()> {
     use moda_text::vector::ops::{VectorAnalyticRecord, VectorNodeOps, VectorOp, VectorOpPipeline};
-    let node = |filter| Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter, kind: Kind::Text { size: [48., 48.] } };
+    let node = |filter| Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter, kind: Kind::Text { size: [48., 48.], programmed: false } };
     let (plain, blurred) = (node(Filter::default()), node(Filter(vec![FilterOp::Blur(1.)])));
     let values = Values { style_revision: 0, transform: v2::Transform::default(), visible: true, opacity: 1., path: None, texts: 2,
         text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None };
-    let page = Page { size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
-    let mut retained = Retained::new(&page, &[&plain, &blurred], &[values.clone(), values])?;
+    let page = Page { keyed: Default::default(), #[cfg(any(test, feature = "packing-oracle"))] packing: false, size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+    let nodes = [&plain, &blurred];
+    let values = [values.clone(), values];
+    let count = if effects { 2 } else { 1 };
+    let mut retained = Retained::new(&page, &nodes[..count], &values[..count])?;
     let op = |pipeline, tris: Vec<f32>, records: Vec<VectorAnalyticRecord>| VectorOp {
         pipeline, color: [1.; 4], opacity: 1., blur_px: 0., stroke_px: 0., additive: false, tris: tris.into(), records: records.into(), gradient: None,
         paint: None,
@@ -2734,7 +3288,7 @@ pub(crate) fn warm_text(renderer: &crate::Renderer, float: bool) -> Result<()> {
     // One em square as four quadratic segments (em units, y down, pen origin), and a glyph record that places
     // it at 32 px; then a triangle, as an underline's rectangle is drawn.
     let square = vec![0., 0., 0.5, 0., 1., 0.,  1., 0., 1., -0.5, 1., -1.,  1., -1., 0.5, -1., 0., -1.,  0., -1., 0., -0.5, 0., 0.];
-    let glyph = VectorAnalyticRecord { pen_x: 8., baseline_y: 40., font_size_px: 32., em_box: [-0.1, -1.1, 1.1, 0.1], first_curve: 0, curve_count: 4,
+    let glyph = VectorAnalyticRecord { code_point: 0, pen_x: 8., baseline_y: 40., font_size_px: 32., em_box: [-0.1, -1.1, 1.1, 0.1], first_curve: 0, curve_count: 4,
         glyph_lin: [1., 0., 0., 1.], glyph_off: [0., 0.], glyph_opacity: 1., local_aa_px: 0. };
     let batch = |vector, degraded| std::sync::Arc::new(moda_text_draw::TextQuadBatch {
         emoji_engine: None,
@@ -2742,10 +3296,11 @@ pub(crate) fn warm_text(renderer: &crate::Renderer, float: bool) -> Result<()> {
         ops: Vec::new(), degraded, vector, distort: None, content_key: None, paint_geometry_key: None,
     });
     // The raster lane's picture: a few opaque texels.
-    let raster = moda_text::degraded::DegradedRaster { rgba: vec![255; 8 * 8 * 4], width: 8, height: 8, logical_w: 8., logical_h: 8.,
-        quality_scale: 1., pad_top: 0., pad_bottom: 0., fill_alpha: 1. };
+    let raster = moda_text::degraded::DegradedRaster { paint: None, working_half: false, rgba: vec![255; 8 * 8 * 4], width: 8, height: 8, logical_w: 8., logical_h: 8.,
+        quality_scale: 1., pad_top: 0., pad_bottom: 0. };
     let batches = [
         batch(Some(VectorNodeOps {
+            program: None,
             uniform_padding: None, baked_padding_scale: None,
             ops: vec![op(VectorOpPipeline::Analytic, Vec::new(), vec![glyph]), op(VectorOpPipeline::Tess, vec![8., 44., 40., 44., 40., 46.], Vec::new())],
             curve_points: std::sync::Arc::new(square), gradient: None, emojis: Vec::new(),
@@ -2856,8 +3411,8 @@ pub(super) fn plan_for_draw(retained: &mut Retained, page: &Page, text: CanvasTe
         combined.dedup();
         &combined[..]
     } else if patchable { moved } else { &[] };
-    if usage == PlanUse::Packet && batch && let [row] = rows && let Some(revision) = from
-        && let Some((coverage, translation)) = retained.plan_index.translated_group(&retained.scene, &opts, *row) {
+    if usage == PlanUse::Packet && batch && let Some(revision) = from
+        && let Some((coverage, translation)) = retained.plan_index.translated_group(&retained.scene, &opts, rows) {
         moda_engine::text_draw::install_text_builder(None);
         moda_engine::text_draw::install_text_painter(None);
         return Ok(Plan { addresses: retained.plan_index.addresses(&coverage), options: opts,
@@ -3066,7 +3621,7 @@ impl Engine {
                     // Releasing a slot can merely unpin its backing cache.
                     // Actual native headroom, not an owner's estimated weight,
                     // decides whether enough memory has been reclaimed.
-                    let _ = reclaim_device.poll(wgpu::PollType::Poll);
+                    let _ = crate::gpu_memory::poll(&reclaim_device);
                 }
             });
         // Every frame of a clip is drawn here: keep geometry and record slots on the GPU between them.
@@ -3074,10 +3629,12 @@ impl Engine {
         let cache_registration = renderer.residency.register(engine.frame_cache_reclaimer());
         Self { inner: engine, cache_registration, reuse_picture: true, publishing: Default::default(), published: Default::default(), held: Default::default(), picture_hits: Default::default() }
     }
-    pub(super) fn path_programs(&self, sources: &std::sync::Arc<[moda_engine::paint::PathProgramSource]>, words: &[u32], errors: Option<&wgpu::Buffer>) -> Result<()> {
-        if self.inner.set_path_programs(sources, words, errors)? { self.held.borrow_mut().take(); }
+    pub(super) fn path_programs(&self, sources: &std::sync::Arc<[moda_engine::paint::PathProgramSource]>, words: &[u32], images: &Arc<[moda_engine::paint::ImageSlot]>, errors: Option<&wgpu::Buffer>) -> Result<()> {
+        if self.inner.set_path_programs(sources, words, images, errors)? { self.held.borrow_mut().take(); }
         Ok(())
     }
+
+    pub(super) fn clear_path_errors(&self) { self.inner.clear_path_errors(); }
 
     pub(super) fn serial_mask_captures(&self) -> u64 { self.inner.serial_mask_captures() }
 
@@ -3110,11 +3667,11 @@ impl Engine {
         shared
     }
 
-    pub(super) fn draw_shared(&self, plan: &SharedPlan, captures: &moda_engine::frame::SharedCaptures) -> Result<wgpu::Texture> {
+    pub(super) fn draw_shared(&self, plan: &SharedPlan, captures: &moda_engine::frame::SharedCaptures, group_pictures: bool) -> Result<wgpu::Texture> {
         let _draw = moda_engine::prof::span("canvas.draw");
         self.cache_registration.touch();
         let resources = picture_resources();
-        if let Some(picture) = self.held.borrow().as_ref()
+        if !group_pictures && let Some(picture) = self.held.borrow().as_ref()
             && picture.scene == plan.scene && picture.resources == resources && resources == plan.resources
             && matches!(&picture.source, PictureSource::Shared(key) if *key == plan.key) {
             self.picture_hits.set(self.picture_hits.get().wrapping_add(1));
@@ -3122,9 +3679,13 @@ impl Engine {
         }
         self.held.borrow_mut().take();
         self.inner.clear_path_errors();
-        let result = self.inner.render_shared_plan_to_texture(&plan.coverage, plan.key, plan.record_budget, captures);
+        // A recorded bundle owns its texture bindings. Group publications change
+        // independently of the coverage revision and must bind this frame's textures.
+        let budget = if group_pictures { None } else { plan.record_budget };
+        let result = self.inner.render_shared_plan_to_texture(&plan.coverage, plan.key, budget, captures);
+        if group_pictures { self.release_group_publications(); }
         self.inner.drop_deferred();
-        if let Ok(texture) = &result && plan.resources == resources && resources == picture_resources() {
+        if !group_pictures && let Ok(texture) = &result && plan.resources == resources && resources == picture_resources() {
             self.held.replace(Some(HeldPicture {
                 scene: plan.scene, source: PictureSource::Shared(plan.key), resources, texture: texture.clone(),
             }));
@@ -3142,6 +3703,15 @@ impl Engine {
     pub fn new_picture(renderer: &crate::Renderer, float: bool, working: v2::WorkingColorSpace) -> Result<Self> {
         let mut engine = Self::new(renderer, float, working)?;
         engine.inner.set_reuse_frame_targets(false);
+        engine.reuse_picture = false;
+        Ok(engine)
+    }
+    pub(super) fn release_group_publications(&self) {
+        self.inner.release_group_publications();
+    }
+
+    pub(super) fn for_group(renderer: &crate::Renderer, working: v2::WorkingColorSpace) -> Result<Self> {
+        let mut engine = Self::new(renderer, true, working)?;
         engine.reuse_picture = false;
         Ok(engine)
     }
@@ -3200,6 +3770,8 @@ impl Engine {
         plan.materialize(retained)?;
         self.render_to_texture(plan)
     }
+    pub(super) fn publication_engine(&self) -> &moda_engine::Engine { &self.inner }
+
     pub fn render_to_texture(&self, plan: &Plan) -> Result<wgpu::Texture> {
         self.cache_registration.touch();
         let resources = picture_resources();
@@ -3209,9 +3781,7 @@ impl Engine {
         moda_engine::text_draw::install_text_builder(Some(plan.text.clone()));
         let key = moda_engine::frame::PlanKey { owner: plan.scene.0, revision: plan.revision };
         let change = plan.packet_change();
-        let result = self.inner.render_owned_plan_to_texture(
-            &plan.coverage, key, change.as_ref(), plan.packet.then_some(plan.record_budget),
-        );
+        let result = self.inner.render_owned_plan_to_texture(&plan.coverage, key, change.as_ref(), plan.packet.then_some(plan.record_budget));
         moda_engine::text_draw::install_text_builder(None);
     moda_engine::text_draw::install_text_painter(None);
         // Submission owns GPU resource lifetimes; exports need not keep old CPU
@@ -3238,7 +3808,22 @@ mod tests {
     fn near(a: &Value, b: f64) -> bool { (a.as_f64().unwrap() - b).abs() < 1e-6 }
 
     #[test]
-    fn write_document_records_only_painted_mask_items_across_copies() -> Result<()> {
+    fn numbered_srgb_uses_the_still_cap_on_large_devices() {
+        let cap = moda_assets::constants::live_max_texture_dimension();
+        let mut image = MediaImage {
+            name: "paint".into(), path: "frame%d.png".into(), size: [cap + 1, 8],
+            color_space: None, src: Default::default(), source: 0, time: None, frame: None, alternate: None,
+        };
+        assert_eq!(image.preparation_limit(false, cap * 2).unwrap(), cap);
+        assert_eq!(image.preparation_limit(false, cap / 2).unwrap(), cap / 2);
+        assert!(image.preparation_limit(true, cap).is_err());
+        image.path = "movie.mp4".into();
+        assert!(image.preparation_limit(false, cap).is_err());
+        assert_eq!(image.preparation_limit(false, cap * 2).unwrap(), cap * 2);
+    }
+
+    #[test]
+    fn write_document_records_only_painted_items_in_shared_masks() -> Result<()> {
         let scene: vork_scene::Scene = serde_json::from_value(serde_json::json!({
             "version": 2, "composition": {"space": "2d"},
             "nodes": [{"type": "path", "d": "M0 0H8V8Z", "fill": "none"}]
@@ -3250,7 +3835,7 @@ mod tests {
             kind, parent, mask, clip_path: None, mask_type: Default::default(),
             blend: Default::default(), isolation: Default::default(), filter: Default::default(),
         };
-        let text = Kind::Text { size: [8., 8.] };
+        let text = Kind::Text { size: [8., 8.], programmed: false };
         let group = node(Kind::Group, None, None);
         let ink = node(text.clone(), Some(0), None);
         let switched = node(Kind::Path(path.clone()), Some(0), Some(3));
@@ -3260,7 +3845,7 @@ mod tests {
         let mut clipped = consumer.clone();
         clipped.clip_path = Some(6);
         let nodes = [&group, &ink, &switched, &nested_matte, &consumer, &clipped, &clip];
-        let page = Page { size: [16, 16], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
+        let page = Page { keyed: Default::default(), packing: false, size: [16, 16], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
         let mut values = vec![Values {
             transform: Default::default(), visible: true, opacity: 1., path: None, texts: 1,
             text_composition: Vec::new(), style_revision: 0, text_revision: 0,
@@ -3270,10 +3855,13 @@ mod tests {
         // A sampled fill switches from no paint to white. Only then is its nested text matte emitted.
         for (fill, expected) in [(None, &[1][..]), (Some([1.; 4]), &[1, 2, 3][..])] {
             values[2].path = Some(PathValues { fill, ..path.values });
-            let doc = write_document(&page, &nodes, &values)?;
+            let doc = write_document(&page, &nodes, &values, None)?;
             assert_eq!(doc.mask_paint_items, expected);
-            let ink_copies = doc.bindings.iter().filter(|b| b.item == 1 && matches!(b.field, BoundField::Text { .. })).count();
-            assert_eq!(ink_copies, 2, "both consumers draw the shared group's text");
+            let ink_rows = doc.bindings.iter().filter(|b| b.item == 1 && matches!(b.field, BoundField::Text { .. })).count();
+            assert_eq!(ink_rows, 1, "the shared group contributes one painted text definition");
+            let (installed, _, _) = doc.load()?;
+            let mask = |owner| installed.node(owner).unwrap().str("clipMaskNodeId").unwrap();
+            assert_eq!(mask("n4.luminance-group"), mask("n5.luminance-group"));
         }
         Ok(())
     }
@@ -3376,12 +3964,12 @@ mod tests {
             "nodes": [{"type": "path", "d": "M0 0H1V1Z", "fill": {"image": "a"}, "stroke": {"image": "b"}}]
         }))?;
         let opened = crate::footage::Opened::default();
-        let old = Media::with_readers(&scene, dir.path(), None, &opened, None)?;
+        let (old, _) = Media::with_readers(&scene, dir.path(), None, &opened, None)?;
         assert_ne!(old.images[0].source, old.images[1].source);
         scene.images.get_mut("b").unwrap().color_space = None;
         std::fs::remove_file(&path)?;
         let files = BTreeSet::from([path.as_path()]);
-        let edited = Media::with_readers(&scene, dir.path(), None, &opened.pins(), Some((&old, &files)))?;
+        let (edited, _) = Media::with_readers(&scene, dir.path(), None, &opened.pins(), Some((&old, &files)))?;
         assert_eq!(edited.images[0].source, edited.images[1].source);
         assert_eq!(edited.images[0].src, old.images[0].src);
         assert_ne!(edited.images[1].src, old.images[1].src);
@@ -3422,7 +4010,7 @@ mod tests {
 
     #[test]
     fn page_resize_and_layout_change_recollect_rendered_mask_membership() -> Result<()> {
-        let page = Page { size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
+        let page = Page { keyed: Default::default(), packing: false, size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: None, working: None };
         let text: CanvasTextBuilder = Rc::new(|_, _, _, _, _, _, _, _| Ok(None));
         let mut retained = Retained::new(&page, &[], &[])?;
         let mut scene = moda_scene::Scene::load(&json!({
@@ -3469,7 +4057,7 @@ mod tests {
 
     #[test]
     fn losing_the_materialization_source_collects_and_seeds_the_current_scene() -> Result<()> {
-        let mut page = Page { size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: Some([1., 0., 0., 1.]), working: None };
+        let mut page = Page { keyed: Default::default(), packing: false, size: [64, 48], scale: [1.; 2], offset: [0.; 2], background: Some([1., 0., 0., 1.]), working: None };
         let text: CanvasTextBuilder = std::rc::Rc::new(|_, _, _, _, _, _, _, _| Ok(None));
         let mut retained = Retained::new(&page, &[], &[])?;
         let mut planned = plan_for_draw(&mut retained, &page, text.clone(), PlanUse::Packet)?;
@@ -3561,6 +4149,11 @@ mod tests {
         assert!(near(&p["start"]["x"], 0.) && near(&p["start"]["y"], 50.) && near(&p["end"]["x"], 100.) && near(&p["end"]["y"], 50.));
         assert_eq!(p["stops"][0]["color"], "#ff0000ff");
         assert!(near(&p["stops"][1]["offset"], 1.));
+        // Resolve pixel stops against even a subpixel gradient line.
+        let p = gradient_paint("linear-gradient(to right, red 0.000000000125px, blue 100%)",
+            [0., 0., 0.0000000005, 10.]).unwrap();
+        assert!(near(&p["stops"][0]["offset"], 0.25) && near(&p["stops"][1]["offset"], 1.0));
+
         // 45deg in a square: corner to corner.
         let p = gradient_paint("linear-gradient(45deg, red, blue)", [0., 0., 100., 100.]).unwrap();
         assert!(near(&p["start"]["x"], 0.) && near(&p["start"]["y"], 100.) && near(&p["end"]["x"], 100.) && near(&p["end"]["y"], 0.));
@@ -3589,82 +4182,31 @@ mod tests {
     }
 
     #[test]
-    fn text_batches_keep_lowered_occurrence_identity_across_retained_plans() -> Result<()> {
-        let node = Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: Filter::default(),
-            kind: Kind::Text { size: [80., 80.] } };
-        let mut values = Values { style_revision: 0, transform: v2::Transform::default(), visible: true,
-            opacity: 1., path: None, texts: 2, text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None };
-        let page = Page { size: [256, 128], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
-        let mut retained = Retained::new(&page, &[&node], &[values.clone()])?;
-        // A host can serve shared shaped glyphs for multiple lowered batches.
-        // Planner identities must be distinct without mutating that host cache.
-        let shared = std::sync::Arc::new(moda_text_draw::TextQuadBatch {
-            emoji_engine: None,
-            node_id: "authored-text".into(), z: 0., model_matrix: glam::Mat4::IDENTITY.to_cols_array(),
-            page_clip_bounds: [0., 0., 256., 128.], ops: Vec::new(),
-            degraded: None, vector: Some(moda_text::vector::VectorNodeOps {
-                uniform_padding: Some((16., 1.)), ..Default::default()
-            }), distort: None, content_key: None, paint_geometry_key: None,
-        });
-        let source = shared.clone();
-        let builder: CanvasTextBuilder = std::rc::Rc::new(move |_, _, model, z, clip, _, _, _| {
-            let mut batch = source.clone();
-            let placed = std::sync::Arc::make_mut(&mut batch);
-            placed.model_matrix = model;
-            placed.z = z;
-            placed.page_clip_bounds = clip;
-            Ok(Some(batch))
-        });
-        let mut previous = None;
-        for _ in 0..3 {
-            let plan = plan(&mut retained, &page, builder.clone())?;
-            if let Some(old) = &previous {
-                assert!(std::sync::Arc::ptr_eq(old, &plan.coverage), "unchanged frames reuse their plan");
-            }
-            previous = Some(plan.coverage.clone());
-            let ids: Vec<_> = plan.coverage.items.iter().filter_map(|item| match item {
-                moda_engine::seams::DrawItem::Text(batch) => Some(batch.node_id.as_str()),
-                _ => None,
-            }).collect();
-            assert_eq!(ids.len(), 2);
-            assert_ne!(ids[0], ids[1]);
-            for id in ids { assert!(retained.scene.effective_node(id).is_some(), "unresolved text owner {id}"); }
-            assert_eq!(shared.node_id, "authored-text");
-        }
-        // The plan index is the plan's one holder: a plan it does not hold (one past the byte budget) is made again.
-        let before_eviction = previous.take().unwrap();
-        retained.plan_index = Default::default();
-        let rebuilt = plan(&mut retained, &page, builder.clone())?;
-        assert!(!std::sync::Arc::ptr_eq(&before_eviction, &rebuilt.coverage));
-        assert_eq!(format!("{:?}", before_eviction.items), format!("{:?}", rebuilt.coverage.items));
-        previous = Some(rebuilt.coverage);
-        for step in 1..8 {
-            values.transform.translation[0] = (4 - step) as f32;
-            values.transform.scale[0] = 1. + step as f32 / 8.;
-            let placements = retained.caches.incr_placement_nodes;
-            if step >= 4 { values.text_revision += 1; }
-            let hits = retained.caches.incr_patch_hits;
-            retained.update(&page, &[&node], &[values.clone()])?;
-            let changed = plan(&mut retained, &page, builder.clone())?;
-            if step < 4 {
-                assert_eq!(retained.caches.incr_placement_nodes - placements, 2);
-            }
-            assert_eq!(retained.caches.incr_patch_hits - hits, 1,
-                "node-local placement and content edits reuse the indexed plan");
-            assert!(!std::sync::Arc::ptr_eq(previous.as_ref().unwrap(), &changed.coverage));
-            let mut fresh = Retained::new(&page, &[&node], &[values.clone()])?;
-            let expected = plan(&mut fresh, &page, builder.clone())?;
-            assert_eq!(format!("{:?}", changed.coverage.items), format!("{:?}", expected.coverage.items));
-            previous = Some(changed.coverage.clone());
-        }
-        Ok(())
+    fn css_gradient_keeps_long_stop_lists_and_hard_stop_order() {
+        let bounds = [0., 0., 256., 64.];
+        let nine = "linear-gradient(to right, red 0% 20%, orange, yellow, lime, blue, red 70%, blue 70%, white)";
+        let paint = gradient_paint(nine, bounds).unwrap();
+        let stops = paint["stops"].as_array().unwrap();
+        assert_eq!(stops.len(), 9);
+        assert!(near(&stops[6]["offset"], 0.7));
+        assert!(near(&stops[7]["offset"], 0.7));
+        assert_eq!(stops[6]["color"], "#ff0000ff");
+        assert_eq!(stops[7]["color"], "#0000ffff");
+
+        let stops = (0..64).map(|i| format!("#{:02x}0000", i * 4)).collect::<Vec<_>>();
+        let long = format!("linear-gradient(to right, {})", stops.join(", "));
+        let paint = gradient_paint(&long, bounds).unwrap();
+        let stops = paint["stops"].as_array().unwrap();
+        assert_eq!(stops.len(), 64);
+        assert!(near(&stops[62]["offset"], 62. / 63.));
+        assert_eq!(stops[63]["color"], "#fc0000ff");
     }
 
     fn grouped_disks() -> Result<(Vec<Node>, Vec<Values>, Page)> {
         use std::sync::Arc;
         let path = Arc::new(PathItem {
-            points: moda_points(&vork_std::moda::path_commands("M-2 0A2 2 0 1 0 2 0A2 2 0 1 0-2 0Z")?.0),
-            closed: true.into(), bounds: None, length: 0.,
+            geometry: Arc::new(PathGeometry { points: moda_points(&vork_std::moda::path_commands("M-2 0A2 2 0 1 0 2 0A2 2 0 1 0-2 0Z")?.0),
+            closed: true.into(), bounds: None, length: 0. }),
             fill: PaintSource::Color([1.,0.,0.,1.]), stroke: PaintSource::None,
             fill_rule: Default::default(), linecap: Default::default(), linejoin: Default::default(),
             miterlimit: 4., dasharray: Vec::new(), sampled_dash: None, path_length: None, stroke_first: false, paint_clock: 0,
@@ -3676,8 +4218,33 @@ mod tests {
             path:Some(path.values),texts:0,text_composition:Vec::new(),world:None,text_revision:0,text_paint_revisions:Default::default()};nodes.len()];
         values[0].path=None;
         for (i, value) in values.iter_mut().enumerate().skip(1) { value.transform.translation=[8. + i as f32 * 2.,40.,0.]; }
-        let page=Page {size:[320,180],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
+        let page=Page { keyed: Default::default(), packing: false,size:[320,180],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
         Ok((nodes, values, page))
+    }
+
+    #[test]
+    fn packed_and_individual_draws_read_the_same_occurrences_after_edits() -> Result<()> {
+        use moda_engine::seams::{BodyPaint, DrawItem};
+        let (nodes, mut values, mut page) = grouped_disks()?;
+        let nodes: Vec<_> = nodes.iter().collect();
+        let text: CanvasTextBuilder = Rc::new(|_, _, _, _, _, _, _, _| Ok(None));
+        let wanted = (0..nodes.len()).collect();
+        page.keyed = Some(Default::default());
+        let mut individual = Retained::new(&page, &nodes, &values)?;
+        page.packing = true;
+        let mut packed = Retained::new(&page, &nodes, &values)?;
+        for (item, new) in [(0, 7.45), (17, 35.25), (0, -0.65)] {
+            values[item].transform.translation[0] = new;
+            for renderer in [&mut packed, &mut individual] {
+                assert!(renderer.write(&page, |i| nodes[i], &values, &[(item, change::TRANSLATION)])?);
+            }
+            let a = plan(&mut individual, &page, text.clone())?;
+            let b = plan(&mut packed, &page, text.clone())?;
+            assert_eq!(b.items.iter().filter(|d| matches!(d, DrawItem::Body {paint: BodyPaint::Instances { .. }, ..})).count(), 1);
+            assert_eq!(a.items.iter().filter(|d| matches!(d, DrawItem::Body {..})).count(), nodes.len()-1);
+            assert_eq!(individual.measured_boxes(&a, nodes.len(), &wanted), packed.measured_boxes(&b, nodes.len(), &wanted));
+        }
+        Ok(())
     }
 
     #[test]
@@ -3766,16 +4333,16 @@ mod tests {
                 let mut nodes = vec![
                     Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: Filter::default(), kind: Kind::Group },
                     Node { parent: Some(0), clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(),
-                        filter: parse_filter("drop-shadow(8px 4px 0px red)").unwrap(), kind: Kind::Text { size: [8., 8.] } },
+                        filter: parse_filter("drop-shadow(8px 4px 0px red)").unwrap(), kind: Kind::Text { size: [8., 8.], programmed: false } },
                 ];
                 if group {
                     nodes[1].kind = Kind::Group;
-                    nodes.push(Node { parent: Some(1), clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: Filter::default(), kind: Kind::Text { size: [8., 8.] } });
+                    nodes.push(Node { parent: Some(1), clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: Filter::default(), kind: Kind::Text { size: [8., 8.], programmed: false } });
                 }
                 let mut values = vec![Values { style_revision: 0, transform: v2::Transform::default(), visible: true, opacity: 1., path: None, texts: batches, text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None }; nodes.len()];
                 values[0].transform.scale = parent_scale;
                 values[0].transform.rotation = Some(glam::Quat::from_rotation_z(angle).to_array());
-                let page = Page { size: [256, 128], scale, offset: [23., 45.], background: None, working: None };
+                let page = Page { keyed: Default::default(), packing: false, size: [256, 128], scale, offset: [23., 45.], background: None, working: None };
                 let doc = document(&page, &nodes.iter().collect::<Vec<_>>(), &values).unwrap();
                 let effect = doc["nodes"].as_array().unwrap().iter()
                     .flat_map(|node| node["effects"].as_array().into_iter().flatten())
@@ -3828,7 +4395,7 @@ impl Retained {
     }
 
     pub(super) fn assert_fresh(&self, page: &Page, nodes: &[&Node], values: &[Values]) {
-        let (fresh, _) = write_document(page, nodes, values).unwrap().load().unwrap();
+        let (fresh, _, _) = write_document(page, nodes, values, None).unwrap().load().unwrap();
         assert_eq!(self.scene.node_order().len(), fresh.node_order().len());
         for id in fresh.node_order() {
             assert_eq!(self.scene.node(id).unwrap().to_json_map(), fresh.node(id).unwrap().to_json_map(), "node {id}");
@@ -3845,10 +4412,10 @@ mod retained_world_tests {
 
     #[test]
     fn text_node_opacity_stays_outside_glyph_drawing() {
-        let page = Page { size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let page = Page { keyed: Default::default(), packing: false, size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         for filter in [Filter::default(), parse_filter("drop-shadow(8px 4px 0px red)").unwrap()] {
             let node = Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter,
-                kind: Kind::Text { size: [160., 120.] } };
+                kind: Kind::Text { size: [160., 120.], programmed: false } };
             let nodes = [&node];
             let mut values = vec![Values { style_revision: 0, transform: Default::default(), visible: true, opacity: 0.5,
                 path: None, texts: 1, text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None }];
@@ -3880,9 +4447,9 @@ mod retained_world_tests {
     /// into that row, and the canvas is not lowered again.
     #[test]
     fn a_text_filter_that_keeps_its_form_is_written_into_its_group_row() {
-        let page = Page { size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let page = Page { keyed: Default::default(), packing: false, size: [320, 180], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         let text = |filter: &str| Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: parse_filter(filter).unwrap(),
-            kind: Kind::Text { size: [160., 120.] } };
+            kind: Kind::Text { size: [160., 120.], programmed: false } };
         let mut values = vec![Values { style_revision: 0, transform: Default::default(), visible: true, opacity: 1.,
             path: None, texts: 1, text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None }];
         let first = text("drop-shadow(8px 4px 0px red)");
@@ -3900,8 +4467,8 @@ mod retained_world_tests {
     fn vector_clip_style_edits_keep_geometry_and_translation_eligibility() {
         use std::sync::Arc;
         let path = Arc::new(PathItem {
-            points: Points::Json(vec![json!({"type":"move","x":0,"y":0}), json!({"type":"line","x":20,"y":0}),
-                json!({"type":"line","x":20,"y":20})]), closed: true.into(), bounds: Some([0.,0.,20.,20.]), length: 60.,
+            geometry: Arc::new(PathGeometry { points: Points::Json(vec![json!({"type":"move","x":0,"y":0}), json!({"type":"line","x":20,"y":0}),
+                json!({"type":"line","x":20,"y":20})]), closed: true.into(), bounds: Some([0.,0.,20.,20.]), length: 60. }),
             fill: PaintSource::Color([1.,0.,0.,1.]), stroke: PaintSource::None,
             fill_rule: Default::default(), linecap: Default::default(), linejoin: Default::default(),
             miterlimit: 4., dasharray: Vec::new(), sampled_dash: None, path_length: None, stroke_first: false, paint_clock: 0,
@@ -3914,11 +4481,11 @@ mod retained_world_tests {
             nodes[1].clip_path=Some(0); nodes[2].clip_path=Some(0);
             let mut values = vec![Values {style_revision:0,transform:Default::default(),visible:true,opacity:1.,
                 path:Some(path.values),texts:0,text_composition:Vec::new(),world:None,text_revision:0,text_paint_revisions:Default::default()};4];
-            let page=Page {size:[64,64],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
+            let page=Page { keyed: Default::default(), packing: false,size:[64,64],scale:[1.,1.],offset:[0.,0.],background:None,working:None};
             let mut retained=Retained::new(&page,&nodes.iter().collect::<Vec<_>>(),&values).unwrap();
             let copies:Vec<u32>=retained.bindings.list.iter().filter(|b| matches!(b.field,BoundField::Geometry))
                 .map(|b| b.row).collect();
-            assert_eq!(copies.len(),2);
+            assert_eq!(copies.len(),1);
             for step in 1..5 {
                 values[0].style_revision=step;
                 let mut changed=(*path).clone(); changed.fill=PaintSource::Color([0.,0.,step as f32/5.,1.]);
@@ -3932,9 +4499,21 @@ mod retained_world_tests {
                 assert!(retained.placement_batch().is_some_and(|rows| !rows.is_empty()));
                 retained.assert_fresh(&page,&nodes.iter().collect::<Vec<_>>(),&values);
             }
+            values[2].transform.translation[0] = 12.;
+            assert!(!retained.write(&page, |i| &nodes[i], &values, &[(2, change::TRANSLATION)]).unwrap());
+            retained.update(&page, &nodes.iter().collect::<Vec<_>>(), &values).unwrap();
+            let copies: Vec<_> = retained.bindings.list.iter().filter(|b| matches!(b.field, BoundField::Geometry))
+                .map(|b| b.row).collect();
+            assert_eq!(copies.len(), 2);
+            let positions = copies.iter().map(|&row| {
+                let id = retained.scene.row(row).unwrap().id();
+                retained.scene.node_canvas_affine(id).unwrap().e
+            }).collect::<Vec<_>>();
+            assert_eq!(positions, [0., 12.]);
             let mut changed=(*path).clone();
-            let Points::Json(points)=&mut changed.points else { unreachable!() };
-            points[1]["x"]=json!(30); changed.closed=false.into();
+            let geometry = Arc::make_mut(&mut changed.geometry);
+            let Points::Json(points) = &mut geometry.points else { unreachable!() };
+            points[1]["x"] = json!(30); geometry.closed = false.into();
             nodes[0].kind=Kind::Path(Arc::new(changed.clone())); values[0].style_revision+=1;
             retained.update(&page,&nodes.iter().collect::<Vec<_>>(),&values).unwrap();
             for row in copies {
@@ -3949,7 +4528,7 @@ mod retained_world_tests {
 
     #[test]
     fn background_changes_keep_the_installed_page_current() {
-        let mut page = Page { size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let mut page = Page { keyed: Default::default(), packing: false, size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         let mut retained = Retained::new(&page, &[], &[]).unwrap();
         for background in [Some([1., 0., 0., 0.5]), Some([0., 0., 1., 1.]), None] {
             page.background = background;
@@ -3963,13 +4542,13 @@ mod retained_world_tests {
         let node = Node { parent: None, clip_path: None, mask: None, mask_type: Default::default(), blend: Default::default(), isolation: Default::default(), filter: Filter::default(),
             kind: Kind::World { bounds: [0., 0., 64., 64.] } };
         let nodes = [&node];
-        let page = Page { size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
+        let page = Page { keyed: Default::default(), packing: false, size: [64, 64], scale: [1., 1.], offset: [0., 0.], background: None, working: None };
         let mut values = vec![Values { style_revision: 0, transform: Default::default(), visible: true, opacity: 1.,
             path: None, texts: 0, text_composition: Vec::new(), text_revision: 0, text_paint_revisions: Default::default(), world: None }];
         let mut retained = Retained::new(&page, &nodes, &values).unwrap();
         for (step, picture) in [Some(("a", [64, 64])), Some(("b", [64, 64])), Some(("b", [32, 32])), None,
             Some(("a", [64, 64]))].into_iter().enumerate() {
-            values[0].world = picture.map(|(src, size)| (src.into(), size));
+            values[0].world = picture.map(|(src, size)| Picture { src: src.into(), size });
             values[0].transform.translation[0] = step as f32;
             values[0].opacity = 0.4;
             retained.update(&page, &nodes, &values).unwrap();

@@ -7,10 +7,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+mod support;
+use support::binary;
+
 struct Fixture(PathBuf);
-fn binary() -> std::ffi::OsString {
-    std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into())
-}
 
 impl Fixture {
     fn new(scene: Value) -> Self {

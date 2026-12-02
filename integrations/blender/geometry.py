@@ -123,15 +123,19 @@ def _export_gltf(*, bake_sources=False, generated_objects=(), **options):
     from .source_coordinates import _METADATA as generated_metadata, evaluated_space, retain_evaluated
     try:
         for obj in bpy.data.objects:
-            if obj.type not in ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT'):
+            # Collection instances inherit ray visibility from their instancer.
+            # glTF represents that occurrence as a parent of the exported meshes.
+            if obj.type not in ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT') and not (
+                    obj.type == 'EMPTY' and obj.instance_type == 'COLLECTION'):
                 continue
             if _METADATA in obj or ray_metadata in obj or generated_metadata in obj:
                 raise ValueError(f'object {obj.name!r}: reserved bridge metadata property already exists')
             if bake_sources and _BAKE_SOURCE in obj:
                 raise ValueError(f'object {obj.name!r}: reserved bake metadata property already exists')
+            evaluated = obj.evaluated_get(deps)
             tagged.append(obj)
-            obj[ray_metadata] = json.dumps(dict(object=obj.name, flags=flags(obj),
-                                                 visible_volume_scatter=bool(obj.visible_volume_scatter)))
+            obj[ray_metadata] = json.dumps(dict(object=obj.name, flags=flags(evaluated),
+                                                 visible_volume_scatter=bool(evaluated.visible_volume_scatter)))
             if obj.type == 'MESH':
                 space = evaluated_space(obj, options.get('export_apply', False))
                 if space is not None:
@@ -140,7 +144,7 @@ def _export_gltf(*, bake_sources=False, generated_objects=(), **options):
                     # A Geometry Nodes realization can inherit a reserved field
                     # from a qualified template. It is not that object's ORCO.
                     obj[generated_metadata] = 'null'
-                mesh = obj.evaluated_get(deps).data if options.get('export_apply', False) else obj.data
+                mesh = evaluated.data if options.get('export_apply', False) else obj.data
                 layers = mesh.uv_layers
                 active = next((i for i, layer in enumerate(layers) if layer.active_render), None)
                 obj[_METADATA] = json.dumps([[layer.name for layer in layers], active, obj.get(SOURCE, obj.name) if bake_sources else None])

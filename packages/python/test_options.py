@@ -1,9 +1,20 @@
 import unittest
-from vork import std, render, _render_arguments as render_arguments
+from unittest.mock import patch
+from vork import environment_image, std, render, _render_arguments as render_arguments
 from vork._validate import _check_options
 
 
 class HelperOptions(unittest.TestCase):
+    def test_environment_scene_dir_is_opt_in(self):
+        with patch('vork.std') as std_command:
+            environment_image('sky.hdr', 'weight.exr')
+            command, options = std_command.call_args.args
+            self.assertEqual(command, 'environment')
+            self.assertNotIn('scene_dir', options)
+
+            environment_image('sky.hdr', 'weight.exr', scene_dir='scene')
+            self.assertEqual(std_command.call_args.args[1]['scene_dir'], 'scene')
+
     def test_std_diagnostics(self):
         for generate in (lambda **options: std('rounded_box', name='ball', **options),):
             with self.assertRaisesRegex(RuntimeError, r'unknown option "raduis"; did you mean "radius"\? Valid names:'):

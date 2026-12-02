@@ -132,7 +132,7 @@
         let renderer = crate::test_renderer()?;
         let base = std::path::Path::new(".");
         let scene = serde_json::json!({"version":2,
-            "render":{"resolution":[16,16],"fps":24,"duration":2,"motion_blur":{"shutter":0.5},"settings":{"samples":2}},
+            "render":{"resolution":[16,16],"fps":24,"duration":2,"motion_blur":{"shutter":0.5},"settings":{"integrator":"path","samples":2,"denoiser":null}},
             "nodes":[
                 {"type":"camera","name":"cam","target":"subject","translation":[0,1,6],"focus_object":"held","material":{"program":"std/camera","inputs":{"use_dof":true}}},
                 {"type":"light","name":"spot","shape":"spot","target":"subject","translation":[3,4,2]},

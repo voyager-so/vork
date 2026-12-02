@@ -9,14 +9,14 @@ pub(crate) fn triangulate(
     indices: &[u32],
     sizes: &[u32],
 ) -> Result<Vec<u32>> {
+    let corners = sizes.iter().map(|&n| u64::from(n)).sum::<u64>();
     ensure!(
-        sizes.iter().map(|n| u64::from(*n)).sum::<u64>() == indices.len() as u64,
-        "face_vertex_counts must cover the complete index buffer"
+        corners == indices.len() as u64,
+        "expected {corners} polygon indices from face_vertex_counts, found {}", indices.len()
     );
-    ensure!(
-        indices.iter().all(|i| (*i as usize) < positions.len()),
-        "polygon index out of range"
-    );
+    if let Some((slot, index)) = indices.iter().enumerate().find(|(_, index)| (**index as usize) >= positions.len()) {
+        anyhow::bail!("expected polygon indices in 0..{}, found index {index} at element {slot}", positions.len());
+    }
     let mut out = Vec::new();
     let mut offset = 0;
     for &size in sizes {

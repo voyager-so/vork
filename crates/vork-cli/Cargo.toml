@@ -6,6 +6,9 @@ license.workspace = true
 [[bin]]
 name = "vork"
 path = "src/main.rs"
+[features]
+packing-oracle = ["vork-render/packing-oracle"]
+
 [dependencies]
 vork-time = { path = "../vork-time" }
 vork-slang = { path = "../vork-slang" }
@@ -15,12 +18,16 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { package = "vork-json", path = "../vork-json" }
 semver = "1"
+tempfile = "3"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 vork-scene = { path = "../vork-scene" }
 vork-std = { path = "../vork-std" }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
 stacker = "0.1.25"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_Security"] }
 
 [dev-dependencies]
 blake3 = "1"
@@ -31,5 +38,4 @@ features = ["test-support"]
 
 [build-dependencies]
 vork-scene = { path = "../vork-scene" }
-vork-std = { path = "../vork-std" }
 vork-slang = { path = "../vork-slang" }

@@ -1,0 +1,189 @@
+{
+  "version": 2,
+  "render": {
+    "resolution": [
+      48,
+      32
+    ],
+    "fps": 24,
+    "duration": 2
+  },
+  "nodes": [
+    {
+      "type": "camera",
+      "name": "camera",
+      "material": {
+        "program": "std/camera",
+        "inputs": {
+          "lens": 35,
+          "clip_end": 12
+        }
+      }
+    },
+    {
+      "type": "mesh",
+      "name": "receiver",
+      "translation": [
+        0,
+        0,
+        -4
+      ],
+      "geometry": {
+        "std": "sphere",
+        "radius": 1.4
+      },
+      "materials": [
+        "lit"
+      ]
+    },
+    {
+      "type": "light",
+      "name": "world",
+      "shape": "environment",
+      "color": [
+        0,
+        0,
+        0
+      ],
+      "medium": "fog"
+    },
+    {
+      "type": "light",
+      "name": "point0",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        1.4,
+        0.0,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point1",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        1.1326237921249263,
+        0.8228993532094624,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point2",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        0.4326237921249264,
+        1.3314791228132148,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point3",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        -0.43262379212492624,
+        1.331479122813215,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point4",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        -1.1326237921249263,
+        0.8228993532094625,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point5",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        -1.4,
+        1.7145055188062944e-16,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point6",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        -1.1326237921249265,
+        -0.8228993532094622,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point7",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        -0.4326237921249266,
+        -1.3314791228132148,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point8",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        0.4326237921249261,
+        -1.331479122813215,
+        -1
+      ],
+      "energy": 10.0
+    },
+    {
+      "type": "light",
+      "name": "point9",
+      "shape": "point",
+      "radius": 0,
+      "translation": [
+        1.1326237921249263,
+        -0.8228993532094626,
+        -1
+      ],
+      "energy": 10.0
+    }
+  ],
+  "materials": {
+    "lit": {
+      "program": "lit"
+    },
+    "fog": {
+      "program": {
+        "source": "import vork;\nstruct Inputs {\n    float3 absorption = float3(0.0);\n    float3 scattering = float3(0.5);\n    float density = 1.0;\n    float anisotropy = 0.0;\n    float3 emission = float3(0.0);\n};\nMediumCoefficients medium(MediumContext ctx, Inputs inputs) {\n    MediumCoefficients m;\n    m.absorption = inputs.density * inputs.absorption;\n    m.scattering = inputs.density * inputs.scattering;\n    m.emission = inputs.emission;\n    m.anisotropy = inputs.anisotropy;\n    return m;\n}\n"
+      },
+      "inputs": {
+        "density": 0.12
+      }
+    }
+  },
+  "programs": {
+    "lit": {
+      "source": "import vork; struct Inputs {}; Closure surface(ShadingContext c, Inputs i){Closure m={}; m.base_color=float3(.5); return m;} Closure lit(ShadingContext c,Inputs i,Lighting l){return unlit(l.direct);}"
+    }
+  }
+}

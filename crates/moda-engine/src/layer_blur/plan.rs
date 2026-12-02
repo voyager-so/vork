@@ -7,24 +7,13 @@ use moda_scene::types::RawNode;
 use moda_scene::Scene;
 
 use crate::backdrop::plan::{node_canvas_aabb, node_local_rect, PlanCtx, Rect};
-use crate::seams::{BlurFilter, FeatherFilter, LayerFilters, NoiseFilter, ShadowPass, TextureFilter};
+use crate::seams::{BlurFilter, FeatherFilter, LayerFilters, NoiseFilter, ShadowEllipse, ShadowPass, TextureFilter};
 
 /// Maximum texture-effect sampling radius in target pixels.
 const MAX_TEXTURE_RADIUS_PX: f64 = 300.0;
 /// How close to a whole target pixel a capture edge must be to count as on
 /// it (the f32 view-projection's rounding).
 const SNAP_PX: f64 = 1e-3;
-/// wgpu texture dimension ceiling (mirrors backdrop's `MAX_TEXTURE_DIM`).
-const MAX_TEXTURE_DIM: f64 = 8192.0;
-/// Capture area budget: caps the worst-case transient GPU memory per blurred
-/// node (capture + temp + result ≈ 3 × area × 4 B ≈ 200 MB at this cap) since
-/// the MVP capture region is not viewport-intersected. Exceeding it reduces
-/// the capture scale (softer blur, never a failure).
-const MAX_CAPTURE_AREA_PX: f64 = 4096.0 * 4096.0;
-/// How much a capture's own rounding out can add to a cut region, per side, in capture px: whole texels, the
-/// pixel-grid snap, and the blocks a wide filter shadow's blur halves by (`readable_window`).
-const CUT_ROUNDING_PX: f64 = 64.0;
-
 /// Node kinds that can carry a layer filter — mirrors
 /// `LAYER_BLUR_CAPABLE_NODE_TYPES` (`core/scene/nodes.ts`). Text captures its
 /// glyphs: its capture region covers what they draw
@@ -88,12 +77,11 @@ fn cuts_cleanly(node: &RawNode) -> bool {
 
 /// How far past a pixel it writes a node's uniform blur and filter shadows read, in canvas units
 /// ([`cuts_cleanly`] nodes only). The kernels are measured as `params_for_bounds` sizes them, with the same
-/// projected scales (`node_projected_scales`): a blur by the larger principal stretch, a filter shadow's blur by
-/// the smaller projected axis. Those are radii in capture pixels, and a capture at full scale has
+/// projected scales (`node_projected_scales`). A uniform layer blur uses the larger principal stretch,
+/// and an elliptical shadow can read along both projected axes. Those are radii in capture pixels, and a capture at full scale has
 /// `canvas_target_scale` pixels per canvas unit on both axes, so a radius is that many pixels over that scale
-/// in canvas units, the same along x and y; a capture reduced for a large blur scales its kernel with it. (A
-/// capture reduced to fit the size limits does not: a kernel has a smallest size in texels. `readable_window`
-/// makes no cut where one could be.) A filter shadow's offset is canvas-space already. A kernel counts twice
+/// in canvas units. A wide Gaussian scales its kernel with its integration grid. A filter shadow's offset
+/// is in canvas space already. A kernel counts twice
 /// its nominal 3σ reach: the pass ladder's taps go past 3σ with small weights, and past 6σ a kernel's weight is
 /// under 2^-24 of the whole, far below what an 8- or 16-bit target can show. Two capture pixels are added for
 /// antialiasing and resampling. `None` when a figure is not a number.
@@ -111,7 +99,10 @@ fn filter_read_reach(scene: &Scene, node: &RawNode, ctx: &PlanCtx) -> Option<f64
         px += kernel(b.radius, scales.max);
     }
     let shadows = effect::filter_shadows(node);
-    px += shadows.iter().map(|s| kernel(s.blur, scales.axis_min)).fold(0.0, f64::max);
+    px += shadows.iter().map(|s| {
+        let [a, b] = projected_shadow_reaches(s.blur, &scales);
+        2.0 * if is_elliptical(a, b) { a + b } else { a }
+    }).fold(0.0, f64::max);
     let offset = shadows.iter().map(|s| s.offset.x.abs().max(s.offset.y.abs())).fold(0.0, f64::max);
     let reach = (px + 2.0) / canvas_scale + offset;
     reach.is_finite().then_some(reach)
@@ -125,16 +116,7 @@ fn filter_read_reach(scene: &Scene, node: &RawNode, ctx: &PlanCtx) -> Option<f64
 /// is rounded out to whole target pixels on each axis separately, so a cut edge stays on the target's pixel
 /// grid whatever the two axis scales.
 ///
-/// `None` (no cut) unless all of these hold:
-/// - the target has an axis-aligned canvas rect (`target_canvas_rect`);
-/// - every filter in the chain cuts cleanly ([`cuts_cleanly`]): the reach above is then all any of them reads;
-/// - the window itself fits the capture limits at full scale. Then this capture, cut, is not reduced to fit
-///   them, and neither is any ancestor's (an oversize ancestor is cut to its own window, which is inside this
-///   one, or is not captured at all when its region misses that window: `params_for_bounds`; a text behind a
-///   mask is the exception there, and is a leaf), so every kernel in the chain runs at the size the reach
-///   measures. Where the window does not fit (a
-///   target near the limits), captures are reduced as before and a reduced kernel's read distance is not this
-///   one, so nothing is cut.
+/// Cutting requires an axis-aligned canvas target and a known read footprint for every filter in the chain.
 fn readable_window(scene: &Scene, node: &RawNode, ctx: &PlanCtx, identity: bool) -> Option<Rect> {
     let parent = |id: &str| {
         scene
@@ -162,40 +144,13 @@ fn readable_window(scene: &Scene, node: &RawNode, ctx: &PlanCtx, identity: bool)
     }
     // Whole target pixels on each axis: the two scales differ when a target's sides are rounded apart.
     let (rx, ry) = ((reach * sx).ceil() / sx, (reach * sy).ceil() / sy);
-    let window = Rect { x: view.x - rx, y: view.y - ry, w: view.w + 2.0 * rx, h: view.h + 2.0 * ry };
-    // In capture pixels at full scale, with room for a capture's own rounding out (to whole texels, and to the
-    // blocks a wide shadow's blur halves by).
-    let canvas_scale = ctx.canvas_target_scale().max(0.0001);
-    let (w_px, h_px) = (window.w * canvas_scale + CUT_ROUNDING_PX, window.h * canvas_scale + CUT_ROUNDING_PX);
-    let fits = w_px.max(h_px) <= MAX_TEXTURE_DIM && w_px * h_px <= MAX_CAPTURE_AREA_PX;
-    (window.finite() && fits).then_some(window)
-}
-
-/// Keep the source pixels that can contribute to the output and the output pixels
-/// that can be read. The missing transparent Gaussian surround can be supplied
-/// after reduction if both this raster and the padded filter grid fit.
-fn uniform_capture_window(region: Rect, body: Rect, window: Rect, scale: f64, pad: f64, reach: f64) -> Option<(Rect, u32)> {
-    let expand = |r: Rect, d: f64| Rect {
-        x: r.x - d, y: r.y - d, w: r.w + 2.0 * d, h: r.h + 2.0 * d,
+    let window = Rect {
+        x: view.x - rx,
+        y: view.y - ry,
+        w: view.w + 2.0 * rx,
+        h: view.h + 2.0 * ry,
     };
-    let output = region.intersect(&window)?;
-    let source = expand(body, (pad - reach / scale).max(1.0));
-    let input = source.intersect(&expand(window, (2.0 * reach + 2.0) / scale))?;
-    let x = output.x.min(input.x);
-    let y = output.y.min(input.y);
-    let compact = Rect { x, y, w: (output.x + output.w).max(input.x + input.w) - x,
-        h: (output.y + output.h).max(input.y + input.h) - y };
-    let block = crate::layer_blur::exec::uniform_blur_block(reach as f32) as f64;
-    // Allow one pixel for snapping, then round to complete pyramid blocks.
-    let size = [compact.w, compact.h].map(|v| ((v * scale + 1.0) / block).ceil() * block);
-    let fits = |[w, h]: [f64; 2]| w.max(h) <= MAX_TEXTURE_DIM && w * h <= MAX_CAPTURE_AREA_PX;
-    let coarse_reach = reach / block;
-    if !fits(size) || coarse_reach > MAX_TEXTURE_DIM {
-        return None;
-    }
-    let passes = crate::backdrop::kernel::backdrop_blur_passes(coarse_reach);
-    let border = 1.0 + passes.iter().map(|p| p.offsets.last().copied().unwrap_or(0.0).ceil() as f64).sum::<f64>();
-    fits(size.map(|v| v / block + 2.0 * border)).then_some((compact, border as u32))
+    window.finite().then_some(window)
 }
 
 /// The canvas rect the plan's target shows, with the target pixels per canvas unit on each axis, read from the
@@ -469,6 +424,17 @@ enum CaptureSource {
     Subtree,
 }
 
+fn is_elliptical(major_reach: f64, minor_reach: f64) -> bool {
+    major_reach > 0.5
+        && major_reach - minor_reach > SNAP_PX.max(major_reach * f32::EPSILON as f64)
+}
+
+fn projected_shadow_reaches(blur: f64, scales: &ProjectedScales) -> [f64; 2] {
+    let radius = blur.max(0.0) * moda_scene::effect::BLUR_REACH_PER_RADIUS;
+    let [a, b] = [radius * scales.max, radius * scales.min];
+    if is_elliptical(a, b) { [a, b] } else { [radius * scales.axis_min; 2] }
+}
+
 /// The region, scale and filters of the picture over `node_bounds`.
 /// `identity`: capture with no filter (a mask capture), the capture is the result.
 fn params_for_bounds(
@@ -557,7 +523,7 @@ fn params_for_bounds(
     // Filter shadows (CSS `filter: drop-shadow()`): the capture's own alpha, moved, blurred and tinted under it.
     let shadows = moda_scene::effect::filter_shadows(node);
     // An identity (mask) capture runs none of them: its node's own filters take the layer capture.
-    let (blur, texture, noises, feather, shadows) = if identity {
+    let (blur, texture, noises, feather, mut shadows) = if identity {
         (None, None, Vec::new(), None, Vec::new())
     } else {
         (blur, texture, noises, feather, shadows)
@@ -568,17 +534,45 @@ fn params_for_bounds(
             EffectKind::ColorMatrix { values } => Some(values),
             _ => None,
         }).collect();
-    if color_matrices.is_empty() && blur.is_none() && texture.is_none() && noises.is_empty() && feather.is_none() && shadows.is_empty() && !identity {
+    let has_filter_shadows = !identity && !shadows.is_empty();
+    // CSS blur radii are local; its offsets have already been transformed into canvas space.
+    let shadow_reaches = |s: &moda_scene::effect::FilterShadow| projected_shadow_reaches(s.blur, &scales);
+    let paint_reach_px = match source {
+        CaptureSource::Geometry => estimated_paint_reach(node, effective_scale, canvas_scale),
+        CaptureSource::DrawnLeaf { .. } | CaptureSource::Subtree => 0.,
+    };
+    // A shadow contributes only where its translated silhouette and kernel can
+    // reach a reader, including readers of any effects after the shadow.
+    if !shadows.is_empty() {
+        if let Some(window) = readable_window(scene, node, ctx, true) {
+            let downstream = blur.map_or(0.0, |(_, a, b)| 2.0 * a.max(b))
+                + texture.map_or(0.0, |(_, _, r)| r)
+                + 2.0 * feather.unwrap_or(0.0);
+            shadows.retain(|s| {
+                let [a, b] = shadow_reaches(s);
+                let pad = (2.0 * (a + b) + downstream + paint_reach_px + 4.0) / canvas_scale;
+                let shadow = Rect {
+                    x: node_bounds.x + s.offset.x - pad,
+                    y: node_bounds.y + s.offset.y - pad,
+                    w: node_bounds.w + 2.0 * pad,
+                    h: node_bounds.h + 2.0 * pad,
+                };
+                !shadow.finite() || shadow.intersect(&window).is_some()
+            });
+        }
+    }
+    if color_matrices.is_empty() && blur.is_none() && texture.is_none() && noises.is_empty()
+        && feather.is_none() && !has_filter_shadows && !identity
+    {
         return None;
     }
-    // A filter shadow's blur reach (3σ, σ = blur / 2) in target px: node-local, so it scales with the node, as a
-    // drop shadow's does (`shadow::node_blur_scale`); its offset is canvas-space.
-    let shadow_blur_reach_px =
-        |s: &moda_scene::effect::FilterShadow| s.blur.max(0.0) * moda_scene::effect::BLUR_REACH_PER_RADIUS * effective_scale;
-    // How far a filter shadow paints past the picture, in target px: the farthest one's offset and reach.
     let filter_shadow_px = shadows
         .iter()
-        .map(|s| s.offset.x.abs().max(s.offset.y.abs()) * canvas_scale + shadow_blur_reach_px(s))
+        .map(|s| {
+            let [a, b] = shadow_reaches(s);
+            let reach = if is_elliptical(a, b) { a + b } else { a };
+            s.offset.x.abs().max(s.offset.y.abs()) * canvas_scale + reach
+        })
         .fold(0.0, f64::max);
     if !filter_shadow_px.is_finite() {
         return None;
@@ -586,10 +580,6 @@ fn params_for_bounds(
     let blur_reach_px = blur.map_or(0.0, |(_, s, e)| s.max(e));
     let texture_reach_px = texture.map_or(0.0, |(_, _, r)| r);
 
-    let paint_reach_px = match source {
-        CaptureSource::Geometry => estimated_paint_reach(node, effective_scale, canvas_scale),
-        CaptureSource::DrawnLeaf { .. } | CaptureSource::Subtree => 0.,
-    };
     let pad_canvas = (blur_reach_px + texture_reach_px + feather.unwrap_or(0.) + filter_shadow_px
         + paint_reach_px) / canvas_scale + 1.0;
 
@@ -610,20 +600,33 @@ fn params_for_bounds(
     let uniform_blur = blur.is_some_and(|(b, _, _)| b.progressive.is_none());
     // Resolving an elliptical filter at a scale chosen from its long axis
     // would discard detail along the short axis before the convolution.
-    let elliptical = uniform_blur && blur_reach_px * (1.0 - scales.min / scales.max) > SNAP_PX.max(blur_reach_px * f32::EPSILON as f64);
-    let mut capture_zoom = canvas_scale;
-    // A capture over the size limits first leaves out what nothing can read (`readable_window`): content far
-    // off the target (a credit roll, a pan across a wide picture) then costs no resolution. A capture under the
-    // limits is not cut: its region, and so its pixels and its content key, do not depend on where the target
-    // is. The cut is made only where it is sound (`readable_window`); elsewhere the whole capture is taken at a
-    // reduced scale, below, as before.
-    let cuttable = cuts_cleanly(node);
-    let over_limits = |r: &Rect| {
-        r.w.max(r.h) * capture_zoom > MAX_TEXTURE_DIM || (r.w * capture_zoom) * (r.h * capture_zoom) > MAX_CAPTURE_AREA_PX
+    let elliptical = uniform_blur
+        && blur_reach_px * (1.0 - scales.min / scales.max)
+            > SNAP_PX.max(blur_reach_px * f32::EPSILON as f64);
+    // A Gaussian first integrates native source pixels into power-of-two cells.
+    // Its sigma alone selects that level. Other effects can address individual
+    // source pixels, so they run on the full grid.
+    let integrate = uniform_blur
+        && !elliptical
+        && shadows.is_empty()
+        && texture.is_none()
+        && noises.is_empty()
+        && feather.is_none()
+        && color_matrices.is_empty();
+    let gaussian_block = if integrate {
+        crate::layer_blur::exec::uniform_blur_block(blur_reach_px as f32)
+    } else {
+        1
     };
+    let k = 1.0 / f64::from(gaussian_block);
+    let capture_zoom = canvas_scale * k;
+    let cuttable = cuts_cleanly(node);
     // The picture's extent when the region is cut: what encloses this capture measures it by that.
     let mut uncut: Option<Rect> = None;
-    if cuttable && over_limits(&region) {
+    if cuttable
+        && target_canvas_rect(ctx)
+            .is_some_and(|(target, _, _)| region.w > target.w || region.h > target.h)
+    {
         if let Some(window) = readable_window(scene, node, ctx, identity) {
             match region.intersect(&window) {
                 // A window that holds the whole region cuts nothing: the capture is then an uncut one, and
@@ -634,50 +637,20 @@ fn params_for_bounds(
                         region = cut;
                     }
                 }
-                // Nothing of this layer can be read: no pixel of the target, and no capture above, reaches
-                // into its region. It is not captured at all (its items, which lie inside the region, draw
-                // where nothing shows them). Kept whole it would be reduced to fit the limits after all, and
-                // a reduced capture's texels are large enough to spill onto the target and to read past what
-                // a descendant's cut keeps: with this, no capture in a chain that holds a cut is reduced.
-                // Not for a text that renders through a mask capture (`needs_mask_capture`), filtered or as
-                // the identity capture itself: declining its filter does not leave it undrawn, the caller
-                // falls back to that identity capture (or to a text clipped by the mask's box, with a
-                // warning). Such a text keeps the capture it had, whole and reduced as before; it has no
-                // descendants, so it is never the reduced ancestor of a cut.
+                // No target pixel reads this region. A masked text leaf still needs its capture
+                // to prevent fallback to an unmasked draw.
                 None if !identity && !needs_mask_capture(scene, node) => return None,
                 None => {}
             }
         }
     }
-    // The capture and the convolution need different bounds. Empty Gaussian
-    // padding must not lower the rasterization scale. When it would, capture
-    // the contributing source and the readable output. Supply the omitted
-    // transparent surround on the reduced grid, where the Gaussian reads it.
-    let mut blur_border = 0;
-    if over_limits(&region) && uniform_blur && !elliptical && cuttable && shadows.is_empty() {
-        if let Some((compact, border)) = readable_window(scene, node, ctx, true).and_then(|window|
-            uniform_capture_window(region, node_bounds, window, canvas_scale, pad_canvas, blur_reach_px)) {
-            uncut.get_or_insert(region);
-            region = compact;
-            blur_border = border;
-        }
-    }
-    let max_dim_canvas = region.w.max(region.h);
-    if max_dim_canvas * capture_zoom > MAX_TEXTURE_DIM {
-        capture_zoom = MAX_TEXTURE_DIM / max_dim_canvas;
-    }
-    let area_px = (region.w * capture_zoom) * (region.h * capture_zoom);
-    if area_px > MAX_CAPTURE_AREA_PX {
-        capture_zoom *= (MAX_CAPTURE_AREA_PX / area_px).sqrt();
-    }
-    let k = capture_zoom / canvas_scale;
     // A full-scale capture lands its texels exactly on target pixels: the
     // region's origin moves back onto the target's pixel grid, so the
     // composite's bilinear sample reads one texel per pixel (a half-texel
     // offset would average neighbouring noise cells and soften a sharp
     // edge). `canvas_scale` carries the f32 view-projection's rounding, hence
     // the snap tolerance.
-    if k == 1.0 {
+    {
         if let Some((px, py)) = ctx.project_point(region.x, region.y) {
             let off = |v: f64| {
                 if (v - v.round()).abs() < SNAP_PX {
@@ -697,8 +670,7 @@ fn params_for_bounds(
     }
     // The texture holds whole texels, and the region is widened to exactly
     // cover them (region px = texture px), so the composite never stretches
-    // the capture. `.min(MAX_TEXTURE_DIM)` guards the 1-ulp ceil overshoot of
-    // `x × (MAX/x)` — texture creation must never exceed the device limit.
+    // the capture. Snap near-integer projected bounds before taking the ceiling.
     let whole = |v: f64| {
         if (v - v.round()).abs() < SNAP_PX {
             v.round()
@@ -710,9 +682,16 @@ fn params_for_bounds(
     // halving an exact 2×2 average, so the capture is padded (right and bottom) to a multiple, as a capture
     // shadow's is (`shadow::plan_shadow_group`).
     let block = {
-        let mut reach = shadows.iter().map(|s| shadow_blur_reach_px(s) * k).fold(0.0, f64::max);
+        let mut reach = shadows
+            .iter()
+            .map(shadow_reaches)
+            .filter(|&[a, b]| !is_elliptical(a, b))
+            .map(|[a, _]| a * k)
+            .fold(0.0, f64::max);
         let mut block: f64 = 1.0;
-        while reach > crate::layer_blur::exec::PROGRESSIVE_BLUR_MAX_TAPS as f64 {
+        while reach > crate::layer_blur::exec::PROGRESSIVE_BLUR_MAX_TAPS as f64
+            && block <= f64::from(u32::MAX)
+        {
             reach /= 2.0;
             block *= 2.0;
         }
@@ -721,25 +700,28 @@ fn params_for_bounds(
         }
         block
     };
-    let whole = |v: f64| {
-        let v = whole(v);
-        let padded = (v / block).ceil() * block;
-        if padded <= MAX_TEXTURE_DIM {
-            padded
-        } else {
-            v
-        }
-    };
-    let width_px = whole(region.w * capture_zoom).clamp(1.0, MAX_TEXTURE_DIM) as u32;
-    let height_px = whole(region.h * capture_zoom).clamp(1.0, MAX_TEXTURE_DIM) as u32;
+    let whole_blocks = |v: f64| (whole(v) / block).ceil() * block;
+    let [w, h] = [region.w, region.h].map(|v| whole_blocks(v * capture_zoom).max(1.0));
+    if [w, h]
+        .iter()
+        .any(|v| !v.is_finite() || *v > f64::from(u32::MAX))
+    {
+        diagnostics.push(format!(
+            "{}: layer capture exceeds the 32-bit pixel coordinate range",
+            node.id()
+        ));
+        return None;
+    }
+    let (width_px, height_px) = (w as u32, h as u32);
     region.w = width_px as f64 / capture_zoom;
     region.h = height_px as f64 / capture_zoom;
     // Identity captures are mandatory for exact masks, even for subpixel coverage.
     // Degenerate capture (e.g. an extreme zoom-out collapses the region to a
     // texel) — blurring 1px of data is indistinguishable from the node's own
     // render; decline. A filter shadow never declines for size: declining would
-    // draw the node without its shadow, and a hairline casts one.
-    let must_capture = identity || uniform_blur || !shadows.is_empty();
+    // draw the node without its shadow, and a hairline casts one. Colour
+    // matrices must also run on any coverage the source produces.
+    let must_capture = identity || uniform_blur || has_filter_shadows || !color_matrices.is_empty();
     if !must_capture && (width_px < 2 || height_px < 2) {
         return None;
     }
@@ -809,6 +791,7 @@ fn params_for_bounds(
         .iter()
         .map(|s| {
             let rgba = crate::effects::shadow::shadow_color_rgba(&s.color);
+            let [a, b] = shadow_reaches(s);
             ShadowPass {
                 color: [
                     rgba[0] as f32,
@@ -817,7 +800,11 @@ fn params_for_bounds(
                     (rgba[3] * s.opacity()).clamp(0.0, 1.0) as f32,
                 ],
                 offset_px: [(s.offset.x * capture_zoom) as f32, (s.offset.y * capture_zoom) as f32],
-                radius_px: (shadow_blur_reach_px(s) * k) as f32,
+                radius_px: (a * k) as f32,
+                ellipse: is_elliptical(a, b).then_some(ShadowEllipse {
+                    major: scales.major,
+                    reaches: [(a * k) as f32, (b * k) as f32],
+                }),
                 show_behind: true,
                 center: false,
             }
@@ -865,13 +852,15 @@ fn params_for_bounds(
         height_px,
         reach_canvas: pad_canvas,
         filters: LayerFilters {
+            physical_tile: false,
+            preserve_coverage: has_filter_shadows && shadows.is_empty(),
+            source_shift: [0.; 2],
             color_matrices,
             origin_px,
             drop_shadows,
             shadows_alone,
             texture,
             blur,
-            blur_border,
             source_raster: (uniform_blur && k < 1.0).then(|| {
                 let (x, y) = ctx.project_point(region.x, region.y).unwrap_or((0., 0.));
                 let phase = |p: f64| if (p - p.round()).abs() < SNAP_PX { 0.0 } else { p - p.floor() };

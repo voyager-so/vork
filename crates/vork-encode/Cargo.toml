@@ -6,13 +6,14 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+vork-limits = { path = "../vork-limits" }
 vork-inputs = { path = "../vork-inputs" }
 vork-time = { path = "../vork-time" }
 wgpu = "29.0.3"
 anyhow = "1"
 tempfile = "3"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 ash = "0.38"
 
 [target.'cfg(target_os = "macos")'.dependencies]

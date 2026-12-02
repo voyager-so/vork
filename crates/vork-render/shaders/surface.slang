@@ -1,3 +1,4 @@
+import material_bindings;
 // Vertex stream, varyings and the evaluated OpenPBR surface.
 import vork_constants;
 import std.normal_filter;
@@ -18,6 +19,11 @@ import vork_shadow_coverage;
 // Differential geometry shared by raster fragments and ray hits. Library
 // coordinate helpers derive their sockets from this and the scene transforms.
 struct Coordinates {
+#ifdef VORK_MESH_SURFACE_CALLS
+    uint2 triangle_id;
+    float4 bary_pixel;
+    float3x3 normal_matrix;
+#endif
 #if VORK_ATTRIBUTES > 0
     float4 attribute_dx[VORK_ATTRIBUTES];float4 attribute_dy[VORK_ATTRIBUTES];
 #endif
@@ -38,8 +44,6 @@ MaterialUv surface_material_context(Varying v, Coordinates k) {
 #endif
     return m;
 }
-// TEXCOORD_1, or zero for draws without one (tangent w carries the flag).
-float2 varying_uv1(Varying v) {return select(abs(v.TANGENT.w)>=2.,float2(0.),v.TEXCOORD_1);}
 Coordinates raster_coordinates(inout Varying v, bool object_front, float3 incident) {
     // The derivative cross has screen orientation; recover the object's winding side.
     let face=cross(ddx(v.world),ddy(v.world));
@@ -47,7 +51,7 @@ Coordinates raster_coordinates(inout Varying v, bool object_front, float3 incide
     v.NORMAL=winding_normal(v.NORMAL,winding);
     let geometric=surface_geometric(v,object_front);
     Coordinates k;k.material_filter=float3(0.);k.shadow_offset=float4(0.);
-    let uv1=varying_uv1(v);
+    let uv1=v.TEXCOORD_1;
     k.position_dx=ddx(v.world);k.position_dy=ddy(v.world);
     k.uv_dx=ddx(v.TEXCOORD_0);k.uv_dy=ddy(v.TEXCOORD_0);k.uv1_dx=ddx(uv1);k.uv1_dy=ddy(uv1);
     k.rest_dx=ddx(v.rest);k.rest_dy=ddy(v.rest);
@@ -100,8 +104,8 @@ float3 normal_map_sample(Tap tap,float3 factors) {
 // Shared normal/tangent map frame, with fallbacks kept in structured flow.
 // `tangent` retains the derived vector for tangent maps' degenerate-frame fallback.
 bool surface_tangent_frame(Varying v, float3 normal, Tap t, Coordinates k, out float3 tangent, out float3 axis, out float handedness) {
-    tangent=v.TANGENT.xyz;handedness=v.TANGENT.w;var valid=true;
-    if (t.basis || abs(v.TANGENT.w)>=2. || dot(tangent,tangent)<1e-12) {
+    tangent=v.TANGENT.xyz;handedness=v.tangent_metadata.x;var valid=true;
+    if (t.basis || abs(v.tangent_metadata.x)>=2. || dot(tangent,tangent)<1e-12) {
         let determinant=t.dx.x*t.dy.y-t.dx.y*t.dy.x;
         if (abs(determinant)<1e-12) {valid=false;}
         else {
@@ -124,7 +128,7 @@ float3 material_vector_frame(Varying v, float3 normal, float3 local) {
     let projected=v.TANGENT.xyz-normal*dot(normal,v.TANGENT.xyz);
     let fallback=abs(normal.x)<.9 ? cross(float3(1.,0.,0.),normal) : cross(float3(0.,1.,0.),normal);
     let axis=normalize(dot(projected,projected)>1e-12 ? projected : fallback);
-    let handedness=v.TANGENT.w==0. ? 1. : v.TANGENT.w;
+    let handedness=v.tangent_metadata.x==0. ? 1. : v.tangent_metadata.x;
     return axis*local.x+cross(normal,axis)*handedness*local.y+normal*local.z;
 }
 // Tangent-space normal mapping.
@@ -210,7 +214,7 @@ bool material_covers_side<V:IVariant>(Varying v, bool object_front) {
 // A Blend program's surface has `lobes` independently shaded closures; `closure`
 // is one of them, contributing `weight` times its radiance (vork_lobe).
 // `normal` is the shading normal programs receive (before the program).
-struct Surface { bool front_facing; Closure closure; float3 geometric; float3 view; bool discarded; float4 aovs[VORK_AOV_SLOTS]; float4 hair0; float4 hair1; bool is_hair; float3 strand; float weight; uint lobes; float3 normal; };
+struct Surface { bool front_facing; Closure closure; float3 geometric; float3 view; bool discarded; float4 aovs[VORK_AOV_SLOTS]; float4 hair0; float4 hair1; bool is_hair; float3 strand; float weight; uint lobes; int picked_leaf; float picked_weight; float3 normal; };
 // Raster reflection and transmission see the same incident-medium-relative
 // interface. Path supplies its active incident and transmitted owners.
 Surface transmission_interface<V:IVariant>(Surface s,float3 facet) {
@@ -228,6 +232,9 @@ struct SurfaceLighting { float3 color; float alpha; float3 direct; };
 // Which lobe of a mixed surface to evaluate: lobe `index`, or with LOBE_PICK one
 // picked at random by `u` in [0,1), weighted to stay unbiased.
 static const uint LOBE_PICK = 0xffffffffu;
+// Asks a program route for a candidate's coverage alone (ray_coverage.slang). A route that
+// answers every request with the whole surface declares coverage_lobe = 0.
+static const uint LOBE_COVERAGE = 0xfffffffeu;
 struct Lobe { uint index; float u; };
 // Material programs replace the closure of program records (programs.rs generates
 // the scene's dispatcher); built-in scenes apply none. `lobes`: some program
@@ -238,20 +245,25 @@ interface IProgram {
     // Whether any material carries a program: a scene without one compiles none of the program paths.
     static const bool surface;
     static const bool coverage;
+    // The lobe index a candidate-coverage query passes to apply.
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result);
     static const bool lobes;
     static const bool lit;
     static const bool lit_reflects;
     static Surface apply(Varying v, Surface s, Coordinates k, Lobe lobe);
+    static bool gradient_material(uint object);
     static bool lit_material(Varying v);
     static Surface apply_lit(Varying v, Surface s, Coordinates k, SurfaceLighting lighting);
 }
 struct NoPrograms : IProgram {
     static const bool surface = false;
     static const bool coverage = false;
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result) {result=float4(0.);return false;}
     static const bool lobes = false;
     static const bool lit = false;
     static const bool lit_reflects = false;
     static Surface apply(Varying v, Surface s, Coordinates k, Lobe lobe) {return s;}
+    static bool gradient_material(uint object) {return false;}
     static bool lit_material(Varying v) {return false;}
     static Surface apply_lit(Varying v, Surface s, Coordinates k, SurfaceLighting lighting) {return s;}
 };
@@ -290,22 +302,25 @@ Surface installed_surface<V:IVariant>(Surface s) {
 Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v, bool object_front, float3 view, Coordinates k, Lobe lobe) {
     let m=surface_material_context(v,k);
     let record=material_record(v.object);
-    // Program records contain OpenPBR defaults, not table texture sockets
-    // (materials::Pending::program). Only the authored bin skips this decoder;
-    // table receivers and secondary hits retain it through the default argument.
-    let opacity=decode_table ? material_opacity<V>(v,m) : select((material_records[record].tag.z&REG_FLAG_VERTEX_ALPHA)!=0u,material_value(record,MATERIAL_OPACITY_WORD)*v.COLOR_0.a,material_value(record,MATERIAL_OPACITY_WORD));
+    // Authored records start from the ABI defaults. The callable supplies
+    // their parameters. Mixed queues still decode every table material.
+    bool table=decode_table;
+#if defined(VORK_QUEUED_PATH) && defined(VORK_MESH_SURFACE_CALLS)
+    table=table && material_records[record].tag.x==0u;
+#endif
+    let opacity=table ? material_opacity<V>(v,m) : select((material_records[record].tag.z&REG_FLAG_VERTEX_ALPHA)!=0u,material_value(record,MATERIAL_OPACITY_WORD)*v.COLOR_0.a,material_value(record,MATERIAL_OPACITY_WORD));
     let discarded=!material_covers_side<V>(v,object_front);
     let geometric=surface_geometric(v,object_front);
     var normal_variance=float2(0.);var n=geometric;var tangent=v.TANGENT.xyz;
-    if(decode_table) {n=surface_normal<V,MATERIAL_NORMAL,MATERIAL_NORMAL_WORD>(v,geometric,m,k,normal_variance);tangent=surface_tangent<V,MATERIAL_TANGENT,MATERIAL_TANGENT_WORD>(v,n,m,k);}
+    if(table) {n=surface_normal<V,MATERIAL_NORMAL,MATERIAL_NORMAL_WORD>(v,geometric,m,k,normal_variance);tangent=surface_tangent<V,MATERIAL_TANGENT,MATERIAL_TANGENT_WORD>(v,n,m,k);}
     var c=closure_defaults(n,tangent);
-    if(decode_table) {c=material_closure<V>(record,m,n,tangent);}
+    if(table) {c=material_closure<V>(record,m,n,tangent);}
     if (any(normal_variance>float2(0.))) {
         c.specular_roughness=filtered_ggx_roughness(c.specular_roughness,normal_variance);
     }
     // OpenPBR: the coat's normal defaults to the unperturbed normal, not the base normal map.
     c.geometry_coat_normal=geometric;c.geometry_coat_tangent=v.TANGENT.xyz;
-    if (decode_table && V.has_coat) {
+    if (table && V.has_coat) {
         float2 coat_variance;
         c.geometry_coat_normal=surface_normal<V,MATERIAL_COAT_NORMAL,MATERIAL_COAT_NORMAL_WORD>(v,geometric,m,k,coat_variance);
         c.geometry_coat_tangent=surface_tangent<V,MATERIAL_COAT_TANGENT,MATERIAL_COAT_TANGENT_WORD>(v,c.geometry_coat_normal,m,k);
@@ -378,14 +393,6 @@ Surface raster_coverage(Varying v, Surface s, uint index, uint count) {
     }
     return s;
 }
-float program_shadow_opacity<P:IProgram>(Varying v, bool front) {
-    let object_front=material_front(v,front);
-    let view=camera_view(v.world,frame);
-    let k=raster_coordinates(v,object_front,view);
-    let s=surface_at<Unspecialized,P>(v,object_front,view,k);
-    return candidate_scalar_opacity(material_record(v.object),s.closure.geometry_opacity);
-}
-
 // Retained lighting results shared by evaluation and composition.
 __exported import radiance_terms;
 struct Response { RadianceTerms radiance; ReplaceableBaselines baseline; ReflectionBsdf reflection; float3 color; float3 reflected; float3 diffuse; float3 missing_diffuse; float3 missing_scattering; bool missing_lit; float roughness; float3 normal; float3 direct; };

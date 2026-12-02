@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+#[path = "../fixture_rng.rs"]
+mod fixture_rng;
+
 pub(super) struct Rng(u64);
 
 impl Rng {
@@ -25,12 +28,7 @@ impl Rng {
         Rng(seed | 1)
     }
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        fixture_rng::next_u64(&mut self.0)
     }
     pub(super) fn f(&mut self, lo: f64, hi: f64) -> f64 {
         let u = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;

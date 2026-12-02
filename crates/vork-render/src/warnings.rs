@@ -15,6 +15,24 @@ pub struct RenderWarning {
 enum Notice {
     Warning(RenderWarning),
     Diagnostic(String),
+    Refreshable(WarningSource, Vec<RenderWarning>),
+}
+
+/// A producer whose payload can be recomputed when a kept world changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WarningSource {
+    LightVisibility,
+    OpenPbr(String),
+}
+
+impl Notice {
+    fn warnings(&self) -> &[RenderWarning] {
+        match self {
+            Self::Warning(warning) => std::slice::from_ref(warning),
+            Self::Diagnostic(_) => &[],
+            Self::Refreshable(_, warnings) => warnings,
+        }
+    }
 }
 
 /// Ordered notices from one piece of work, kept with the value it produced.
@@ -51,25 +69,34 @@ impl Collector {
     }
     pub(crate) fn current() -> Option<Self> { CURRENT.with(|c| c.borrow().clone()) }
     pub(crate) fn snapshot(&self) -> Vec<RenderWarning> {
-        self.recorded.notices.lock().unwrap().iter().filter_map(|notice| match notice {
-            Notice::Warning(warning) => Some(warning.clone()),
-            Notice::Diagnostic(_) => None,
-        }).collect()
+        let mut warnings = Vec::new();
+        for warning in self.recorded.notices.lock().unwrap().iter().flat_map(Notice::warnings) {
+            if !warnings.contains(warning) { warnings.push(warning.clone()); }
+        }
+        warnings
     }
 
     fn record(&self, notice: Notice) {
-        self.recorded.emissions.fetch_add(1, Ordering::Relaxed);
+        if matches!(notice, Notice::Diagnostic(_)) || !notice.warnings().is_empty() {
+            self.recorded.emissions.fetch_add(1, Ordering::Relaxed);
+        }
         // Keep duplicate emissions flowing to the request for warning tracking.
         // Structured warnings are reported once, at their first occurrence.
         let mut notices = self.recorded.notices.lock().unwrap();
-        let fresh = !matches!(notice, Notice::Warning(_)) || !notices.contains(&notice);
-        if fresh {
-            notices.push(notice.clone());
-        }
+        let seen = |warning| notices.iter().any(|entry| entry.warnings().contains(warning));
         if let Some(parent) = &self.parent {
-            parent.record(notice);
-        } else if fresh && !self.quiet {
-            print(&notice);
+            parent.record(notice.clone());
+        } else if !self.quiet {
+            match &notice {
+                Notice::Diagnostic(message) => eprintln!("{message}"),
+                _ => for (i, warning) in notice.warnings().iter().enumerate() {
+                    if !seen(warning) && !notice.warnings()[..i].contains(warning) { print_warning(warning); }
+                },
+            }
+        }
+        // Retain producer positions even when they currently emit nothing.
+        if !matches!(&notice, Notice::Warning(warning) if seen(warning)) {
+            notices.push(notice);
         }
     }
 }
@@ -110,7 +137,24 @@ impl Notices {
         for notice in &self.0 { emit(notice.clone()); }
     }
 
-    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub(crate) fn replace_warnings(&mut self, source: &WarningSource, warnings: impl FnOnce() -> Vec<RenderWarning>) {
+        let mut matches = self.0.iter_mut().filter_map(|notice| match notice {
+            Notice::Refreshable(key, current) if key == source => Some(current),
+            _ => None,
+        }).peekable();
+        if matches.peek().is_some() {
+            let warnings = warnings();
+            for current in matches { current.clone_from(&warnings); }
+        }
+    }
+
+    pub(crate) fn contains_code(&self, code: &str) -> bool {
+        self.0.iter().flat_map(Notice::warnings).any(|warning| warning.code == code)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(|notice| !matches!(notice, Notice::Diagnostic(_)) && notice.warnings().is_empty())
+    }
 }
 
 /// Detect a notice from a cached frame evaluation, even if the request has
@@ -151,22 +195,26 @@ pub(crate) fn approximated(code: &'static str, requested: serde_json::Value, app
     dropped(code, requested, approximation);
 }
 
-fn emit(notice: Notice) {
-    if let Some(collector) = Collector::current() { collector.record(notice); }
-    else { print(&notice); }
+pub(crate) fn refreshable(source: WarningSource, warnings: Vec<RenderWarning>) {
+    emit(Notice::Refreshable(source, warnings));
 }
 
-fn print(notice: &Notice) {
-    match notice {
-        Notice::Diagnostic(message) => eprintln!("{message}"),
-        Notice::Warning(warning) => {
-            if matches!(warning.code, "nonfinite_samples" | "previs_material_emission" | "openpbr_approximation") {
-                eprintln!("WARNING: {}", warning.dropped);
-            } else {
-                // No ANSI or TTY detection: the same conspicuous record survives logs.
-                eprintln!("\nWARNING: REQUESTED EFFECT DROPPED [{}]\n  requested: {}\n  dropped: {}\n", warning.code, warning.requested, warning.dropped);
-            }
+fn emit(notice: Notice) {
+    if let Some(collector) = Collector::current() { collector.record(notice); }
+    else {
+        match &notice {
+            Notice::Diagnostic(message) => eprintln!("{message}"),
+            _ => notice.warnings().iter().for_each(print_warning),
         }
+    }
+}
+
+fn print_warning(warning: &RenderWarning) {
+    if matches!(warning.code, "nonfinite_samples" | "previs_material_emission" | "openpbr_approximation") {
+        eprintln!("WARNING: {}", warning.dropped);
+    } else {
+        // No ANSI or TTY detection: the same conspicuous record survives logs.
+        eprintln!("\nWARNING: REQUESTED EFFECT DROPPED [{}]\n  requested: {}\n  dropped: {}\n", warning.code, warning.requested, warning.dropped);
     }
 }
 

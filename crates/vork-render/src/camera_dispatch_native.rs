@@ -6,6 +6,8 @@ pub(crate) struct Native {
     pub modules: Vec<(String,String)>,
     pub include: Vec<PathBuf>,
     pub standard_camera: bool,
+    pub units: Vec<std::sync::Arc<Native>>,
+    pub sensor: bool,
     pub inputs: Vec<vork_slang::InputIdentity>,
 }
 
@@ -30,12 +32,13 @@ pub(crate) fn generate<'a>(abi: &vork_slang::Abi, instances: impl IntoIterator<I
             writeln!(cameras,"case {id}u: {{float4 r[3];{entry}(ctx,base,r);ray.origin=r[0].xyz;ray.wavelength_scale=r[0].w;ray.direction=r[1].xyz;ray.t_min=r[1].w;ray.weight=r[2].xyz;ray.t_max=r[2].w;break;}}").unwrap();
         }
         if let Some(entry)=&program.sensor_entry {
+            native.sensor = true;
             let entry=entry.split("_0_").next().unwrap();
             writeln!(sensors,"case {id}u: {{float4 r[1];{entry}(ctx,base,r);return r[0].xyz;}}").unwrap();
         }
     }
     let contexts=include_str!("../../vork-slang/src/camera_context.slang")
         .replace("CameraContext","PathCameraContext").replace("CameraRay","PathCameraRay").replace("SensorContext","PathSensorContext");
-    native.modules.push(("camera_dispatch".into(),format!("{imports}\n{contexts}\npublic PathCameraRay camera_dispatch(uint id,uint base,PathCameraContext p) {{CameraContext ctx=CameraContext(p.film_size,p.uv,p.lens_sample,p.time,p.focus_distance,p.origin,p.right,p.up,p.forward);PathCameraRay ray;ray.origin=ctx.origin;ray.direction=ctx.forward;switch(id) {{{cameras}}}return ray;}}\npublic float3 sensor_dispatch(uint id,uint base,PathSensorContext p) {{SensorContext ctx=SensorContext(p.path_length,p.wavelength,p.uv,p.time);switch(id) {{{sensors}}}return float3(1.);}}")));
+    native.modules.push(("camera_dispatch".into(),format!("{imports}\n{contexts}\npublic struct CameraCall {{ public uint base; public bool sensing; public PathSensorContext sensor; public PathCameraContext context; public PathCameraRay ray; }}\npublic PathCameraRay camera_dispatch(uint id,uint base,PathCameraContext p) {{CameraContext ctx=CameraContext(p.film_size,p.uv,p.lens_sample,p.time,p.focus_distance,p.origin,p.right,p.up,p.forward);PathCameraRay ray;ray.origin=ctx.origin;ray.direction=ctx.forward;switch(id) {{{cameras}}}return ray;}}\npublic float3 sensor_dispatch(uint id,uint base,PathSensorContext p) {{SensorContext ctx=SensorContext(p.path_length,p.wavelength,p.uv,p.time);switch(id) {{{sensors}}}return float3(1.);}}")));
     native
 }

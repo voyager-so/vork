@@ -19,20 +19,24 @@ import vork_control_sample;
 [[vk::binding(8, 0)]] [[vk::image_format(AMBIENT_FORMAT)]] RWTexture2D<float4> out_ambient : register(u8);
 [[vk::binding(9, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> out_motion : register(u9);
 
-[[vk::binding(11, 0)]] CONTROL_TEXTURE<float4> albedo : register(t10);
 [[vk::binding(10, 0)]] ConstantBuffer<Frame> guide_frame : register(b0);
-[[vk::binding(12, 0)]] RWStructuredBuffer<float4> denoising_guides : register(u1);
+[[vk::binding(11, 0)]] StructuredBuffer<Light> control_lights : register(t1);
+[[vk::binding(12, 0)]] StructuredBuffer<uint> control_material_words : register(t2);
+[[vk::binding(13, 0)]] CONTROL_TEXTURE<float4> albedo : register(t10);
+[[vk::binding(14, 0)]] RWStructuredBuffer<float4> denoising_guides : register(u3);
 
 void resolve_pixel(uint3 gid) {
     uint width, height;
     CONTROL_DIMENSIONS(depth, width, height);
     if (any(gid.xy >= uint2(width, height))) return;
     int2 p = int2(gid.xy);
-    let c=sample_controls(p,depth,ids,normals,ambient,motion,uint(CONTROL_SAMPLES));
-    out_depth[p]=c.depth.xy;
+    var c=sample_controls(p,depth,ids,normals,ambient,motion,uint(CONTROL_SAMPLES));
     let flags=uint(guide_frame.projection.w);
     let final_sample=guide_frame.temporal.x+1.>=guide_frame.temporal.y;
-    let controls=REG_OUTPUT_DEPTH_IDS|REG_OUTPUT_NORMALS|REG_OUTPUT_MOTION|REG_OUTPUT_FLOAT_DEPTH|REG_OUTPUT_FLOAT_NORMALS|REG_OUTPUT_FLOAT_MOTION|REG_COMPOSITOR_IDS;
+    let controls=REG_OUTPUT_DEPTH_IDS|REG_OUTPUT_NORMALS|REG_OUTPUT_MOTION|REG_OUTPUT_FLOAT_DEPTH|REG_OUTPUT_FLOAT_NORMALS|REG_OUTPUT_FLOAT_MOTION|REG_COMPOSITOR_IDS|REG_COMPOSITOR_MOTION;
+    if(final_sample && (flags&controls)!=0u)
+        resolve_emitter_controls(c,gid.xy,uint2(width,height),guide_frame,control_lights,control_material_words);
+    out_depth[p]=c.depth.xy;
     // IDs feed indirect response and final exported controls.
     if (guide_frame.flags.w>0. || (final_sample && (flags&controls)!=0u)) {out_ids[p]=c.ids.x;}
     out_normals[p]=c.normals;

@@ -1,0 +1,20 @@
+// The backend's packHalf2x16 can truncate. Round the significand to nearest,
+// ties to even, as half::f16::from_f32 did. The colour inputs here are finite.
+float4 round_to_half(float4 rgba)
+{
+    uint4 bits = asuint(rgba);
+    uint4 magnitude = bits & 0x7fffffffu;
+    int4 exponent = int4(magnitude >> 23u) - 112;
+    // Normal halves retain ten mantissa bits. Subnormals retain one fewer
+    // per exponent step, up to a shift that rounds any smaller number to zero.
+    uint4 shift = uint4(clamp(14 - exponent, 13, 25));
+    uint4 mantissa = magnitude & 0x7fffffu;
+    mantissa |= select(exponent <= 0, uint4(0x800000u), uint4(0u));
+    uint4 bias = (1u << (shift - 1u)) - 1u + ((mantissa >> shift) & 1u);
+    uint4 nearest = (mantissa + bias) >> shift;
+    uint4 half_bits = ((bits >> 16u) & 0x8000u) |
+        min((uint4(clamp(exponent, 0, 31)) << 10u) + nearest, uint4(0x7c00u));
+    // Store exactly representable values so the image store does not round again.
+    return float4(unpackHalf2x16ToFloat(half_bits.r | (half_bits.g << 16u)),
+        unpackHalf2x16ToFloat(half_bits.b | (half_bits.a << 16u)));
+}

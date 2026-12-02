@@ -15,8 +15,11 @@ macro_rules! profile_span {
 }
 
 mod tool_report;
+mod device_open;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod vulkan_runtime;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod path_trace;
 mod warnings;
 pub use warnings::RenderWarning;
 mod polygon;
@@ -77,7 +80,7 @@ mod identity;
 mod install;
 mod std_warm;
 #[doc(hidden)]
-pub mod specialization;
+
 mod materials;
 #[allow(dead_code)]
 mod binding_abi;
@@ -105,10 +108,12 @@ mod fibre_transport;
 mod compositor;
 mod display_program;
 pub(crate) mod output_device;
+mod upload;
 #[cfg(test)]
 mod display_program_tests;
 mod render_images;
 mod ring;
+mod raster_budget;
 mod rt;
 mod gpu_tlas;
 mod sampling;
@@ -127,6 +132,7 @@ mod footage_metal;
 #[cfg(vork_nvdecode)]
 mod footage_nvidia;
 mod catcher;
+mod raster_admission;
 mod timing;
 #[cfg(feature = "frame-profile")]
 mod frame_profile;
@@ -152,7 +158,7 @@ use pipelines::CachedPipelines;
 use plan::EffectPlan;
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 use vork_scene::{Node, NodeKind, Scene};
@@ -177,6 +183,7 @@ mod canvas_parallel;
 mod canvas_timing;
 mod canvas_draw;
 mod canvas_program;
+mod canvas_images;
 mod canvas_world;
 
 use lights::{LightPlan, Light};
@@ -315,7 +322,7 @@ struct Uniform {
     /// x: scene time in seconds of this sample (material programs' ctx.time).
     scene: [f32; 4],
     /// Shadowed-by selection: x group mask, y explicit wildcard.
-    /// For surface lighting, z enables per-light receiver masks; w reserved.
+    /// For surface lighting, z enables per-light receiver masks; w enables finite camera emitters.
     shadow_links: [u32; 4],
     /// x: sampled shadow bit plus sequence row offset; y: rays/sample, z: full camera budget, w: subsurface flags.
     integrator: [u32; 4],
@@ -348,13 +355,15 @@ struct Uniform {
     /// integrator removes it and draws its own per pixel (path_sampler.slang).
     camera_sample: [f32; 4],
     camera_program: [u32; 4],
-    /// Exact-field ray directory (offset/count), raster object count, reserved.
+    /// Exact-field ray directory (offset/count), raster field presence, masks equivalent to GI for full-coverage triangles.
     field_geometry: [u32; 4],
 }
 pub struct Renderer {
+    path_unavailable: Option<String>,
     canvas_pipelines: Option<moda_text_draw::device::PipelineDevice>,
     denoiser: Mutex<Option<denoise::Engine>>,
     command_finish: OnceLock<command_finish::CommandFinish>,
+    raster_query_pool: std::sync::Arc<std::sync::Mutex<raster_budget::QueryPool>>,
     timestamp_marker: OnceLock<timing::Marker>,
     /// Numerical volume references can vary the internal integration grid.
     /// Equal high-bounce, nonadaptive transport for numerical cross-provider tests.
@@ -367,6 +376,9 @@ pub struct Renderer {
     /// Synchronous qualification-only timestamps, never a renderer setting.
     #[cfg(test)]
     pub(crate) test_gpu_segment_times: Option<Mutex<Vec<(usize,usize,f64,&'static str)>>>,
+    /// Test only: refuse larger path launches and record what each published.
+    #[cfg(test)]
+    pub(crate) test_path_launches: Option<Mutex<crate::graph::TestPathLaunches>>,
     /// Replaces a view's per-sample camera evaluation estimate (passes/decoupled.rs).
     #[cfg(test)]
     pub(crate) evaluation_estimate: Option<u64>,
@@ -388,11 +400,11 @@ pub struct Renderer {
     pub(crate) residency: std::sync::Arc<residency::Ledger>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    uploads: std::sync::Arc<upload::Uploads>,
     pub adapter_info: wgpu::AdapterInfo,
     release_preparation: bool,
-    /// Release shader preparation: a path install also compiles its kernel at the
-    /// other key cases the bundle covers (ProgramKernel::release_cases).
-    release_path_cases: bool,
+    /// Collect portable staged shader units during offline packaging.
+    prepare_path_units: bool,
     /// Only the private no-op check renderer may omit native code generation.
     check_only: bool,
     /// What this device was opened to provide (`Renderer::providing`).
@@ -409,6 +421,9 @@ pub struct Renderer {
     /// driver's pipeline cache and known-key ledger to the disk store.
     pub(crate) compiler: pipelines::Compiler,
     pipelines: pipelines::Registry,
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    path_libraries: path_trace::LibraryCache,
+    path_pool: passes::path::Pool,
     program_pipelines:
         Mutex<std::collections::HashMap<blake3::Hash, std::sync::Arc<CachedPipelines>>>,
     brdf: Mutex<Option<wgpu::TextureView>>,
@@ -440,12 +455,28 @@ impl DeviceNeeds {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        // The CLI exits after delivering its terminal reply. Keep native owners alive
+        // until then: their last drops drain the queue and join pipeline workers.
+        if self.errors.health().session.is_lost() {
+            if !self.release_preparation { std::mem::forget(self.queue.clone()); }
+            drop(self.canvas_pipelines.take());
+            crate::timing::forget(&self.device);
+            return;
+        }
         // Canvas workers can request a save as they finish compiling.
         drop(self.canvas_pipelines.take());
-        // Even if a variant or the device failed, persist work that completed before teardown.
         let _ = self.compiler.settle();
-        let _ = self.compiler.save();
-        self.compiler.close_saves();
+        if self.errors.health().session.is_lost() {
+            if !self.release_preparation { std::mem::forget(self.queue.clone()); }
+        } else {
+            let _ = self.compiler.save();
+            self.compiler.close_saves();
+            #[cfg(any(target_os="linux",target_os="windows"))]
+            if let Some(path) = self.path_libraries.opened_cache() {
+                path.compiler.finish_save();
+                path.compiler.close_saves();
+            }
+        }
         crate::timing::forget(&self.device);
     }
 }
@@ -571,6 +602,18 @@ fn backend_selection_refuses_unsupported_and_unknown_tokens() {
     }
 }
 
+fn compile_adapter(info: &wgpu::AdapterInfo) -> String {
+    let known = |text: &str| if text.trim().is_empty() { "unavailable".to_owned() } else { format!("{text:?}") };
+    format!("{:?} ({:?}, vendor {:#06x}, driver {}, version {})",
+        info.name, info.backend, info.vendor, known(&info.driver), known(&info.driver_info))
+}
+
+/// Parent-side publication after the native worker dies. This uses the same
+/// atomic, checksummed cache store as a normal compilation.
+pub fn record_pipeline_failure(path: &Path, message: &str) {
+    let _ = disk_cache::write_entry(path, message.as_bytes());
+}
+
 impl Renderer {
     /// Wait for GPU work, reporting a lost or hung device as an error (gpu_memory::wait).
     pub(crate) fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
@@ -592,56 +635,50 @@ impl Renderer {
     /// Populate the device's persistent cache for shipped built-in shaders.
     pub fn warm_shaders(&self) -> Result<()> {
         pipelines::warm_builtin(self)?;
-        passes::decoupled::warm_shaders(self);
-        self.warm_path_engines()?;
+        passes::decoupled::warm_shaders(self)?;
         std_warm::warm(self)?;
+        passes::path::warm_engines(self, true, &[])?;
         // A release's shaders say nothing of the FFmpeg on the machine that prepared them.
         if !self.release_preparation { ffmpeg_cache::warm(); }
         self.finish_shader_warmup()
     }
 
-    /// Warm the init starter at the default render profile and the prebuilt path
-    /// engine, which is the same few pipelines for every scene. Other scenes and
-    /// profiles compile on demand, or through exhaustive setup.
+    /// Warm the init starter at the default render profile through the render
+    /// install path. Other scenes and profiles compile on demand, or through
+    /// exhaustive setup.
     pub fn warm_startup_shaders(&self) -> Result<()> {
-        self.warm_path_engines()?;
-        std_warm::warm_startup(self, pipelines::VariantCompile::Fallback)?;
-        ffmpeg_cache::warm();
+        std::thread::scope(|scope| -> Result<()> {
+            let engines = scope.spawn(|| passes::path::warm_engines(self, false, &[]));
+            std_warm::warm_startup(self, pipelines::VariantCompile::Fallback)?;
+            std_warm::warm_startup_canvas(self)?;
+            ffmpeg_cache::warm();
+            pipelines::join(engines)
+        })?;
         self.finish_shader_warmup()
     }
 
-    /// The prebuilt path engine's driver pipelines, so the first path render of
-    /// any scene the engine draws finds them in this driver and GPU's cache.
-    fn warm_path_engines(&self) -> Result<()> {
-        vork_slang::progress::phase("Setup: warming the prebuilt path engine", 0);
-        passes::path::warm_engines(self)
+    /// Warm the selected built-in stages using setup's driver recipes.
+    /// The CLI setup supervisor owns the native failure boundary.
+    pub fn warm_path_stages(&self, stages: &[u32]) -> Result<()> {
+        if stages.is_empty() { return Ok(()); }
+        passes::path::warm_engines(self, false, stages)?;
+        self.finish_shader_warmup()
     }
 
     fn finish_shader_warmup(&self) -> Result<()> {
         vork_slang::progress::phase("Setup: finishing driver pipelines and saving cache", 0);
         self.settle_pipelines()?;
         if self.cache.is_some() {
-            let saved = self.compiler.saved();
-            anyhow::ensure!(saved.0 == self.compiler.created()
-                && disk_cache::read_mapped(&self.cache_path).is_some_and(|data| Some(blake3::hash(&data)) == saved.1),
-                "setup could not persist the complete driver cache; increase VORK_CACHE_BYTES or free disk space");
+            self.compiler.verify_saved(&self.cache_path)?;
+        }
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        if let Some(path) = self.path_libraries.opened_cache() {
+            path.compiler.verify_saved(&path.path)?;
         }
         Ok(())
     }
 
-    /// Without a persistent pipeline cache (a Metal GPU without binary archives),
-    /// remember completed shader work in the same build/device-keyed store,
-    /// without pretending to inspect Apple's shared shader cache.
-    pub fn shader_cache_cold(&self) -> bool {
-        matches!(self.pipeline_cache_status, "empty" | "rejected")
-            || (self.pipeline_cache_status == "unsupported"
-                && disk_cache::read(&self.disk_cache.path("shader-warm", 1, blake3::hash(b""))).is_none())
-    }
-
-    /// Report actual device/tool availability before warming shaders.
-    pub fn setup_report(&self, out: &mut impl std::io::Write) -> Result<()> {
-        self.setup_report_verbose(out, false)
-    }
+    /// Report device and tool availability before shader warmup.
     /// Include captured subprocess diagnostics only when explicitly requested.
     pub fn setup_report_verbose(&self, out: &mut impl std::io::Write, verbose: bool) -> Result<()> {
         macro_rules! report {
@@ -656,6 +693,7 @@ impl Renderer {
         if self.adapter_info.device_type == wgpu::DeviceType::Cpu {
             report!("GPU: software rendering on the CPU; expect slow renders. Install your GPU vendor's Vulkan driver for hardware rendering.");
         }
+        report!("{}", self.path_unavailable.as_deref().unwrap_or("Path rendering available."));
         report!("Ray queries: {}", if self.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) { "available; the renderer can select scene queries" } else { "unavailable; profiles refuse effects that need scene queries" });
         let mut failures = Vec::new();
         let slang = vork_slang::Compiler::discover();
@@ -667,11 +705,13 @@ impl Renderer {
             }
             Err(error) => { report!("Slang: {error:#}"); failures.push("Slang"); }
         }
-        match denoise::open_fast(self) {
+        let denoiser = denoise::open_fast(self);
+        self.errors.check()?;
+        match denoiser {
             Ok(()) => report!("Denoiser: OIDN on the GPU ({})", self.adapter_info.name),
             Err(reason) => match denoise::check_runtime() {
-                Ok(()) => report!("Denoiser: no fast GPU denoiser for {} ({reason}). std/draft and std/final turn denoising off and use more samples; --set denoise=true uses the slow CPU denoiser.", self.adapter_info.name),
-                Err(error) => { report!("Denoiser: {error:#}. Reinstall the complete archive, or set VORK_OIDN to the OIDN 2.5.1 library."); report!("Rendering will continue without OIDN; std/draft and std/final use more samples."); }
+                Ok(()) => report!("Denoiser: no fast GPU denoiser for {} ({reason}). Explicit denoising uses the slow CPU denoiser.", self.adapter_info.name),
+                Err(error) => { report!("Denoiser: {error:#}."); report!("Rendering will continue without OIDN."); }
             }
         }
         if cfg!(target_os = "linux") {
@@ -736,6 +776,11 @@ impl Renderer {
     /// `needs`. The pipelines `held` compiled reach the new device through the disk pipeline cache, which
     /// `held` saves when it is dropped here, before the new device reads it.
     pub(crate) fn providing(held: Option<Self>, needs: DeviceNeeds) -> Result<Self> {
+        let loss = held.as_ref().map(|r| r.errors.health().session.clone()).unwrap_or_default();
+        Self::providing_in(held, needs, loss)
+    }
+    pub(crate) fn providing_in(held: Option<Self>, needs: DeviceNeeds, loss: failure::SessionLoss) -> Result<Self> {
+        loss.check()?;
         let needs = match held {
             Some(held) if held.provides(needs) => return Ok(held),
             Some(held) => {
@@ -745,41 +790,47 @@ impl Renderer {
             }
             None => needs,
         };
-        pollster::block_on(Self::create(needs, false))
+        loss.check()?;
+        pollster::block_on(Self::create_in(needs, false, loss))
     }
     /// The device `providing` would replace this one with, opened while this one and what is installed on it
     /// stay: a session proves a candidate on it and only then lets this one go. This renderer's pipelines are
     /// saved first, so the new device reads them from the disk pipeline cache.
     pub(crate) fn beside(&self, needs: DeviceNeeds) -> Result<Self> {
         self.settle_pipelines()?;
-        pollster::block_on(Self::create(self.needs.with(needs), false))
+        pollster::block_on(Self::create_in(self.needs.with(needs), false, self.errors.health().session.clone()))
     }
     /// Compile release assets without a GPU or any native driver execution. The
     /// no-op device retains normal scene planning and Slang/cache paths. This
     /// entry point never renders and is separate from production device admission.
     #[doc(hidden)]
-    pub fn prepare_release_shaders(scenes: &[PathBuf]) -> Result<()> {
+    pub fn prepare_release_shaders(scenes: &[PathBuf], settings: &[vork_scene::Settings]) -> Result<()> {
         let mut renderer = pollster::block_on(Self::create(DeviceNeeds::ALL, true))?;
-        // A path kernel's key also names facts that are not the scene's materials:
-        // its light kinds and its camera proof. Another scene with the same
-        // materials finds a prepared kernel only if those match too, so every path
-        // kernel prepared here is prepared at each covered case of both.
-        renderer.release_path_cases = true;
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+        passes::path::prepare_engine(&renderer)?;
+        renderer.prepare_path_units = true;
         renderer.warm_shaders()?;
         for path in scenes {
             // Use real installed material unions, bindings and program links,
             // rather than a Cartesian product of independent capability bits.
             let scene = load_scene_document(path)?;
-            for profile in ["std/final", "std/path"] {
+            for settings in settings {
                 let mut scene = scene.clone();
                 scene.render.resolution = [64, 64];
-                scene.render.settings = vork_scene::Profile::load(profile)?.resolve(&Default::default())?;
+                scene.render.settings = settings.clone();
                 // Stills can draw the setup superset; movies request the exact
                 // material variant. Prepare both through their existing modes.
                 for variants in [pipelines::VariantCompile::Setup, pipelines::VariantCompile::Inline] {
-                    let installed = renderer.install_with_options(scene.clone(), path.parent().unwrap_or(Path::new(".")),
-                        InstallOptions { variants, ..Default::default() })
-                        .with_context(|| format!("prepare {} with {profile}", path.display()))?;
+                    let installed = match renderer.install_with_options(scene.clone(), path.parent().unwrap_or(Path::new(".")),
+                        InstallOptions { variants, ..Default::default() }) {
+                        // A scene is prepared only for the transports install admits: a raster
+                        // request it refuses has no raster programs to ship.
+                        Err(error) if failure::raster_refused(&error) => {
+                            vork_slang::progress::line(format!("prepare {}: raster skipped: {error:#}", path.display()));
+                            break;
+                        }
+                        installed => installed.with_context(|| format!("prepare {} with {:?}", path.display(), settings.integrator))?,
+                    };
                     let _frame = installed.create_frame_slot(&renderer, Default::default())?;
                 }
             }
@@ -798,6 +849,7 @@ impl Renderer {
         if audio::may_have_audio(&scene) { audio::Mix::new_in(&scene, base, &opened).map_err(failure::scene)?; }
         let mut renderer = pollster::block_on(Self::create(DeviceNeeds::ALL, true)).map_err(failure::setup)?;
         renderer.check_only = !shaders;
+        renderer.prepare_path_units = shaders;
         // A 2D canvas: its fonts load and its text lays out (Moda's text engine, CPU side).
         if scene.is_canvas() {
             return canvas::check(&scene, base, &renderer, &opened).with_context(|| format!("check scene {}", path.display())).map_err(failure::scene);
@@ -806,10 +858,21 @@ impl Renderer {
             InstallOptions { opened, variants: pipelines::VariantCompile::Setup, ..Default::default() })
             .with_context(|| format!("install scene {}", path.display()))?;
         shot::check_timeline(&installed)?;
+        camera_program::check_samples(&installed).map_err(failure::scene)?;
         Ok(())
     }
 
     async fn create(needs: DeviceNeeds, prepare_release: bool) -> Result<Self> {
+        Self::create_in(needs, prepare_release, Default::default()).await
+    }
+
+    async fn create_in(needs: DeviceNeeds, prepare_release: bool, loss: failure::SessionLoss) -> Result<Self> {
+        loss.check()?;
+        let health = vork_encode::gpu_memory::DeviceHealth::new(loss.clone());
+        health.checked(Self::create_device(needs, prepare_release, loss).await)
+    }
+
+    async fn create_device(needs: DeviceNeeds, prepare_release: bool, loss: failure::SessionLoss) -> Result<Self> {
         let start = Instant::now();
         // One process-wide instance: wgpu-core numbers devices per instance, so
         // separate instances would give every Renderer the same device id and
@@ -829,14 +892,25 @@ impl Renderer {
             }
             let descriptor = wgpu::InstanceDescriptor {
                 backends,
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+                    for_resource_creation: Some(100),
+                    for_device_loss: None,
+                },
                 flags: if prepare_release { flags } else { flags.with_env() },
                 backend_options: if prepare_release {
                     wgpu::BackendOptions { noop: wgpu::NoopBackendOptions { enable: true }, ..Default::default() }
                 } else { Default::default() },
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             };
+            if prepare_release {
+                // The CPU-only backend numbers devices per instance too. Independent
+                // preparation sessions must have distinct live device identities.
+                static NOOP: OnceLock<wgpu::Instance> = OnceLock::new();
+                return Ok(NOOP.get_or_init(|| wgpu::Instance::new(descriptor)).clone());
+            }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            if !prepare_release { return vulkan_runtime::instance(descriptor); }
+            return vulkan_runtime::instance(descriptor, &loss);
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             Ok(wgpu::Instance::new(descriptor))
         };
         let preparation_instance;
@@ -880,7 +954,7 @@ impl Renderer {
                     #[cfg(any(target_os = "linux", target_os = "windows"))]
                     {
                         let diagnostic = vulkan_runtime::adapter_failure(instance, &error);
-                        return anyhow::Error::new(error).context(diagnostic);
+                        return match diagnostic { Ok(message) => anyhow::Error::new(error).context(message), Err(native) => native };
                     }
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     anyhow::Error::new(error).context("No usable GPU adapter exposed by the platform driver; check the graphics driver and device access (Metal requires Apple Silicon)")
@@ -899,11 +973,14 @@ impl Renderer {
         let mut max_texture_allocation = u64::MAX;
         #[allow(unused_mut)]
         let mut device_memory = u64::MAX;
-        #[cfg(target_os = "linux")]
+        #[allow(unused_mut)]
+        let mut vulkan_driver_version = None;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
             let mut maintenance = ash::vk::PhysicalDeviceMaintenance3Properties::default();
             let mut properties = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance);
             unsafe { hal.shared_instance().raw_instance().get_physical_device_properties2(hal.raw_physical_device(), &mut properties); }
+            vulkan_driver_version = Some(properties.properties.driver_version);
             max_texture_allocation = maintenance.max_memory_allocation_size;
             let memory = unsafe { hal.shared_instance().raw_instance().get_physical_device_memory_properties(hal.raw_physical_device()) };
             device_memory = memory.memory_heaps_as_slice().iter()
@@ -917,6 +994,11 @@ impl Renderer {
             info.device_type = wgpu::DeviceType::DiscreteGpu;
             device_memory = 8 << 30;
         }
+        if !prepare_release && vork_slang::progress::journaling() {
+            let radv = info.backend == wgpu::Backend::Vulkan && info.vendor == 0x1002
+                && info.driver.to_ascii_lowercase().contains("radv");
+            vork_slang::progress::adapter(&compile_adapter(&info), radv);
+        }
         // The scene material table indexes texture and sampler arrays per fragment.
         let material_table = wgpu::Features::TEXTURE_BINDING_ARRAY
             | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
@@ -924,9 +1006,13 @@ impl Renderer {
         let features = adapter.features()
             & (wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
                 | if needs.prefer_layered_captures { wgpu::Features::MULTIVIEW | wgpu::Features::MULTISAMPLE_ARRAY } else { wgpu::Features::empty() }
                 | material_table
+                | wgpu::Features::DUAL_SOURCE_BLENDING
                 | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                // Slang uses BaseVertex for draw-relative SV_VertexID in visibility and depth.
+                | wgpu::Features::SHADER_DRAW_INDEX
                 | wgpu::Features::PIPELINE_CACHE
                 | wgpu::Features::PASSTHROUGH_SHADERS
                 | wgpu::Features::PRIMITIVE_INDEX
@@ -985,12 +1071,25 @@ impl Renderer {
             limits.min_uniform_buffer_offset_alignment = 256;
             limits.min_storage_buffer_offset_alignment = 256;
         }
+        let callables = wgpu::Features::EXPERIMENTAL_PATH_CALLABLES;
+        let mut missing: Option<&str> = None;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if !prepare_release {
+            let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.context("Vulkan adapter unavailable")?;
+            missing = hal.get_physical_device_features().missing_path_requirement(hal.physical_device_capabilities());
+            #[cfg(any(test, feature = "test-support"))]
+            if std::env::var_os("VORK_TEST_NO_PATH_PIPELINES").is_some_and(|mode| mode != "fail-open") {
+                missing = Some("ray-tracing pipelines (VK_KHR_ray_tracing_pipeline)");
+            }
+        }
+        let requested = if missing.is_none() && features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            features | (adapter.features() & callables)
+        } else { features };
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("vork"),
-            required_features: features,
+            required_features: requested,
             required_limits: limits,
-            // SAFETY: the only experimental feature requested is ray queries, used
-            // through wgpu's validated BLAS/TLAS and WGSL ray-query API.
+            // SAFETY: the renderer owns the query resources and optional trace commands.
             experimental_features: if features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
                 unsafe { wgpu::ExperimentalFeatures::enabled() }
             } else {
@@ -999,122 +1098,124 @@ impl Renderer {
             ..Default::default()
         };
         #[cfg(target_os = "linux")]
-        let native = if info.backend == wgpu::Backend::Vulkan
-            && info.vendor == constants::NVIDIA_VENDOR_ID
-        {
-            // SAFETY: create from this adapter, retaining all wgpu features/limits;
-            // enable only an extension advertised by the physical device.
-            unsafe {
-                let hal = adapter
-                    .as_hal::<wgpu::hal::api::Vulkan>()
-                    .context("Vulkan adapter unavailable")?;
-                let extensions = hal
-                    .shared_instance()
-                    .raw_instance()
-                    .enumerate_device_extension_properties(hal.raw_physical_device())?;
-                let _cuda = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-                    .then(|| vulkan_runtime::nvidia_ray_driver(&hal, &info.name))
-                    .transpose()?;
-                let supported = extensions.iter().any(|ext| {
-                    std::ffi::CStr::from_ptr(ext.extension_name.as_ptr())
-                        == ash::khr::external_semaphore_fd::NAME
-                });
-                if supported {
-                    let device = hal.open_with_callback(
-                        features,
-                        &descriptor.required_limits,
-                        &descriptor.memory_hints,
-                        Some(Box::new(|args| {
-                            args.extensions.push(ash::khr::external_semaphore_fd::NAME)
-                        })),
-                    )?;
-                    Some(
-                        adapter.create_device_from_hal::<wgpu::hal::api::Vulkan>(
-                            device,
-                            &descriptor,
-                        )?,
-                    )
-                } else {
-                    None
+        let (external_semaphore, _cuda) = if info.backend == wgpu::Backend::Vulkan && info.vendor == constants::NVIDIA_VENDOR_ID {
+            let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.context("Vulkan adapter unavailable")?;
+            let extensions = unsafe { hal.shared_instance().raw_instance().enumerate_device_extension_properties(hal.raw_physical_device())? };
+            let cuda = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+                .then(|| vulkan_runtime::nvidia_ray_driver(&hal, &info.name, &loss))
+                .transpose()?;
+            let supported = extensions.iter().any(|ext| unsafe {
+                std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) == ash::khr::external_semaphore_fd::NAME
+            });
+            (supported, cuda)
+        } else { (false, None) };
+        let admission = vork_encode::gpu_memory::DeviceHealth::new(loss.clone());
+        let open = async |descriptor: wgpu::DeviceDescriptor<'_>| -> Result<(wgpu::Device, wgpu::Queue)> {
+            admission.check()?;
+            let result = async {
+                #[cfg(target_os = "linux")]
+                if external_semaphore {
+                    // SAFETY: use this adapter's device and the same descriptor for both calls.
+                    unsafe {
+                        let hal = adapter.as_hal::<wgpu::hal::api::Vulkan>().context("Vulkan adapter unavailable")?;
+                        let device = hal.open_with_callback(
+                            descriptor.required_features,
+                            &descriptor.required_limits,
+                            &descriptor.memory_hints,
+                            Some(Box::new(|args| {
+                                args.extensions.push(ash::khr::external_semaphore_fd::NAME);
+                                #[cfg(any(test, feature = "test-support"))]
+                                if descriptor.required_features.contains(callables)
+                                    && std::env::var_os("VORK_TEST_NO_PATH_PIPELINES").is_some_and(|mode| mode == "fail-open")
+                                {
+                                    args.extensions.push(c"VK_VORK_test_missing_extension");
+                                }
+                            })),
+                        )?;
+                        return Ok(adapter.create_device_from_hal::<wgpu::hal::api::Vulkan>(device, &descriptor)?);
+                    }
                 }
-            }
-        } else {
-            None
+                Ok(adapter.request_device(&descriptor).await?)
+            }.await;
+            admission.checked(result)
         };
-        #[cfg(not(target_os = "linux"))]
-        let native: Option<(wgpu::Device, wgpu::Queue)> = None;
-        let (device, queue) = if let Some(device) = native {
-            device
-        } else {
-            adapter.request_device(&descriptor).await?
-        };
+        let raster = (!prepare_release && requested.contains(callables)).then(|| wgpu::DeviceDescriptor {
+            required_features: features,
+            ..descriptor.clone()
+        });
+        let adapter_label = device_open::adapter_label(&info, vulkan_driver_version);
+        let ((device, queue), path_open_failure) =
+            device_open::open(&adapter_label, descriptor, raster, open).await?;
         // Apple GPUs share system memory; Metal reports how much one device should use.
         #[cfg(target_os = "macos")]
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
             use objc2_metal::MTLDevice;
             device_memory = hal.raw_device().recommendedMaxWorkingSetSize();
+            if !hal.raw_device().supportsFunctionPointers() {
+                missing = Some("Metal function tables (supportsFunctionPointers)");
+            } else if !hal.raw_device().supportsRaytracing() {
+                missing = Some("Metal ray tracing (supportsRaytracing)");
+            }
+        } else if !prepare_release {
+            missing = Some("a native Metal device");
         }
-        let errors = gpu_memory::Errors::install(&device);
+        let mut missing = missing.map(str::to_owned);
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if !prepare_release && path_open_failure.is_none() && missing.is_none() {
+            missing = passes::path::missing_layout_requirement(&device);
+        }
+        let path_unavailable = path_open_failure.or_else(|| {
+            missing.map(|requirement| device_open::path_unavailable(
+                &adapter_label, &format!("this GPU driver does not offer {requirement}"), true,
+            ))
+        });
+        let errors = gpu_memory::Errors::install(&device, loss);
+        #[cfg(target_os = "macos")]
+        if let Some(hal) = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() } {
+            // A callback on an already discarded queue still belongs to this session.
+            let health = errors.health().clone();
+            hal.observe_command_buffer_errors(move |error| health.observe_source(error));
+        }
+        let uploads = upload::Uploads::register(&device, &queue, &errors);
         let residency = gpu_memory::ledger(&device);
         let device_ms = device_start.elapsed().as_secs_f64() * 1000.;
         let cache_start = Instant::now();
-        // Build identity covers all shader/generator/state inputs; no per-blob
-        // content input is needed. The store adds the device and entry format.
-        let disk_cache = disk_cache::Store::new(&info);
-        let cache_path = disk_cache.path("pipeline", 1, blake3::hash(b""));
-        let mut pipeline_cache_status = "unsupported";
-        let mut pipeline_cache_input_bytes = 0;
-        let mut pipeline_cache_rejection = None;
-        let mut saved_blob = None;
-        // Software adapters (in practice lavapipe) compile uncached: built through a pipeline
-        // cache object, decoupled_programs takes a form that hits a gallivm bug (a uniform storage
-        // descriptor is read before the active-lane check) and segfaults. Drop once CI's Mesa fixes it.
-        let cache = if !prepare_release && features.contains(wgpu::Features::PIPELINE_CACHE) && info.device_type != wgpu::DeviceType::Cpu {
-            let data = disk_cache::read_pipeline(&cache_path);
-            pipeline_cache_input_bytes = data.as_ref().map_or(0, |data| data.len());
-            saved_blob = data.as_deref().map(blake3::hash);
-            let cache_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            // SAFETY: only our own opaque wgpu cache data, keyed by shader, ABI and device.
-            let candidate = unsafe {
-                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("vork disk cache"),
-                    data: data.as_deref(),
-                    fallback: false,
-                })
+        let mut disk_cache = disk_cache::Store::new(&info);
+        // With a pipeline cache, lavapipe can read a uniform storage descriptor
+        // before checking the active lane in decoupled_programs and segfault in
+        // sorted_glass_keeps_ray_boundary_identity. Remove the CPU exclusion once
+        // CI's Mesa fixes that Gallivm bug and the test passes with a warm cache.
+        let cache_capable = !prepare_release && features.contains(wgpu::Features::PIPELINE_CACHE)
+            && info.device_type != wgpu::DeviceType::Cpu;
+        let native = cache_capable.then(|| pipelines::NativeCache::open(
+            &mut disk_cache, &device, &info, disk_cache::PipelineFamily::General,
+        )).flatten();
+        let (compiler, cache, cache_path, pipeline_cache_status, pipeline_cache_input_bytes, pipeline_cache_rejection) =
+            match native {
+                Some(native) => (
+                    native.compiler(&device), Some(native.cache), native.path,
+                    native.status, native.input_bytes, native.rejection,
+                ),
+                None => {
+                    // Without binary archives, Metal can still use Apple's system shader cache.
+                    let marker = disk_cache.path("shader-warm", 1, blake3::hash(b""));
+                    let ledger = disk_cache.path("pipeline-keys", 1, blake3::hash(b""));
+                    let status = if cache_capable { "empty" } else { "unsupported" };
+                    let warm = !cache_capable && info.backend == wgpu::Backend::Metal
+                        && disk_cache::read(&marker).is_some();
+                    let compiler = pipelines::Compiler::new(&device, None, pipelines::Known::load(ledger, warm), pipelines::Blob {
+                        target: marker.clone().into(),
+                        marker: (!cache_capable).then(|| marker.clone()),
+                        loaded: None,
+                        save: !prepare_release && !cache_capable,
+                    });
+                    (compiler, None, marker, status, 0, None)
+                }
             };
-            if let Some(error) = cache_scope.pop().await {
-                pipeline_cache_status = "rejected";
-                pipeline_cache_rejection = Some(error.to_string());
-                // Preserve recovery while exposing why the previous cache was discarded.
-                // SAFETY: no opaque data supplied to this empty cache.
-                Some(unsafe {
-                    device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                        label: Some("vork recovered cache"),
-                        data: None,
-                        fallback: true,
-                    })
-                })
-            } else {
-                pipeline_cache_status = if data.is_some() { "accepted" } else { "empty" };
-                Some(candidate)
-            }
-        } else {
-            None
-        };
-        // Pipelines the accepted blob already holds; an empty or rejected blob holds none.
-        let known_path = disk_cache.path("pipeline-keys", 1, blake3::hash(b""));
-        // Metal GPUs without binary archives have no blob: Apple's shared shader cache
-        // holds what earlier processes (`vork setup`) compiled, recorded by the
-        // shader-warm marker (shader_cache_cold). It can evict large pipelines.
-        let warm_system_cache = info.backend == wgpu::Backend::Metal
-            && disk_cache::read(&disk_cache.path("shader-warm", 1, blake3::hash(b""))).is_some();
-        let known = pipelines::Known::load(known_path, pipeline_cache_status == "accepted" || warm_system_cache);
-        let compiler = pipelines::Compiler::new(&device, cache.as_ref(), known, pipelines::Blob {
-            path: cache_path.clone(),
-            marker: (pipeline_cache_status == "unsupported").then(|| disk_cache.path("shader-warm", 1, blake3::hash(b""))),
-            loaded: saved_blob,
-            save: !prepare_release,
-        });
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        let path_libraries = path_trace::LibraryCache::new(
+            disk_cache.clone(), info.clone(), cache_capable && info.backend == wgpu::Backend::Vulkan,
+        );
         let pipelines = pipelines::Registry::default();
         errors.check()?;
         // Qualification can lower the startup headroom on a larger device. It
@@ -1127,13 +1228,15 @@ impl Renderer {
         let (camera_memory, camera_memory_usage_at_creation, camera_memory_override_lowered) =
             residency::camera_budget(&device, device_memory, camera_memory_override);
         // Moda's 2D engine creates its pipelines on this device through the same compiler and cache.
-        let canvas_pipelines = moda_text_draw::device::PipelineDevice::new(&device, Some(std::sync::Arc::new(compiler.clone())));
+        let canvas_pipelines = moda_text_draw::device::PipelineDevice::register(&device, Some(queue.clone()), Some(std::sync::Arc::new(compiler.clone())));
         #[cfg(not(target_arch = "wasm32"))]
         if needs.prefer_layered_captures && !prepare_release { moda_engine::frame::prepare_capture_pipelines(&device); }
         Ok(Self {
+            path_unavailable,
             canvas_pipelines: Some(canvas_pipelines),
             denoiser: Mutex::new(None),
             command_finish: OnceLock::new(),
+            raster_query_pool: Default::default(),
             timestamp_marker: OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
             reference_transport_bounces: None,
@@ -1142,15 +1245,18 @@ impl Renderer {
             #[cfg(test)]
             test_gpu_segment_times: None,
             #[cfg(test)]
+            test_path_launches: None,
+            #[cfg(test)]
             evaluation_estimate: None,
             #[cfg(test)]
             evaluation_memory: None,
             errors,
             device,
             queue,
+            uploads,
             adapter_info: info,
             release_preparation: prepare_release,
-            release_path_cases: false,
+            prepare_path_units: false,
             check_only: false,
             needs,
             max_texture_allocation,
@@ -1173,6 +1279,9 @@ impl Renderer {
             cache_path,
             disk_cache,
             compiler,
+            #[cfg(any(target_os="linux",target_os="windows"))]
+            path_libraries,
+            path_pool: Default::default(),
             program_pipelines: Mutex::new(Default::default()),
             pipelines,
             brdf: Mutex::new(None),
@@ -1193,10 +1302,11 @@ impl Renderer {
         let scope=self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let candidate=std::sync::Arc::new(CachedPipelines::with_sources(self,resolve,raster_samples,ray_shadows,slang));
         if let Some(error)=pollster::block_on(scope.pop()) {
+            self.errors.health().observe_source(&error);
             // Slang accepted the program, so its own diagnostics are past: what the device's
             // validation then refuses is a device or renderer limit, after whatever it recorded.
             self.errors.check()?;
-            return Err(anyhow::anyhow!("program shader: {error}").context(failure::FailureKind::Device));
+            return Err(anyhow::Error::new(error).context("program shader").context(failure::FailureKind::Device));
         }
         // A check-only install never executes pipelines or reuses their registry.
         // In particular, it must not capture native compiler inputs or receipts.
@@ -1254,19 +1364,20 @@ impl Renderer {
     ///
     /// Delivering a render's output never waits for a save, and creating a pipeline never waits
     /// for one either: the save runs on another thread, and neither driver cache makes a creation
-    /// wait for a serialization (Metal defers an addition that meets one). A render asks when a
-    /// set of pipelines is complete: a 3D shot when preparation ends (a cold install's driver
-    /// work, seconds of it, then survives a render that is killed), and every render when its last
-    /// frame is drawn. A canvas creates its pipelines as its frames first use them, so it asks
-    /// only at its end and its cache is serialized once; a serialization of Metal's archive takes
-    /// 0.02 to 0.1 s. Nothing schedules a save around the next render: a kept-alive worker's save
-    /// usually runs while it is idle, and may run beside its next render. A process about to exit
+    /// wait for a serialization (Metal defers an addition that meets one). Each completion through
+    /// the persistent cache requests a checkpoint. Renders also request a save at milestones to
+    /// retry any failed publication and cover driver work on devices without a persistent cache.
+    /// A process about to exit
     /// saves whatever is finished,
     /// after its output is delivered (`finish_pipeline_save`): otherwise a one-shot would never
     /// leave its pipelines for the next process. Setup and library teardown wait for outstanding
     /// variants and save synchronously.
     pub(crate) fn save_pipelines_soon(&self) {
         self.compiler.save_soon();
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        if let Some(path) = self.path_libraries.opened_cache() {
+            path.compiler.save_soon();
+        }
     }
     /// Leave on disk whatever pipelines this renderer has finished: wait for a save that is running,
     /// then save what is still new, such as a background variant that finished after the last
@@ -1275,6 +1386,10 @@ impl Renderer {
     #[doc(hidden)]
     pub fn finish_pipeline_save(&self) {
         self.compiler.finish_save();
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        if let Some(path) = self.path_libraries.opened_cache() {
+            path.compiler.finish_save();
+        }
     }
     /// Wait for background feature variants and persist newly compiled pipelines.
     /// Library callers may explicitly warm all variants for a later process.
@@ -1283,7 +1398,12 @@ impl Renderer {
     pub fn settle_pipelines(&self) -> Result<()> {
         self.compiler.settle()?;
         self.errors.check()?;
-        self.compiler.save()
+        self.compiler.save()?;
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        if let Some(path) = self.path_libraries.opened_cache() {
+            path.compiler.save()?;
+        }
+        Ok(())
     }
     /// Install a fixed subtree and render settings; omitted options use the scene defaults.
     /// Paths in the scene resolve relative to `base`, the scene file's directory.
@@ -1298,6 +1418,16 @@ impl Renderer {
             program.file.as_ref().map(|file| (name.clone(), file.clone()))).collect::<Vec<_>>();
         self.install_with_options_inner(scene, base, options)
             .map_err(|error| {
+                if let Some(refusal) = failure::cause::<failure::RasterRefused>(&error) {
+                    let mut reasons = refusal.0.clone();
+                    for (_, objects) in &mut reasons {
+                        for object in objects {
+                            let label = anyhow::Error::msg(std::mem::take(object));
+                            *object = format!("{:#}", vork_scene::v2::diagnostics::authored_error(&origins, label));
+                        }
+                    }
+                    return failure::scene(anyhow::Error::new(failure::RasterRefused(reasons)));
+                }
                 let kind = failure::kind(&error);
                 let text = format!("{error:#}").replace('\\', "/");
                 // File-backed compiler diagnostics name their file, not the scene table key.
@@ -1320,6 +1450,7 @@ impl Renderer {
             })
     }
     fn install_with_options_inner(&self, scene: Scene, base: &Path, options: InstallOptions) -> Result<InstalledScene> {
+        let mut phase = timing::open_phases();
         options.initial_time.numeric().context("initial scene time must be finite")?;
         self.errors.check()?;
         let start = Instant::now();
@@ -1334,6 +1465,7 @@ impl Renderer {
         #[cfg(not(any(test, feature = "test-support")))]
         let experimental_media = false;
         scene.validate()?;
+        raster_admission::authored(&scene)?;
         // A canvas in the world (a node with composition {space: "2d"}) is drawn by the 2D engine and seen
         // through its pictures; the world installs without its nodes.
         if scene.has_composition_parts() {
@@ -1345,6 +1477,7 @@ impl Renderer {
             }
             scene = scene.without_compositions()?.into_owned();
         }
+        phase("validate typed world");
         scene.delivery=!experimental_media;
         splats::prepare(self,&mut scene,base)?;
         if scene.delivery {
@@ -1352,9 +1485,11 @@ impl Renderer {
             install::admit_stage_effects(&scene,base,&original)?;
             programs::normalize_launch_bindings(self,&mut scene,base,&original)?;
         }
+        phase("first stage discovery and normalize bindings");
         let (stages,transport_facts)=install::admit_delivery_effects(self,&scene,base,true)?;
+        phase("resolve stages and transport facts");
         let automatic_probes=rt::automatic_indirect_requested(&scene);
-        rt::resolve_scene_providers(self,&mut scene,base,transport_facts,&stages)?;
+        rt::resolve_empty_receivers(&mut scene, &stages);
         rt::resolve_indirect(&mut scene,self.device.features())?;
         rt::resolve_reflections(&mut scene);
         rt::resolve_refraction(&mut scene, self.adapter_info.device_type, self.device.features());
@@ -1366,17 +1501,41 @@ impl Renderer {
         // the images installed share it, and it ends with the open.
         let opened = options.opened.clone();
         animation::fold_material_inputs(&mut scene, base, &opened)?;
-        if scene.propagation.is_some() && !scene.render.settings.integrator.is_path() {
-            crate::warnings::diagnostic("warning: authored curved propagation uses std/path transport for this scene and its render-image captures");
-            rt::promote_to_path(&mut scene);
-        }
-        let camera_controls=camera_program::promote_in(self,&mut scene,base,&options.initial_time,&opened)?;
-        if !scene.render.settings.integrator.is_path() && camera_program::scene_spectral(self,&scene,base)? {rt::promote_to_path(&mut scene);}
+        phase("resolve transport, validate and fold inputs");
+        let raster = !scene.render.settings.integrator.is_path();
+        let outputs = compositor::output_plan(self, &scene, base, &options)?;
+        let camera = camera_program::transport(self,&scene,base,&options.initial_time,&opened,&outputs.image_order)?;
+        let camera_controls = camera.uncalibrated;
+        // The one raster admission decision for facts known only after stage and
+        // camera analysis; document-visible features were refused above.
+        let spectral = if raster {
+            let mut unsupported = raster_admission::Unsupported::default();
+            unsupported.extend(transport_facts.raster_reasons.iter().cloned());
+            unsupported.extend(camera.reasons);
+            if scene.render.settings.integrator.probe_volume().is_some() {
+                for object in &transport_facts.computed_meshes {
+                    unsupported.add("computed geometry under retained indirect probes", object);
+                }
+            }
+            if scene.render.settings.previs {
+                rt::scan_material_queries(&scene, transport_facts.bound_materials.iter().map(String::as_str), |name, record, inputs| {
+                    if record.is_some_and(|r| r.previs_requires_path(inputs)) {
+                        unsupported.add("previs coverage that is bound, animated or combined with transmission", format!("material `{name}`"));
+                    }
+                    false
+                })?;
+            }
+            for material in camera_program::spectral_materials(self,&scene,base,&stages,&transport_facts.bound_materials)? {
+                unsupported.add("wavelength-dependent materials", format!("material `{material}`"));
+            }
+            unsupported.refuse()?;
+            Some(false)
+        } else { None };
         ensure!(!options.raster_only || !scene.render.settings.integrator.is_path(),
             "interactive session requires raster transport; use a projective camera and remove path-only effects, or render this scene offline");
         if scene.render.settings.integrator.denoiser().is_some() {
             if let Err(error) = denoise::ensure_runtime(self) {
-                crate::warnings::dropped("denoiser_unavailable", serde_json::json!({"denoise":true}), format!("warning: OIDN unavailable; rendering without denoising: {error:#}. Keep the bundled oidn runtime beside vork, or use --set denoise=false."));
+                crate::warnings::dropped("denoiser_unavailable", serde_json::json!({"denoise":true}), format!("warning: OIDN unavailable; rendering without denoising: {error:#}. Use --set denoise=false to render without this warning."));
                 scene.render.settings.disable_denoiser();
             }
         }
@@ -1397,7 +1556,6 @@ impl Renderer {
             && pipelines::prewarm_builtin(&scene, effects)?;
         let samples = raster_samples(&scene.render);
         // Deferred variant workers wait until every foreground pipeline below exists.
-        let _foreground = self.compiler.foreground_preparation();
         let installed:Result<InstalledScene> = std::thread::scope(|scope| {
             // Start base-registry initialization and required lazy effects while
             // install builds AgX, environment resources and the flattened scene.
@@ -1411,9 +1569,13 @@ impl Renderer {
                 self,
                 scene,
                 base,
+                outputs,
                 effects,
                 background,
                 automatic_probes,
+                &stages,
+                spectral,
+                &transport_facts,
                 &options,
                 &opened,
             );
@@ -1423,7 +1585,7 @@ impl Renderer {
                 .map_err(|panic| failure::panicked("effect pipeline compiler", panic));
             let mut installed = installed?;
             compiled??;
-            let _retained_shadows = installed.retain_shadows(self)?;
+            let _retained_shadows = installed.retain_shadows()?;
             installed.graph.views = views::ViewTable::new(&installed, self)?;
             if let Some(root) = installed.render.root.as_deref() {
                 installed.main_subset = Some(render_images::subset(&installed, Some(root))?);
@@ -1468,6 +1630,10 @@ impl Renderer {
 /// Scene validation plus the checks for options this renderer does not implement yet.
 pub fn validate(scene: &Scene) -> Result<()> {
     scene.validate()?;
+    validate_renderer_support(scene)
+}
+
+fn validate_renderer_support(scene: &Scene) -> Result<()> {
     buffers::validate_attributes(scene)?;
     attributes::names(scene)?;
     // One environment, without light links (not implemented yet).
@@ -1476,14 +1642,14 @@ pub fn validate(scene: &Scene) -> Result<()> {
     // which write std/openpbr record parameters only.
     let animated = materials::animated_inputs(scene)?;
     for (name, material) in &scene.materials {
-        if material.program == "std/openpbr" {
+        if material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
             let animated = animated.get(name).cloned().unwrap_or_default();
             materials::openpbr_values(scene, Some(name), &animated, |_| Ok(0))?;
         }
     }
     for target in scene.track_targets()?.into_iter().flatten() {
         if let vork_scene::TrackTarget::Material { material, input } = &target {
-            if scene.materials[material].program == "std/openpbr" {
+            if scene.materials[material].implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
                 materials::track_targets((material, input), &[], &[])?;
             }
         }
@@ -1511,15 +1677,17 @@ fn decode_scene_document(bytes: &[u8], path: &Path) -> Result<Scene> {
     // The expanded document is read into the scene and gone; a decode error makes it again to explain itself.
     let mut scene = expanded().and_then(|document| Scene::parse_value_with_source(document, bytes, Some(path), expanded)).map_err(failure::scene)?;
     scene.expansion_files = expansion_files.into_inner();
+    compositor::resolve_media_reads(&mut scene, base).map_err(|error| scene.authored_error(error))?;
     Ok(scene)
 }
 
 /// Setup and scene loading share the pure builders' ordinary JSON results.
 /// Validation still consumes the expanded scene before any device is opened.
-fn expand_standard_geometry(document: &mut serde_json::Value, base: &Path) -> Result<std::collections::BTreeMap<PathBuf, [u8; 32]>> {
-    let sources = std::cell::RefCell::new(std::collections::BTreeMap::new());
+fn expand_standard_geometry(document: &mut serde_json::Value, base: &Path) -> Result<std::collections::BTreeMap<PathBuf, vork_scene::v2::ExpansionFile>> {
+    use vork_scene::v2::ExpansionFile;
+    let sources = std::cell::RefCell::new(std::collections::BTreeMap::<PathBuf, ExpansionFile>::new());
     let cache = std::cell::OnceCell::new();
-    vork_std::expand_scene_with(document, base, &|function, argument| {
+    vork_std::expand_scene_with(document, base, &|owner, options, function, argument| {
         let mut key = blake3::Hasher::new();
         // Conservatively bind every builder source and the target/build options.
         key.update(env!("VORK_BUILD_ID").as_bytes());
@@ -1530,15 +1698,30 @@ fn expand_standard_geometry(document: &mut serde_json::Value, base: &Path) -> Re
         // Expanded-buffer scenes and file-dependent native builders never open the store.
         let path = || cache.get_or_init(disk_cache::Store::host).path("std-geometry", 1, key);
         vork_std::evaluate_observed(function, argument, &|path, bytes| {
-            let hash = *blake3::hash(bytes).as_bytes();
-            let old = sources.borrow_mut().insert(path.to_owned(), hash);
-            anyhow::ensure!(old.is_none_or(|old| old == hash), "asset {} changed during expansion; retry the command", path.display());
+            let digest = blake3::hash(bytes);
+            let mut sources = sources.borrow_mut();
+            let authored = options.get("font").and_then(|font| font.as_str());
+            let source = ExpansionFile {
+                digest: *digest.as_bytes(),
+                owner: owner.into(),
+                authored: authored.map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned),
+            };
+            if let Some(old) = sources.insert(path.to_owned(), source) {
+                check_expansion_digest(&old, digest)?;
+            }
             Ok(())
         },
             || String::from_utf8(disk_cache::read(&path())?).ok(),
             |result| { let _ = disk_cache::write(&path(), result.as_bytes()); })
     })?;
     Ok(sources.into_inner())
+}
+fn check_expansion_digest(source: &vork_scene::v2::ExpansionFile, found: blake3::Hash) -> Result<()> {
+    let expected = blake3::Hash::from_bytes(source.digest);
+    anyhow::ensure!(expected == found,
+        "{}, file {:?}: expected BLAKE3 digest {expected}, found {found} (file changed during expansion). Retry the command.",
+        source.owner, source.authored);
+    Ok(())
 }
 /// A repository scene with its authored render settings: `X.json` plus, when
 /// present, the sibling profile `X.profile.json` (the repo's convention for its
@@ -1596,16 +1779,17 @@ pub(crate) fn load_with_settings(path: &Path, settings: vork_scene::Settings, pr
 fn load_with_settings_in(path: &Path, settings: vork_scene::Settings, profile: &str, edit: Option<shot::SceneEdit>, opened: &footage::Opened) -> Result<Scene> {
     let mut scene = load_scene_document(path).with_context(|| format!("load scene {}", path.display()))?;
     scene.render.settings = settings;
-    admit_scene(scene, path, profile, edit, InputIdentity::Reuse, opened).map(|(scene, _)| scene)
+    admit_scene(Arc::new(scene), path, profile, edit, InputIdentity::Reuse, opened, validate).map(|(scene, _)| Arc::unwrap_or_clone(scene))
 }
 
-fn admit_scene(mut scene: Scene, path: &Path, profile: &str, edit: Option<shot::SceneEdit>,
-    identity: InputIdentity, opened: &footage::Opened) -> Result<(Scene, Option<std::collections::BTreeSet<PathBuf>>)> {
+fn admit_scene(mut scene: Arc<Scene>, path: &Path, profile: &str, edit: Option<shot::SceneEdit>,
+    identity: InputIdentity, opened: &footage::Opened, check: fn(&Scene) -> Result<()>) -> Result<(Arc<Scene>, Option<std::collections::BTreeSet<PathBuf>>)> {
     let base = path.parent().unwrap_or(Path::new("."));
-    let mut files = validate_inputs_for(&scene, base, identity, opened)
-        .with_context(|| format!("load scene {} with profile {profile}", path.display()))?;
+    let mut files = validate_sources(&scene, base, identity, opened, check)
+        .with_context(|| format!("load scene {} with profile {profile}", path.display()))?.into_identity();
     if let Some(edit) = edit {
-        edit(&mut scene, base).with_context(|| format!("edit scene {}", path.display())).map_err(failure::scene)?;
+        edit(Arc::make_mut(&mut scene), base).with_context(|| format!("edit scene {}", path.display())).map_err(failure::scene)?;
+        compositor::resolve_media_reads(Arc::make_mut(&mut scene), base).map_err(|error| scene.authored_error(error))?;
         files = validate_inputs_for(&scene, base, identity, opened)?;
     }
     Ok((scene, files))
@@ -1619,13 +1803,18 @@ fn validate_inputs(scene: &Scene, base: &Path) -> Result<Option<std::collections
 /// Preserve the existing schema-first failure category while reporting all
 /// typed scene and source problems, including after an author-side edit.
 fn validate_inputs_for(scene: &Scene, base: &Path, identity: InputIdentity, opened: &footage::Opened) -> Result<Option<std::collections::BTreeSet<PathBuf>>> {
-    Ok(validate_sources(scene, base, identity, opened)?.into_identity())
+    Ok(validate_sources(scene, base, identity, opened, validate)?.into_identity())
 }
 
-fn validate_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: &footage::Opened) -> Result<InputSources> {
+fn validate_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: &footage::Opened, check: fn(&Scene) -> Result<()>) -> Result<InputSources> {
+    validate_inspected_sources(scene, base, check(scene), || inspect_sources(scene, base, identity, opened))
+}
+
+fn validate_inspected_sources(scene: &Scene, base: &Path, checked: Result<()>,
+    inspect: impl FnOnce() -> Result<InputSources>) -> Result<InputSources> {
     let mut errors = Vec::new();
     let mut files = None;
-    for result in [validate(scene), inspect_sources(scene, base, identity, opened).map(|paths| files = Some(paths))] {
+    for result in [checked, inspect().map(|paths| files = Some(paths))] {
         if let Err(error) = result { errors.push(scene.authored_error(error)); }
     }
     if errors.is_empty() {
@@ -1654,6 +1843,22 @@ fn source_file(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
+/// Replace an existing open/read context when the file was absent. Keep
+/// other diagnostics and the underlying I/O failure intact.
+fn source_error(error: anyhow::Error, missing: impl FnOnce() -> String,
+                other: impl FnOnce(anyhow::Error) -> anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) {
+        // A numbered pattern and the actual frame are distinct references.
+        if error.is::<footage::SequenceFrame>() {
+            error.context(missing())
+        } else {
+            anyhow::Error::new(error.downcast::<std::io::Error>().expect("missing I/O cause")).context(missing())
+        }
+    } else {
+        other(error)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputIdentity {
     Reuse,
@@ -1674,17 +1879,25 @@ fn inspect_files(scene: &Scene, base: &Path, identity: InputIdentity, opened: &f
 }
 
 struct InputSources {
+    painted_sequences: std::collections::BTreeSet<PathBuf>,
     paths: std::collections::BTreeSet<PathBuf>,
     optional_stills: std::collections::BTreeSet<PathBuf>,
     complete: bool,
 }
 impl InputSources {
     fn into_identity(self) -> Option<std::collections::BTreeSet<PathBuf>> {
-        self.complete.then_some(self.paths)
+        (self.complete && self.painted_sequences.is_empty()).then_some(self.paths)
     }
 }
 
 fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: &footage::Opened) -> Result<InputSources> {
+    inspect_sources_with(scene, base, identity, opened, |path| source_file(path))
+}
+
+fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, opened: &footage::Opened,
+    mut open_container: impl FnMut(&Path) -> std::io::Result<std::fs::File>) -> Result<InputSources> {
+    use vork_scene::v2::diagnostics::{file_reference, member};
+
     let base = if base.as_os_str().is_empty() {Path::new(".")} else {base};
     let mut errors = Vec::new();
     let mut files: std::collections::BTreeSet<_> = scene.expansion_files.keys().cloned().collect();
@@ -1694,38 +1907,61 @@ fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: 
     let paints_only = scene.is_canvas() && !canvas::has_worlds(&scene.nodes);
     // Standalone canvas graph and view stages use the same observed program
     // compiler as worlds. Embedded compositions still have independent readers.
-    let compiler_tracked = identity == InputIdentity::Reuse && !scene.has_composition_parts()
+    let compiler_tracked = identity == InputIdentity::Reuse && (paints_only || !scene.has_composition_parts())
         && programs::session_inputs::current().is_some();
     // One-shot exports have no compiler observation for transitive imports.
     let mut complete = (scene.programs.is_empty() || compiler_tracked) && scene.simulation.is_none()
         && (paints_only || scene.images.values().all(|image| image.render.is_none()));
-    for file in scene.nodes.iter().flat_map(|node| scene.audio_sources(node)).collect::<std::collections::BTreeSet<_>>() {
-        let path = base.join(&file);
+    fn audio_files<'a>(nodes: &'a [vork_scene::v2::Node], audio: &mut std::collections::BTreeMap<&'a str, &'a str>) {
+        for node in nodes {
+            if let Some(file) = node.audio.as_ref().and_then(|audio| audio.file.as_deref()) {
+                audio.entry(file).or_insert(&node.name);
+            }
+            audio_files(&node.children, audio);
+        }
+    }
+    let mut audio = std::collections::BTreeMap::new();
+    audio_files(&scene.nodes, &mut audio);
+    for (file, node) in audio {
+        let path = base.join(file);
         files.insert(path.clone());
         if let Err(error) = opened.audio(&path) {
-            errors.push(error.context(format!("audio {file}: restore the file or correct its path")));
+            errors.push(source_error(error,
+                || format!("{}: restore the file or correct its path", file_reference(&format!("node {node:?}.audio.file"), file, &path)),
+                |error| error.context(format!("audio {file}: restore the file or correct its path"))));
         }
     }
     for (name, buffer) in &scene.buffers {
-        if let Some(file) = &buffer.file { files.insert(base.join(file)); }
-        if buffer.file.is_some() && buffer.grid.is_none() {
+        let Some(file) = &buffer.file else { continue };
+        let path = base.join(file);
+        files.insert(path.clone());
+        if buffer.grid.is_none() {
             if let Err(error) = buffers::AttributeData::file(buffer, base) {
-                errors.push(error.context(format!("buffer {name}: restore the file or correct its offset/count")));
+                errors.push(buffers::buffer_source_error(scene, name, base, error)
+                    .context("restore the buffer file or correct its offset/count"));
             }
-        } else if let Some(file) = &buffer.file {
-            if let Err(error) = source_file(base.join(file)) {
-                errors.push(anyhow::Error::new(error).context(format!("grid buffer {name} ({file}): restore the grid file or correct its path")));
-            }
+        } else if let Err(error) = source_file(&path).map_err(anyhow::Error::from) {
+            let fix = "restore the grid file or correct its path";
+            errors.push(source_error(error,
+                || format!("{}: {fix}", file_reference(&format!("{}.file", member("buffers", name)), file, &path)),
+                |error| error.context(format!("grid buffer {name} ({file}): {fix}"))));
         }
     }
     // Resolve the same node-owned layers installation compiles, including
     // ancestor-owned clips targeting descendant assets. Their glTF URI closure
     // participates in admission and installation identity just like asset files.
     let owned = scene.node_owned_layers()?;
-    let mut paths: std::collections::BTreeSet<_> = scene.animation.iter()
-        .filter_map(|layer| layer.clip.as_ref())
-        .chain(owned.iter().filter_map(|owned| owned.layer.clip.as_ref()))
-        .filter_map(|clip| clip.file.as_deref()).collect();
+    let mut paths = std::collections::BTreeMap::new();
+    for (i, layer) in scene.animation.iter().enumerate() {
+        if let Some(file) = layer.clip.as_ref().and_then(|clip| clip.file.as_deref()) {
+            paths.entry(file).or_insert_with(|| format!("animation[{i}].clip.file"));
+        }
+    }
+    for owned in &owned {
+        if let Some(file) = owned.layer.clip.as_ref().and_then(|clip| clip.file.as_deref()) {
+            paths.entry(file).or_insert_with(|| format!("node {:?}.animation.clip.file", owned.owner.name));
+        }
+    }
     // Every composition's local view reads sources: the scene's own and each node's.
     let mut views = vec![scene.view()];
     fn composition_views(nodes: &[vork_scene::v2::Node], views: &mut Vec<vork_scene::v2::NameOr<vork_scene::v2::Material>>) {
@@ -1739,14 +1975,17 @@ fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: 
     // each rendered image's in the loop below.
     let mut pending: Vec<&str> = scene.compositor().iter().map(|entry|entry.material().as_str()).collect();
     let mut images = std::collections::BTreeSet::new();
-    fn sources<'a>(nodes: &'a [vork_scene::v2::Node], paths: &mut std::collections::BTreeSet<&'a str>, images: &mut std::collections::BTreeSet<&'a str>, materials: &mut Vec<&'a str>) {
+    fn sources<'a>(nodes: &'a [vork_scene::v2::Node], paths: &mut std::collections::BTreeMap<&'a str, String>, images: &mut std::collections::BTreeSet<&'a str>, materials: &mut Vec<&'a str>) {
         use vork_scene::v2::NodeKind;
         for node in nodes {
             if let Some(composition) = &node.composition {
                 materials.extend(composition.compositor.iter().map(|entry| entry.material().as_str()));
             }
             match &node.kind {
-                NodeKind::Asset {file,materials:bindings,..} => {paths.insert(file); materials.extend(bindings.values().map(String::as_str));}
+                NodeKind::Asset {file,materials:bindings,..} => {
+                    paths.entry(file).or_insert_with(|| format!("asset node {:?}.file", node.name));
+                    materials.extend(bindings.values().map(String::as_str));
+                }
                 NodeKind::Mesh {materials:bindings,..} => materials.extend(bindings.iter().map(String::as_str)),
                 NodeKind::Camera {material:Some(material),..} => materials.push(material),
                 NodeKind::Light {image,material,medium,..} => {
@@ -1770,20 +2009,36 @@ fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: 
         vork_scene::v2::NameOr::Name(name) => scene.materials.get(name),
         vork_scene::v2::NameOr::Inline(material) => Some(material),
     });
+    let mut display_images = std::collections::BTreeSet::new();
     for (input, value) in view_materials.flat_map(|material| &material.inputs) {
         let vork_scene::v2::Input::Texture(binding) = value else {continue};
         let Some(image) = scene.images.get(&binding.image) else {continue};
         let result = (|| -> Result<()> {
             let file = image.file.as_ref().context("display programs read file images; export the rendered image to a file and bind that file")?;
             let path = base.join(file);
-            if footage::is_media(&path) && !footage::is_sequence(&path) {
+            let result = if footage::is_media(&path) && !footage::is_sequence(&path) {
                 opened.revision(&path).map(|_| ())
-            } else { opened.files.source(&path).open_regular().map(|_| ()).map_err(anyhow::Error::from) }
-                .with_context(||format!("restore display image {file} or correct its path"))?;
+            } else { opened.files.source(&path).open_regular().map(|_| ()).map_err(anyhow::Error::from) };
+            result.map_err(|error| source_error(error,
+                || {
+                    let resolved = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+                    let field = format!("{}.file", member("images", &binding.image));
+                    let resolution = if resolved == Path::new(file) { String::new() }
+                        else { format!(" (resolved to {resolved:?})") };
+                    format!("{field}: restore display image {}{resolution} or correct its path", file.escape_debug())
+                },
+                |error| error.context(format!("restore display image {file} or correct its path"))))?;
             files.insert(path);
             Ok(())
         })();
-        if let Err(error) = result {errors.push(error.context(format!("composition.view: input {input}")));}
+        if let Err(error) = result {
+            // A view and a material can share a file. Its missing-file
+            // diagnostic has already named the source and the view input.
+            if error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) {
+                if !display_images.insert(binding.image.as_str()) { continue; }
+            }
+            errors.push(error.context(format!("composition.view: input {input}")));
+        }
     }
     let mut programs: std::collections::BTreeSet<_> = scene.programs.iter()
         .filter(|(_, program)|program.is_compute()).map(|(name,_)|name.as_str()).collect();
@@ -1815,9 +2070,12 @@ fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: 
     }
     for name in programs {
         if let Some(file) = scene.programs.get(name).and_then(|program|program.file.as_ref()) {
-            files.insert(base.join(file));
-            if !vork_slang::RevisionFiles::contains_source(&base.join(file)) && let Err(error) = source_file(base.join(file)) {
-                errors.push(anyhow::Error::new(error).context(format!("program {name} ({file}): restore the source file or correct its path")));
+            let path = base.join(file);
+            files.insert(path.clone());
+            if !vork_slang::RevisionFiles::contains_source(&path) && let Err(error) = source_file(&path) {
+                errors.push(source_error(error.into(),
+                    || format!("{}: restore the source file or correct its path", file_reference(&format!("{}.file", member("programs", name)), file, &path)),
+                    |error| error.context(format!("program {name} ({file}): restore the source file or correct its path"))));
             }
         }
     }
@@ -1828,7 +2086,7 @@ fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: 
                 if let vork_scene::libraries::ProgramImage::File(relative) = image {
                     let result = (|| -> Result<()> {
                         let executable = std::env::current_exe()?.canonicalize()?;
-                        let path = executable.parent().context("locate executable directory")?.join(relative);
+                        let path = display_program::library_file(&executable, relative, &scene.library_files)?;
                         source_file(scene.library_files.get(&path).unwrap_or(&path)).with_context(|| format!("library image {}", path.display()))?;
                         files.insert(path);
                         Ok(())
@@ -1841,6 +2099,7 @@ fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: 
         }
     }
     for name in images {
+        if display_images.contains(name) { continue; }
         let Some(image) = scene.images.get(name).filter(|image| image.file.is_some() || image.render.is_some()) else {continue};
         let source = texture_source::TextureSource::scene(name, image);
         let path = match source {
@@ -1871,36 +2130,56 @@ fn inspect_sources(scene: &Scene, base: &Path, identity: InputIdentity, opened: 
             Ok(())
         })();
         if let Err(error) = result {
-            errors.push(error.context(format!("image {name} ({}): restore valid image/media frames or correct the path", path.display())));
+            errors.push(source_error(error,
+                || format!("{}: restore valid image/media frames or correct the path",
+                    file_reference(&format!("{}.file", member("images", name)), image.file.as_deref().expect("file source"), &path)),
+                |error| error.context(format!("image {name} ({}): restore valid image/media frames or correct the path", path.display()))));
         }
     }
     // A published glTF container rewrites its external URIs to verified copies.
     // A missing sidecar still takes the ordinary live import path.
     let mut container_dependencies = Vec::new();
-    for file in paths {
+    for (file, field) in paths {
         let path = base.join(file);
         files.insert(path.clone());
         let result=if splats::is_file(&path) {splats::inspect(&path).map(|_|Default::default())}
-            else {import::validate_file(&path,path.parent().unwrap_or(base))};
+            else {import::validate_file(&path,path.parent().unwrap_or(base), &mut open_container)};
         match result {
             Ok(dependencies) => {
                 files.extend(dependencies.iter().cloned());
                 container_dependencies.extend(dependencies);
             }
-            Err(error) => errors.push(error.context(format!("asset {file}: restore a valid asset and its referenced files"))),
+            Err(error) => {
+                let fix = "restore a valid asset and its referenced files";
+                if error.downcast_ref::<gltf::Error>().is_some_and(|error|
+                    matches!(error, gltf::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound)) {
+                    errors.push(error.context(format!("{}: {fix}", file_reference(&field, file, &path))));
+                } else {
+                    errors.push(source_error(error,
+                        || format!("{}: {fix}", file_reference(&field, file, &path)),
+                        |error| error.context(format!("asset {file}: {fix}"))));
+                }
+            }
         }
     }
     // A 2D canvas reads its fonts and painted images itself (canvas::Document reports their errors); they are
     // part of what a session must see unchanged before it reuses the document.
     let for_export = identity == InputIdentity::Export;
-    if (scene.is_canvas() || (for_export && scene.has_composition_parts()))
-        && !canvas::sources(scene, base, &mut files, &mut optional_stills, for_export, opened)
-    {
-        complete = false;
+    let mut inputs = InputSources { paths: files, optional_stills, complete, painted_sequences: Default::default() };
+    if scene.is_canvas() || (for_export && scene.has_composition_parts()) {
+        inputs.complete &= canvas::sources(scene, base, &mut inputs, opened);
+    }
+    if for_export {
+        for pattern in std::mem::take(&mut inputs.painted_sequences) {
+            match opened.sequence_files(&pattern) {
+                Ok(frames) => inputs.paths.extend(frames),
+                Err(_) => inputs.complete = false,
+            }
+        }
     }
     vork_scene::v2::diagnostics::joined(errors).context("scene input problems").map_err(failure::scene)?;
-    for path in container_dependencies { optional_stills.remove(&path); }
-    Ok(InputSources { paths: files, optional_stills, complete })
+    for path in container_dependencies { inputs.optional_stills.remove(&path); }
+    Ok(inputs)
 }
 pub fn load(path: &Path) -> Result<Scene> {
     let scene = load_scene_document(path).with_context(|| format!("load scene {}", path.display()))?;
@@ -2045,8 +2324,8 @@ mod tests {
     }
 
     #[test]
-    fn drop_saves_queued_pipeline_keys_after_a_sticky_error() -> Result<()> {
-        for failure in ["variant", "device"] {
+    fn drop_saves_queued_pipeline_keys_after_variant_failure_but_skips_a_lost_device() -> Result<()> {
+        for failure in ["variant", "device", "healthy"] {
             let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
             let root = tempfile::tempdir()?;
             let path = root.path().join("keys.entry");
@@ -2055,10 +2334,7 @@ mod tests {
             );
             if failure == "variant" {
                 renderer.compiler.spawn_variant(pipelines::VariantCompile::Background, || anyhow::bail!("test variant failed"));
-            } else {
-                assert!(renderer.errors.frame_complete(Err(anyhow::anyhow!("test device failure"))).is_err());
             }
-            assert!(renderer.settle_pipelines().is_err());
 
             // Keep the shared persistence worker busy until after the embedder drops the renderer.
             let (release, gate) = std::sync::mpsc::channel::<()>();
@@ -2067,11 +2343,17 @@ mod tests {
             renderer.compiler.remember(key);
             renderer.save_pipelines_soon();
             assert!(renderer.compiler.save_pending());
+            if failure == "device" {
+                let error = renderer.errors.frame_complete::<()>(Err(anyhow::anyhow!("test device failure"))).unwrap_err();
+                assert!(error.is::<failure::GpuLost>());
+            }
+            assert_eq!(renderer.settle_pipelines().is_err(), failure != "healthy");
             drop(renderer);
-            let saved = disk_cache::read(&path);
+            let expected = (failure != "device").then(|| key.as_bytes().to_vec());
+            assert_eq!(disk_cache::read(&path), expected, "{failure}: synchronous drop save");
             release.send(())?;
             disk_cache::wait_persistence()?;
-            assert_eq!(saved, Some(key.as_bytes().to_vec()), "{failure} error lost the queued save");
+            assert_eq!(disk_cache::read(&path), expected, "{failure}: queued save after drop");
         }
         Ok(())
     }
@@ -2118,25 +2400,30 @@ mod tests {
         renderer.disk_cache = disk_cache::Store::for_test(root.clone());
         renderer.compiler = pipelines::Compiler::new(
             &renderer.device, renderer.cache.as_ref(), pipelines::Known::load(path.clone(), false),
-            pipelines::Blob { path: renderer.cache_path.clone(), marker: None, loaded: None, save: true },
+            pipelines::Blob { target: renderer.cache_path.clone().into(), marker: None, loaded: None, save: true },
         );
         let module = renderer.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cache retry"),
             source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
         });
-        let _pipeline = renderer.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        // Fail the automatic checkpoint, then show that it is retried and leaves a
+        // readable blob before any render milestone, explicit settle or teardown.
+        std::fs::create_dir_all(&renderer.cache_path)?;
+        let descriptor = wgpu::ComputePipelineDescriptor {
             label: Some("cache retry"), layout: None, module: &module,
             entry_point: Some("main"), compilation_options: Default::default(),
             cache: renderer.cache.as_ref(),
-        });
+        };
+        let _pipeline = renderer.create_compute_pipeline(&descriptor);
         let key = blake3::hash(b"driver retry pipeline");
         renderer.compiler.remember(key);
-        std::fs::create_dir_all(&renderer.cache_path)?;
-        assert!(renderer.settle_pipelines().is_err());
+        disk_cache::wait_persistence()?;
+        assert!(disk_cache::read_pipeline(&renderer.cache_path).is_none());
         assert_eq!(renderer.compiler.saved().0, 0);
         assert!(renderer.compiler.known_snapshot().is_some());
         std::fs::remove_dir(&renderer.cache_path)?;
-        renderer.settle_pipelines()?;
+        let _pipeline = renderer.create_compute_pipeline(&descriptor);
+        disk_cache::wait_persistence()?;
         assert!(disk_cache::read_pipeline(&renderer.cache_path).is_some());
         assert_eq!(disk_cache::read(&path), Some(key.as_bytes().to_vec()));
         assert_eq!(renderer.compiler.saved().0, renderer.compiler.created());
@@ -2239,7 +2526,7 @@ mod tests {
         let scene = vork_scene::v2::from_test_value(serde_json::json!({
             "version": 2,
             "render": {"resolution": [8,8],
-                "settings": {"integrator":"raster","samples":1,"fast_gi":null,"shadow_method":"ray"}},
+                "settings": {"integrator":"path","samples":1}},
             "materials": {"fog": {"program":{"source":include_str!("../../vork-scene/tests/fixtures/medium.slang")}, "inputs": {"density": 0.1}}},
             "nodes": [
                 {"type": "camera", "name": "camera", "translation": [0,0,3]},

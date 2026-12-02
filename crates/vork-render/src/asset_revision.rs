@@ -78,13 +78,17 @@ impl vork_inputs::Query for Asset {
 /// Publication and lazy discovery use the same immutable copy. The source
 /// owns its backing, including when retained by an independent query reader.
 pub(crate) fn save(name: &Path, version: &FileVersion) -> io::Result<Arc<TempPath>> {
-    let suffix = name.extension().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
-    let copy = Builder::new().prefix("vork-revision-").suffix(&suffix).tempfile()?.into_temp_path();
+    let copy = temporary_copy(name)?.into_temp_path();
     std::fs::copy(&version.target, &copy)?;
     if content(&copy)? != version.content || name.canonicalize()? != version.target {
         return Err(io::Error::other(format!("asset {} changed during installation; retry the command", name.display())));
     }
     Ok(Arc::new(copy))
+}
+
+pub(crate) fn temporary_copy(name: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let suffix = name.extension().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
+    Builder::new().prefix("vork-revision-").suffix(&suffix).tempfile()
 }
 
 impl SourceFiles {
@@ -134,7 +138,7 @@ impl SourceFiles {
             .unwrap_or_else(|| path.to_owned())
     }
 
-    pub fn source(&self, path: &Path) -> SourceFile {
+    pub(crate) fn source(&self, path: &Path) -> SourceFile {
         let Some(discovered) = &self.discovered else {
             return SourceFile { name: path.into(), backing: Backing::Authored };
         };

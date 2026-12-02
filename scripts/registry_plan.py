@@ -53,6 +53,8 @@ def plan(directory, manifest, version):
     directory = Path(directory)
     if manifest.get('version') != version:
         raise Mismatch(f'tested manifest is for version {manifest.get("version")}, not {version}')
+    # The manifest's platforms describe GitHub archives. The package list below
+    # always requires every npm target and the portable PyPI SDK.
     tested = {n: h for n, h in manifest.get('files', {}).items() if classify(n, version)}
     present = {p.name for p in directory.iterdir() if classify(p.name, version)}
     problems = [f'{n}: present but not in the tested manifest' for n in sorted(present - set(tested))]

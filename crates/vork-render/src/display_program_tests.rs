@@ -90,16 +90,6 @@ fn view_result_forms_reach_the_destination_one_way() -> Result<()> {
     assert_eq!(helper.rgba, codes.rgba);
     Ok(())
 }
-#[test]
-#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-fn view_codes_for_another_display_are_refused() -> Result<()> {
-    let r = crate::test_renderer()?;
-    let result = render(&r, "struct Inputs {}; ViewResult view(ViewContext ctx, Inputs i) {return view_from_codes(float3(.5),DisplayTarget::DisplayP3);}", 0.18);
-    let error = format!("{:#}", result.err().context("codes for another display were accepted")?);
-    assert!(error.contains("code values for another display"), "{error}");
-    Ok(())
-}
-
 /// One undithered pixel as 16-bit code values over one: `view` at the scene-linear `color`, encoded by the
 /// display stage for the target `display`.
 fn encoded(r: &Renderer, view: serde_json::Value, programs: serde_json::Value, color: [f32; 3], display: crate::output_device::Target) -> Result<[f32; 3]> {

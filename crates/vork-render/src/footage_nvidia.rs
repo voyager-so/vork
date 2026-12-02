@@ -13,6 +13,7 @@ use wgpu::hal::{api::Vulkan, vulkan};
 unsafe extern "C" {
     fn vork_decode_open(
         input_fd: i32,
+        parameters: *const c_void,
         fd: i32,
         bytes: u64,
         uuid: *const u8,
@@ -67,6 +68,7 @@ pub(super) fn device_uuid(hal: &vulkan::Device) -> Result<[u8; 16]> {
 
 fn open_native(
     video: &Video,
+    loss: crate::failure::SessionLoss,
     uuid: [u8; 16],
     fd: Option<OwnedFd>,
     bytes: u64,
@@ -76,9 +78,11 @@ fn open_native(
     let input_fd = video.revision.as_fd().as_raw_fd();
     let ptx = CString::new(include_str!(concat!(env!("OUT_DIR"), "/nv12.ptx")))?;
     let [width, height] = video.size;
+    let streams = video.revision.streams()?;
     let ptr = unsafe {
         vork_decode_open(
             input_fd,
+            streams.video_parameters(),
             fd.map_or(-1, IntoRawFd::into_raw_fd),
             bytes,
             uuid.as_ptr(),
@@ -89,7 +93,7 @@ fn open_native(
         )
     };
     Ok(Native(
-        NonNull::new(ptr).context("CUDA video decoder unavailable")?,
+        NonNull::new(ptr).context("CUDA video decoder unavailable")?, loss,
     ))
 }
 
@@ -106,6 +110,7 @@ impl DeepReader {
         let pitch = width.checked_mul(8).context("RGBA16 row too large")?;
         let native = open_native(
             video,
+            video.loss.clone(),
             uuid,
             None,
             u64::from(pitch) * u64::from(height),
@@ -206,13 +211,16 @@ impl Session {
         }?;
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
 
+        let loss = crate::gpu_memory::session_loss(gpu);
         let native = open_native(
             video,
+            loss.clone(),
             device_uuid(&hal)?,
             Some(fd),
             requirements.size,
             pitch,
         )?;
+        loss.check()?;
         let buffer = unsafe {
             gpu.create_buffer_from_hal::<Vulkan>(
                 vulkan::Buffer::from_raw_managed(
@@ -247,7 +255,9 @@ impl Session {
         };
         let mut init = gpu.create_command_encoder(&Default::default());
         init.clear_buffer(&session.buffer, 0, None);
-        session.pending = Some(queue.submit([init.finish(), session.ownership(true)]));
+        let commands = [init.finish(), session.ownership(true)];
+        loss.check()?;
+        session.pending = Some(queue.submit(commands));
         Ok(session)
     }
     fn ownership(&self, release: bool) -> wgpu::CommandBuffer {
@@ -302,11 +312,9 @@ impl Session {
     }
     pub(super) fn convert(&mut self, matrix: i32) -> Result<wgpu::Texture> {
         let decoder = self.decoder();
-        if let Some(submission_index) = self.pending.take() {
-            self.gpu.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission_index),
-                timeout: None,
-            })?;
+        if let Some(submission_index) = self.pending.clone() {
+            crate::gpu_memory::wait_for_device(&self.gpu, &self.queue, Some(submission_index))?;
+            self.pending = None;
         }
         ensure!(
             unsafe { vork_decode_convert(decoder, matrix, std::ptr::null_mut()) } == 0,
@@ -341,6 +349,7 @@ impl Session {
             texture.as_image_copy(),
             extent,
         );
+        self.native.1.check()?;
         self.pending =
             Some(
                 self.queue

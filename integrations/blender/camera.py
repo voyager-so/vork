@@ -1,6 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Blender camera sensor fit as vork's horizontal|vertical `fit`."""
 
+from pathlib import Path
+from shutil import copyfile
+
+
+def write_ortho_dof(directory, programs):
+    key = 'blender-ortho-dof'
+    filename = 'ortho_dof.slang'
+    copyfile(Path(__file__).with_name(filename), directory / filename)
+    programs[key] = {'file': filename}
+    return key
+
+
 def camera_fit(data, width, height):
     """vork camera fields for Blender's sensor_fit at this image size (pixel aspect applied).
 

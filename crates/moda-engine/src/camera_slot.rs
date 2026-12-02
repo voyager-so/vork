@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use crate::seams::DrawItem;
 
-pub(crate) const CANVAS_LIST_KEY: &str = "\u{0}list:canvas-root";
-
 pub(crate) fn item_mask_id(item: &DrawItem) -> Option<u64> {
     match item {
         DrawItem::Body { mask, .. } => mask.as_ref().map(|m| m.mask_id),
@@ -94,7 +92,7 @@ pub(crate) fn shift_item_z(item: &mut DrawItem, dz: i64) {
         DrawItem::Text(_) => {}
         DrawItem::LayerBlurComposite { z, group, .. } => {
             *z += d;
-            let g = Arc::make_mut(group);
+            let g = &mut **Arc::make_mut(group);
             // The noise's silhouette items too (they bake the depth as the body's do): a noise-filtered layer
             // shifted in render-z kept its silhouette at the old z (found by the slot fuzz's shader backgrounds).
             for i in g.items.iter_mut().chain(g.coverage.iter_mut()) {

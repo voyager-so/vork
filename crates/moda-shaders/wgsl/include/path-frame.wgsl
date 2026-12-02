@@ -6,5 +6,9 @@ struct SolidFrame {
   groupHigh: vec2<f32>,
   groupTail: vec2<f32>,
   groupGrid: vec2<f32>,
+  pictureFromRaster: vec4<f32>,
+  orderedLow: vec2<f32>,
+  orderedMiddle: vec2<f32>,
+  orderedExponent: vec2<f32>,
 }
 @group(0) @binding(0) var<uniform> frameUniforms: SolidFrame;

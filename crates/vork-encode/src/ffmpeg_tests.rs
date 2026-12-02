@@ -125,13 +125,13 @@ fn exact_movie_clocks_and_order_survive_ffmpeg_transports() {
             // The actual native-NVIDIA mux command, with a timestamp-free H.264 input.
             let path = root.join(format!("mux-{fps}-{frames}.mp4").replace('/', "_"));
             if fps.numerator() as u128 > fps.denominator() as u128 * 1_000_000 {
-                let error = mux_command(*fps, &path).err().unwrap().to_string();
+                let error = mux_command(*fps, frames as u64, &path).err().unwrap().to_string();
                 assert!(error.contains("shorter than 1 microsecond"), "{error}");
                 assert_eq!(error.lines().count(), 1);
                 assert!(!path.exists());
                 continue;
             }
-            finish(mux_command(*fps, &path).unwrap(), &h264.stdout);
+            finish(mux_command(*fps, frames as u64, &path).unwrap(), &h264.stdout);
             check(&path, *fps, frames);
         }
     }
@@ -152,7 +152,12 @@ fn distribution_ffmpeg_movie_clocks_are_exact() {
     let root =
         std::env::temp_dir().join(format!("vork-distribution-ffmpeg-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    for (rate, frames) in [("24", 24), ("25", 25), ("30000/1001", 30)] {
+    // FFmpeg 5.1 rescales filtered packets from the muxer's track clock.
+    // The rational rates must keep q ticks per frame, rather than one tick.
+    for (rate, frames) in [
+        ("60000/1001", 48), ("1000000/16667", 48),
+        ("24", 24), ("30", 30), ("25", 25), ("30000/1001", 30),
+    ] {
         let fps = rate.parse().unwrap();
         encode(&root.join("readback.mov"), fps, frames);
         let source = root.join("readback.mp4");
@@ -177,10 +182,36 @@ fn distribution_ffmpeg_movie_clocks_are_exact() {
             String::from_utf8_lossy(&h264.stderr)
         );
         let path = root.join("mux.mp4");
-        finish(mux_command(fps, &path).unwrap(), &h264.stdout);
+        finish(mux_command(fps, frames as u64, &path).unwrap(), &h264.stdout);
         check(&path, fps, frames);
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clock_preflight_checks_every_packet_timestamp() {
+    let clock = Clock { packet_clock: true, movie_timescale: true, fps_mode: true };
+    let path = Path::new("clip.mp4");
+    let frame = 8_388_609u64;
+    let fps: Time = "1073741824/1073741823".parse().unwrap();
+    let ticks = frame * fps.denominator() as u64;
+    assert_eq!(ticks, 9_007_200_320_094_207);
+    assert_eq!((frame as f64 * fps.denominator() as f64) as u64, ticks + 1);
+
+    // A clip with `frame` frames ends at index `frame - 1`.
+    for fps in [fps, "1073741825/2147483646".parse().unwrap()] {
+        rate::validate_ffmpeg_rate(fps, path).unwrap();
+        clock.validate(fps, frame, path).unwrap();
+        let error = clock.validate(fps, frame + 1, path).unwrap_err().to_string();
+        assert!(error.contains(&format!("at fps {fps}; use at most {frame} frames")), "{error}");
+        // The next timestamp is even and exact, but the preceding one was not.
+        assert!(clock.validate(fps, frame + 2, path).is_err());
+    }
+    for rate in ["24000/1001", "30000/1001", "60"] {
+        let fps = rate.parse().unwrap();
+        clock.validate(fps, frame + 1, path).unwrap();
+        clock.validate(fps, u64::from(u32::MAX), path).unwrap();
+    }
 }
 
 #[test]

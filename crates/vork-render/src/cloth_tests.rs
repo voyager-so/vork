@@ -36,63 +36,27 @@ fn cloth_shared_rim_patch_freefalls_without_false_face_contact() -> Result<()> {
     Ok(())
 }
 
-fn read_words(
-    r: &Renderer,
-    buffer: &wgpu::Buffer,
-    offset: u64,
-    count: usize,
-) -> Result<Vec<u32>> {
-    // GPU-produced counts can be invalid (including UINT_MAX sentinels).
-    // Validate the source range before allocating or recording a readback.
-    let bytes = u64::try_from(count)?.checked_mul(4).context("compute readback size overflow")?;
-    ensure!(offset % wgpu::COPY_BUFFER_ALIGNMENT == 0, "compute readback offset is unaligned");
-    ensure!(offset.checked_add(bytes).is_some_and(|end| end <= buffer.size()),
-        "compute readback range exceeds source buffer: offset={offset}, words={count}, size={}", buffer.size());
-    if bytes == 0 { return Ok(Vec::new()); }
-    let read = crate::gpu_memory::buffer(
-        &r.device,
-        &wgpu::BufferDescriptor {
-            label: Some("compute test readback"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    );
-    let mut encoder = r.device.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(buffer, offset, &read, 0, bytes);
-    let submission = r.queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    read.slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-    r.device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: None,
-    })?;
-    rx.recv()??;
-    let result = bytemuck::cast_slice(&read.slice(..).get_mapped_range()).to_vec();
-    read.unmap();
-    Ok(result)
-}
-
 // Keep the numeric contracts on the actual shipped predicates, including their
 // zero-scale branches, instead of maintaining a second solver in Rust.
-fn cloth_function(library: &str, name: &str) -> String {
-    let start = library.find(&format!(" {name}(")).unwrap();
+fn cloth_declaration(library: &str, name: &str) -> String {
+    let start = library.find(&format!(" {name}(")).or_else(|| library.find(&format!(" {name} {{"))).unwrap();
     let start = library[..start].rfind('\n').map_or(0, |i| i + 1);
     let open = start + library[start..].find('{').unwrap();
     let mut depth = 0;
     for (i, c) in library[open..].char_indices() {
         match c { '{' => depth += 1, '}' => depth -= 1, _ => {} }
-        if depth == 0 { return library[start..=open+i].to_owned(); }
+        if depth == 0 {
+            let end = open + i + 1;
+            let terminator = usize::from(library[end..].starts_with(';'));
+            return library[start..end + terminator].to_owned();
+        }
     }
     panic!("unterminated cloth function {name}");
 }
 fn cloth_numeric_contract(functions: &[(&str, &str)], setup: &str, checks: &str) -> Result<()> {
     let r = crate::test_renderer()?;
     let mut source = setup.to_owned();
-    for &(library, name) in functions { source.push_str(&cloth_function(library, name)); }
+    for &(library, name) in functions { source.push_str(&cloth_declaration(library, name)); }
     source.push_str(&format!(r#"
         struct Inputs {{}};
         void compute(ComputeContext ctx, Inputs inputs) {{
@@ -210,7 +174,7 @@ fn cloth_face_region_tolerance_tracks_thickness_across_units() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_stretch_uses_rest_length_for_collapsed_edges() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_SOLVER,"cloth_stretch")], r#"
+    cloth_numeric_contract(&[(CLOTH_SOLVER,"StretchConstraint"), (CLOTH_SOLVER,"cloth_load_stretch"), (CLOTH_SOLVER,"cloth_project_stretch"), (CLOTH_SOLVER,"cloth_stretch")], r#"
         groupshared float3 cloth_x[4];groupshared float rest_length;
         uint edges_load(uint i){return i;}
         float mass_load(uint i){return 1;}
@@ -230,7 +194,7 @@ fn cloth_stretch_uses_rest_length_for_collapsed_edges() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_bend_keeps_small_hinges_and_rejects_collapsed_faces() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_SOLVER,"cloth_bend")], r#"
+    cloth_numeric_contract(&[(CLOTH_SOLVER,"BendConstraint"), (CLOTH_SOLVER,"cloth_load_bend"), (CLOTH_SOLVER,"cloth_project_bend"), (CLOTH_SOLVER,"cloth_bend")], r#"
         groupshared float3 cloth_x[4];
         uint hinges_load(uint i){return i;}
         float mass_load(uint i){return 1;}

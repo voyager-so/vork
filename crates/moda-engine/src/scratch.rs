@@ -198,7 +198,7 @@ pub(crate) fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(queue: &wgpu::
             h.1.extend(buffers.drain(..).map(|b| (queue.clone(), b)));
         }
     });
-    if !buffers.is_empty() {
+    if !buffers.is_empty() && !moda_text_draw::device::queue_lost(queue) {
         let _submit = crate::prof::span("fx.submit");
         queue.submit(buffers);
     }
@@ -231,6 +231,7 @@ fn submit_runs(
     let mut held = held.into_iter().peekable();
     let mut last = None;
     while let Some((queue, first)) = held.next() {
+        if moda_text_draw::device::queue_lost(&queue) { continue; }
         let run = std::iter::once(first).chain(std::iter::from_fn(|| {
             held.next_if(|(owner, _)| owner == &queue).map(|(_, buffer)| buffer)
         }));
@@ -296,7 +297,7 @@ impl FramePrefix {
 
 impl Drop for FramePrefix {
     fn drop(&mut self) {
-        if self.completion.is_some() && !std::thread::panicking() {
+        if self.completion.is_some() && !std::thread::panicking() && !moda_text_draw::device::queue_lost(&self.queue) {
             let index = self.queue.submit(std::mem::take(&mut self.buffers));
             self.register_completion(index);
         }
@@ -378,7 +379,7 @@ pub(crate) fn destroy<R: Destroy>(resource: &R) {
 
 /// One more `name` in the export profile (`MODA_RENDER_PROFILE`), for a pooled take: `reused`, or made because no
 /// resource had its key (`new_key`) or every one with it was still in use on the GPU (`all_busy`).
-fn count(name: &'static str) {
+pub(crate) fn count(name: &'static str) {
     if crate::prof::on() {
         crate::prof::add_work(name, 0, 1);
     }
@@ -494,17 +495,6 @@ pub(crate) enum Bound {
     View(wgpu::TextureView),
     Sampler(wgpu::Sampler),
 }
-impl Bound {
-    pub(crate) fn vertex_slice(&self) -> wgpu::BufferSlice<'_> {
-        match self {
-            Self::Range(buffer,offset,size) => buffer.slice(*offset..offset + size.get()),
-            Self::Buffer(buffer) => buffer.slice(..),
-            _ => unreachable!("a vertex upload is a buffer"),
-        }
-    }
-}
-
-
 /// What a kept bind group binds: its layout and resources, binding `i` the `i`th.
 type BindKey = (wgpu::BindGroupLayout, Vec<Bound>);
 
@@ -527,10 +517,13 @@ pub struct ScratchPool {
     depth: Cell<u32>,
     recording_captures: Cell<bool>,
     /// Removed arena slots whose last use is still in the recorded prefix.
-    retiring_textures: RefCell<std::collections::HashSet<wgpu::Texture>>,
+    retiring_textures: RefCell<HashMap<TexKey, Vec<Slot<wgpu::Texture>>>>,
     capture_spare: Cell<u64>,
+    // During a scheduled painter span, preserve exact reusable descriptors
+    // observed on spans whose raster sizes recur later in this frame.
+    publication_managed: Cell<bool>,
+    publication_requests: RefCell<HashMap<TexKey, usize>>,
     texture_prices: RefCell<HashMap<TexKey, (u64, u64)>>,
-    capture_requests: RefCell<HashMap<TexKey, usize>>,
     pub(crate) ledger: Ledger,
     recorded_pages: Cell<usize>,
     dependent_renders: Cell<usize>,
@@ -640,7 +633,7 @@ impl ScratchPool {
         if d > 0 {
             return;
         }
-        let _ = device.poll(wgpu::PollType::Poll);
+        let _ = moda_text_draw::device::poll(device, wgpu::PollType::Poll);
         self.recorded_pages.set(0);
         self.dependent_renders.set(0);
         let gen = self.gen.get() + 1;
@@ -689,11 +682,16 @@ impl ScratchPool {
                 }
             });
         }
+        // The frame has already ranked pooled textures alongside publications.
+        // A fence can retire more slots in enter()'s poll. Let the next shared
+        // admission see them instead of applying a second generation cutoff.
+        if self.publication_managed.get() && !released { return; }
         {
             let mut held = self.held_textures.borrow_mut();
             let mut bindings = self.bindings.borrow_mut();
             evict_resting(&mut self.textures.borrow_mut(), done, texture_budget, released, texture_bytes, |slot| {
                 let texture = &slot.item;
+                count("scratch.texture.generation_evicted");
                 self.ledger.edit().pool(texture, None);
                 for key in held.remove(texture).iter().flat_map(|h| h.bindings.iter().filter_map(Weak::upgrade)) {
                     bindings.remove(&key);
@@ -722,36 +720,103 @@ impl ScratchPool {
     }
 
     pub(crate) fn capture_requests(&self, wanted: &HashMap<TexKey, usize>) {
-        self.capture_requests.borrow_mut().clone_from(wanted);
+        let future = self.publication_requests.borrow();
+        if future.is_empty() {
+            self.ledger.accounts().idle.reserve(wanted);
+        } else {
+            let mut requests = future.clone();
+            for (key, &count) in wanted {
+                let need = requests.entry(key.clone()).or_default();
+                *need = count.max(*need);
+            }
+            self.ledger.accounts().idle.reserve(&requests);
+        }
+    }
+
+    pub(crate) fn set_publication_requests(&self, requests: Option<HashMap<TexKey, usize>>) {
+        self.publication_managed.set(requests.is_some());
+        *self.publication_requests.borrow_mut() = requests.unwrap_or_default();
+    }
+
+    /// The frame uses one ordered device queue across its canvas engines.
+    /// Move an idle backing directly to the pool recording its next use.
+    pub(crate) fn move_publication_slot(&self, next: &Self, key: &TexKey) {
+        let done = self.ledger.completed();
+        let mut textures = self.textures.borrow_mut();
+        let Some(list) = textures.get_mut(key) else { return };
+        if list.front().is_none_or(|s| !s.free && s.gen > done) { return; }
+        let slot = list.pop_front().unwrap();
+        if list.is_empty() { textures.remove(key); }
+        let texture = slot.item;
+        self.ledger.edit().pool(&texture, None);
+        let mut bindings = self.bindings.borrow_mut();
+        let held = self.held_textures.borrow_mut().remove(&texture);
+        for binding in held.iter().flat_map(|h| h.bindings.iter().filter_map(Weak::upgrade)) {
+            bindings.remove(&binding);
+        }
+        next.ledger.edit().pool(&texture, Some(0));
+        next.held_textures.borrow_mut().insert(texture.clone(), HeldTexture::default());
+        next.textures.borrow_mut().entry(key.clone()).or_default().push_front(Slot {
+            gen: next.gen.get(), free: true, item: texture,
+        });
+    }
+
+    pub(crate) fn retain_publication_slots(&self, keep: &HashMap<TexKey, usize>) {
+        let done = self.ledger.completed();
+        let mut ledger = self.ledger.edit();
+        let mut held = self.held_textures.borrow_mut();
+        let mut bindings = self.bindings.borrow_mut();
+        self.textures.borrow_mut().retain(|key, list| {
+            let mut remaining = keep.get(key).copied().unwrap_or(0);
+            list.retain(|slot| {
+                if !slot.free && slot.gen > done { return true; }
+                if remaining > 0 { remaining -= 1; return true; }
+                let texture = &slot.item;
+                if slot.gen > done {
+                    // Queue-ordered free slots can be reused now, but the
+                    // generation fence still owns their physical allocation.
+                    ledger.busy_bytes(slot.gen, texture_bytes(texture), true);
+                }
+                ledger.pool(texture, None);
+                for key in held.remove(texture).iter().flat_map(|h| h.bindings.iter().filter_map(Weak::upgrade)) {
+                    bindings.remove(&key);
+                }
+                count("scratch.texture.publication_evicted");
+                false
+            });
+            !list.is_empty()
+        });
     }
 
     fn trim_capture_slots(&self, request: u64) {
         if !self.recording_captures.get() { return; }
+        let mut ledger = self.ledger.edit();
+        let spare = self.capture_spare.get().saturating_sub(request);
+        if ledger.idle.surplus <= spare { return; }
         let done = self.ledger.completed();
         let mut map = self.textures.borrow_mut();
-        let resting = |s: &Slot<wgpu::Texture>| s.free || s.gen <= done;
-        let wanted = self.capture_requests.borrow();
-        let idle: u64 = map.iter().flat_map(|(key, slots)| slots.iter().filter(|s| resting(s))
-            .skip(wanted.get(key).copied().unwrap_or(0))).map(|s| texture_bytes(&s.item)).sum();
-        if idle == 0 || idle.saturating_add(request) <= self.capture_spare.get() { return; }
         let mut retired = self.retiring_textures.borrow_mut();
         let mut held = self.held_textures.borrow_mut();
         let mut bindings = self.bindings.borrow_mut();
-        map.retain(|key, slots| {
-            let mut keep = wanted.get(key).copied().unwrap_or(0);
-            slots.retain(|s| {
-                if !resting(s) { return true; }
-                if keep > 0 { keep -= 1; return true; }
-                let mut ledger = self.ledger.edit();
-                if s.gen > done && retired.insert(s.item.clone()) { ledger.owner(&s.item, Owner::OpenPrivate, true); }
-                ledger.pool(&s.item, None);
-                if let Some(old) = held.remove(&s.item) {
-                    for key in old.bindings.iter().filter_map(Weak::upgrade) { bindings.remove(&key); }
-                }
-                false
-            });
-            !slots.is_empty()
-        });
+        while ledger.idle.surplus > spare {
+            let key = ledger.idle.evictable.iter().next().expect("unreserved idle texture").clone();
+            let slots = map.get_mut(&key).expect("pooled descriptor");
+            // The reusable prefix is at the front. Reservations protect a count,
+            // so any surplus slot with that exact descriptor can go.
+            let slot = slots.pop_front().expect("pooled slot");
+            debug_assert!(slot.free || slot.gen <= done);
+            if slots.is_empty() { map.remove(&key); }
+            let texture = &slot.item;
+            if slot.gen > done {
+                ledger.owner(texture, Owner::OpenPrivate, true);
+            }
+            ledger.pool(texture, None);
+            if let Some(old) = held.remove(texture) {
+                for binding in old.bindings.iter().filter_map(Weak::upgrade) { bindings.remove(&binding); }
+            }
+            if slot.gen > done { retired.entry(key).or_default().push(slot); }
+            count("scratch.texture.capture_evicted");
+        }
     }
 
     /// Spend measured native headroom only on new allocations, never reuse.
@@ -766,13 +831,13 @@ impl ScratchPool {
         self.headroom_sampled.set(true);
         let mut free = headroom();
         if free.is_some_and(|free| free < bytes) {
-            let _ = device.poll(wgpu::PollType::Poll);
+            let _ = moda_text_draw::device::poll(device, wgpu::PollType::Poll);
             self.trim(self.ledger.completed().saturating_add(1), 0, 0, true);
             if let Some(reclaim) = &self.reclaim { reclaim(bytes); }
             free = headroom();
             if free.is_some_and(|free| free < bytes) {
                 flush();
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let _ = moda_text_draw::device::wait(device, None);
                 self.trim(self.ledger.completed().saturating_add(1), 0, 0, true);
                 free = headroom();
             }
@@ -816,12 +881,20 @@ impl ScratchPool {
 
     /// Start recording into the frame encoder on its first capture miss. Clean pages
     /// (including pages replaying their captures) incur no extra plan walk or staging.
-    pub(crate) fn has_capture_recording(&self) -> bool { self.recording_captures.get() }
-
     pub(crate) fn begin_capture(&self) {
         if !self.recording_captures.replace(true) {
             HELD.with(|h| h.borrow_mut().0 += 1);
         }
+    }
+
+    pub(crate) fn native_headroom(&self) -> Option<u64> {
+        self.headroom.as_ref().and_then(|measure| measure())
+    }
+
+    /// Refresh the frame credit when preceding allocations bypassed this pool.
+    pub(crate) fn refresh_native_headroom(&self) {
+        self.allocation_credit.set(self.native_headroom());
+        self.headroom_sampled.set(true);
     }
 
     /// In-flight captures share the space left in the capture cache.
@@ -830,8 +903,8 @@ impl ScratchPool {
     /// still render when it exceeds this room.
     pub(crate) fn capture_room(&self, queue: &wgpu::Queue, spare_cache: u64,
         scheduled: &std::collections::HashSet<&wgpu::Texture>) -> u64 {
-        if !self.headroom_sampled.replace(true) {
-            self.allocation_credit.set(self.headroom.as_ref().and_then(|measure| measure()));
+        if !self.headroom_sampled.get() {
+            self.refresh_native_headroom();
         }
         // Page owners and pooled resources already occupy the shared capture
         // budget. The encoder ledger accounts for its own outstanding work.
@@ -891,7 +964,8 @@ impl ScratchPool {
     }
 
     fn prefix_storage(&self, bytes: u64) -> Option<OpenStorage> {
-        let private = self.retiring_textures.take();
+        let private: std::collections::HashSet<_> = self.retiring_textures.take().into_values()
+            .flatten().map(|slot| slot.item).collect();
         if bytes == 0 && private.is_empty() { return None; }
         // These images were already charged when their pool slots were discarded.
         let storage = SubmittedStorage { bytes, private, prefix: true, ..Default::default() };
@@ -947,7 +1021,7 @@ impl ScratchPool {
                 drained = true;
             } else if let Some(index) = oldest.filter(|_| submitted != 0 && working.saturating_add(submitted) > room) {
                 let _wait = crate::prof::span("fx.capture_allocation_wait");
-                if device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).is_err() {
+                if moda_text_draw::device::wait(device, Some(index)).is_err() {
                     return (available, drained);
                 }
             } else { return (available, drained); }
@@ -982,6 +1056,11 @@ impl ScratchPool {
                 h.0
             });
             if open == 0 {
+                if moda_text_draw::device::queue_lost(queue) {
+                    discard_pending();
+                    self.depth.set(self.depth.get().saturating_sub(1));
+                    return;
+                }
                 let staging = if captures { open_staging(queue) } else { 0 };
                 if captures && self.output_requested.replace(false) && !std::thread::panicking() {
                     let held = take_recorded();
@@ -1167,13 +1246,30 @@ impl ScratchPool {
             let fence = self.previous_tree.lock().unwrap().take_if(|(generation, _)| *generation >= slot.gen);
             if let Some((_, index)) = fence {
                 let _wait = crate::prof::span("fx.nested_arena_wait");
-                let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+                let _ = moda_text_draw::device::wait(device, Some(index));
                 done = self.ledger.completed();
             }
         }
-        let tex = if list.front().is_some_and(|s| s.free || s.gen <= done) {
+        let ready = list.front().is_some_and(|s| s.free || s.gen <= done);
+        let reusable = if ready {
             count("scratch.texture.reused");
-            let slot = list.pop_front().expect("a front");
+            list.pop_front()
+        } else {
+            // Reuse is ordered after the last read, just like recycle_attachment.
+            // Reinstating a retired slot before its prefix submits costs no allocation.
+            let mut retired = self.retiring_textures.borrow_mut();
+            let slot = retired.get_mut(&key).and_then(Vec::pop);
+            if let Some(slot) = &slot {
+                if retired[&key].is_empty() { retired.remove(&key); }
+                let mut ledger = self.ledger.edit();
+                ledger.pool(&slot.item, Some(gen));
+                ledger.owner(&slot.item, Owner::OpenPrivate, false);
+                self.held_textures.borrow_mut().insert(slot.item.clone(), HeldTexture::default());
+                count("scratch.texture.prefix_reused");
+            }
+            slot
+        };
+        let tex = if let Some(slot) = reusable {
             if slot.gen != gen {
                 let [buffers, textures] = self.taken.get();
                 self.taken.set([buffers, textures + texture_bytes(&slot.item)]);
@@ -1245,6 +1341,7 @@ impl ScratchPool {
     /// frames), so it is never handed out again. Nothing to do for a texture the pool does not hold.
     pub(crate) fn keep(&self, texture: &wgpu::Texture) {
         let Some(held) = self.held_textures.borrow_mut().remove(texture) else { return };
+        count("scratch.texture.withdrawn");
         self.ledger.edit().pool(texture, None);
         let key = TexKey::of(texture);
         let mut map = self.textures.borrow_mut();

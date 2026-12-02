@@ -62,10 +62,6 @@ pub(super) const SUGGESTION_DISPLAY_LIMIT: usize = 5;
 /// Blender 5.2.1 Background shader strength.
 pub(super) const ENVIRONMENT_INTENSITY: f32 = 1.;
 
-/// Blender CameraDOFSettings default anamorphic ratio.
-/// Bound the offline accumulation budget; device upload limits can impose a smaller scene-dependent bound.
-pub const MAX_RENDER_SAMPLES: u32 = 4096;
-
 /// Blender factory World Background colour, scene linear.
 pub const ENVIRONMENT_COLOR: [f32; 3] = [0.05; 3];
 /// Blender 5.2.1 Light.temperature hard range in kelvin.

@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from world_hdr import write_image
 from integrations.blender.animation import export_clip, sample_controls, camera_focus
 from integrations.blender.pose import rotation as pose_rotation
-from integrations.blender.camera import camera_fit
+from integrations.blender.camera import camera_fit, write_ortho_dof
 from integrations.blender.light_graph import translate as translate_light
 from integrations.blender.visibility import asset_overrides
 from integrations.blender.world import translate as translate_world, preprocess_image, UnsupportedWorld
@@ -153,16 +153,22 @@ optics = dict(clip_start=cd.clip_start,clip_end=cd.clip_end,lens=cd.lens,sensor_
 if cd.type == 'ORTHO': optics.update(projection='ortho', ortho_scale=cd.ortho_scale)
 elif cd.type != 'PERSP': raise ValueError(f'Unsupported camera type {cd.type}')
 control_bindings['camera'] = sc.camera
-if cd.dof.use_dof and cd.type != 'PERSP':
-    wall('orthographic DOF not exported', cam_ob.name + ': vork supports perspective DOF only')
+camera_program = 'std/camera'
+if cd.dof.use_dof and cd.type == 'ORTHO' and not path_transport:
+    wall('orthographic DOF not exported', cam_ob.name + ': Blender orthographic aperture requires the path profile')
 elif cd.dof.use_dof:
     fd, substituted = camera_focus(cam_ob, deps)
     if substituted:
-        wall('DOF focus plane at or inside focal length', cam_ob.name + ': omit unsupported thin-lens DOF')
+        reason = 'DOF focus plane at or inside focal length' if cd.type == 'PERSP' else 'nonpositive orthographic DOF focus distance'
+        wall(reason, cam_ob.name + ': omit unsupported DOF')
     else:
         optics.update(use_dof=True, focus_distance=fd, aperture_fstop=cd.dof.aperture_fstop, aperture_blades=cd.dof.aperture_blades,
                           aperture_rotation=cd.dof.aperture_rotation, aperture_ratio=cd.dof.aperture_ratio)
-materials['camera-optics'] = dict(program='std/camera',inputs=optics)
+        if cd.type == 'ORTHO':
+            camera_program = write_ortho_dof(out, writer.programs)
+            for field in ('projection', 'lens', 'sensor_width', 'sensor_height'):
+                del optics[field]
+materials['camera-optics'] = dict(program=camera_program,inputs=optics)
 nodes = [dict(type='asset', name='model', file='scene.glb', materials=bindings, nodes=asset_overrides(out/'scene.glb',
     lambda obj,reason,replacement: wall('object ray visibility', f'{obj}: {reason}; {replacement}'))), cam]
 nodes.extend(hair_nodes)

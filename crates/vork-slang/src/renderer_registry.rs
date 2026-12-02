@@ -99,7 +99,31 @@ constants! {
     REG_PATH_ROULETTE_MIN: f32 = 0.05 => "f32";
     REG_PATH_ROULETTE_MAX: f32 = 0.95 => "f32";
     // Bound scalarized dielectric descriptors to 56 words; larger stacks stay indexed.
+    REG_PATH_BOUNDED_BOUNDARIES: u32 = 16 => "u32";
     REG_PATH_REGISTER_BOUNDARIES: u32 = 8 => "u32";
+    // Connection rows are shared by the host reservation and shader queues.
+    // Analytic estimates pair a source and continuation sample. Other surface
+    // families have one row per event (diffuse, reflection, transmission).
+    REG_PATH_ANALYTIC_BASE: u32 = 0 => "u32";
+    REG_PATH_SOURCE_SAMPLE: u32 = 0 => "u32";
+    REG_PATH_CONTINUATION_SAMPLE: u32 = 1 => "u32";
+    REG_PATH_ANALYTIC_SOURCE_TERM: u32 = REG_PATH_ANALYTIC_BASE + REG_PATH_SOURCE_SAMPLE => "u32";
+    REG_PATH_ANALYTIC_CONTINUATION_TERM: u32 = REG_PATH_ANALYTIC_BASE + REG_PATH_CONTINUATION_SAMPLE => "u32";
+    REG_PATH_ANALYTIC_TERMS: u32 = REG_PATH_CONTINUATION_SAMPLE + 1 => "u32";
+    REG_PATH_ENVIRONMENT_BASE: u32 = REG_PATH_ANALYTIC_BASE + REG_PATH_ANALYTIC_TERMS => "u32";
+    REG_PATH_EVENT_TERMS: u32 = 3 => "u32";
+    REG_PATH_MESH_BASE: u32 = REG_PATH_ENVIRONMENT_BASE + REG_PATH_EVENT_TERMS => "u32";
+    REG_PATH_FIELD_BASE: u32 = REG_PATH_MESH_BASE + REG_PATH_EVENT_TERMS => "u32";
+    REG_PATH_SURFACE_TERMS: u32 = REG_PATH_FIELD_BASE + REG_PATH_EVENT_TERMS => "u32";
+    // Medium scatter reuses the surface reservation for camera and phase
+    // scratch, then for source results. Segment results live in their own tail.
+    REG_PATH_MEDIUM_CAMERA_ORIGIN_TERM: u32 = REG_PATH_ENVIRONMENT_BASE => "u32";
+    REG_PATH_MEDIUM_CAMERA_WEIGHT_TERM: u32 = REG_PATH_MEDIUM_CAMERA_ORIGIN_TERM + 1 => "u32";
+    REG_PATH_MEDIUM_SCATTERING_TERM: u32 = REG_PATH_MEDIUM_CAMERA_WEIGHT_TERM + 1 => "u32";
+    REG_PATH_MEDIUM_PHASE_TERM: u32 = REG_PATH_MEDIUM_SCATTERING_TERM + 1 => "u32";
+    REG_PATH_MEDIUM_ENVIRONMENT_TERM: u32 = REG_PATH_ENVIRONMENT_BASE => "u32";
+    REG_PATH_MEDIUM_MESH_TERM: u32 = REG_PATH_MEDIUM_ENVIRONMENT_TERM + 1 => "u32";
+    REG_PATH_MEDIUM_FIELD_TERM: u32 = REG_PATH_SURFACE_TERMS - 1 => "u32";
     // Visible detector interval; hero wavelength sampling and its reciprocal PDF agree.
     REG_SPECTRAL_MIN_NM: f32 = 380. => "f32";
     REG_SPECTRAL_SPAN_NM: f32 = 400. => "f32";
@@ -281,7 +305,6 @@ constants! {
     // Alpha-table word of instances without alpha-tested geometry (rt.rs NO_ALPHA).
     REG_RAY_NO_ALPHA: u32 = 0xffffffffu32 => "u32";
     // Uniform sequence row offset above Frame.integrator.x sampled-method bit.
-    REG_INTEGRATOR_RAY_SEQUENCE_SHIFT: u32 = common::INTEGRATOR_RAY_SEQUENCE_SHIFT => "u32";
     // Rank-one lattice step ratio; equals SAMPLE_LATTICE_RATIO in constants.rs.
     REG_SAMPLE_LATTICE_RATIO: f32 = common::SAMPLE_LATTICE_RATIO as f32 => "f32";
     // Named illumination links use the last scalar light-record padding word.

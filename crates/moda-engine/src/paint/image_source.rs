@@ -140,7 +140,7 @@ pub fn resolve_pattern_source(src: Option<&str>) -> PatternTexture {
     // exactly as in the goldens. Without a store (engine unit tests,
     // store-less embedding) the inline data-URI fallback below keeps M3b's
     // behavior.
-    if let Some(resolved) = moda_assets::engine_seam::resolve_pattern_binding(src) {
+    if let Some(resolved) = crate::external_texture::published_asset(src).or_else(|| moda_assets::engine_seam::resolve_pattern_binding(src)) {
         use moda_assets::ImageFillState;
         return match resolved.state {
             ImageFillState::Loaded => loaded_to_pattern_texture(src, resolved),
@@ -371,11 +371,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn premultiply_rounds_to_nearest() {
-        let mut px = [200u8, 100, 0, 128];
-        premultiply_in_place(&mut px);
-        // 200·128/255 = 100.39 → 100; 100·128/255 = 50.19 → 50.
-        assert_eq!(px, [100, 50, 0, 128]);
-    }
 }

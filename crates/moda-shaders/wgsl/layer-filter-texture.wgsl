@@ -34,15 +34,7 @@ fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
   return vec4<f32>(pos[vid], 0.0, 1.0);
 }
 
-fn hashU32(x: u32) -> u32 {
-  var h = x;
-  h = h ^ (h >> 16u);
-  h = h * 0x7feb352du;
-  h = h ^ (h >> 15u);
-  h = h * 0x846ca68bu;
-  h = h ^ (h >> 16u);
-  return h;
-}
+// #include "filter-hash.wgsl"
 
 // Top 24 bits -> [0, 1): exactly representable in f32, no rounding.
 fn hashToUnit(h: u32) -> f32 {

@@ -77,6 +77,14 @@ impl Device {
                     ));
                 }
 
+                let primitives: u64 = descriptors.iter()
+                    .map(|desc| u64::from(desc.index_count.unwrap_or(desc.vertex_count) / 3))
+                    .sum();
+                if primitives > u64::from(self.limits.max_blas_primitive_count) {
+                    return Err(CreateBlasError::TooManyPrimitives(self.limits.max_blas_primitive_count,
+                        primitives.min(u64::from(u32::MAX)) as u32));
+                }
+
                 let mut entries =
                     Vec::<hal::AccelerationStructureTriangles<dyn hal::DynBuffer>>::with_capacity(
                         descriptors.len(),
@@ -118,13 +126,6 @@ impl Device {
                         })
                     }
 
-                    if desc.vertex_count > self.limits.max_blas_primitive_count {
-                        return Err(CreateBlasError::TooManyPrimitives(
-                            self.limits.max_blas_primitive_count,
-                            desc.vertex_count,
-                        ));
-                    }
-
                     entries.push(hal::AccelerationStructureTriangles::<dyn hal::DynBuffer> {
                         vertex_buffer: Some(self.zero_buffer.as_ref()),
                         vertex_format: desc.vertex_format,
@@ -146,6 +147,16 @@ impl Device {
                 }
             }
         };
+
+        crate::ray_tracing::trace_build_size(format_args!("AS {:?} structure={} build_scratch={} update_scratch={} max_buffer_size={}",
+            blas_desc.label, size_info.acceleration_structure_size, size_info.build_scratch_size,
+            size_info.update_scratch_size, self.limits.max_buffer_size));
+        for (bytes, purpose) in [(size_info.acceleration_structure_size, "structure"),
+            (size_info.build_scratch_size, "build scratch"), (size_info.update_scratch_size, "update scratch")] {
+            if bytes > self.limits.max_buffer_size {
+                return Err(CreateBlasError::BufferLimit(bytes, purpose, self.limits.max_buffer_size));
+            }
+        }
 
         let raw = unsafe {
             self.raw()
@@ -249,6 +260,16 @@ impl Device {
                 },
             )
         };
+
+        crate::ray_tracing::trace_build_size(format_args!("AS {:?} structure={} build_scratch={} update_scratch={} max_buffer_size={}",
+            desc.label, size_info.acceleration_structure_size, size_info.build_scratch_size,
+            size_info.update_scratch_size, self.limits.max_buffer_size));
+        for (bytes, purpose) in [(size_info.acceleration_structure_size, "structure"),
+            (size_info.build_scratch_size, "build scratch"), (size_info.update_scratch_size, "update scratch")] {
+            if bytes > self.limits.max_buffer_size {
+                return Err(CreateTlasError::BufferLimit(bytes, purpose, self.limits.max_buffer_size));
+            }
+        }
 
         let raw = unsafe {
             self.raw()

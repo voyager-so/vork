@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "render": {"resolution": [720,480], "background": [0.035,0.045,0.065]},
+  "images": {
+    "height": {"file": "terrain-height.png", "color_space": "Non-Color",
+               "wrap_s": "clamp_to_edge", "wrap_t": "clamp_to_edge", "mag_filter": "linear"}
+  },
+  "programs": {"terrain": {"file": "displaced-terrain.slang"}},
+  "nodes": [
+    {"type": "mesh", "geometry": {"std": "grid", "size": [8,8], "segments": [64,64]},
+     "materials": [{"program": "terrain",
+                    "inputs": {"height": {"image": "height"}, "uv": {"attribute": "TEXCOORD_0"}}}]},
+    {"type": "camera", "translation": [9,6.1,13], "target": [0,0.2,0]},
+    {"type": "light", "shape": "sun", "translation": [-4,5,3], "target": [0,0,0], "energy": 3},
+    {"type": "light", "shape": "environment", "color": [0.7,0.8,1], "energy": 0.25}
+  ]
+}

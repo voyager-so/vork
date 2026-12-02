@@ -9,6 +9,41 @@ pub struct GpuContext<'a> {
     pub admission: PageAdmission<'a>,
 }
 
+/// Sampled arrays use indexed sets on Vulkan. The ordinary mask or glyph texture
+/// and the fragment buffers in *all* sets also consume physical descriptors.
+/// A separate sampler does not consume a Vulkan aggregate resource. The color target does.
+#[derive(Clone, Copy)]
+pub struct PaintFragment {
+    pub textures: u32,
+    pub buffers: u32,
+}
+
+impl PaintFragment {
+    fn capacity(self, array: u32, sampled: u32, resources: u32) -> u32 {
+        array.min(sampled.saturating_sub(self.textures))
+            .min(resources.saturating_sub(self.textures + self.buffers + 1))
+    }
+
+    pub fn check(self, device: &wgpu::Device, count: u32, consumer: &str) -> anyhow::Result<()> {
+        if count == 0 { return Ok(()); }
+        let array = device.limits().max_binding_array_elements_per_shader_stage;
+        // wgpu accounts ordinary bindings separately on backends where indexed
+        // textures live in argument buffers or descriptor heaps.
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+        let physical = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }
+            .map(|hal| hal.indexed_fragment_limits());
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
+        let physical: Option<(u32, u32)> = None;
+        let limit = physical.map_or(array, |(sampled, resources)| self.capacity(array, sampled, resources));
+        anyhow::ensure!(count <= limit, "{consumer} needs {count} texture slots, device supports {limit} with this fragment layout");
+        Ok(())
+    }
+
+    // Solid path records and placements, mask uniform and texture, material
+    // words, error word and sampler flags. The frame projection is vertex-only.
+    pub const PATH: Self = Self { textures: 1, buffers: 6 };
+}
+
 /// Native storage and written range, reported by the resource builder after packing.
 #[derive(Clone, Copy, Default)]
 pub struct PageAdmission<'a>(pub Option<&'a dyn Fn(u64, u64)>);
@@ -38,6 +73,11 @@ pub fn estimated_texture_bytes(size: wgpu::Extent3d, dimension: wgpu::TextureDim
 /// pipelines go through the persistent pipeline cache (a Metal binary archive on macOS) and are timed and counted
 /// with every other pipeline; without a host, creation is the device's own.
 pub trait PipelineHost: Send + Sync {
+    fn gpu_lost(&self) -> bool { false }
+    /// A host that supervises GPU loss supplies its completion policy.
+    fn wait_for_gpu(&self, _queue: &wgpu::Queue, _submission: Option<wgpu::SubmissionIndex>) -> Option<anyhow::Result<()>> { None }
+    fn poll_failed(&self, _error: &wgpu::PollError) {}
+    fn creation_failed(&self, _error: &wgpu::Error) {}
     /// Admit one optional family on a worker. The callback builds directly through
     /// the supplied cache so required allocation recovery never consumes its errors.
     #[cfg(not(target_arch = "wasm32"))]
@@ -54,6 +94,7 @@ pub trait PipelineHost: Send + Sync {
 type Host = std::sync::Arc<dyn PipelineHost>;
 
 struct DeviceHost {
+    queue: Option<wgpu::Queue>,
     device: wgpu::Device,
     host: Option<Host>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -70,7 +111,11 @@ pub struct PipelineDevice(std::sync::Arc<DeviceHost>);
 
 impl PipelineDevice {
     pub fn new(device: &wgpu::Device, host: Option<Host>) -> Self {
+        Self::register(device, None, host)
+    }
+    pub fn register(device: &wgpu::Device, queue: Option<wgpu::Queue>, host: Option<Host>) -> Self {
         let owner = std::sync::Arc::new(DeviceHost {
+            queue,
             device: device.clone(), host,
             #[cfg(not(target_arch = "wasm32"))]
             captures: Default::default(),
@@ -88,7 +133,7 @@ impl Drop for PipelineDevice {
         // Bootstrap can look up this device again to enqueue child pipelines. Keep
         // its closed queue visible until the worker has returned from driver code.
         #[cfg(not(target_arch = "wasm32"))]
-        self.0.jobs.close();
+        self.0.jobs.close(|| self.0.host.as_ref().is_some_and(|host| host.gpu_lost()));
         PIPELINE_HOSTS.lock().unwrap().retain(|owner| !std::sync::Arc::ptr_eq(owner, &self.0));
     }
 }
@@ -99,6 +144,33 @@ fn device_host(device: &wgpu::Device) -> Option<std::sync::Arc<DeviceHost>> {
 
 fn pipeline_host(device: &wgpu::Device) -> Option<Host> {
     device_host(device).and_then(|owner| owner.host.clone())
+}
+
+/// A canvas prefix can still own recorded commands while another replica reports loss.
+pub fn queue_lost(queue: &wgpu::Queue) -> bool {
+    PIPELINE_HOSTS.lock().unwrap().iter().rev().find(|owner| owner.queue.as_ref() == Some(queue))
+        .and_then(|owner| owner.host.as_ref()).is_some_and(|host| host.gpu_lost())
+}
+
+/// Preserve an explicit loss even for best-effort residency and profiling polls.
+pub fn poll(device: &wgpu::Device, mode: wgpu::PollType) -> Result<wgpu::PollStatus, wgpu::PollError> {
+    let host = pipeline_host(device);
+    if host.as_ref().is_some_and(|host| host.gpu_lost()) {
+        return Err(wgpu::PollError::DeviceLost(wgpu::DeviceLostReason::Parent, "session GPU was lost".into()));
+    }
+    device.poll(mode).inspect_err(|error| {
+        if let Some(host) = &host { host.poll_failed(error); }
+    })
+}
+
+pub fn wait(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) -> anyhow::Result<()> {
+    if let Some(owner) = device_host(device) {
+        if let (Some(host), Some(queue)) = (&owner.host, &owner.queue) {
+            if let Some(result) = host.wait_for_gpu(queue, submission.clone()) { return result; }
+        }
+    }
+    poll(device, wgpu::PollType::Wait { submission_index: submission, timeout: None })?;
+    Ok(())
 }
 
 /// The engine supplies the concrete type so the text crate need not depend on the engine.
@@ -151,11 +223,15 @@ impl OptionalJobs {
         }
     }
 
-    fn close(&self) {
+    fn close(&self, lost: impl Fn() -> bool) {
         let worker = std::mem::replace(&mut *self.0.lock().unwrap(), Worker::Closed);
         if let Worker::Running(sender, thread) = worker {
             drop(sender);
             if thread.thread().id() != std::thread::current().id() {
+                while !thread.is_finished() {
+                    if lost() { return; }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let _ = thread.join();
             }
         }
@@ -190,6 +266,9 @@ pub fn scoped_creation<T>(device: &wgpu::Device, build: impl FnOnce() -> anyhow:
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = build();
     let errors = [validation, internal, allocation].map(|scope| pollster::block_on(scope.pop()));
+    if let Some(host) = device_host(device).and_then(|owner| owner.host.clone()) {
+        for error in errors.iter().flatten() { host.creation_failed(error); }
+    }
     anyhow::ensure!(!device.is_lost(), "device lost during pipeline creation");
     if let Some(error) = errors.into_iter().flatten().next() { return Err(error.into()); }
     result
@@ -278,7 +357,7 @@ mod tests {
         jobs.enqueue(Box::new(move || second.send(()).unwrap()))?;
         let (closed, done) = mpsc::channel();
         std::thread::spawn(move || {
-            jobs.close();
+            jobs.close(|| false);
             let _ = closed.send(());
         });
         done.recv_timeout(timeout)?;

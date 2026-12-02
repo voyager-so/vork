@@ -9,8 +9,7 @@
 #ifndef VORK_RAY_BINDING_GROUP
 #define VORK_RAY_BINDING_GROUP 2
 #endif
-#ifndef VORK_RAY_SEQUENCE_REGISTER
-#define VORK_RAY_SEQUENCE_REGISTER t11
+#ifndef VORK_RAY_SCENE_REGISTER
 #define VORK_RAY_SCENE_REGISTER t12
 #define VORK_RAY_ALPHA_REGISTER t13
 #ifdef VORK_METAL
@@ -25,7 +24,6 @@ import light_connection;
 [[vk::binding(14,4)]] public StructuredBuffer<float> receiver_emitter_weights : register(t29);
 #endif
 import vork_sampling;
-[[vk::binding(0,VORK_RAY_BINDING_GROUP)]] public StructuredBuffer<uint> shadow_sequence RASTER_REGISTER(VORK_RAY_SEQUENCE_REGISTER);
 import frame;
 import vork_ray_sampling;
 import vork_ray_alpha;
@@ -36,31 +34,22 @@ import vork_ray_alpha;
 [[vk::binding(1,VORK_RAY_BINDING_GROUP)]] public RaytracingAccelerationStructure ray_scene;
 [[vk::binding(2,VORK_RAY_BINDING_GROUP)]] public StructuredBuffer<uint> ray_alpha;
 #endif
-export float3 ray_eye() {return frame.eye.xyz;}
 import vork_shadow_ray;
 export uint shadow_ray_groups(uint index) {return objects[index].metadata.x;}
 export uint shadow_ray_material(uint index) {return objects[index].material_index;}
-// One emitter ray for sample `sample_index` (the exposure sample unless given) of
-// the frame's ray sequence, whose header holds its length.
-public float3 ray_transmission(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,LightValues light,uint light_index,uint2 pixel,float3 position_error,bool fibre=false,uint sample_override=0xffffffffu) {
-    if ((lights[light_index].shadow_offsets[REG_LIGHT_RAY_WORD]&REG_LIGHT_RAY_SHADOWED)==0u) {return float3(1.);}
-    let sample_index=select(sample_override==0xffffffffu,uint(frame.temporal.x),sample_override);
-    let parameters=frame.integrator.w>>REG_INTEGRATOR_RAY_SEQUENCE_SHIFT;
-    let u=ray_emitter_sample(shadow_sequence,parameters,pixel,light_index,sample_index,shadow_sequence[parameters]);
-    return shared_ray_transmission(scene,geometry,frame,light,light_index,lights[light_index].shadow_offsets[REG_LIGHT_RAY_WORD],lights[light_index].shadow_offsets[REG_LIGHT_RAY_LINK_WORD],world,normal,sample_index,position_error,u,fibre);
-}
 // Use the exact connection selected by the BSDF/source estimator.
-public float3 ray_visibility_direction(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
+public float3 ray_visibility_direction(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,uint light,float3 direction,float distance,float3 error,uint index,uint count,out float blocker,bool fibre=false) {
+    blocker=-1.;
     let flags=lights[light].shadow_offsets[REG_LIGHT_RAY_WORD];
     if((flags&REG_LIGHT_RAY_SHADOWED)==0u) {return float3(1.);}
     LightConnection connection={};connection.direction=direction;connection.distance=distance;
     let receiver=Receiver(world,normal,error,0u,index,count,1u);
     let policy=ConnectionPolicy(lights[light].shadow_offsets[REG_LIGHT_RAY_LINK_WORD],(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u,REG_RAY_SHADOW,(flags&REG_LIGHT_RAY_OPAQUE)!=0u);
-    return ray_connection_transmittance(scene,geometry,receiver,connection,policy,fibre);
+    return ray_connection_transmittance(scene,geometry,receiver,connection,policy,blocker,fibre);
 }
-// Ordinary receivers consume the same RGB straight-segment transmittance.
-public float3 ray_visibility(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,LightValues light,uint light_index,uint2 pixel,float3 position_error=float3(0.),uint sample_override=0xffffffffu) {
-    return ray_transmission(scene,geometry,world,normal,light,light_index,pixel,position_error,false,sample_override);
+public float3 ray_visibility_direction(RaytracingAccelerationStructure scene,RayGeometry geometry,float3 world,float3 normal,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
+    float blocker;
+    return ray_visibility_direction(scene,geometry,world,normal,light,direction,distance,error,index,count,blocker,fibre);
 }
 
 import hit;

@@ -7,7 +7,7 @@ struct VectorPlacement {
 @group(0) @binding(4) var<storage, read> placements: array<VectorPlacement>;
 
 struct DrawUniforms {
-  placement: u32,
+  placement: u32, inputs: u32, clock: u32, site: u32,
   color: vec4<f32>,
   params: vec4<f32>,   // x=zDepth, y=opacity, z=blur(px), w=stroke(px) — z/w solid analytic only
   pageClip: vec4<f32>, // x, y, w, h in world space
@@ -34,15 +34,17 @@ fn vectorWarpLocal(draw: DrawUniforms, local: vec2<f32>) -> vec3<f32> {
   return vec3<f32>(dot(draw.distort0.xyz, p), dot(draw.distort1.xyz, p), dot(draw.distort2.xyz, p));
 }
 // #include "frame-uniform.wgsl"
+// #include "text-output.wgsl"
 // #include "rect-clip.wgsl"
 @group(0) @binding(1) var<storage, read> draws: array<DrawUniforms>;
 
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) clip: vec4<f32>, @location(1) @interpolate(flat) operation: u32 };
+struct VSOut { /* TEXT_PAINT_TESS_VARYINGS */ @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) clip: vec4<f32>, @location(1) @interpolate(flat) operation: u32 };
 
 @vertex fn vs(@location(0) pos: vec2<f32>, @builtin(instance_index) operation: u32) -> VSOut {
   let draw = draws[operation];
   var o: VSOut;
   o.operation = operation;
+  // TEXT_PAINT_TESS_VERTEX
   let h = vectorWarpLocal(draw, pos);
   let world = placements[draw.placement].model * vec4<f32>(h.xy, 0.0, h.z);
   o.pos = frameUniforms.viewProjection * world;
@@ -57,5 +59,5 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat
     discard;
   }
   let a = draw.color.a * draw.params.y;
-  return vec4<f32>(workingRgb(draw.color.rgb), a);
+  return nativeTextOutput(workingRgb(draw.color.rgb), a);
 }

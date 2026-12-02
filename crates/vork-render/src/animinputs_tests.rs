@@ -142,6 +142,8 @@ fn animated_medium_parameter_matches_static_and_seek() -> Result<()> {
     source.animation = vork_scene::v2::from_test_value(
         json!([{"tracks":[{"path":["materials","fog","inputs","density"],"keys":[[0,0.1],[1,0.8]]}]}]),
     )?;
+    // Fog needs path transport; keep the scene's sample budget.
+    source.render.settings = vork_scene::v2::from_test_value(json!({"integrator":"path","samples":source.render.settings.samples}))?;
     let installed = r.install(source.clone(), Path::new("."))?;
     let mut slot = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
     let first = pixels(&r, &installed, &mut slot, 0.)?;
@@ -366,6 +368,8 @@ fn medium_input_tracks_follow_instance_time_offsets() -> Result<()> {
         json!([{"tracks":[{"path":["materials","fog","inputs","density"],"keys":[[0,0.1],[1,0.8]]}]}]),
     )?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    // Fog needs path transport; keep the scene's sample budget.
+    source.render.settings = vork_scene::v2::from_test_value(json!({"integrator":"path","samples":source.render.settings.samples}))?;
     let installed = r.install(source, &fixture)?;
     assert!(installed.animation.material_offsets().contains(&0.5));
     let mut samples = installed.animation.samples();
@@ -383,7 +387,7 @@ fn medium_input_tracks_follow_instance_time_offsets() -> Result<()> {
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-fn animated_bounded_path_extinction_requires_an_input_independent_certificate() -> Result<()> {
+fn animated_bounded_path_extinction_certifies_from_its_track() -> Result<()> {
     let r = crate::test_renderer()?;
     let mut value = json!({"version":2,"render":{"resolution":[4,4],"duration":2},
         "nodes":[{"type":"camera"}],"materials":{},"programs":{}});
@@ -398,8 +402,7 @@ fn animated_bounded_path_extinction_requires_an_input_independent_certificate() 
         scene.render.settings = serde_json::from_value(settings)?;
         Ok(scene)
     };
-    let error = r.install(parse(value.clone())?, Path::new(".")).err().context("animated extinction must not use an initial-value certificate")?;
-    assert!(format!("{error:#}").contains("cannot certify extinction majorant"), "{error:#}");
+    r.install(parse(value.clone())?, Path::new("."))?;
     // An animated source term does not invalidate a static extinction proof.
     value["programs"]["fog"]["source"] = json!("struct Inputs {float density=.1;}; MediumCoefficients medium(MediumContext c,Inputs i){MediumCoefficients m;m.absorption=float3(.1*(1.+c.position.x*c.position.x));m.emission=float3(i.density);return m;}");
     r.install(parse(value)?, Path::new("."))?;

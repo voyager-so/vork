@@ -224,17 +224,22 @@ fn intervening_pixels(
     let vertex_quad;
     let mut world_offset = [0.; 2];
     let (z, m, coords) = match item {
-        DrawItem::Body {
-            z,
-            geometry,
-            instance,
-            paint,
-            ..
-        } => {
+        DrawItem::Body { z, paint: BodyPaint::Instances { run, parent }, .. } => {
+            // Intervening draws in this isolation schedule share one depth band.
+            let first = *z as u64;
+            let last = first + run.occurrences.len().checked_sub(1)? as u64;
+            if first / crate::depth::MAX_RENDER_Z != last / crate::depth::MAX_RENDER_Z {
+                return None;
+            }
+            let bounds = run.world_extents(*parent, |_, _| {})?;
+            vertex_quad = corners(bounds.map(|v| v as f32));
+            (*z, &moda_scene::transform::MODEL_IDENTITY, vertex_quad.as_slice())
+        }
+        DrawItem::Body { z, geometry, instance, paint, .. } => {
             let model = match paint {
-                BodyPaint::Solid | BodyPaint::Program(_) => &instance.model_matrix,
                 BodyPaint::Gradient(g) => &g.model_matrix,
                 BodyPaint::Pattern(p) => &p.instance.model_matrix,
+                _ => &instance.model_matrix,
             };
             (*z, model, geometry.positions.as_slice())
         }
@@ -289,6 +294,28 @@ fn intervening_pixels(
     let right = (hi[0].ceil() as u32).min(width);
     let bottom = (hi[1].ceil() as u32).min(height);
     (x < right && y < bottom).then(|| (z, [x, y, right - x, bottom - y]))
+}
+
+/// Bound the capture quad drawn by layer-blur-composite. The scalar isolation clears
+/// only its declared rectangle but draws the source without a scissor. Schedule a
+/// scissored bundle only when every sample it could change lies inside that rectangle.
+fn capture_inside(rect: [f64; 4], vp: &[f32; 20], bounds: [u32; 4], target: [u32; 2]) -> bool {
+    (0..2).all(|axis| {
+        let start = rect[axis] as f32;
+        let extent = rect[axis + 2] as f32;
+        let scale = f64::from(vp[axis * 5]);
+        let bias = f64::from(vp[12 + axis]);
+        let half = f64::from(target[axis]) * 0.5;
+        [start, start + extent].into_iter().all(|world| {
+            let ndc = scale * f64::from(world) + bias;
+            let pixel = half * (1.0 + if axis == 0 { ndc } else { -ndc });
+            let err = 1.0 + half * (scale.abs() * (f64::from(start).abs() + f64::from(extent).abs())
+                + bias.abs() + 1.0) * (16.0 * f64::from(f32::EPSILON));
+            pixel.is_finite() && err.is_finite()
+                && (pixel - err).max(0.0) >= f64::from(bounds[axis])
+                && (pixel + err).min(f64::from(target[axis])) <= f64::from(bounds[axis] + bounds[axis + 2])
+        })
+    })
 }
 
 impl Run {
@@ -346,11 +373,18 @@ impl Run {
             }
             let start = text_index;
             let mut only_text = true;
+            let mut only_captures = true;
             let mut last_z = f64::NEG_INFINITY;
             let mut nonempty = false;
             let mut next = items.next();
             while let Some((_, item)) = next {
+                only_captures &= matches!(item, DrawItem::LayerBlurComposite { .. } | DrawItem::BackdropSplit(_));
                 let z = match item {
+                    DrawItem::LayerBlurComposite { z, group, .. }
+                        if capture_inside(group.region_canvas, vp, begin.region_px, [width, height]) => {
+                        only_text = false;
+                        *z
+                    }
                     DrawItem::Text(batch) if batch.distort.is_none() => {
                         text_index += 1;
                         if batch.z < last_z {
@@ -377,8 +411,10 @@ impl Run {
             let Some((at, DrawItem::BackdropSplit(end))) = next else {
                 break;
             };
-            let BackdropOp::StackEnd { mode: 0, opacity } = end.op else {
-                break;
+            let opacity = match end.op {
+                BackdropOp::StackEnd { mode: 0, opacity } => opacity,
+                BackdropOp::BlendEnd { mode: 0 } if only_captures => 1.0,
+                _ => break,
             };
             if !nonempty || end.node_id != begin.node_id || end.region_px != begin.region_px {
                 break;

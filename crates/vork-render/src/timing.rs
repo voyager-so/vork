@@ -1,7 +1,7 @@
 //! Named diagnostic spans plus a separate internal scheduling interval.
 use crate::constants;
 
-const _: () = assert!(constants::GPU_SPANS.len() <= u64::BITS as usize);
+const _: () = assert!(constants::GPU_SPANS.len() <= u128::BITS as usize);
 
 pub(crate) fn count() -> u32 {
     sample_query() + 2
@@ -51,11 +51,64 @@ pub(crate) fn group_end_offset(sample: usize) -> u64 {
     resolve_offset(sample, sample_query()) + wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT
 }
 
-pub(crate) fn mask(name: &str) -> u64 {
+pub(crate) fn mask(name: &str) -> u128 {
     1 << (query(name) / 2)
 }
 
-pub(crate) fn spans(mask: u64) -> impl Iterator<Item = &'static str> {
+pub(crate) fn path_detail(name: &str) -> bool {
+    name.starts_with("queue round ") || name.starts_with("pack round ")
+        || name.starts_with("profile stage ") || name.starts_with("after stage ")
+        || matches!(name, "queue tail" | "check terminations")
+}
+
+pub(crate) struct ExposureSpans {
+    totals: [f64; constants::GPU_SPANS.len()],
+    worst: [Option<f64>; constants::GPU_SPANS.len()],
+    missing: u128,
+}
+
+impl Default for ExposureSpans {
+    fn default() -> Self {
+        Self { totals: [0.; constants::GPU_SPANS.len()], worst: [None; constants::GPU_SPANS.len()], missing: 0 }
+    }
+}
+
+impl ExposureSpans {
+    pub(crate) fn record(&mut self, name: &str, sample: u128, ms: Option<f64>) {
+        let index = (query(name) / 2) as usize;
+        let derived = path_detail(name) && sample & mask("path") == 0;
+        if let Some(ms) = ms {
+            self.totals[index] += ms;
+            self.worst[index] = Some(self.worst[index].unwrap_or(ms).max(ms));
+            if derived { self.totals[(query("path") / 2) as usize] += ms; }
+        } else {
+            self.missing |= mask(name);
+            if derived { self.missing |= mask("path"); }
+        }
+    }
+
+    pub(crate) fn finish(self) -> (Vec<Option<f64>>, Vec<(&'static str, f64)>) {
+        let mut history = self.worst.to_vec();
+        let mut totals = Vec::new();
+        for (index, &name) in constants::GPU_SPANS.iter().enumerate() {
+            if self.missing & (1 << index) == 0 {
+                totals.push((name, self.totals[index]));
+            } else {
+                history[index] = None;
+            }
+        }
+        (history, totals)
+    }
+}
+
+pub(crate) fn top_level_ms(spans: &[(&str, f64)]) -> Option<f64> {
+    let top = spans.iter().filter(|(name, _)| !path_detail(name));
+    let expected = constants::GPU_SPANS.iter().filter(|name| !path_detail(name)).count();
+    (spans.len() == constants::GPU_SPANS.len() || top.clone().count() == expected)
+        .then(|| top.map(|(_, ms)| ms).sum())
+}
+
+pub(crate) fn spans(mask: u128) -> impl Iterator<Item = &'static str> {
     constants::GPU_SPANS
         .iter()
         .copied()
@@ -66,7 +119,7 @@ pub(crate) fn spans(mask: u64) -> impl Iterator<Item = &'static str> {
 /// Zero is an unwritten counter, not a zero-cost pass. Equal nonzero samples
 /// are valid for work shorter than the timestamp counter's resolution.
 pub(crate) fn elapsed_ms(begin: u64, end: u64, period: f32) -> Option<f64> {
-    if begin == 0 {
+    if !period.is_finite() || period <= 0. || begin == 0 || end == u64::MAX || begin == u64::MAX {
         return None;
     }
     Some(end.checked_sub(begin)? as f64 * period as f64 / 1e6)
@@ -74,12 +127,40 @@ pub(crate) fn elapsed_ms(begin: u64, end: u64, period: f32) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_span_is_unknown_in_both_sample_orders() {
+        let name = "queue tail";
+        let index = (query(name) / 2) as usize;
+        let bad = elapsed_ms(u64::MAX, 42, 1.);
+        let good = elapsed_ms(1, 42, 1.);
+        for samples in [[bad, good], [good, bad]] {
+            for enclosing in [false, true] {
+                let mut spans = ExposureSpans::default();
+                let sample = mask(name) | if enclosing { mask("path") } else { 0 };
+                for ms in samples {
+                    spans.record(name, sample, ms);
+                    if enclosing { spans.record("path", sample, Some(2.)); }
+                }
+                let (history, report) = spans.finish();
+                assert_eq!(history[index], None);
+                assert!(report.iter().all(|(span, ms)| *span != name && ms.is_finite()));
+                assert_eq!(top_level_ms(&report), enclosing.then_some(4.));
+                assert_eq!(report.iter().find(|(span, _)| *span == "path").map(|s| s.1), enclosing.then_some(4.));
+            }
+        }
+    }
+
     #[test]
     fn missing_or_reversed_timestamps_are_not_free_work() {
+        assert_eq!(super::elapsed_ms(1, 2, f32::NAN), None);
         assert_eq!(super::elapsed_ms(0, 0, 1.), None);
         assert_eq!(super::elapsed_ms(0, 20, 1.), None);
         assert_eq!(super::elapsed_ms(20, 0, 1.), None);
         assert_eq!(super::elapsed_ms(20, 19, 1.), None);
+        assert_eq!(super::elapsed_ms(20, u64::MAX, 1.), None);
+        assert_eq!(super::elapsed_ms(u64::MAX, u64::MAX, 1.), None);
         assert_eq!(super::elapsed_ms(20, 20, 1.), Some(0.));
         assert_eq!(super::elapsed_ms(20, 1_000_020, 2.), Some(2.));
     }
@@ -364,7 +445,7 @@ pub(crate) fn stages(device: &wgpu::Device, start: std::time::Instant, end: std:
         "driver_pipeline": coverage(driver, start, end),
         "pipeline_cache_serialize": coverage(serialize, start, end),
         "pipeline_cache_publish": coverage(publish, start, end),
-        "gpu_ms": totals.gpu_spans_ms.iter().map(|(_, ms)| ms).sum::<f64>() + 0.,
+        "gpu_ms": top_level_ms(&totals.gpu_spans_ms),
         "gpu_pass_ms": gpu_pass_ms,
         "denoise": {"busy_ms": totals.denoise_busy_ms, "wait_ms": totals.denoise_wait_ms},
         "encode": coverage(encode, start, end),
@@ -390,5 +471,18 @@ mod stage_tests {
         let empty = super::coverage(Vec::new(), ms(0), ms(1));
         assert_eq!(empty["wall_ms"], 0.);
         assert!(empty["busy_ms"].as_f64().unwrap().is_sign_positive(), "empty busy time is 0, not -0: {empty}");
+    }
+}
+
+/// Consecutive wall intervals within one host operation, including time waiting
+/// for workers it joins. Nested scopes report their own intervals.
+pub(crate) fn open_phases() -> impl FnMut(&str) {
+    let mut start = std::env::var_os("VORK_TRACE_OPEN").map(|_| std::time::Instant::now());
+    move |name| {
+        if let Some(last) = &mut start {
+            let now = std::time::Instant::now();
+            eprintln!("open phase {name}: {:.6}s", (now - *last).as_secs_f64());
+            *last = now;
+        }
     }
 }

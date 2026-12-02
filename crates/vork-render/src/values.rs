@@ -349,7 +349,7 @@ pub(crate) fn sample_frame(
         // Rule 1: an absent camera's program state is not evaluated.
         if s.animation.absent(samples,index) {continue;}
         if let Some(camera)=&mut node.camera {
-            camera.time=time;
+            camera.time=Some(time);
             for (binding,value) in s.animation.material_values(samples,0.) {
                 if binding.slot>=camera.offset && binding.slot<camera.offset+camera.words.len() {
                     let words=programs::sample_words(value,binding);let start=binding.slot-camera.offset;
@@ -361,7 +361,11 @@ pub(crate) fn sample_frame(
                     render.camera.as_deref().map_or(index==s.camera,|name|name==node.node.name))).filter_map(|image|image.resolved_render(&s.render)));
             for render in selected {
                 let calibration=camera.calibration(render.resolution[0] as f32/render.resolution[1] as f32)?;
-                ensure!(render.settings.integrator.is_path() || calibration.is_some(),"raster camera must retain projective calibration at every sample");
+                if !render.settings.integrator.is_path() && calibration.is_none() {
+                    return Err(camera.diagnostic(anyhow::anyhow!(
+                        "invalid projective camera calibration: clip.w = 0 (disabled), expected 1 for raster transport"
+                    )));
+                }
             }
         }
     }
@@ -704,10 +708,10 @@ impl FrameSlot {
                 physical.as_ref().map_or(0., |p| p.focus_distance),
                 2. / self.view.internal[0] as f32, 2. / self.view.internal[1] as f32],
             temporal: if self.view.nominal_sample {
-                [0., 1., self.view.sample_count as f32, if render.settings.integrator.is_path() {vork_slang::registry::DENOISE_GUIDES_PATH as f32} else {0.}]
+                [0., 1., self.view.sample_count as f32, denoise_guide_word(&render.settings.integrator)]
             } else {
                 [self.view.sample_index as f32, self.view.sample_count as f32,
-                    self.view.sample_count as f32, if render.settings.integrator.is_path() {vork_slang::registry::DENOISE_GUIDES_PATH as f32} else {0.}]
+                    self.view.sample_count as f32, denoise_guide_word(&render.settings.integrator)]
 
             },
             environment: [
@@ -749,7 +753,8 @@ impl FrameSlot {
             },
             // The shadow and ray sequences cover the render's samples: decoupled slots take
             // map taps and emitter rays for their covered samples within one exposure sample.
-            integrator: [0, 0, if self.view.nominal_sample || !self.view.color_enabled {1} else {(self.view.sample_count * self.view.visibility_samples as usize) as u32}, s.shadows().ray_sequence_word(if self.view.nominal_sample || !self.view.color_enabled {1} else {self.view.sample_count * self.view.visibility_samples as usize}) | u32::from(render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness))*vork_slang::registry::INTEGRATOR_SUBSURFACE_THICKNESS | u32::from(render.settings.previs)*vork_slang::registry::INTEGRATOR_PREVIS_CENTER],
+            // The nominal controls pass traces geometry outside the colour exposure.
+            integrator: [u32::from(self.view.nominal_sample), 0, if self.view.nominal_sample || !self.view.color_enabled {1} else {(self.view.sample_count * self.view.visibility_samples as usize) as u32}, u32::from(render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness))*vork_slang::registry::INTEGRATOR_SUBSURFACE_THICKNESS | u32::from(render.settings.previs)*vork_slang::registry::INTEGRATOR_PREVIS_CENTER],
             environment_links: [
                 environment_visibility
                     | if environment_links.is_none_or(|link| link.all) {
@@ -783,7 +788,7 @@ impl FrameSlot {
             composite_step: [if composite_has_shutter {self.view.sample_index as f32} else {0.},composite_steps as f32,render.settings.samples as f32,step_iterations as f32],
             camera_sample,
             camera_program: crate::camera_program::selection(s,camera_index,camera,aspect),
-            field_geometry: {let mut fields=s.rays.as_ref().map_or([0;4],|r|r.implicit);fields[2]=u32::from(!s.implicit_fields.is_empty());fields[3]=0;fields},
+            field_geometry: {let mut fields=s.rays.as_ref().map_or([0;4],|r|r.implicit);fields[2]=u32::from(!s.implicit_fields.is_empty());fields[3]=s.full_coverage_masks;fields},
             eye: eye.extend(1.).to_array(),
             background,
             light_count: 0.,
@@ -802,7 +807,7 @@ impl FrameSlot {
                 } else {
                     0.
                 },
-                f32::from(indirect),
+                self.view.indirect_mode(indirect),
             ],
         };
         self.view.post.compositor_inputs.upload(s, frame_time, changes)?;
@@ -1042,16 +1047,18 @@ impl FrameSlot {
             let mut u = uniform;
             u.light_count = lights.len() as f32;
             u.shadow_links[2] = u32::from(lights::needs_receiver_masks(&lights));
+            u.shadow_links[3] = lights::has_camera_emitters(&lights);
                 self.receiver_masks = u.shadow_links[2];
             u.radiance[3] = 1.;
             changes.upload(&self.view.lighting.uniform, 0, bytemuck::bytes_of(&u));
-            self.view.lighting.upload_lights(changes, &lights)?;
+            self.view.lighting.upload_lights(changes, &mut lights)?;
         }
         } else {
             // Lighting is invariant, but projection/lens/phase/output fields are not.
             let mut u = uniform;
             u.light_count = self.evaluated_lights.len() as f32;
             u.shadow_links[2] = self.receiver_masks;
+            u.shadow_links[3] = lights::has_camera_emitters(&self.evaluated_lights);
             u.radiance[3] = 1.;
             changes.upload(&self.view.lighting.uniform, 0, bytemuck::bytes_of(&u));
         }
@@ -1113,6 +1120,8 @@ impl FrameSlot {
         profile_span!(_profile, "copy_values");
         if upload_bytes.is_empty() { return; }
         let size = upload_bytes.len() as u64;
+        #[cfg(test)]
+        { self.largest_sample_upload = self.largest_sample_upload.max(size); }
         // Batched commands must retain distinct immutable sources until publication.
         // Streaming commands submit before the next sample and can reuse their source.
         if batch || self.sample_upload.size() < size {
@@ -1125,7 +1134,7 @@ impl FrameSlot {
         if batch {
             self.exposure_upload.push((self.sample_upload.clone(), upload_bytes.to_vec()));
         } else {
-            r.queue.write_buffer(&self.sample_upload, 0, upload_bytes);
+            r.uploads.write_buffer(&self.sample_upload, 0, upload_bytes);
         }
         for (destination, offset, source, size) in uploads {
             encoder.copy_buffer_to_buffer(
@@ -1279,6 +1288,14 @@ mod upload_cache_tests;
 #[path = "values_deformation_bounds_tests.rs"]
 mod deformation_bounds_tests;
 
+fn denoise_guide_word(integrator: &vork_scene::Integrator) -> f32 {
+    if integrator.is_path() {
+        vork_slang::registry::DENOISE_GUIDES_PATH as f32
+    } else {
+        0.
+    }
+}
+
 /// frame.environment_links.w: environment refraction (bit 0) and the solid
 /// glass thickness technique (2 approximate, 0 mesh exits; transmission.slang).
 fn transmission_word(render: &vork_scene::Render) -> u32 {
@@ -1290,6 +1307,7 @@ pub(crate) fn capture_uniform(
     s: &InstalledScene,
     frame: &FrameSlot,
     image: &crate::render_images::InstalledImageRender,
+    view_state: &crate::view::View,
     mut u: Uniform,
     sample: u32,
 ) -> Result<Uniform> {
@@ -1369,15 +1387,15 @@ pub(crate) fn capture_uniform(
     u.integrator[0] = 0;
     u.integrator[1] = 0;
     u.integrator[2] = render.settings.samples;
-    u.integrator[3] = s.shadows().ray_sequence_word(render.settings.samples as usize) | u32::from(render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness))*vork_slang::registry::INTEGRATOR_SUBSURFACE_THICKNESS;
-    u.temporal = [sample as f32, samples as f32, samples as f32, if render.settings.integrator.is_path() {vork_slang::registry::DENOISE_GUIDES_PATH as f32} else {0.}];
+    u.integrator[3] = u32::from(render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness))*vork_slang::registry::INTEGRATOR_SUBSURFACE_THICKNESS;
+    u.temporal = [sample as f32, samples as f32, samples as f32, denoise_guide_word(&render.settings.integrator)];
 
     let camera_world = u.environment_links[0] & constants::RAY_CAMERA != 0;
     u.environment[3] =
         f32::from(render.background.is_environment() && camera_world);
     let indirect = s.plan.effects.indirect && render.settings.integrator.indirect().is_some();
     u.ao = ao_uniform(indirect);
-    u.flags[3] = f32::from(indirect);
+    u.flags[3] = view_state.indirect_mode(indirect);
     u.aperture = aperture_shape(node,aspect);
     u.lens = [lens.as_ref().map_or(0., sampling::aperture_radius),
         lens.as_ref().map_or(0., |p| p.focus_distance), 2. / w as f32, 2. / h as f32];
@@ -1392,6 +1410,7 @@ pub(crate) fn capture_uniform(
         _ => [0.; 3],
     };
     u.shadow_links[2] = u32::from(lights::needs_receiver_masks(&frame.evaluated_lights));
+    u.shadow_links[3] = lights::has_camera_emitters(&frame.evaluated_lights);
     u.light_count = frame.evaluated_lights.len() as f32;
     u.post[0] = if s.has_catchers {1.} else {post_mode(render)};
     u.radiance[3] = 1.;

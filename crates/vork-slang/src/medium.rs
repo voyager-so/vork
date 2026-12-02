@@ -4,6 +4,52 @@ use super::*;
 pub const MEDIUM_VEC4S: usize = 3;
 /// The interval proof follows ordered f32 operations, never fast-math algebra.
 pub const MEDIUM_FP_FLAGS: [&str;2] = ["-fp-mode","precise"];
+/// Vulkan only specifies trig accuracy for angles in [-pi, pi]. Bound the
+/// native outputs explicitly, and use the same expression in the proof.
+/// Native pow has a restricted base domain; even integer powers use ordered
+/// multiplication, so signed bases have the same meaning on both backends.
+pub(super) fn program_text(source: &str, origin: &Path) -> String {
+    let mut prelude = String::new();
+    if source.contains("pow") {
+        prelude.push_str(r#"
+float vork_medium_pow(float x, float y) {
+    if (y == 2.0) return x * x;
+    if (y >= 4.0 && y < 4294967296.0 && floor(y) == y) {
+        uint power = uint(y);
+        if ((power & 1u) == 0u) {
+            float factor = x * x;
+            float result = 1.0;
+            power >>= 1u;
+            for (uint bit = 0u; bit < 31u; ++bit) {
+                if ((power & 1u) != 0u) result *= factor;
+                power >>= 1u;
+                if (power != 0u) factor *= factor;
+            }
+            return result;
+        }
+    }
+    return pow(x, y);
+}
+"#);
+        for width in 2..=4 {
+            let components = ["x", "y", "z", "w"][..width].iter()
+                .map(|c| format!("vork_medium_pow(x.{c}, y.{c})")).collect::<Vec<_>>().join(", ");
+            writeln!(prelude, "float{width} vork_medium_pow(float{width} x, float{width} y) {{ return float{width}({components}); }}").unwrap();
+        }
+        prelude.push_str("#define pow(x,y) vork_medium_pow(x,y)\n");
+    }
+    if source.contains("sin") {
+        prelude.push_str("#define sin(x) clamp(sin(x), -1.0, 1.0)\n");
+    }
+    if source.contains("cos") {
+        prelude.push_str("#define cos(x) clamp(cos(x), -1.0, 1.0)\n");
+    }
+    let program = super::program_text(source, origin);
+    // Keep authored source locations in Slang diagnostics.
+    let (import, rest) = program.split_once('\n').unwrap();
+    format!("{import}\n{prelude}{rest}")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MediumProgram {
     pub native: String,
@@ -186,9 +232,11 @@ mod tail_tests {
         let inputs=serde_json::from_value(serde_json::json!({"falloff":0.5,"absorption":[0.,2.,4.],"scattering":[1.,0.,2.]}))?;
         let words=program.inputs.pack(&inputs,|_,_|unreachable!())?;
         let proof_words=words.iter().copied().map(Some).collect::<Vec<_>>();
-        // The finite-domain bound service takes local coordinate bounds.
+        let world_bound=program.carrier_extinction_majorant(&abi,&proof_words,[[0.,0.];3],Some([[-1.,1.];3]),[0.,1.])?;
+        assert!(program.extinction_majorant(&abi,&proof_words,[[0.,0.];3],[0.,1.]).is_err());
         let local=compiler.compile_medium(&abi,&source.replace("ctx.world_position.y","ctx.position.y"),Path::new("local-height.slang"),"localheight")?;
         let bound=local.extinction_majorant(&abi,&proof_words,[[-1.,1.];3],[0.,1.])?;
+        assert_eq!(world_bound,bound);
         let expected=6.*0.5f32.exp();
         assert!(bound>=expected && bound<expected*1.0001,"{bound} vs {expected}");
         assert_eq!(program.exponential_for_inputs(&abi,&words.iter().copied().map(Some).collect::<Vec<_>>())?,Some(([0.,2.,4.],[1.,0.,2.],[0.,-0.5,0.])));
@@ -257,20 +305,94 @@ mod tail_tests {
     }
 }
 
+/// Range of one animated numeric input word, after the renderer's conversion
+/// to the material's reflected storage type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediumInputRange {
+    Float([f32; 2]),
+    Int([i32; 2]),
+    Uint([u32; 2]),
+}
+
 impl MediumProgram {
     /// Conservative complete-expression extinction bound over a finite local
     /// space/time domain. Unknown input words (including animation) cannot be
     /// specialized to their initial values. Unsupported operations are errors.
     pub fn extinction_majorant(&self, abi:&Abi, words:&[Option<u32>], position:[[f32;2];3], times:[f32;2])->Result<f32> {
-        let module=validated_module(&self.wgsl,abi)?;
-        let entry=&self.coefficient_entry;
-        effects::medium_majorant(&module,entry,words,position,times)
+        self.carrier_extinction_majorant(abi, words, position, None, times)
+    }
+
+    pub fn carrier_extinction_majorant(&self, abi:&Abi, words:&[Option<u32>], position:[[f32;2];3], world:Option<[[f32;2];3]>, times:[f32;2])->Result<f32> {
+        self.carrier_extinction_majorant_with_inputs(abi, words, &BTreeMap::new(), position, world, times)
+    }
+
+    pub fn carrier_extinction_majorant_with_inputs(
+        &self, abi: &Abi, words: &[Option<u32>], ranges: &BTreeMap<usize, MediumInputRange>,
+        position: [[f32; 2]; 3], world: Option<[[f32; 2]; 3]>, times: [f32; 2],
+    ) -> Result<f32> {
+        let module = validated_module(&self.wgsl, abi)?;
+        effects::medium_majorant(&module, &self.coefficient_entry, words, ranges, position, world, times)
     }
 }
 
 #[cfg(test)]
 mod certificate_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn sunbeam_math_certifies_through_the_slang_bridge() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        for (tag, body, expected) in [
+            ("swirl", "float3 p=clamp(c.position,-6.,6.); float t=c.time;
+                m.absorption=clamp(1.+i.swirl*(sin(p.x*.37+t*.21)+sin(p.z*.31-p.y*.13-t*.08)
+                    +sin(p.y*.59+p.x*.21-t*.27)),.1,2.);", 2.),
+            ("phase", "float ph=clamp(i.phase,0.,10.); float x=c.position.x*.37+ph*.11;
+                float t=abs((x-floor(x))*2.-1.);m.absorption=clamp(t*t*(3.-2.*t)*2.-1.,.1,2.);", 2.),
+            ("beam", "float3 p=clamp(c.position,-4.,4.);
+                m.absorption=sqrt(p.x*p.x+p.y*p.y);", 32f32.sqrt()),
+            ("powers", "m.absorption=sqrt(pow(c.position.x,4.) + pow(c.position.y,6.));", 4352f32.sqrt()),
+            ("cosine", "m.absorption=cos(c.position.x * .1 + 1.);", 0.6f32.cos()),
+            ("saturated", "m.absorption=saturate(c.world_position.x);", 1.),
+        ] {
+            let source = format!("struct Inputs {{float swirl=.45;float phase=0.;}};
+                MediumCoefficients medium(MediumContext c,Inputs i) {{MediumCoefficients m;{body}return m;}}");
+            let program=Compiler::discover().compile_medium(&abi,&source,Path::new("sunbeam.slang"),tag)?;
+            let defaults = program.inputs.pack(&BTreeMap::new(), |_, _| unreachable!())?;
+            let dynamic = ["phase".to_owned()].into_iter().collect();
+            let words = program.inputs.varying_words(&defaults, &dynamic);
+            let bound = program.extinction_majorant(&abi, &words, [[-4.,4.];3], [0.,12.])
+                .with_context(|| format!("{tag}: {}", program.wgsl))?;
+            assert!(bound >= expected && bound < expected + 0.001, "{tag}: {bound} vs {expected}");
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn animated_float_vector_and_integer_words_keep_their_numeric_ranges() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let source = "struct Inputs {float2 drift; int count; uint extra;};
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                MediumCoefficients m;
+                m.absorption = i.drift.y * (1. + c.position.x*c.position.x) + float(i.count) + float(i.extra);
+                return m;
+            }";
+        let program = Compiler::discover().compile_medium(&abi, source, Path::new("ranges.slang"), "ranges")?;
+        let packed = program.inputs.pack(&BTreeMap::new(), |_, _| unreachable!())?;
+        let dynamic = ["drift", "count", "extra"].map(str::to_owned).into_iter().collect();
+        let words = program.inputs.varying_words(&packed, &dynamic);
+        let offsets: BTreeMap<_, _> = program.inputs.fields.iter().map(|f| (f.name.as_str(), f.offset)).collect();
+        let ranges = BTreeMap::from([
+            (offsets["drift"], MediumInputRange::Float([0., 100.])),
+            (offsets["drift"] + 1, MediumInputRange::Float([2., 9.])),
+            (offsets["count"], MediumInputRange::Int([-2, 4])),
+            (offsets["extra"], MediumInputRange::Uint([2, 3])),
+        ]);
+        let bound = program.carrier_extinction_majorant_with_inputs(
+            &abi, &words, &ranges, [[-1., 1.]; 3], None, [0., 1.],
+        )?;
+        assert!((25. .. 25.0001).contains(&bound), "{bound}");
+        Ok(())
+    }
     #[test]
     #[ignore="requires pinned Slang"]
     fn compiled_certificate_covers_inputs_helpers_time_and_unsampled_peak()->Result<()> {

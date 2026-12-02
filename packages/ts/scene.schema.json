@@ -690,7 +690,7 @@
             "$ref": "#/$defs/CompositeEntry"
           },
           "type": "array",
-          "x-help": "(material-name|{material,name?,resolution?})[]; ordered image graph in the working space, before the view; last is the output; material may be inline; a canvas's graph works in the canvas's working encoding (sRGB code values by default)",
+          "x-help": "(material-name|{material,name?,resolution?})[]; ordered image graph in the working space, before the view; last is the output; material may be inline; a 2D group with entries draws its children over transparent black on a render-sized local grid and places the result in painter order; values are premultiplied in its working encoding (sRGB by default)",
           "x-help-path": "composition.compositor",
           "x-source": "vork colour contract (docs/design/colour.md)"
         },
@@ -906,10 +906,12 @@
         },
         {
           "format": "float",
+          "maximum": 1000.0,
+          "minimum": 1.0,
           "type": "number"
         }
       ],
-      "description": "CSS `font-weight`: a number from 1 to 1000, `normal` (400) or `bold` (700)."
+      "description": "CSS `font-weight`: a numeric weight, `normal` (400) or `bold` (700)."
     },
     "FontWeightKeyword": {
       "enum": [
@@ -1267,14 +1269,14 @@
         "wrap_s": {
           "$ref": "#/$defs/Wrap",
           "default": "repeat",
-          "x-help": "repeat|clamp_to_edge|mirrored_repeat",
+          "x-help": "repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge",
           "x-help-path": "image.wrap_s",
           "x-source": "glTF 2.0 sampler.wrapS"
         },
         "wrap_t": {
           "$ref": "#/$defs/Wrap",
           "default": "repeat",
-          "x-help": "repeat|clamp_to_edge|mirrored_repeat",
+          "x-help": "repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge",
           "x-help-path": "image.wrap_t",
           "x-source": "glTF 2.0 sampler.wrapT"
         }
@@ -1310,13 +1312,13 @@
               "type": "null"
             }
           ],
-          "x-help": "contain|cover|fill|none|null; centred in the shape's box; null = natural size from the box's top-left, repeated as the image's wrap_s and wrap_t say",
+          "x-help": "contain = fit inside; cover = fill and crop; fill = stretch; none = natural size; all centred; null or omitted = natural size from the box's top-left with image.wrap_s and image.wrap_t",
           "x-help-path": "paint.fit",
           "x-source": "CSS object-fit"
         },
         "image": {
           "type": "string",
-          "x-help": "image-name; PNG or JPEG, sRGB; clipped by the shape",
+          "x-help": "image-name; still, movie or frame sequence; clipped by the shape",
           "x-help-path": "paint.image",
           "x-source": "END-STATE-API §2 (a picture is a path filled with an image)"
         }
@@ -1809,7 +1811,7 @@
       "properties": {
         "material": {
           "$ref": "#/$defs/NameOr",
-          "x-help": "material-name|inline material; path fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA",
+          "x-help": "material-name|inline material; path or text fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA",
           "x-help-path": "paint.material",
           "x-source": "END-STATE-API §7"
         }
@@ -1826,7 +1828,7 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer",
-          "x-help": "u32; whole triangles",
+          "x-help": "u32; number of indices, a multiple of 3",
           "x-help-path": "geometry.material_ranges.count",
           "x-source": "vork (explicit contract/technique choice)"
         },
@@ -1842,7 +1844,7 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer",
-          "x-help": "u32; first index",
+          "x-help": "u32; first index offset, a multiple of 3",
           "x-help-path": "geometry.material_ranges.start",
           "x-source": "vork (explicit contract/technique choice)"
         }
@@ -2104,7 +2106,7 @@
               "default": false,
               "description": "Cycles shadow catcher. Combined treats this surface as a holdout.",
               "type": "boolean",
-              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented",
+              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate",
               "x-help-path": "node.is_shadow_catcher",
               "x-source": "Blender Cycles Object.is_shadow_catcher"
             },
@@ -2264,9 +2266,8 @@
               "x-source": "vork visibility primitive"
             },
             "visible_camera": {
-              "default": true,
               "type": "boolean",
-              "x-help": "bool",
+              "x-help": "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields",
               "x-help-path": "node.visible_camera",
               "x-source": "Blender Object.visible_camera"
             },
@@ -2411,7 +2412,7 @@
               "default": false,
               "description": "Cycles shadow catcher. Combined treats this surface as a holdout.",
               "type": "boolean",
-              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented",
+              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate",
               "x-help-path": "node.is_shadow_catcher",
               "x-source": "Blender Cycles Object.is_shadow_catcher"
             },
@@ -2604,9 +2605,8 @@
               "x-source": "vork visibility primitive"
             },
             "visible_camera": {
-              "default": true,
               "type": "boolean",
-              "x-help": "bool",
+              "x-help": "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields",
               "x-help-path": "node.visible_camera",
               "x-source": "Blender Object.visible_camera"
             },
@@ -2741,7 +2741,7 @@
               "default": false,
               "description": "Cycles shadow catcher. Combined treats this surface as a holdout.",
               "type": "boolean",
-              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented",
+              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate",
               "x-help-path": "node.is_shadow_catcher",
               "x-source": "Blender Cycles Object.is_shadow_catcher"
             },
@@ -2920,9 +2920,8 @@
               "x-source": "vork visibility primitive"
             },
             "visible_camera": {
-              "default": true,
               "type": "boolean",
-              "x-help": "bool",
+              "x-help": "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields",
               "x-help-path": "node.visible_camera",
               "x-source": "Blender Object.visible_camera"
             },
@@ -3061,7 +3060,7 @@
               "default": false,
               "description": "Cycles shadow catcher. Combined treats this surface as a holdout.",
               "type": "boolean",
-              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented",
+              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate",
               "x-help-path": "node.is_shadow_catcher",
               "x-source": "Blender Cycles Object.is_shadow_catcher"
             },
@@ -3234,9 +3233,8 @@
               "x-source": "vork visibility primitive"
             },
             "visible_camera": {
-              "default": true,
               "type": "boolean",
-              "x-help": "bool",
+              "x-help": "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields",
               "x-help-path": "node.visible_camera",
               "x-source": "Blender Object.visible_camera"
             },
@@ -3423,7 +3421,7 @@
               "default": false,
               "description": "Cycles shadow catcher. Combined treats this surface as a holdout.",
               "type": "boolean",
-              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented",
+              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate",
               "x-help-path": "node.is_shadow_catcher",
               "x-source": "Blender Cycles Object.is_shadow_catcher"
             },
@@ -3681,9 +3679,8 @@
               "x-source": "vork visibility primitive"
             },
             "visible_camera": {
-              "default": true,
               "type": "boolean",
-              "x-help": "bool",
+              "x-help": "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields",
               "x-help-path": "node.visible_camera",
               "x-source": "Blender Object.visible_camera"
             },
@@ -3805,9 +3802,9 @@
               "x-source": "CSS direction"
             },
             "fill": {
-              "$ref": "#/$defs/TextPaint",
+              "$ref": "#/$defs/Paint",
               "default": "#000",
-              "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit}",
+              "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material}",
               "x-help-path": "node.fill (text)",
               "x-source": "SVG 2 fill; CSS Color 4"
             },
@@ -3875,7 +3872,7 @@
               "default": false,
               "description": "Cycles shadow catcher. Combined treats this surface as a holdout.",
               "type": "boolean",
-              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented",
+              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate",
               "x-help-path": "node.is_shadow_catcher",
               "x-source": "Blender Cycles Object.is_shadow_catcher"
             },
@@ -4001,9 +3998,9 @@
               "x-source": "glTF 2.0"
             },
             "stroke": {
-              "$ref": "#/$defs/TextPaint",
+              "$ref": "#/$defs/Paint",
               "default": "none",
-              "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit}; the glyph outlines",
+              "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material}; the glyph outlines",
               "x-help-path": "node.stroke (text)",
               "x-source": "SVG 2 stroke; CSS Color 4"
             },
@@ -4078,9 +4075,8 @@
               "x-source": "vork visibility primitive"
             },
             "visible_camera": {
-              "default": true,
               "type": "boolean",
-              "x-help": "bool",
+              "x-help": "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields",
               "x-help-path": "node.visible_camera",
               "x-source": "Blender Object.visible_camera"
             },
@@ -4231,7 +4227,7 @@
             "fill": {
               "$ref": "#/$defs/Paint",
               "default": "#000",
-              "x-help": "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit}|{material}",
+              "x-help": "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}",
               "x-help-path": "node.fill (path)",
               "x-source": "SVG 2 fill; CSS colour and gradient"
             },
@@ -4272,7 +4268,7 @@
               "default": false,
               "description": "Cycles shadow catcher. Combined treats this surface as a holdout.",
               "type": "boolean",
-              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented",
+              "x-help": "bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate",
               "x-help-path": "node.is_shadow_catcher",
               "x-source": "Blender Cycles Object.is_shadow_catcher"
             },
@@ -4395,7 +4391,7 @@
             "stroke": {
               "$ref": "#/$defs/Paint",
               "default": "none",
-              "x-help": "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit}|{material}",
+              "x-help": "paint; \"none\"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}",
               "x-help-path": "node.stroke (path)",
               "x-source": "SVG 2 stroke; CSS colour and gradient"
             },
@@ -4508,9 +4504,8 @@
               "x-source": "vork visibility primitive"
             },
             "visible_camera": {
-              "default": true,
               "type": "boolean",
-              "x-help": "bool",
+              "x-help": "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields",
               "x-help-path": "node.visible_camera",
               "x-source": "Blender Object.visible_camera"
             },
@@ -4837,10 +4832,10 @@
         },
         {
           "$ref": "#/$defs/MaterialPaint",
-          "description": "A path fragment program, evaluated inside the fill or stroke coverage."
+          "description": "A canvas fragment program, evaluated inside the fill or stroke coverage."
         }
       ],
-      "description": "Path fill or stroke. Material paints shade the path's existing coverage."
+      "description": "Path or text fill or stroke. Material paints shade the existing coverage."
     },
     "PathSegment": {
       "anyOf": [
@@ -5205,13 +5200,13 @@
         "fill": {
           "anyOf": [
             {
-              "$ref": "#/$defs/TextPaint"
+              "$ref": "#/$defs/Paint"
             },
             {
               "type": "null"
             }
           ],
-          "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit}; default the node's",
+          "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's",
           "x-help-path": "run.fill",
           "x-source": "SVG 2 fill; CSS Color 4"
         },
@@ -5295,13 +5290,13 @@
         "stroke": {
           "anyOf": [
             {
-              "$ref": "#/$defs/TextPaint"
+              "$ref": "#/$defs/Paint"
             },
             {
               "type": "null"
             }
           ],
-          "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit}; default the node's",
+          "x-help": "\"none\"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's",
           "x-help-path": "run.stroke",
           "x-source": "SVG 2 stroke; CSS Color 4"
         }
@@ -5511,20 +5506,6 @@
       ],
       "type": "string"
     },
-    "TextPaint": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/NoPaint"
-        },
-        {
-          "type": "string"
-        },
-        {
-          "$ref": "#/$defs/ImagePaint"
-        }
-      ],
-      "description": "Paints admitted in shaped text positions."
-    },
     "TextureBinding": {
       "additionalProperties": false,
       "description": "An image handle. Sampling and transformations belong to the receiving program.",
@@ -5603,7 +5584,7 @@
           },
           "type": "array",
           "x-help": "(string|index)[]; [\"nodes\",node,property...] | [\"nodes\",asset,\"nodes\",imported-name|#index,property...] | [\"materials\",material,\"inputs\",input] | [\"animation\",layer,\"weight\"] | [\"render\",property...] | [\"nodes\",text-node,\"glyphs\"|\"words\"|\"lines\",index,translation|rotation|scale|opacity|fill|stroke|transform-origin]",
-          "x-help-extra": "animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible\nanimation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter\nanimation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image paint; transform-origin CSS, default the ink box centre",
+          "x-help-extra": "animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible\nanimation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter\nanimation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image or material paint; transform-origin CSS, default the ink box centre",
           "x-help-path": "animation.track.path",
           "x-source": "vork (explicit contract/technique choice)"
         }
@@ -5657,7 +5638,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.6.3/packages/ts/scene.schema.json",
+  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.7.0/packages/ts/scene.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -5832,6 +5813,7 @@
   "title": "Scene",
   "type": "object",
   "x-help-extra": "coordinates: glTF right-handed Y-up; cameras look along local -Z",
+  "x-max-json-depth": 2127,
   "x-standards": {
     "animation": "glTF 2.0 interpolation",
     "assets": "glTF 2.0",
@@ -5843,5 +5825,6 @@
     "lights": "Blender 5.2.1 lights, except radius (Blender: shadow_soft_size)",
     "materials": "OpenPBR Surface 1.1.1",
     "textures": "glTF 2.0 samplers; KHR_texture_transform lowered on import"
-  }
+  },
+  "x-supported-node-depth": 1000
 }

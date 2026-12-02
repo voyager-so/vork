@@ -63,8 +63,8 @@ def export_clip(filepath, asset_name, *, apply_modifiers=True, **options):
                 skins=len(doc.get('skins', [])), findings=findings)
 
 
-def camera_focus(obj, deps):
-    """Return source focus distance and whether it is outside thin-lens support."""
+def camera_focus(obj, deps, projection=None):
+    """Return source focus distance and whether it is outside aperture support."""
     data = obj.data
     distance = data.dof.focus_distance
     if data.dof.focus_object is not None:
@@ -73,7 +73,7 @@ def camera_focus(obj, deps):
         distance = abs((focus-obj.matrix_world.translation).dot(axis))
     # Match the renderer's f32 millimetre conversion and native input precision.
     f32 = lambda value: struct.unpack('<f', struct.pack('<f', value))[0]
-    focal_length = f32(f32(data.lens) * f32(.001))
+    focal_length = 0. if (projection or data.type) == 'ORTHO' else f32(f32(data.lens) * f32(.001))
     return float(distance), f32(distance) <= focal_length
 
 
@@ -138,13 +138,16 @@ def sample_controls(scene, bindings, *, frames=None):
                             sampled.update({k: float(v) for k, v in fit.items() if k == 'sensor_height'})
                         for field, value in sampled.items():
                             put(name,[field],value)
-                        if initial[name][2] and initial[name][0] == 'PERSP':
+                        projection = initial[name][0]
+                        supports_dof = projection == 'PERSP' or (projection == 'ORTHO' and scene.render.engine == 'CYCLES')
+                        if initial[name][2] and supports_dof:
                             for field in ('aperture_rotation','aperture_ratio','aperture_fstop'):
                                 put(name,['dof',field],float(getattr(data.dof,field)))
-                            distance, substituted = camera_focus(obj, deps)
+                            distance, substituted = camera_focus(obj, deps, projection)
                             if substituted:
                                 disabled_dof.add(name)
-                                finding = dict(object=source.name, feature='DOF focus plane at or inside focal length', replacement='omit DOF for the entire sampled clip')
+                                reason = 'DOF focus plane at or inside focal length' if projection == 'PERSP' else 'nonpositive orthographic DOF focus distance'
+                                finding = dict(object=source.name, feature=reason, replacement='omit DOF for the entire sampled clip')
                                 if finding not in findings:
                                     findings.append(finding)
                             put(name,['dof','focus_distance'],distance)

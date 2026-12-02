@@ -45,3 +45,12 @@ Upstream trackers: [wgpu](https://github.com/gfx-rs/wgpu/issues),
 These are local extensions/fixes; no unverified upstream issue numbers are implied.
 Native tests require actual hardware; a successful reapplication proves source
 reproducibility, not GPU correctness. Upgrades must pass both checks.
+
+* wgpu-types and Vulkan HAL expose an optional experimental capability for
+  ray-tracing pipeline libraries. Vulkan device creation enables the pipeline
+  feature and extensions only when the descriptor requests it.
+* The native path trace command registers sets 0, 1 and 3 with wgpu-core's
+  resource tracker, validates the dynamic settings offset, initializes prior
+  discards and unread resources, tracks TLAS use and retains the executable
+  through queue completion. Vulkan maps callable/raygen descriptor visibility
+  and includes the trace stage in barriers on devices opened for this route.

@@ -27,6 +27,7 @@ pub mod path_geom;
 pub mod path_length;
 pub mod feed_points;
 pub mod path_points;
+pub mod path_instances;
 pub mod rectangle_path;
 pub mod scene;
 pub mod shape_outline;

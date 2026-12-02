@@ -30,7 +30,7 @@ pub struct TextQuadBatch {
     /// (`vector-text-tess` / `vector-text-analytic` /
     /// `vector-text-analytic-additive` (glow, task #142) /
     /// `vector-text-analytic-gradient`). `VectorNodeOps::gradient`
-    /// carries the gradient uniforms (contiguous 176-byte binding 3).
+    /// carries the gradient uniforms (contiguous 208-byte binding 3).
     pub vector: Option<moda_text::vector::VectorNodeOps>,
     /// Additive: the node's `distort` warp as the local-px 3×3
     /// homography rows packed for the vector `DrawUniforms` distort rows —
@@ -85,8 +85,7 @@ impl std::fmt::Debug for TextQuadBatch {
 /// Canvas2D display-quad math (`richtext/transforms.ts:77-117`): quad size
 /// is the texture's logical size; `offset` is the alignment offset
 /// ((node − texture) × {0,½,1} per detected horizontal align /
-/// `verticalAlign`), node-local; `opacity` = node opacity × the raster's
-/// `fill_alpha` (uniform-alpha quirk).
+/// `verticalAlign`), node-local; `opacity` = node opacity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DegradedQuad {
     pub raster: std::sync::Arc<moda_text::degraded::DegradedRaster>,
@@ -102,6 +101,14 @@ pub enum TextBounds {
 }
 
 impl TextQuadBatch {
+    /// Installed paint inputs read by the vector glyphs or the fallback bitmap.
+    pub fn paint_bindings(&self) -> impl Iterator<Item = &moda_text::ops::PathProgram> {
+        let vector = self.vector.as_ref().and_then(|v| v.program.as_ref());
+        let bitmap = self.degraded.as_ref().and_then(|q| q.raster.paint.as_ref());
+        vector.into_iter().flat_map(|p| p.fills.iter().flatten().chain(&p.default_fill).chain(&p.stroke))
+            .chain(bitmap.into_iter().flat_map(|p| &p.bindings))
+    }
+
     pub fn quad_padding(&self) -> f64 {
         self.vector.as_ref().and_then(|v| v.uniform_padding).map_or(0., |params| Self::matrix_padding(&self.model_matrix, params))
     }

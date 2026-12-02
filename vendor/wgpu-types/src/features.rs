@@ -1051,6 +1051,10 @@ bitflags_array! {
         /// This is a native-only feature.
         #[name("wgpu-ray-query")]
         const EXPERIMENTAL_RAY_QUERY = 1 << 32;
+
+        /// Vulkan ray-generation and callable shader pipeline libraries.
+        #[name("experimental-path-callables")]
+        const EXPERIMENTAL_PATH_CALLABLES = 1 << 63;
         /// Enables 64-bit floating point types in SPIR-V shaders.
         ///
         /// Note: even when supported by GPU hardware, 64-bit floating point operations are
@@ -1815,6 +1819,7 @@ impl Features {
                 | FeaturesWGPU::EXPERIMENTAL_MESH_SHADER_MULTIVIEW.bits()
                 | FeaturesWGPU::EXPERIMENTAL_MESH_SHADER_POINTS.bits()
                 | FeaturesWGPU::EXPERIMENTAL_RAY_QUERY.bits()
+                | FeaturesWGPU::EXPERIMENTAL_PATH_CALLABLES.bits()
                 | FeaturesWGPU::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN.bits()
                 | FeaturesWGPU::EXPERIMENTAL_COOPERATIVE_MATRIX.bits(),
             FeaturesWebGPU::empty().bits(),

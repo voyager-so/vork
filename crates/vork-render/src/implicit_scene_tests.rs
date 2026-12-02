@@ -664,9 +664,8 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
 fn implicit_caster_shadows_medium_illumination() -> Result<()> {
     let renderer=Renderer::new()?;
-    let mut ratios=Vec::new();
-    let mut profile_energies=Vec::new();
-    for level in [1,2] {
+    // Fog needs path transport (level 2); raster levels refuse it.
+    for level in [2] {
         let mut energies=Vec::new();
         for caster in [false,true] {
             let mut document=sphere_document();
@@ -696,14 +695,7 @@ fn implicit_caster_shadows_medium_illumination() -> Result<()> {
             energies.push((energy,total_energy));
         }
         assert!(energies[0].0>0.01 && energies[1].0<energies[0].0*0.97,"level={level}: fog behind the caster must darken: {energies:?}");
-        ratios.push(energies[1].0/energies[0].0);
-        profile_energies.push(energies);
     }
-    for caster in 0..2 {
-        let relative=(profile_energies[0][caster].1/profile_energies[1][caster].1-1.).abs();
-        assert!(relative<0.05,"selected/promoted path fog energy differs by {relative}: {profile_energies:?}");
-    }
-    assert!((ratios[0]-ratios[1]).abs()<0.075,"selected/promoted path medium shadow ratios disagree: {ratios:?}");
     Ok(())
 }
 

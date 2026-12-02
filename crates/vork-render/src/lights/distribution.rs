@@ -12,8 +12,50 @@ pub(crate) fn nodes(lights: &[Light]) -> anyhow::Result<Vec<Node>> {
     let sources: Vec<_> = analytic_sources(lights).into_iter()
         .filter(|source| lights[source.identity as usize].radiance[..3].iter().any(|&v| v != 0.))
         .collect();
-    let tree = Tree::build(&sources)?;
+    let mut tree = Tree::build(&sources)?;
+    // Selection scans active lamps in installed order. Map its selected rank
+    // directly to the spatial leaf used for the original MIS probability.
+    for (node, &leaf) in tree.nodes.iter_mut().zip(&tree.leaves) {
+        node.source[3] = leaf;
+    }
     Ok(if tree.nodes.is_empty() { vec![bytemuck::Zeroable::zeroed()] } else { tree.nodes })
+}
+
+// Each consecutive run with the same score geometry has a single geometric
+// factor at every receiver. Keep installed identities, including black gaps.
+pub(crate) fn prepare_score_runs(lights: &mut [Light]) {
+    let active = |l: &Light| l.radiance[..3].iter().any(|&v| v != 0.);
+    let power = |l: &Light| l.radiance[..3].iter().zip(crate::constants::LUMINANCE_REC709)
+        .map(|(&v, c)| f64::from(v) * f64::from(c)).sum::<f64>().max(0.);
+    let mut start = 0;
+    while start < lights.len() {
+        let mut end = start + 1;
+        let mut sum = power(&lights[start]);
+        lights[start].params[2] = sum as f32;
+        while end < lights.len() && active(&lights[start]) && active(&lights[end])
+            && same_score_geometry(&lights[start], &lights[end]) {
+            let next = sum + power(&lights[end]);
+            if next > f64::from(f32::MAX) { break; }
+            sum = next;
+            lights[end].params[2] = sum as f32;
+            end += 1;
+        }
+        lights[start].params[0] = end as f32;
+        lights[start].params[3] = sum as f32;
+        start = end;
+    }
+}
+
+fn same_score_geometry(a: &Light, b: &Light) -> bool {
+    let kind = a.position[3];
+    if kind != b.position[3] { return false; }
+    if kind == 0. { return true; }
+    a.position == b.position && if kind == 3. {
+        a.direction[..3] == b.direction[..3] && a.emitter_u[..3] == b.emitter_u[..3]
+            && a.emitter_v[..3] == b.emitter_v[..3]
+    } else {
+        a.params[1] == b.params[1] && (kind != 2. || a.direction == b.direction)
+    }
 }
 
 #[cfg(test)]
@@ -22,59 +64,26 @@ mod tests {
     use bytemuck::Zeroable;
 
     #[test]
-    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn changed_light_values_update_the_distribution_through_the_upload_tracker()
-    -> anyhow::Result<()> {
-        let r = crate::test_renderer()?;
-        let buffer = |label, size| {
-            crate::init(
-                &r.device,
-                label,
-                &vec![0; size],
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            )
-        };
-        let lighting = crate::view::ViewLighting {
-            active: true,
-            uniform: buffer("unused uniform", 16),
-            lights: buffer("shared lights", 2 * std::mem::size_of::<Light>()),
-            analytic_light_tree: buffer("spatial distribution", node_count(2) * std::mem::size_of::<Node>()),
-            cluster_config: buffer("unused config", 16),
-            cluster_lights: buffer("unused cluster", 4),
-            clusters: None,
-        };
-        let mut lights = vec![Light::zeroed(); 2];
-        lights[0].radiance = [1.; 4];
-        lights[1].radiance = [3.; 4];
-        let mut changes = crate::values::ChangeTracker::default();
-        lighting.upload_lights(&mut changes, &lights)?;
-        assert_eq!(changes.uploads.len(), 2);
-        changes.uploads.clear();
-        changes.bytes.clear();
-        lighting.upload_lights(&mut changes, &lights)?;
-        assert!(
-            changes.uploads.is_empty(),
-            "unchanged energies were uploaded again"
-        );
-        lights.swap(0, 1);
-        lighting.upload_lights(&mut changes, &lights)?;
-        assert_eq!(
-            changes.uploads.len(),
-            2,
-            "animated powers left a stale distribution"
-        );
-        let (_, _, offset, size) = changes.uploads.last().unwrap();
-        let tree: Vec<Node> = changes.bytes[*offset as usize..(*offset + *size) as usize]
-            .chunks_exact(std::mem::size_of::<Node>())
-            .map(bytemuck::pod_read_unaligned)
-            .collect();
-        let leaf = |identity| tree.iter().find(|n| n.links[0] == u32::MAX && n.source[1] == identity).unwrap();
-        assert_eq!(leaf(0).lower_power[3], 1.);
-        assert!((leaf(1).lower_power[3] - 1. / 3.).abs() < 1e-6);
-        changes.uploads.clear(); changes.bytes.clear();
-        lights[0].position[0] = 7.;
-        lighting.upload_lights(&mut changes, &lights)?;
-        assert_eq!(changes.uploads.len(), 2, "moving lights left stale spatial bounds");
+    fn guide_runs_preserve_membership_and_individual_power() -> anyhow::Result<()> {
+        let mut lamps = vec![Light::zeroed(); 6];
+        for (i, lamp) in lamps.iter_mut().enumerate() {
+            lamp.position[3] = 2.;
+            lamp.radiance = [i as f32 + 1.; 4];
+        }
+        lamps[2].radiance = [0.; 4];
+        lamps[5].direction[3] = 0.5;
+        prepare_score_runs(&mut lamps);
+        assert_eq!(lamps[0].params[0], 2.);
+        assert_eq!(lamps[2].params[0], 3.);
+        assert_eq!(lamps[3].params[0], 5.);
+        assert!((lamps[3].params[3] - 9.).abs() < 1e-5);
+        assert!((lamps[4].params[2] - 9.).abs() < 1e-5);
+        let tree = nodes(&lamps)?;
+        for (rank, identity) in [0, 1, 3, 4, 5].into_iter().enumerate() {
+            let leaf = &tree[tree[rank].source[3] as usize];
+            assert_eq!(leaf.links[0], u32::MAX);
+            assert_eq!(leaf.source[1], identity);
+        }
         Ok(())
     }
 

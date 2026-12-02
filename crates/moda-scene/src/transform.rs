@@ -7,6 +7,40 @@
 use crate::types::{Affine, Transform2D};
 use crate::value::Value;
 
+/// Column-major identity for the model consumed by a path vertex.
+pub const MODEL_IDENTITY: [f32; 16] = [
+    1., 0., 0., 0.,
+    0., 1., 0., 0.,
+    0., 0., 1., 0.,
+    0., 0., 0., 1.,
+];
+
+/// Bounds of finite drawn vertices, using the model rounded for the GPU.
+#[derive(Default, Clone, Copy)]
+pub struct TransformedExtent(Option<[f64; 4]>);
+
+impl TransformedExtent {
+    pub fn add(&mut self, m: &[f32; 16], x: f32, y: f32) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        let cx = f64::from(m[0]) * x + f64::from(m[4]) * y + f64::from(m[12]);
+        let cy = f64::from(m[1]) * x + f64::from(m[5]) * y + f64::from(m[13]);
+        if cx.is_finite() && cy.is_finite() {
+            self.include([cx, cy, cx, cy]);
+        }
+    }
+
+    pub fn include(&mut self, [l, t, r, b]: [f64; 4]) {
+        self.0 = Some(match self.0 {
+            Some(old) => [old[0].min(l), old[1].min(t), old[2].max(r), old[3].max(b)],
+            None => [l, t, r, b],
+        });
+    }
+
+    pub fn bounds(self) -> Option<[f64; 4]> {
+        self.0
+    }
+}
+
 pub fn identity() -> Affine {
     Affine {
         a: 1.0,

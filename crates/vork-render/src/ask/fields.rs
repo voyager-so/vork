@@ -52,7 +52,7 @@ fn material(
     tail: Option<&str>,
 ) -> Result<Value> {
     let mut value = serde_json::to_value(source)?;
-    if source.program == "std/openpbr" {
+    if source.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
         for parameter in vork_scene::v2::OPENPBR {
             if !source.inputs.contains_key(parameter.name) {
                 value["inputs"][parameter.name] =
@@ -66,7 +66,7 @@ fn material(
             }
         }
     }
-    if source.program != "std/openpbr" {
+    if source.implementation() != vork_scene::v2::MaterialImplementation::OpenPbr {
         let wanted = tail
             .and_then(|t| t.strip_prefix("inputs."))
             .map(|t| t.split('.').next().unwrap());

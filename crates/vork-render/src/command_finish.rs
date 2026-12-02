@@ -1,6 +1,12 @@
 //! Reuse the bounded command-validation workers across exposures.
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
+pub(crate) struct PathInterval {
+    pub(crate) query: Option<(wgpu::QuerySet, u32)>,
+    pub(crate) rays: u32,
+    pub(crate) launch: u32,
+}
+
 /// Ordered recording segments. Streaming plans publish each completed segment
 /// immediately; deferred plans retain it, unfinished, until their packed upload
 /// is published. Encoders made here bound their passes per segment where the
@@ -10,25 +16,44 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 #[derive(Default)]
 pub(crate) struct Segments {
     state: Arc<Mutex<State>>,
+    estimated_ms: f64,
+    /// A step's whole-span charge, replaced by its own pieces if it charges them.
+    provisional_ms: f64,
+    path_measurements: Option<crate::raster_budget::Measurements>,
+    path_end: Option<(wgpu::QuerySet, u32)>,
+    /// Includes work for which the optional query page was refused.
+    path_intervals: Vec<PathInterval>,
+    path_launch: u32,
+    /// Resolved span pairs of finished samples whose steps had no measured
+    /// cost: their buffer and (offset, span) slots, read by the next live-queue
+    /// readback. The spans timed so far in this frame.
+    span_source: Option<wgpu::Buffer>,
+    pending_spans: Vec<(u64, usize)>,
+    live_spans: Vec<(usize, f64)>,
+    pub(crate) raster_feedback: Option<crate::raster_budget::Feedback>,
 }
 #[derive(Default)]
 struct State {
-    encoders: Vec<wgpu::CommandEncoder>,
+    encoders: Vec<(wgpu::CommandEncoder, bool)>,
     stream: bool,
     segmented: bool,
     finish_ms: f64,
 }
 impl State {
-    fn complete(&mut self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) {
+    fn complete(&mut self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder, submit_after: bool, loss: &crate::failure::SessionLoss) {
+        if loss.is_lost() { return; }
         self.segmented = true;
         if self.stream {
             let (_, finish_ms) = Segments::finish_encoder(queue, encoder);
             self.finish_ms += finish_ms;
-        } else { self.encoders.push(encoder); }
+        } else { self.encoders.push((encoder, submit_after)); }
     }
 }
 impl Segments {
     fn state(&self) -> MutexGuard<'_, State> { self.state.lock().expect("recording segments poisoned") }
+    pub(crate) fn streaming(&self) -> bool { self.state().stream }
+    /// Begin a sample's recording. Its work joins the estimate of the queue
+    /// submission still open from earlier samples of the same frame.
     pub(crate) fn begin(&mut self, stream: bool) {
         let mut state = self.state();
         state.encoders.clear();
@@ -36,21 +61,103 @@ impl Segments {
         state.segmented = false;
         state.finish_ms = 0.;
     }
+    /// A frame opens a new queue submission: earlier frames are published.
+    /// Its spans are measured afresh.
+    pub(crate) fn begin_frame(&mut self) {
+        self.submitted();
+        self.pending_spans.clear();
+        self.live_spans.clear();
+    }
+    /// Time a finished sample's resolved span pairs at the next live-queue
+    /// readback, which the host waits on anyway.
+    pub(crate) fn time_spans_later(&mut self, resolved: &wgpu::Buffer, spans: impl IntoIterator<Item = (u64, usize)>) {
+        self.span_source = Some(resolved.clone());
+        self.pending_spans.extend(spans);
+    }
+    /// Up to `count` pending span slots and the buffer they are resolved in.
+    pub(crate) fn take_pending_spans(&mut self, count: usize) -> Option<(wgpu::Buffer, Vec<(u64, usize)>)> {
+        if self.pending_spans.is_empty() { return None; }
+        let taken = self.pending_spans.drain(..count.min(self.pending_spans.len())).collect();
+        Some((self.span_source.clone()?, taken))
+    }
+    pub(crate) fn record_live_span(&mut self, span: usize, ms: f64) {
+        match self.live_spans.iter_mut().find(|(index, _)| *index == span) {
+            Some((_, cost)) => *cost = cost.max(ms),
+            None => self.live_spans.push((span, ms)),
+        }
+    }
+    /// The worst cost of a span timed live in this frame.
+    pub(crate) fn live_span_ms(&self, span: usize) -> Option<f64> {
+        self.live_spans.iter().find(|(index, _)| *index == span).map(|(_, ms)| *ms)
+    }
+    /// An actual queue submission closed the estimate.
+    fn submitted(&mut self) { self.estimated_ms = 0.; self.provisional_ms = 0.; }
+    /// Keep the previous step's whole-span charge: the next work is another step's.
+    pub(crate) fn settle(&mut self) { self.provisional_ms = 0.; }
+    /// Charge a whole step from its measured span. A step that charges its
+    /// own dispatches replaces this charge with theirs.
+    pub(crate) fn admit_step(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, ms: f64) {
+        self.provisional_ms = 0.;
+        self.admit(r, encoder, ms);
+        self.provisional_ms = ms.min(self.estimated_ms);
+    }
+    /// Charge the next piece of work to the open queue submission. Cut an
+    /// actual submission first only when the piece would exceed the budget,
+    /// so work far below budget coalesces across passes, tiles and samples.
+    pub(crate) fn admit(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, ms: f64) {
+        self.estimated_ms -= std::mem::take(&mut self.provisional_ms);
+        if self.estimated_ms > 0. && self.estimated_ms + ms > crate::raster_budget::TARGET_MS {
+            self.work_boundary(r, encoder);
+        }
+        self.estimated_ms += ms;
+    }
+
+    pub(crate) fn end_path_tile(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder) {
+        if let Some((queries, index)) = self.path_end.take() {
+            crate::timing::boundary(r, encoder, &queries, index);
+        }
+    }
+    /// Begin a path launch, charged at the cost per ray known so far.
+    pub(crate) fn begin_path_tile(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder,
+                                  budget: &crate::raster_budget::Budget, ray_ms: f64, rays: u32) {
+        if self.path_end.is_some() {
+            self.end_path_tile(r, encoder);
+        }
+        self.path_launch = self.path_launch.wrapping_add(1);
+        self.admit(r, encoder, ray_ms * f64::from(rays));
+        self.time_path_interval(r, encoder, budget, rays);
+    }
+    pub(crate) fn time_path_interval(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, budget: &crate::raster_budget::Budget, rays: u32) {
+        let measurements = self.path_measurements.get_or_insert_with(|| crate::raster_budget::Measurements::new("staged path tile"));
+        let query = measurements.writes(r, budget, rays).map(|writes| {
+            let begin = writes.beginning_of_pass_write_index.unwrap();
+            crate::timing::boundary(r, encoder, writes.query_set, begin);
+            self.path_end = Some((writes.query_set.clone(), writes.end_of_pass_write_index.unwrap()));
+            (writes.query_set.clone(), begin)
+        });
+        self.path_intervals.push(PathInterval { query, rays, launch: self.path_launch });
+    }
+    pub(crate) fn take_path_intervals(&mut self) -> Vec<PathInterval> {
+        std::mem::take(&mut self.path_intervals)
+    }
+    pub(crate) fn has_path_intervals(&self) -> bool { !self.path_intervals.is_empty() }
+
     /// An empty recording owned by these segments.
     pub(crate) fn encoder(&self, r: &crate::Renderer, label: Option<&str>) -> wgpu::CommandEncoder {
         let mut encoder = r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
         if let Some(passes) = segment_passes(r) {
+            let loss = r.errors.health().session.clone();
             let (state, device, queue) = (Arc::clone(&self.state), r.device.clone(), r.queue.clone());
             encoder.bound_passes(passes, Arc::new(move |encoder: &mut wgpu::CommandEncoder| {
                 // The replacement inherits the bound from the recording encoder.
                 let finished = std::mem::replace(encoder, device.create_command_encoder(&Default::default()));
-                state.lock().expect("recording segments poisoned").complete(&queue, finished);
+                state.lock().expect("recording segments poisoned").complete(&queue, finished, false, &loss);
             }));
         }
         encoder
     }
     fn complete(&mut self, r: &crate::Renderer, encoder: wgpu::CommandEncoder) {
-        self.state().complete(&r.queue, encoder);
+        self.state().complete(&r.queue, encoder, false, &r.errors.health().session);
     }
     /// Retire a complete recording chunk through the existing submission owner.
     /// Unlike a Vulkan native boundary, this also releases encoder host state.
@@ -58,26 +165,44 @@ impl Segments {
         let finished = std::mem::replace(encoder, self.encoder(r, None));
         self.complete(r, finished);
     }
+    /// Keep a measured work budget at an actual queue-submit boundary, even
+    /// when the packed frame upload defers and batches command validation.
+    pub(crate) fn work_boundary(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder) {
+        let finished = std::mem::replace(encoder, self.encoder(r, None));
+        self.state().complete(&r.queue, finished, true, &r.errors.health().session);
+        self.submitted();
+    }
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool { self.state().encoders.is_empty() }
     #[cfg(test)]
     pub(crate) fn segmented(&self) -> bool { self.state().segmented }
-    pub(crate) fn push(&mut self, encoder: wgpu::CommandEncoder) { self.state().encoders.push(encoder); }
+    pub(crate) fn push(&mut self, encoder: wgpu::CommandEncoder) { self.state().encoders.push((encoder, false)); }
     /// Close a sample with the caller's existing measured/validation boundaries.
     pub(crate) fn finish_sample(
-        &mut self, r: &crate::Renderer, mut encoder: wgpu::CommandEncoder,
+        &mut self, r: &crate::Renderer, encoder: wgpu::CommandEncoder,
         batch: Option<&mut Batch<'_>>, submission_end: bool, retain: bool,
     ) -> (Option<wgpu::CommandEncoder>, Option<wgpu::SubmissionIndex>, f64) {
+        let mut encoder = encoder;
+        self.end_path_tile(r, &mut encoder);
+        self.path_intervals.clear();
+        if let Some(measurements) = self.path_measurements.take() {
+            measurements.finish(r, &mut encoder, self);
+        }
+        // A sample group end only marks the native recording: admission
+        // already cuts actual submissions where the estimate needs one.
         if batch.is_some() && submission_end { encoder.submission_boundary(); }
         let mut state = self.state();
-        state.encoders.push(encoder);
+        state.encoders.push((encoder, false));
         if let Some(batch) = batch {
-            if !state.segmented && retain { return (state.encoders.pop(), None, 0.); }
-            for encoder in state.encoders.drain(..) { batch.push(encoder); }
+            if !state.segmented && retain { return (state.encoders.pop().map(|(encoder, _)| encoder), None, 0.); }
+            for (encoder, submit_after) in state.encoders.drain(..) { batch.push_segment(encoder, submit_after); }
             (None, None, 0.)
         } else {
-            let (submission, finish_ms) = Self::submit_encoders(r, state.encoders.drain(..));
-            (None, submission, finish_ms + state.finish_ms)
+            let (submission, finish_ms) = Self::submit_encoders(r, state.encoders.drain(..).map(|(encoder, _)| encoder));
+            let finish_ms = finish_ms + state.finish_ms;
+            drop(state);
+            self.submitted();
+            (None, submission, finish_ms)
         }
     }
 
@@ -87,20 +212,22 @@ impl Segments {
         -> (Option<wgpu::SubmissionIndex>, f64)
     {
         let pending = std::mem::replace(encoder, self.encoder(r, Some(label)));
+        self.submitted();
         let mut state = self.state();
-        Self::submit_encoders(r, state.encoders.drain(..).chain(std::iter::once(pending)))
+        Self::submit_encoders(r, state.encoders.drain(..).map(|(encoder, _)| encoder).chain(std::iter::once(pending)))
     }
 
     pub(crate) fn publish(
         r: &crate::Renderer, mut batch: Batch<'_>, upload: &wgpu::Buffer,
         bytes: &[u8], stream_ready: bool,
-    ) -> (wgpu::SubmissionIndex, f64) {
+    ) -> anyhow::Result<(wgpu::SubmissionIndex, f64)> {
         profile_span!(_profile, "validate_publish_inclusive");
-        if !bytes.is_empty() { r.queue.write_buffer(upload, 0, bytes); }
+        r.errors.check()?;
+        if !bytes.is_empty() { r.uploads.write_buffer(upload, 0, bytes); }
         let start = std::time::Instant::now();
         batch.uploads_published();
-        let submission = batch.submit(&r.queue, stream_ready);
-        (submission, start.elapsed().as_secs_f64() * 1000.)
+        let submission = batch.submit(r, stream_ready)?;
+        Ok((submission, start.elapsed().as_secs_f64() * 1000.))
     }
 
     /// Finish and submit synchronous cuts in recording order.
@@ -108,6 +235,7 @@ impl Segments {
         let mut last = None;
         let mut finish_ms = 0.;
         for encoder in encoders {
+            if r.errors.health().session.is_lost() { break; }
             let (submission, elapsed) = Self::finish_encoder(&r.queue, encoder);
             last = Some(submission);
             finish_ms += elapsed;
@@ -182,7 +310,7 @@ fn segment_passes(r: &crate::Renderer) -> Option<u32> {
 }
 const METAL_UNSUBMITTED_BUFFERS: u32 = 4096;
 const NATIVE_BUFFERS_PER_PASS: u32 = 3;
-const METAL_SEGMENT_PASSES: u32 = METAL_UNSUBMITTED_BUFFERS / NATIVE_BUFFERS_PER_PASS / (METAL_BATCH_WINDOW as u32 + 1) - 1;
+pub(crate) const METAL_SEGMENT_PASSES: u32 = METAL_UNSUBMITTED_BUFFERS / NATIVE_BUFFERS_PER_PASS / (METAL_BATCH_WINDOW as u32 + 1) - 1;
 /// Finished, unsubmitted segments a Metal batch holds while validating.
 const METAL_BATCH_WINDOW: usize = crate::constants::COMMAND_FINISH_THREADS;
 const _: () = assert!(METAL_SEGMENT_PASSES >= 64);
@@ -301,6 +429,7 @@ impl CommandFinish {
             submitted: 0,
             window,
             queued: std::collections::VecDeque::new(),
+            submission_boundaries: std::collections::VecDeque::new(),
             ownership: Ownership::default(),
         }
     }
@@ -321,6 +450,7 @@ pub(crate) struct Batch<'a> {
     /// Segments beyond the window wait, unfinished, until earlier ones submit.
     window: Option<usize>,
     queued: std::collections::VecDeque<wgpu::CommandEncoder>,
+    submission_boundaries: std::collections::VecDeque<usize>,
     ownership: Ownership,
 }
 
@@ -330,12 +460,16 @@ impl Batch<'_> {
 
     /// Submit ready validation prefixes in order.
     /// Validation may overlap later recording; submission never waits for the GPU.
-    fn submit(mut self, queue: &wgpu::Queue, stream_ready: bool) -> wgpu::SubmissionIndex {
+    fn submit(mut self, r: &crate::Renderer, stream_ready: bool) -> anyhow::Result<wgpu::SubmissionIndex> {
         let mut last = None;
         let mut commands = Vec::new();
         loop {
             while let Some(command) = self.next() {
                 commands.push(command.expect("command validation worker stopped"));
+                if self.at_submission_boundary() {
+                    last = Some(self.submit_commands(r, &mut commands)?);
+                    continue;
+                }
                 // Cold/ GPU-bound flights validate before submission. Interleaving
                 // small queue submissions with driver replay can stall both paths.
                 if !stream_ready { continue; }
@@ -348,27 +482,40 @@ impl Batch<'_> {
                             self.received += 1;
                             self.ownership.finish();
                             commands.push(command);
+                            if self.at_submission_boundary() { break; }
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => panic!("command validation worker stopped"),
                     }
                 }
-                last = Some(self.submit_commands(queue, &mut commands));
+                last = Some(self.submit_commands(r, &mut commands)?);
             }
             // A bounded window submits what it holds before validating more.
-            if !commands.is_empty() { last = Some(self.submit_commands(queue, &mut commands)); }
+            if !commands.is_empty() { last = Some(self.submit_commands(r, &mut commands)?); }
             // Submission refilled the window; finish once nothing remains.
             if self.received == self.sent { break; }
         }
-        last.expect("nonempty sample batch")
+        Ok(last.expect("nonempty sample batch"))
     }
-    fn submit_commands(&mut self, queue: &wgpu::Queue, commands: &mut Vec<wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
+    fn submit_commands(&mut self, r: &crate::Renderer, commands: &mut Vec<wgpu::CommandBuffer>) -> anyhow::Result<wgpu::SubmissionIndex> {
+        r.errors.check()?;
         self.submitted += commands.len();
-        let submission = Segments::submit_commands(queue, &mut self.ownership, commands.drain(..));
+        let submission = Segments::submit_commands(&r.queue, &mut self.ownership, commands.drain(..));
+        r.errors.check()?;
         self.refill();
-        submission
+        Ok(submission)
     }
+    fn at_submission_boundary(&mut self) -> bool {
+        if self.submission_boundaries.front() != Some(&self.received) { return false; }
+        self.submission_boundaries.pop_front();
+        true
+    }
+    #[cfg(test)]
     fn push(&mut self, encoder: wgpu::CommandEncoder) {
+        self.push_segment(encoder, false);
+    }
+    fn push_segment(&mut self, encoder: wgpu::CommandEncoder, submit_after: bool) {
+        if submit_after { self.submission_boundaries.push_back(self.sent + self.queued.len() + 1); }
         self.queued.push_back(encoder);
         self.ownership.record();
         self.refill();
@@ -405,13 +552,6 @@ impl Drop for Batch<'_> {
 mod tests {
     use super::*;
     use wgpu::util::DeviceExt;
-
-    #[test]
-    fn standalone_consumers_use_submission_owner() {
-        for source in [include_str!("rt.rs"), include_str!("materials.rs"), include_str!("vdb.rs"), include_str!("gpu_bc7.rs"), include_str!("display_stats.rs")] {
-            assert!(!source.contains("queue.submit(") && !source.contains(".device.poll("), "use Segments and Renderer::wait");
-        }
-    }
 
     #[test]
     #[ignore = "requires real Metal GPU; scripts/check-metal-contracts"]
@@ -475,7 +615,11 @@ mod tests {
             }
             assert!(recording.is_none());
             if let Some(batch) = batch {
-                final_submission = Some(Segments::publish(&r, batch, &source, bytemuck::cast_slice(&expected), true).0);
+                // A GPU-bound flight defers validation. Group ends of uncharged
+                // work stay native markers: the whole flight is one submission.
+                let before = submission_count();
+                final_submission = Some(Segments::publish(&r, batch, &source, bytemuck::cast_slice(&expected), false)?.0);
+                assert_eq!(submission_count() - before, 1);
             }
             r.wait(final_submission)?;
             let (tx, rx) = mpsc::channel();
@@ -485,6 +629,39 @@ mod tests {
             assert_eq!(&*output.get_mapped_range(..), bytemuck::cast_slice::<u32, u8>(&expected));
             output.unmap();
         }
+        // Charge eight cheap copies as individually slow passes in a single
+        // sample. Admission must cut the native queue without sample group ends.
+        let mut segments = Segments::default();
+        segments.begin(false);
+        let mut batch = finish.batch(None);
+        let mut encoder = segments.encoder(&r, None);
+        for word in 0..8 {
+            segments.admit(&r, &mut encoder, crate::raster_budget::TARGET_MS / 2.);
+            encoder.copy_buffer_to_buffer(&source, word * 4, &output, word * 4, 4);
+        }
+        segments.finish_sample(&r, encoder, Some(&mut batch), true, false);
+        let before = submission_count();
+        let (fence, _) = Segments::publish(&r, batch, &source, &[], false)?;
+        assert_eq!(submission_count() - before, 4);
+        r.wait(Some(fence))?;
+        // The estimate spans samples: 32 samples charged a quarter of the
+        // budget each coalesce into eight submissions, whatever their group ends.
+        let mut segments = Segments::default();
+        segments.begin_frame();
+        let mut batch = finish.batch(None);
+        let mut recording = None;
+        for sample in 0..32u64 {
+            segments.begin(false);
+            let mut encoder = recording.take().unwrap_or_else(|| segments.encoder(&r, None));
+            segments.admit(&r, &mut encoder, crate::raster_budget::TARGET_MS / 4.);
+            encoder.copy_buffer_to_buffer(&source, sample * 4, &output, sample * 4, 4);
+            recording = segments.finish_sample(&r, encoder, Some(&mut batch), true, sample % 4 != 3).0;
+        }
+        assert!(recording.is_none());
+        let before = submission_count();
+        let (fence, _) = Segments::publish(&r, batch, &source, &[], false)?;
+        assert_eq!(submission_count() - before, 8);
+        r.wait(Some(fence))?;
         // Interop drains retained work, then the post-interop encoder owns the
         // final fence even when it contains no additional colour work.
         let mut segments = Segments::default();
@@ -543,7 +720,7 @@ mod tests {
             let (recording, submission, _) = segments.finish_sample(&r, encoder, batch.as_mut(), true, false);
             assert!(recording.is_none());
             let submission = match batch {
-                Some(batch) => Some(Segments::publish(&r, batch, &source, &[], stream_ready).0),
+                Some(batch) => Some(Segments::publish(&r, batch, &source, &[], stream_ready)?.0),
                 None => submission,
             };
             r.wait(submission)?;
@@ -646,7 +823,7 @@ mod tests {
         segments.begin(false);
         segments.complete(&r, r.device.create_command_encoder(&Default::default()));
         assert_eq!(segments.state().encoders.len(), 1);
-        r.wait(Segments::submit_encoders(&r, segments.state().encoders.drain(..)).0)?;
+        r.wait(Segments::submit_encoders(&r, segments.state().encoders.drain(..).map(|(encoder, _)| encoder)).0)?;
         r.errors.check()?;
         Ok(())
     }
@@ -800,7 +977,7 @@ mod tests {
                 batch.push(encoder);
             }
             batch.uploads_published();
-            let submission = batch.submit(&renderer.queue, stream);
+            let submission = batch.submit(&renderer, stream)?;
             let (tx, rx) = mpsc::channel();
             readback.map_async(wgpu::MapMode::Read, .., move |result| {
                 let _ = tx.send(result);

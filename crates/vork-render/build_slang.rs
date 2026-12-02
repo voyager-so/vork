@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+use vork_slang::renderer_registry;
 
 #[path = "src/forward_variant.rs"]
 #[allow(dead_code)]
@@ -117,18 +118,11 @@ fn input_key(code: &[u8], entry: &str, metal: bool, threads: (u32, u32, u32)) ->
     *hash.finalize().as_bytes()
 }
 
-fn slangc() -> PathBuf {
-    println!("cargo:rerun-if-env-changed=VORK_SLANGC");
-    std::env::var_os("VORK_SLANGC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("slangc"))
-}
-
 /// Runs one compiler process with its diagnostics in `log`. Spawning briefly
 /// holds a few descriptors (log file, /dev/null, exec pipe); one spawn at a time
 /// keeps the build's open files independent of core count, and the parent holds
 /// none while the compiler runs.
-fn run(mut command: Command, log: &Path) -> Result<(), String> {
+pub(super) fn run(mut command: Command, log: &Path) -> Result<(), String> {
     static SPAWNING: Mutex<()> = Mutex::new(());
     let mut child = {
         let _guard = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -155,10 +149,6 @@ fn run(mut command: Command, log: &Path) -> Result<(), String> {
     }
 }
 
-#[path = "../vork-slang/src/renderer_registry.rs"]
-#[allow(dead_code)]
-mod renderer_registry;
-
 /// Returns the compiler version and content identity of embedded runtime modules.
 /// Targets this build compiles (`VORK_SHADER_TARGETS`, comma-separated:
 /// spirv, metal). Default both, so layout tests check Metal indices on every
@@ -178,24 +168,18 @@ fn host_targets() -> Vec<String> {
 }
 
 pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
-    let slangc = slangc();
-    let version = Command::new(&slangc)
-        .arg("-version")
-        .output()
-        .unwrap_or_else(|e| {
-            panic!(
-                "the renderer's shaders need the pinned Slang compiler ({}): {e}; \
-             install it with scripts/install-slang <dir> and set VORK_SLANGC=<dir>/bin/slangc",
-                slangc.display()
-            )
-        });
-    let version = String::from_utf8_lossy(&version.stderr).trim().to_owned();
-    let pinned = fs::read_to_string("../../dist/slang.json").unwrap();
-    assert!(
-        pinned.contains(&format!("\"version\": \"{version}\"")),
-        "Slang {version} at {} is not the version pinned in dist/slang.json",
-        slangc.display()
-    );
+    let slangc = crate::shader_cache::compiler();
+    let compiler = vork_slang::Compiler::new(&slangc);
+    let mut compiler_key = crate::shader_cache::toolchain(&slangc);
+    let pin: serde_json::Value = serde_json::from_slice(&fs::read("../../dist/slang.json").unwrap()).unwrap();
+    assert_eq!(pin["version"].as_str(), Some(vork_slang::VERSION));
+    compiler_key.update(vork_slang::VERSION.as_bytes());
+    let toolchain_id = compiler_key.finalize().to_string();
+    let admission = out.join("slang-version.key");
+    if fs::read_to_string(&admission).ok().as_ref() != Some(&toolchain_id) {
+        compiler.version().expect("renderer needs the pinned Slang toolchain");
+        fs::write(admission, &toolchain_id).unwrap();
+    }
     let dir = out.join("slang");
     fs::create_dir_all(&dir).unwrap();
     // Generated modules live beside the outputs and are found through `-I`.
@@ -235,9 +219,31 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     println!("cargo:rerun-if-changed={camera_source}");
     println!("cargo:rerun-if-changed=src/camera_dispatch_native.rs");
     let abi=vork_slang::Abi {aov_count:0,context:vork_slang::Abi::spec_context(),closure:vork_slang::openpbr_fields()};
-    let camera=vork_slang::Compiler::discover().compile_camera(&abi,&fs::read_to_string(camera_source).unwrap(),Path::new("std/camera.slang"),"shippedcamera").expect("compile shipped standard camera");
-    let dispatch=camera_dispatch_native::generate(&abi,[(1,&camera)]);
-    for (name,source) in dispatch.modules {
+    let mut camera_key = compiler_key.clone();
+    for tree in ["../vork-slang/src", "../../libraries"] {
+        println!("cargo:rerun-if-changed={tree}");
+        crate::hash_tree(Path::new(tree), &mut camera_key);
+    }
+    for source in ["build_slang.rs", "src/camera_dispatch_native.rs", "../../Cargo.lock"] {
+        camera_key.update(&fs::read(source).unwrap());
+    }
+    camera_key.update(abi.cache_identity().unwrap().as_bytes());
+    camera_key.update(&serde_json::to_vec(&abi.native_modules()).unwrap());
+    let camera_key = camera_key.finalize().to_string();
+    let record = out.join("camera-modules.json");
+    let cached = fs::read(&record).ok().and_then(|bytes|
+        serde_json::from_slice::<(String, Vec<(String, String)>)>(&bytes).ok());
+    let modules = match cached {
+        Some((key, modules)) if key == camera_key => modules,
+        _ => {
+            let camera = compiler.compile_camera(&abi, &fs::read_to_string(camera_source).unwrap(),
+                Path::new("std/camera.slang"), "shippedcamera").expect("compile shipped standard camera");
+            let modules = camera_dispatch_native::generate(&abi, [(1, &camera)]).modules;
+            fs::write(record, serde_json::to_vec(&(&camera_key, &modules)).unwrap()).unwrap();
+            modules
+        }
+    };
+    for (name,source) in modules {
         let path=generated.join(format!("{name}.slang"));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path,source).unwrap();
@@ -264,20 +270,22 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     }
     fs::write(generated.join("camera_config.slang"),camera_native::config_source()).unwrap();
     fs::write(generated.join("decoupled.slang"),camera_native::evaluation_source(&fs::read_to_string("shaders/decoupled.slang").unwrap())).unwrap();
-    let camera_names:Vec<_>=[false,true].into_iter().flat_map(|msaa|[false,true].into_iter().flat_map(move |ray|["evaluate","evaluate_opaque","index","classify","prefix","scatter","combine","combine_diffusion"].into_iter().map(move |stage|(msaa,ray,stage)))).filter(|(msaa,_,stage)|!*msaa || matches!(*stage,"combine"|"combine_diffusion")).collect();
+    let camera_names:Vec<_>=[false,true].into_iter().flat_map(|msaa|[false,true].into_iter().flat_map(move |ray|["evaluate","evaluate_opaque","index","classify","prefix","scatter","combine","combine_diffusion","combine_unfiltered","combine_centroid"].into_iter().map(move |stage|(msaa,ray,stage)))).filter(|(msaa,_,stage)|!*msaa || stage.starts_with("combine")).collect();
     for &(msaa,ray,stage) in &camera_names {
         let name=format!("camera_{}_{}_{}",u8::from(msaa),u8::from(ray),stage);
         let path=generated.join(format!("{name}.slang"));
-        fs::write(&path,camera_native::entry_source(if stage=="combine_diffusion" {"combine"} else {stage})).unwrap();
+        fs::write(&path,camera_native::entry_source(if matches!(stage,"combine_diffusion"|"combine_unfiltered") {"combine"} else {stage})).unwrap();
         let mut defines=camera_native::defines(ray);
         if matches!(stage,"index"|"classify"|"prefix"|"scatter") {defines.push("VORK_CAMERA_CLASSIFY".into());}
-        if matches!(stage,"combine"|"combine_diffusion") {defines.push("VORK_COMPOSE_STORED".into());}
+        if stage.starts_with("combine") {defines.push("VORK_COMPOSE_STORED".into());}
+        if stage=="combine_unfiltered" || stage=="combine_diffusion" {defines.push("VORK_NO_SPATIAL_LIGHTING".into());}
+        if stage=="combine_centroid" {defines.push("VORK_CENTROID_COMPOSITION".into());}
         if stage=="combine_diffusion" {defines.push("VORK_RECEIVER_DIFFUSION".into());}
         if stage=="evaluate_opaque" {defines.push("VORK_CAMERA_OPAQUE".into());}
         if msaa {defines.push("VORK_RASTER_MSAA".into());}
         fs::write(path.with_extension("defines"),defines.join(" ")).unwrap();
         fs::write(path.with_extension("flags"),camera_native::COMPILER_FLAGS.join(" ")).unwrap();
-        let entry=match stage {"evaluate"|"evaluate_opaque"=>"camera_evaluate","index"=>"camera_index","classify"=>"camera_classify","prefix"=>"camera_prefix","scatter"=>"camera_scatter","combine"|"combine_diffusion"=>"camera_combine",_=>"camera_receivers"};
+        let entry=match stage {"evaluate"|"evaluate_opaque"=>"camera_evaluate","index"=>"camera_index","classify"=>"camera_classify","prefix"=>"camera_prefix","scatter"=>"camera_scatter",s if s.starts_with("combine")=>"camera_combine",_=>"camera_receivers"};
         units.push((name,path,entry,"compute"));
     }
     let mut surfaces=Vec::new();
@@ -313,19 +321,6 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             }}}
         }
     }
-    // The prebuilt path engine, one unit per family, on both backends. Metal
-    // takes the path kernel's registers; the unit's stem is not the module's.
-    let mut path_engines=Vec::new();
-    for engine in surface_native::PathEngine::ALL {
-        let name=engine.name();
-        let path=generated.join(format!("{name}.slang"));
-        fs::write(&path,engine.source()).unwrap();
-        fs::write(path.with_extension("defines"),surface_native::PathEngine::DEFINES.join(" ")).unwrap();
-        let registers=forward_variant::hit_kernel_registers("path",engine.adaptive,false);
-        fs::write(path.with_extension("metal.defines"),registers.iter().map(|define|define.trim_start_matches("-D")).collect::<Vec<_>>().join(" ")).unwrap();
-        units.push((name.clone(),path,surface_native::PathEngine::ENTRY,"compute"));
-        path_engines.push((engine,name));
-    }
     let generics: Vec<_> = Stage::ALL.into_iter().flat_map(|stage| [false, true].map(|hashed| ForwardKey::generic(stage, hashed))).collect();
     // Built-in geometry stages vary only with the named-attribute count. Ship
     // every supported count, including table-material attribute reads.
@@ -335,9 +330,6 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             ("depth", "main_vs", "vertex"),
             ("depth", "shadow_vs", "vertex"),
             ("decoupled_visibility", "masked_vs", "vertex"),
-            ("depth", "depth_fs", "fragment"),
-            ("depth", "hashed_depth_fs", "fragment"),
-            ("decoupled_visibility", "masked_fs", "fragment"),
             ("decoupled_visibility", "transparent_fragments_fs", "fragment"),
             ("decoupled_visibility", "transparent_triangles_fs", "fragment"),
         ] {
@@ -382,12 +374,22 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         .filter(|p| p.extension().is_some_and(|e| e == "slang"))
         .collect();
     modules.sort();
-    for module in modules {
+    for file in ["build_slang.rs", "build_shader_cache.rs", "../vork-slang/src/metal_source.rs",
+        "../vork-slang/src/spirv.rs", "../../Cargo.lock"] {
+        compiler_key.update(&fs::read(file).unwrap());
+    }
+    let cache = crate::shader_cache::Cache::new(compiler_key, &include);
+    let parallelism = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let validate = |module: &Path| {
         let mut command = Command::new(&slangc);
         if module.file_stem().is_some_and(|s|s=="decoupled") {
             command.arg(generated.join("decoupled.slang")).arg("-DVORK_CAMERA_SPLIT");
-        } else {command.arg(&module);}
-        module_options(&mut command, &module, None);
+        } else {command.arg(module);}
+        module_options(&mut command, module, None);
         for path in include {
             command.arg("-I").arg(path);
         }
@@ -397,10 +399,20 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
             .args(["-warnings-as-errors", "all"])
             .arg("-o")
             .arg(&out);
-        if let Err(e) = run(command, &out.with_extension("slang-module.log")) {
+        if let Err(e) = cache.compile(command, &out, &out.with_extension("slang-module.log"), None, || Ok(())) {
             panic!("slangc {}: {e}", module.display());
         }
-    }
+    };
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..parallelism.min(modules.len()) {
+            scope.spawn(|| {
+                while let Some(module) = modules.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    validate(module);
+                }
+            });
+        }
+    });
     let host = host_targets();
     let jobs: Vec<_> = units
         .iter()
@@ -408,13 +420,9 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
         .collect();
     // Each compiler process holds its own linked IR. Respect Cargo's build
     // parallelism instead of launching every entry/target at once on small hosts.
-    let parallelism = std::env::var("NUM_JOBS")
-        .ok()
-        .and_then(|n| n.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
+    let cache = &cache;
     let errors: Vec<String> = std::thread::scope(|scope| {
         let runs: Vec<_> = (0..parallelism.min(jobs.len()))
             .map(|_| {
@@ -435,7 +443,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                             if *stage == "vertex" {command.args(["-DVORK_MATERIAL_WORDS_REGISTER=t3","-DVORK_FRAME_LIGHTS_REGISTER=t30","-DVORK_FRAME_CLUSTERS_REGISTER=b29","-DVORK_POINT_WORDS_REGISTER=t2"]);}
                             command.args(forward_variant::hit_kernel_registers(
                                 path.file_stem().unwrap().to_str().unwrap(),
-                                false,path.file_stem().unwrap() == "probe_update"));
+                                path.file_stem().unwrap() == "probe_update"));
                         }
                         for dir in include {
                             command.arg("-I").arg(dir);
@@ -453,25 +461,27 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                             .arg("-reflection-json")
                             .arg(stem.with_extension(format!("{ext}.json")));
                         let args:Vec<_>=command.get_args().map(|arg|arg.to_owned()).collect();
-                        if let Err(e) = run(command, &stem.with_extension(format!("{ext}.log"))) {
+                        let reflection = stem.with_extension(format!("{ext}.json"));
+                        let result = cache.compile(command, &stem, &stem.with_extension(format!("{ext}.log")), Some(&reflection), || {
+                            // These boundaries constrain Slang, not the driver. Normalize
+                            // before embedding/hashing so shipped identities use actual code.
+                            if target == "spirv" && target_defines(path, target).iter()
+                                .any(|define| define == "VORK_SURFACE_SLANG_OUTLINE") {
+                                let mut code = fs::read(&stem).map_err(|e| e.to_string())?;
+                                vork_slang::spirv::allow_driver_inlining(&mut code).map_err(|e| e.to_string())?;
+                                fs::write(&stem, code).map_err(|e| e.to_string())?;
+                            }
+                            // Shipped MSL is finished exactly as runtime shaders are
+                            // (initialised locals, the precise contract's directives).
+                            if target=="metal" {
+                                let source=vork_slang::metal_source::finalize(&args,fs::read(&stem).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+                                fs::write(&stem,source).map_err(|e|e.to_string())?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(e) = result {
                             failed.store(true, Ordering::Relaxed);
                             return Err(format!("slangc {name} ({target}): {e}"));
-                        }
-                        // These boundaries constrain Slang, not the driver. Normalize
-                        // before embedding/hashing so shipped identities use actual code.
-                        // The path engine gets what a scene's own path kernel gets
-                        // at runtime (slang_forward.rs, driver_inline).
-                        if target == "spirv" && (name.starts_with("path_engine_") || target_defines(path, target).iter()
-                            .any(|define| define == "VORK_SURFACE_SLANG_OUTLINE")) {
-                            let mut code = fs::read(&stem).map_err(|e| e.to_string())?;
-                            vork_slang::spirv::allow_driver_inlining(&mut code).map_err(|e| e.to_string())?;
-                            fs::write(&stem, code).map_err(|e| e.to_string())?;
-                        }
-                        // Shipped MSL is finished exactly as runtime shaders are
-                        // (initialised locals, the precise contract's directives).
-                        if target=="metal" {
-                            let source=vork_slang::metal_source::finalize(&args,fs::read(&stem).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-                            fs::write(&stem,source).map_err(|e|e.to_string())?;
                         }
                     }
                     Ok(())
@@ -517,6 +527,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     for (name, module, entry, stage) in &units {
         let metal = targets(module).contains(&"metal") && host.iter().any(|h| h == "metal");
         if !metal {
+            let _ = fs::remove_file(dir.join(format!("{name}.metal.key")));
             fs::write(dir.join(format!("{name}.metal")), "").unwrap();
             fs::write(dir.join(format!("{name}.metal.json")), "").unwrap();
         }
@@ -576,8 +587,6 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     writeln!(rust,"pub(crate) const CAMERAS: &[(u8,u8,&str,&Compiled)]=&[{}];",cameras.join(",")).unwrap();
     let surfaces:Vec<_>=surfaces.iter().map(|(family,rays,probes,coverage,boundaries,name)|format!("(crate::surface_native::SurfaceKernel::{family:?},{rays},{probes},{coverage},{boundaries},&{})",name.to_uppercase())).collect();
     writeln!(rust,"pub(crate) const SURFACES: &[(crate::surface_native::SurfaceKernel,bool,bool,bool,u32,&Compiled)]=&[{}];",surfaces.join(",")).unwrap();
-    let path_engines:Vec<_>=path_engines.iter().map(|(engine,name)|format!("(crate::surface_native::PathEngine {{adaptive:{},boundaries:{}}},&{})",engine.adaptive,engine.boundaries,name.to_uppercase())).collect();
-    writeln!(rust,"pub(crate) const PATH_ENGINES: &[(crate::surface_native::PathEngine,&Compiled)]=&[{}];",path_engines.join(",")).unwrap();
     let stream_consts: Vec<_> = streams.iter().map(|(a,m,e,n)|format!("({a}, \"{m}\", \"{e}\", &{})",n.to_uppercase())).collect();
     writeln!(rust,"pub(crate) const STREAMS: &[(u32,&str,&str,&Compiled)] = &[{}];",stream_consts.join(",")).unwrap();
     let control_consts: Vec<_> = controls.iter().map(|(a,d,s,h,n)|format!("({a},{d},{s},{h},&{})",n.to_uppercase())).collect();
@@ -627,5 +636,5 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
     )
     .unwrap();
     fs::write(out.join("slang_shaders.rs"), rust).unwrap();
-    (version, source_identity.finalize())
+    (toolchain_id, source_identity.finalize())
 }

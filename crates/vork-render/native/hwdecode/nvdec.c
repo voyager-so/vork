@@ -72,7 +72,7 @@ typedef struct {
 static int unmap(Decoder *d) {
   if (!d->mapped)
     return 0;
-  if (d->UnmapVideoFrame64(d->decoder, d->mapped))
+  if (GPU_CALL(VORK_CUDA, d->UnmapVideoFrame64(d->decoder, d->mapped)))
     return -1;
   d->mapped = 0;
   return 0;
@@ -86,7 +86,7 @@ static int map(Decoder *d, int index) {
   CUVIDPROCPARAMS params = {.progressive_frame = 1, .output_stream = d->stream};
   unsigned long long address;
   unsigned stride;
-  if (d->MapVideoFrame64(d->decoder, index, &address, &stride, &params))
+  if (GPU_CALL(VORK_CUDA, d->MapVideoFrame64(d->decoder, index, &address, &stride, &params)))
     return -1;
   d->mapped = address;
   d->stride = stride;
@@ -131,7 +131,7 @@ static int CUDAAPI sequence(void *opaque, CUVIDEOFORMAT *f) {
   if (!d->surface_packets)
     goto fail;
   reset_packet_identities(d);
-  if (d->CreateDecoder(&d->decoder, &info))
+  if (GPU_CALL(VORK_CUDA, d->CreateDecoder(&d->decoder, &info)))
     goto fail;
   return d->surfaces;
 fail:
@@ -159,7 +159,7 @@ static int CUDAAPI picture(void *opaque, CUVIDPICPARAMS *p) {
       (d->codec != cudaVideoCodec_VP9 || p->CodecSpecific.vp9.showFrame))
     d->submitted_visible = 1;
   for (unsigned attempt = 0; attempt <= 2; attempt++) {
-    if (d->DecodePicture(d->decoder, p))
+    if (GPU_CALL(VORK_CUDA, d->DecodePicture(d->decoder, p)))
       goto fail;
     if (!d->GetDecodeStatus)
       return 1;
@@ -168,13 +168,13 @@ static int CUDAAPI picture(void *opaque, CUVIDPICPARAMS *p) {
     if (map(d, p->CurrPicIdx))
       goto fail;
     CUVIDGETDECODESTATUS status = {0};
-    CUresult rc = d->GetDecodeStatus(d->decoder, p->CurrPicIdx, &status);
+    CUresult rc = GPU_CALL(VORK_CUDA, d->GetDecodeStatus(d->decoder, p->CurrPicIdx, &status));
     if (!rc && status.decodeStatus == cuvidDecodeStatus_InProgress) {
       // Some mappings can return with output work pending on our stream.
       // Wait once on this reader and re-query before admitting a reference.
-      if (d->StreamSynchronize(d->stream))
+      if (GPU_CALL(VORK_CUDA, d->StreamSynchronize(d->stream)))
         goto fail;
-      rc = d->GetDecodeStatus(d->decoder, p->CurrPicIdx, &status);
+      rc = GPU_CALL(VORK_CUDA, d->GetDecodeStatus(d->decoder, p->CurrPicIdx, &status));
     }
     if ((int)rc == 801 && d->codec != cudaVideoCodec_H264) { // Status unsupported for this codec.
       d->GetDecodeStatus = NULL;
@@ -236,7 +236,7 @@ static int open_parser(Decoder *d) {
   CUVIDPARSERPARAMS params = {.ulClockRate = stream->time_base.den, .CodecType = d->codec, .ulMaxNumDecodeSurfaces = 1,
     .pUserData = d, .pfnSequenceCallback = sequence, .pfnDecodePicture = picture,
     .pfnDisplayPicture = display};
-  if (d->CreateVideoParser(&d->parser, &params))
+  if (GPU_CALL(VORK_CUDA, d->CreateVideoParser(&d->parser, &params)))
     return -1;
   AVCodecParameters *par = d->filter ? d->filter->par_out : d->media.input->streams[d->media.stream]->codecpar;
   CUVIDSOURCEDATAPACKET header = {.payload = par->extradata, .payload_size = par->extradata_size};
@@ -246,7 +246,7 @@ static int open_parser(Decoder *d) {
     header.payload += 4;
     header.payload_size -= 4;
   }
-  return header.payload_size && (d->ParseVideoData(d->parser, &header) || d->failed) ? -1 : 0;
+  return header.payload_size && (GPU_CALL(VORK_CUDA, d->ParseVideoData(d->parser, &header)) || d->failed) ? -1 : 0;
 }
 
 static int setup_codec(Decoder *d) {
@@ -279,17 +279,17 @@ static int setup_codec(Decoder *d) {
     d->units = d->av_parser_init(s->codecpar->codec_id);
     d->parameters = d->avcodec_alloc_context3(NULL);
     if (!d->units || !d->parameters ||
-        d->avcodec_parameters_to_context(d->parameters, s->codecpar) < 0)
+        video_result(d->avcodec_parameters_to_context(d->parameters, s->codecpar)) < 0)
       return -1;
   }
   if (filter) {
     const AVBitStreamFilter *bsf = d->av_bsf_get_by_name(filter);
-    if (!bsf || d->av_bsf_alloc(bsf, &d->filter) < 0 ||
-        d->avcodec_parameters_copy(d->filter->par_in, s->codecpar) < 0)
+    if (!bsf || video_result(d->av_bsf_alloc(bsf, &d->filter)) < 0 ||
+        video_result(d->avcodec_parameters_copy(d->filter->par_in, s->codecpar)) < 0)
       return -1;
     d->filter->time_base_in = s->time_base;
-    if (d->av_bsf_init(d->filter) < 0 ||
-        (d->parameters && d->avcodec_parameters_to_context(d->parameters, d->filter->par_out) < 0))
+    if (video_result(d->av_bsf_init(d->filter)) < 0 ||
+        (d->parameters && video_result(d->avcodec_parameters_to_context(d->parameters, d->filter->par_out)) < 0))
       return -1;
   }
   return open_parser(d);
@@ -297,32 +297,32 @@ static int setup_codec(Decoder *d) {
 
 static int close_parser(Decoder *d) {
   int error = unmap(d);
-  if (d->parser && d->DestroyVideoParser(d->parser))
+  if (d->parser && GPU_CALL(VORK_CUDA, d->DestroyVideoParser(d->parser)))
     error = -1;
   d->parser = NULL;
   return error;
 }
 
 void vork_decode_close(Decoder *d) {
-  if (!d)
+  if (!d || vork_gpu_stopped())
     return;
   if (d->context) {
-    if (!d->CtxPushCurrent_v2(d->context)) {
+    if (!GPU_CALL(VORK_CUDA, d->CtxPushCurrent_v2(d->context))) {
       close_parser(d);
       if (d->decoder)
-        d->DestroyDecoder(d->decoder);
+        GPU_CALL(VORK_CUDA, d->DestroyDecoder(d->decoder));
       if (d->pixels)
-        d->MemFree_v2(d->pixels);
+        GPU_CALL(VORK_CUDA, d->MemFree_v2(d->pixels));
       if (d->memory)
-        d->DestroyExternalMemory(d->memory);
+        GPU_CALL(VORK_CUDA, d->DestroyExternalMemory(d->memory));
       if (d->stream)
-        d->StreamDestroy_v2(d->stream);
+        GPU_CALL(VORK_CUDA, d->StreamDestroy_v2(d->stream));
       if (d->module)
-        d->ModuleUnload(d->module);
+        GPU_CALL(VORK_CUDA, d->ModuleUnload(d->module));
       CUcontext popped;
-      d->CtxPopCurrent_v2(&popped);
+      GPU_CALL(VORK_CUDA, d->CtxPopCurrent_v2(&popped));
     }
-    d->DevicePrimaryCtxRelease(d->device);
+    GPU_CALL(VORK_CUDA, d->DevicePrimaryCtxRelease(d->device));
   }
   // Host metadata remains ours even if the CUDA context was lost.
   free(d->surface_packets);
@@ -342,12 +342,12 @@ void vork_decode_close(Decoder *d) {
   free(d);
 }
 
-Decoder *vork_decode_open(int input_fd, int fd, uint64_t bytes, const unsigned char *uuid,
+Decoder *vork_decode_open(int input_fd, const VideoParameters *params, int fd, uint64_t bytes, const unsigned char *uuid,
                           int width, int height, int pitch, const char *ptx) {
   Decoder *d = calloc(1, sizeof(*d));
   if (!d)
     goto fail;
-  if (open_demux(&d->media, input_fd, dlopen("libavformat.so." STR(LIBAVFORMAT_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL)))
+  if (open_video_demux(&d->media, input_fd, params))
     goto fail;
   d->width = width;
   d->height = height;
@@ -363,44 +363,43 @@ Decoder *vork_decode_open(int input_fd, int fd, uint64_t bytes, const unsigned c
   CUDA_FUNCS(FIND_CU)
   VIDEO_FUNCS(FIND_VIDEO)
   int count;
-  if (d->Init(0) || d->DeviceGetCount(&count))
+  if (GPU_CALL(VORK_CUDA, d->Init(0)) || GPU_CALL(VORK_CUDA, d->DeviceGetCount(&count)))
     goto fail;
   int ordinal;
   for (ordinal = 0; ordinal < count; ordinal++) {
     CUuuid id;
-    if (!d->DeviceGet(&d->device, ordinal) && !d->DeviceGetUuid(&id, d->device) &&
+    if (!GPU_CALL(VORK_CUDA, d->DeviceGet(&d->device, ordinal)) && !GPU_CALL(VORK_CUDA, d->DeviceGetUuid(&id, d->device)) &&
         !memcmp(uuid, id.bytes, sizeof(id.bytes)))
       break;
   }
   unsigned flags;
   int active;
-  if (ordinal == count || d->DevicePrimaryCtxGetState(d->device, &flags, &active))
+  if (ordinal == count || GPU_CALL(VORK_CUDA, d->DevicePrimaryCtxGetState(d->device, &flags, &active)))
     goto fail;
   // Blocking sync is a scheduling preference. Retain the usable context even
   // if the driver refuses the hint (for example, a racing reader activated it).
   if (!active && flags != CU_CTX_SCHED_BLOCKING_SYNC)
-    (void)d->DevicePrimaryCtxSetFlags(d->device, CU_CTX_SCHED_BLOCKING_SYNC);
-  if (d->DevicePrimaryCtxRetain(&d->context, d->device) ||
-      d->CtxPushCurrent_v2(d->context))
+    (void)GPU_CALL(VORK_CUDA, d->DevicePrimaryCtxSetFlags(d->device, CU_CTX_SCHED_BLOCKING_SYNC));
+  if (GPU_CALL(VORK_CUDA, d->DevicePrimaryCtxRetain(&d->context, d->device)) ||
+      GPU_CALL(VORK_CUDA, d->CtxPushCurrent_v2(d->context)))
     goto fail;
   int error = setup_codec(d);
   CUDA_EXTERNAL_MEMORY_HANDLE_DESC desc = {.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
     .handle.fd = fd, .size = bytes, .flags = 1};
   int deep = fd < 0;
   if (!error && deep)
-    error = d->MemAlloc_v2(&d->pixels, bytes);
-  else if (!error && !(error = d->ImportExternalMemory(&d->memory, &desc))) {
+    error = GPU_CALL(VORK_CUDA, d->MemAlloc_v2(&d->pixels, bytes));
+  else if (!error && !(error = GPU_CALL(VORK_CUDA, d->ImportExternalMemory(&d->memory, &desc)))) {
     fd = -1;
     CUDA_EXTERNAL_MEMORY_BUFFER_DESC buffer = {.size = (uint64_t)pitch * height};
-    error = d->ExternalMemoryGetMappedBuffer(&d->pixels, d->memory, &buffer);
+    error = GPU_CALL(VORK_CUDA, d->ExternalMemoryGetMappedBuffer(&d->pixels, d->memory, &buffer));
   }
   if (!error)
-    error = d->StreamCreate(&d->stream, CU_STREAM_NON_BLOCKING) ||
-            d->ModuleLoadData(&d->module, ptx) ||
-            d->ModuleGetFunction(&d->kernel, d->module, deep ? "convert16" : "convert");
+    error = GPU_CALL(VORK_CUDA, d->StreamCreate(&d->stream, CU_STREAM_NON_BLOCKING)) ||
+            GPU_CALL(VORK_CUDA, d->ModuleLoadData(&d->module, ptx)) ||
+            GPU_CALL(VORK_CUDA, d->ModuleGetFunction(&d->kernel, d->module, deep ? "convert16" : "convert"));
   CUcontext popped;
-  d->CtxPopCurrent_v2(&popped);
-  if (!error)
+  if (!GPU_CALL(VORK_CUDA, d->CtxPopCurrent_v2(&popped)) && !error)
     return d;
 fail:
   if (fd >= 0)
@@ -411,8 +410,8 @@ fail:
 
 int vork_decode_seek(Decoder *d, int64_t timestamp) {
   Demux *m = &d->media;
-  if (d->failed || m->av_seek_frame(m->input, m->stream, timestamp, AVSEEK_FLAG_BACKWARD) < 0 ||
-      d->CtxPushCurrent_v2(d->context))
+  if (d->failed || video_result(m->av_seek_frame(m->input, m->stream, timestamp, AVSEEK_FLAG_BACKWARD)) < 0 ||
+      GPU_CALL(VORK_CUDA, d->CtxPushCurrent_v2(d->context)))
     return -1;
   int rc = close_parser(d);
   if (d->filter)
@@ -431,7 +430,7 @@ int vork_decode_seek(Decoder *d, int64_t timestamp) {
   if (!rc)
     rc = open_parser(d);
   CUcontext popped;
-  d->CtxPopCurrent_v2(&popped);
+  GPU_CALL(VORK_CUDA, d->CtxPopCurrent_v2(&popped));
   return rc;
 }
 
@@ -443,13 +442,13 @@ static int feed(Decoder *d) {
   CUVIDSOURCEDATAPACKET data = {0};
   while (!data.payload_size) {
     if (d->packet_offset == p->size && !d->packet_eof) {
-      int rc = read_video_packet(m);
+      int rc = video_result(read_video_packet(m));
       if (rc == AVERROR_EOF) {
         d->packet_eof = 1;
       } else if (rc < 0 || p->flags & AV_PKT_FLAG_CORRUPT) {
         return -1;
-      } else if (d->filter && (d->av_bsf_send_packet(d->filter, p) < 0 ||
-                                d->av_bsf_receive_packet(d->filter, p) < 0)) {
+      } else if (d->filter && (video_result(d->av_bsf_send_packet(d->filter, p)) < 0 ||
+                                video_result(d->av_bsf_receive_packet(d->filter, p)) < 0)) {
         return -1;
       }
       d->packet_offset = 0;
@@ -457,9 +456,9 @@ static int feed(Decoder *d) {
     if (d->units) {
       uint8_t *unit;
       int size;
-      int used = d->av_parser_parse2(d->units, d->parameters, &unit, &size,
+      int used = video_result(d->av_parser_parse2(d->units, d->parameters, &unit, &size,
         p->size ? p->data + d->packet_offset : NULL, p->size - d->packet_offset,
-        p->pts, p->dts, p->pos);
+        p->pts, p->dts, p->pos));
       if (used < 0 || (!used && !size && !d->packet_eof))
         return -1;
       // The parser can emit the previous unit while consuming the next
@@ -513,11 +512,11 @@ static int feed(Decoder *d) {
     }
   }
   d->submitted_visible = 0;
-  return d->ParseVideoData(d->parser, &data) || d->failed ? -1 : 0;
+  return GPU_CALL(VORK_CUDA, d->ParseVideoData(d->parser, &data)) || d->failed ? -1 : 0;
 }
 
 int vork_decode_next(Decoder *d, int64_t *position, int64_t *timestamp) {
-  if (d->CtxPushCurrent_v2(d->context))
+  if (GPU_CALL(VORK_CUDA, d->CtxPushCurrent_v2(d->context)))
     return -1;
   int rc = 0;
   while (d->next == d->queued && !rc) {
@@ -531,26 +530,26 @@ int vork_decode_next(Decoder *d, int64_t *position, int64_t *timestamp) {
     *timestamp = pic->timestamp;
   }
   CUcontext popped;
-  d->CtxPopCurrent_v2(&popped);
+  GPU_CALL(VORK_CUDA, d->CtxPopCurrent_v2(&popped));
   return d->failed == RETRIES_EXHAUSTED ? -2 : rc;
 }
 
 int vork_decode_convert(Decoder *d, int colorspace, void *host) {
-  if (!nv12_supported_matrix(colorspace) || d->CtxPushCurrent_v2(d->context))
+  if (!nv12_supported_matrix(colorspace) || GPU_CALL(VORK_CUDA, d->CtxPushCurrent_v2(d->context)))
     return -1;
   int rc = map(d, d->current);
   if (!rc) {
     unsigned long long uv = d->mapped + (uint64_t)d->stride * d->coded_height;
     void *args[] = {&d->mapped, &uv, &d->stride, &d->stride, &d->ten_bit, &d->width, &d->height,
                     &d->pixels, &d->pitch, &colorspace};
-    rc = d->LaunchKernel(d->kernel, (d->width / 2 + 15) / 16, (d->height + 15) / 16,
-                         1, 16, 16, 1, 0, d->stream, args, NULL) || d->StreamSynchronize(d->stream);
+    rc = GPU_CALL(VORK_CUDA, d->LaunchKernel(d->kernel, (d->width / 2 + 15) / 16, (d->height + 15) / 16,
+                         1, 16, 16, 1, 0, d->stream, args, NULL)) || GPU_CALL(VORK_CUDA, d->StreamSynchronize(d->stream));
     if (!rc && host)
-      rc = d->MemcpyDtoH_v2(host, d->pixels, (size_t)d->pitch * d->height);
+      rc = GPU_CALL(VORK_CUDA, d->MemcpyDtoH_v2(host, d->pixels, (size_t)d->pitch * d->height));
     if (unmap(d))
       rc = -1;
   }
   CUcontext popped;
-  d->CtxPopCurrent_v2(&popped);
+  GPU_CALL(VORK_CUDA, d->CtxPopCurrent_v2(&popped));
   return rc;
 }

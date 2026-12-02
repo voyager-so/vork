@@ -1,0 +1,81 @@
+// Convert the decoder's straight, unsigned RGBA16 intermediate before mip generation.
+[[vk::binding(0, 0)]] StructuredBuffer<uint2> source : register(t0);
+[[vk::binding(1, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> target : register(u0);
+[[vk::binding(2, 0)]] StructuredBuffer<float2> transfer : register(t1);
+
+struct Params
+{
+    float4 red;
+    float4 green;
+    float4 blue;
+    uint4 steps; // Decode at input, apply matrix, encode, decode at publication.
+    uint4 rows; // Source pitch in pixels, first output row, and number of rows.
+};
+[[vk::binding(3, 0)]] ConstantBuffer<Params> color : register(b2);
+
+float encode_srgb(float v)
+{
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+float decode_srgb(float v)
+{
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+#include "movie_half.slangh"
+
+#ifdef CANVAS_MOVIE_PAINT
+[[vk::binding(4, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> reduction : register(u1);
+#define MOVIE_ENTRY publish
+#else
+#define MOVIE_ENTRY convert
+#endif
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void MOVIE_ENTRY(uint3 thread : SV_DispatchThreadID)
+{
+    uint width, height;
+    target.GetDimensions(width, height);
+    if (thread.x >= width || thread.y >= color.rows.z) { return; }
+
+#ifdef CANVAS_MOVIE_PAINT
+    bool bytes = (color.rows.w & 1u) != 0u;
+    uint2 packed = source[thread.y * color.rows.x + (bytes ? thread.x / 2u : thread.x)];
+    uint4 code;
+    if (bytes) {
+        uint pixel = packed[thread.x & 1u];
+        code = ((pixel >> uint4(0,8,16,24)) & 255u) * 257u;
+    } else {
+        code = uint4(packed.x & 65535u, packed.x >> 16u, packed.y & 65535u, packed.y >> 16u);
+    }
+#else
+    uint2 packed = source[thread.y * color.rows.x + thread.x];
+    uint4 code = uint4(packed.x & 0xffffu, packed.x >> 16u, packed.y & 0xffffu, packed.y >> 16u);
+#endif
+    uint decode = color.steps.x;
+    float3 rgb = float3(transfer[code.r][decode], transfer[code.g][decode], transfer[code.b][decode]);
+    if (color.steps.y != 0)
+    {
+        float3 converted = color.red.xyz * rgb.r + color.green.xyz * rgb.g + color.blue.xyz * rgb.b;
+        rgb = converted;
+    }
+    if (color.steps.z != 0)
+    {
+        rgb = float3(encode_srgb(rgb.r), encode_srgb(rgb.g), encode_srgb(rgb.b));
+    }
+    if (color.steps.w != 0)
+    {
+        rgb = float3(decode_srgb(rgb.r), decode_srgb(rgb.g), decode_srgb(rgb.b));
+    }
+#ifdef CANVAS_MOVIE_PAINT
+    float alpha = transfer[code.a].x;
+    float4 value = float4(rgb * alpha, alpha);
+    uint2 at = uint2(thread.x, color.rows.y + thread.y);
+    target[at] = round_to_half(value);
+    if ((color.rows.w & 2u) != 0u) reduction[at] = value;
+#else
+    target[uint2(thread.x, color.rows.y + thread.y)] = round_to_half(float4(rgb, transfer[code.a].x));
+#endif
+}

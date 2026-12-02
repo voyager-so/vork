@@ -1,5 +1,28 @@
 # Exact example and agent skill source files shared by archives and public source export.
 # Downloaded/generated runtime assets do not belong in this list.
+examples/2d/README.md
+examples/2d/assets/Aileron-Bold.otf
+examples/2d/assets/Aileron-Regular.otf
+examples/2d/assets/CREDITS
+examples/2d/bar-chart/README.md
+examples/2d/bar-chart/scene.json
+examples/2d/bar-chart/still.png
+examples/2d/kinetic-captions/CREDITS
+examples/2d/kinetic-captions/README.md
+examples/2d/kinetic-captions/footage.json
+examples/2d/kinetic-captions/scene.json
+examples/2d/kinetic-captions/station.mp4
+examples/2d/kinetic-captions/still.png
+examples/2d/lower-third/README.md
+examples/2d/lower-third/scene.json
+examples/2d/lower-third/still.png
+examples/2d/path-title/README.md
+examples/2d/path-title/scene.json
+examples/2d/path-title/still.png
+examples/2d/path-title/tidal-ink.slang
+examples/2d/product-card/README.md
+examples/2d/product-card/scene.json
+examples/2d/product-card/still.png
 examples/assets/CC-BY-4.0.txt
 examples/assets/CC0-1.0.txt
 examples/assets/LicenseRef-LegalMark-Cesium.txt
@@ -206,6 +229,16 @@ skills/vork/scripts/chunk-export.py
 
 # Public authoring examples and their repository-authored/CC0 companions.
 examples/sweep.json
+examples/recipes/displaced-terrain.json
+examples/recipes/displaced-terrain.slang
+examples/recipes/fog-and-surface.json
+examples/recipes/fog-and-surface.slang
+examples/recipes/ribs-normal.png
+examples/recipes/rounded-elbow.json
+examples/recipes/terrain-height.png
+examples/recipes/texture-transform.json
+examples/recipes/texture-transform.slang
+examples/recipes/tile.png
 examples/product-orbit.json
 examples/programs.json
 examples/compositor-bloom.json
@@ -215,6 +248,8 @@ examples/assets/brick.png
 examples/programs/stripes.slang
 examples/fog-interior.json.geometry.bin
 examples/fog-constant.slang
+examples/motion-graphics/group-outline/scene.json
+examples/motion-graphics/group-outline/outline.slang
 examples/product-orbit.profile.json
 examples/programs.profile.json
 examples/compositor-bloom.profile.json

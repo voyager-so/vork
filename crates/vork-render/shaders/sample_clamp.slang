@@ -23,3 +23,10 @@ public void record_dropped_light_samples(RWStructuredBuffer<uint> diagnostics, u
     uint previous;InterlockedAdd(diagnostics[REG_DROPPED_LIGHT_SAMPLES_WORD],dropped,previous);
     if(previous>0xffffffffu-dropped) {InterlockedAdd(diagnostics[REG_DROPPED_LIGHT_SAMPLES_WORD+1u],1u);}
 }
+
+
+// A BSDF or phase continuation reaches the emitter one vertex later than
+// the competing direct-light sample from the same scattering event.
+public float emitter_hit_limit(uint bounce, float2 limits) {
+    return bounce <= 1u ? limits.x : limits.y;
+}

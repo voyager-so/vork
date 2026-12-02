@@ -50,15 +50,14 @@ struct Params {
 }
 "#;
 
-pub(super) fn apply(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    coverage: &wgpu::TextureView,
-    placement: &CoveragePlacement,
-    mask: &MaskPlan,
-    ancestor: Option<&wgpu::TextureView>,
-    ancestor_placement: Option<&CoveragePlacement>,
-) {
+pub(super) struct Filter {
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    intermediates: std::collections::HashMap<[u32; 2], wgpu::TextureView>,
+}
+
+impl Filter {
+pub(super) fn new(device:&wgpu::Device)->Self {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("mask invert and feather"),
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -88,25 +87,37 @@ pub(super) fn apply(
         multiview_mask: None,
         cache: None,
     });
-    let temporary = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("mask feather intermediate"),
-        size: wgpu::Extent3d {
-            width: placement.tex[0],
-            height: placement.tex[1],
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let temporary_view = temporary.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
+    });
+    Self {pipeline,sampler,intermediates:Default::default()}
+}
+
+pub(super) fn apply(
+    &mut self,
+    scratch: &crate::scratch::ScratchPool,
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    coverage: &wgpu::TextureView,
+    placement: &CoveragePlacement,
+    mask: &MaskPlan,
+    ancestor: Option<&wgpu::TextureView>,
+    ancestor_placement: Option<&CoveragePlacement>,
+) {
+    let pipeline=&self.pipeline;
+    let sampler=&self.sampler;
+    let temporary_view=self.intermediates.entry(placement.tex).or_insert_with(||{
+        let texture=scratch.texture(device,&wgpu::TextureDescriptor {
+            label:Some("mask feather intermediate"),
+            size:wgpu::Extent3d {width:placement.tex[0],height:placement.tex[1],depth_or_array_layers:1},
+            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,
+            format:wgpu::TextureFormat::R8Unorm,
+            usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats:&[],
+        });
+        scratch.view(&texture)
     });
     for vertical in [false, true] {
         let ancestor_bounds = ancestor_placement.unwrap_or(placement);
@@ -129,8 +140,8 @@ pub(super) fn apply(
             contents: bytemuck::cast_slice(&values),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let source = if vertical { &temporary_view } else { coverage };
-        let target = if vertical { coverage } else { &temporary_view };
+        let source = if vertical { &*temporary_view } else { coverage };
+        let target = if vertical { coverage } else { &*temporary_view };
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mask filter"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -145,7 +156,7 @@ pub(super) fn apply(
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -170,8 +181,10 @@ pub(super) fn apply(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
 }

@@ -1,9 +1,19 @@
 //! Tagged material records and installed textures (GPU mips) and samplers.
+// The installer keys authored samplers with explicit filters and imported samplers
+// with optional filters. The last tuple field distinguishes these two domains.
+pub(crate) const MATERIAL_SAMPLER_KEY_COUNT: u32 = {
+    use gltf::json::texture::{VALID_MAG_FILTERS, VALID_MIN_FILTERS, VALID_WRAPPING_MODES};
+    let wrap = VALID_WRAPPING_MODES.len() as u32;
+    let min = VALID_MIN_FILTERS.len() as u32;
+    let mag = VALID_MAG_FILTERS.len() as u32;
+    wrap * wrap * (min * mag + (min + 1) * (mag + 1))
+};
+
 use super::*;
 use ::vork_scene::v2::{OPENPBR_TABLE as OPENPBR, OpenPbrKind, OpenPbrParam};
 
 // Fatal errors, transmission warning, evaluation demand and current-view capacity feedback.
-pub(crate) const SHADER_DIAGNOSTICS_INIT: [u32; vork_slang::registry::SHADER_DIAGNOSTICS_WORDS as usize] = [0, u32::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u32::MAX, u32::MAX, u32::MAX, 0];
+pub(crate) const SHADER_DIAGNOSTICS_INIT: [u32; vork_slang::registry::SHADER_DIAGNOSTICS_WORDS as usize] = [0, u32::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u32::MAX, u32::MAX, u32::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 pub(crate) const SHADER_DIAGNOSTICS_BYTES: u64 = std::mem::size_of_val(&SHADER_DIAGNOSTICS_INIT) as u64;
 
 /// One material: OpenPBR inputs as constants, each optionally multiplied by a channel
@@ -209,14 +219,35 @@ pub(crate) struct FrameMaterials {
     pub(crate) shader_errors: wgpu::Buffer,
     pub(crate) records: wgpu::Buffer,
     pub(crate) bind: wgpu::BindGroup,
+    trace_inputs: Option<(Vec<wgpu::TextureView>, Vec<wgpu::Sampler>)>,
+}
+impl FrameMaterials {
+    pub(crate) fn trace_bind(&self,d:&wgpu::Device,layout:&wgpu::BindGroupLayout)->wgpu::BindGroup {
+        let (textures,samplers)=self.trace_inputs.as_ref().expect("callable device material descriptors");
+        #[cfg(not(target_os="macos"))]
+        let binding = crate::binding_abi::staged_material_binding;
+        #[cfg(target_os="macos")]
+        let binding = |slot| slot;
+        let views:Vec<_>=textures.iter().collect();
+        let samplers:Vec<_>=samplers.iter().collect();
+        d.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("path trace material"),layout,entries:&[
+            entry(binding(4),self.shader_errors.as_entire_binding()),entry(0,self.records.as_entire_binding()),
+            entry(3,self.records.as_entire_binding()),entry(binding(1),wgpu::BindingResource::TextureViewArray(&views)),
+            entry(2,wgpu::BindingResource::SamplerArray(&samplers))]})
+    }
 }
 impl MaterialTable {
-    pub(crate) fn write_words(&mut self, queue: &wgpu::Queue, offset: usize, words: &[u32]) {
+    pub(crate) fn words(&self, offset: usize, len: usize) -> Vec<u32> {
+        self.records[offset * 4..(offset + len) * 4].chunks_exact(4)
+            .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap())).collect()
+    }
+
+    pub(crate) fn write_words(&mut self, uploads: &crate::upload::Uploads, offset: usize, words: &[u32]) {
         let offset = offset * 4;
         let bytes = bytemuck::cast_slice(words);
         self.records[offset..offset + bytes.len()].copy_from_slice(bytes);
         if let Some(shared) = &self.shared {
-            queue.write_buffer(&shared.records, offset as u64, bytes);
+            uploads.write_buffer(&shared.records, offset as u64, bytes);
         }
     }
     pub(crate) fn bind(&self) -> &wgpu::BindGroup {
@@ -227,6 +258,7 @@ impl MaterialTable {
             .bind
     }
     /// Material records then program/medium input words, as bound in group 1.
+    pub(crate) fn shared_frame(&self)->&FrameMaterials {self.shared.as_ref().expect("installed material table")}
     pub(crate) fn records(&self) -> &wgpu::Buffer {
         &self
             .shared
@@ -246,7 +278,7 @@ impl MaterialTable {
         let fallback=self.views.iter().find_map(|slot|match slot {TextureSlot::File(view)=>Some(view),_=>None})
             .context("canonical material table requires its dummy file view")?;
         let views:Vec<_>=self.views.iter().map(|slot|match slot {TextureSlot::File(view)=>view.clone(),_=>fallback.clone()}).collect();
-        Ok(frame_materials(r,&self.layout,&self.records,&views,&self.samplers,false,0))
+        Ok(frame_materials(r,&self.layout,&self.records,&views,&self.samplers,false,0,false))
     }
 
     pub(crate) fn frame_with_images(
@@ -254,6 +286,7 @@ impl MaterialTable {
         r: &Renderer,
         images: &[wgpu::TextureView],
         spill_reservation: u64,
+        staged: bool,
     ) -> FrameMaterials {
         let views: Vec<_> = self
             .views
@@ -263,7 +296,7 @@ impl MaterialTable {
                 TextureSlot::Render(index) => images[*index].clone(),
             })
             .collect();
-        frame_materials(r, &self.layout, &self.records, &views, &self.samplers,self.boundary_spill,spill_reservation)
+        frame_materials(r, &self.layout, &self.records, &views, &self.samplers,self.boundary_spill,spill_reservation,staged)
     }
 }
 fn frame_materials(
@@ -274,6 +307,7 @@ fn frame_materials(
     samplers: &[wgpu::Sampler],
     boundary_spill: bool,
     spill_reservation: u64,
+    staged: bool,
 ) -> FrameMaterials {
     let records = init(
         &r.device,
@@ -292,11 +326,21 @@ fn frame_materials(
         let maximum=limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         (maximum/1024).max(64<<10).max(spill_reservation).min(maximum)&!3
     } else {SHADER_DIAGNOSTICS_BYTES+8};
-    let shader_errors=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("material diagnostics and dielectric spill arena"),size:spill_bytes,
-        usage:wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-    r.queue.write_buffer(&shader_errors,0,bytemuck::cast_slice(&SHADER_DIAGNOSTICS_INIT));
-    let groups=((spill_bytes-SHADER_DIAGNOSTICS_BYTES-8)/4/(1+32*u64::from(vork_slang::registry::PATH_BOUNDARY_NODE_WORDS))) as u32;
-    r.queue.write_buffer(&shader_errors,SHADER_DIAGNOSTICS_BYTES,bytemuck::cast_slice(&[groups,0u32]));
+    let label = "material diagnostics and dielectric spill arena";
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    let initialize = |buffer: &wgpu::Buffer| {
+        r.queue.write_buffer(buffer,0,bytemuck::cast_slice(&SHADER_DIAGNOSTICS_INIT));
+        let groups=((buffer.size()-SHADER_DIAGNOSTICS_BYTES-8)/4/(1+32*u64::from(vork_slang::registry::PATH_BOUNDARY_NODE_WORDS))) as u32;
+        r.queue.write_buffer(buffer,SHADER_DIAGNOSTICS_BYTES,bytemuck::cast_slice(&[groups,0u32]));
+    };
+    let shader_errors = if staged && boundary_spill {
+        r.path_pool.initialized_buffer(&r.device,label,spill_bytes,usage,initialize)
+    } else {
+        let buffer=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
+            label:Some(label),size:spill_bytes,usage,mapped_at_creation:false});
+        initialize(&buffer);
+        buffer
+    };
     let mut views: Vec<_> = views.iter().collect();
     let mut samplers: Vec<_> = samplers.iter().collect();
     views.resize(views.len().max(vork_slang::registry::MATERIAL_TEXTURE_CAPACITY as usize),views[0]);
@@ -312,7 +356,9 @@ fn frame_materials(
             entry(2, wgpu::BindingResource::SamplerArray(&samplers)),
         ],
     });
-    FrameMaterials { records, bind, shader_errors }
+    let trace_inputs=(!r.release_preparation && r.path_unavailable.is_none() && r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)).then(||
+        (views.into_iter().cloned().collect(),samplers.into_iter().cloned().collect()));
+    FrameMaterials { records, bind, shader_errors, trace_inputs }
 }
 // The install-time capability key is defined beside the Slang variant it selects.
 pub(crate) use crate::forward_variant::{
@@ -340,7 +386,7 @@ pub(crate) fn bound_features(
             drawn.iter().map(|&(layout, _)| layout).collect();
         let mut union = keys.into_iter().fold(0, |a, (_, b)| a | b);
         if layouts.len() > constants::SCENE_SHADING_VARIANTS {
-            // Use the superset itself: no extra background variant for these layouts.
+            // The layouts alone exceed the budget, so use the common all-capability mask.
             union = FeatureMask::from(SHADING_LAYERS | SHADING_METAL);
         }
         for (_, i) in drawn {
@@ -366,6 +412,7 @@ pub(crate) fn installed_features(materials: &[Material]) -> FeatureMask {
 pub(crate) fn texture_feature(input: &str) -> FeatureMask {
     1 << (param(input).0 + 2)
 }
+#[derive(PartialEq)]
 pub(crate) struct Material {
     /// See `PendingMaterial::zero_opacity`.
     pub(crate) zero_opacity: bool,
@@ -381,6 +428,8 @@ pub(crate) struct Material {
     pub(crate) subsurface: bool,
     /// A final closure may scatter; applied only after any authored lit stage.
     pub(crate) scattering: bool,
+    /// Can a sampled lighting term contribute to this camera material?
+    pub(crate) receives_lighting: bool,
     pub(crate) features: FeatureMask,
     pub(crate) transparent: bool,
     /// Any possible transmission (thin or solid), independent of alpha coverage.
@@ -397,6 +446,9 @@ pub(crate) struct Material {
     pub(crate) shadow_coverage: bool,
     /// Cutout or blended surface coverage, independently of transparent shadows.
     pub(crate) surface_coverage: bool,
+    pub(crate) fractional_coverage: bool,
+    pub(crate) coverage_inputs: CoverageInputs,
+    pub(crate) ray_coverage_uses_corners: bool,
     /// Material coverage can change without an object transform.
     pub(crate) shadow_animated: bool,
     pub(crate) alpha_mask: bool,
@@ -407,6 +459,15 @@ pub(crate) struct Material {
     /// Native solid material groups retain opaque exit faces. glTF uses each
     /// material's sidedness; its finite volumes are already double-sided.
     pub(crate) preserve_solid_backfaces: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoverageInputs { Table, Attribute, Program }
+
+impl Material {
+    pub(crate) fn needs_nonopaque_triangles(&self) -> bool {
+        self.surface_coverage || self.transmissive
+    }
 }
 
 // Texture installation precedes the single scene-wide material-record upload.
@@ -461,6 +522,22 @@ impl PendingMaterial {
             && self.record.tag[2] & constants::FLAG_VERTEX_ALPHA == 0
             && !self.record.bound("geometry_opacity") && self.record.get("geometry_opacity") == [0.]
             && !self.record.bound("alpha_cutoff") && self.record.get("alpha_cutoff") != [0.]
+    }
+
+    /// Install the same blocker proof for fixed builtin inputs. The header is
+    /// part of the static edit facts, so edits that change the proof reinstall.
+    fn install_builtin_blocker(&mut self) {
+        if self.transmissive || self.opacity_animated || self.record.tag[2] & FLAG_VERTEX_ALPHA != 0
+            || ["geometry_opacity", "alpha_cutoff", "transmission_weight"].iter().any(|name| self.record.bound(name))
+        {
+            return;
+        }
+        let opacity = self.record.get("geometry_opacity")[0];
+        let cutoff = self.record.get("alpha_cutoff")[0];
+        // Match std_opacity and the committed hit's full-coverage test.
+        if if cutoff < 0. { opacity >= 1. } else { opacity >= cutoff } {
+            self.record.tag[2] |= vork_slang::registry::FLAG_OPAQUE_BLOCKER;
+        }
     }
 
     /// A material program's record: OpenPBR defaults with the authored coverage.
@@ -527,12 +604,16 @@ impl PendingMaterial {
                 sets | 1 << (tap[1] & constants::FLAG_UV_SECOND)
             })
     }
-    /// UV-only ray candidates cannot supply these bound attribute taps.
-    pub(crate) fn attribute_coverage(&self) -> bool {
-        self.record.tag[0] == 0 && ["geometry_opacity", "alpha_cutoff"].iter().any(|name| {
+    /// Table candidates can use the compact corner record (including imported vertex alpha)
+    /// unless an opacity input reads a named attribute. Program coverage uses its shader.
+    pub(crate) fn coverage_inputs(&self) -> CoverageInputs {
+        if self.record.tag[0] != 0 { return CoverageInputs::Program; }
+        let attribute = ["geometry_opacity", "alpha_cutoff"].iter().any(|name| {
             let tap = self.record.inputs[param(name).0] & constants::MATERIAL_TAP_INDEX_MASK;
-            tap != 0 && self.taps[tap as usize - 1][1] & constants::MATERIAL_ATTRIBUTE_FLAG != 0
-        })
+            tap.checked_sub(1).and_then(|index| self.taps.get(index as usize))
+                .is_some_and(|tap| tap[1] & constants::MATERIAL_ATTRIBUTE_FLAG != 0)
+        });
+        if attribute { CoverageInputs::Attribute } else { CoverageInputs::Table }
     }
     pub(crate) fn surface_coverage(&self) -> bool {
         self.record.extra[1] > 0.
@@ -605,11 +686,17 @@ impl PendingMaterial {
         mask
     }
 
-    /// Every possible source has point-independent builtin emission and coverage.
+    pub(crate) fn install_program_emission(&mut self, rgb: [f32; 3]) {
+        let color = value_word(param("emission_color").0);
+        self.record.values[color..color+3].copy_from_slice(&rgb);
+        self.record.values[value_word(param("emission_luminance").0)] = 1.;
+        self.record.tag[2] |= vork_slang::registry::FLAG_CONSTANT_PROGRAM_EMISSION;
+    }
+    /// Every possible source has point-independent emission and coverage.
     /// Numeric emission/opacity tracks still read the current record. Layer tracks
     /// can introduce directional attenuation, so their initial zero is no proof.
     pub(crate) fn constant_source_emission(&self) -> bool {
-        !self.emits() || (self.record.tag[0] == 0
+        !self.emits() || ((self.record.tag[0] == 0 || self.record.tag[2] & vork_slang::registry::FLAG_CONSTANT_PROGRAM_EMISSION != 0)
             && self.record.tag[2] & (FLAG_VERTEX_ALPHA | vork_slang::registry::FLAG_GLTF_UNLIT) == 0
             && ["emission_color", "emission_luminance", "geometry_opacity", "alpha_cutoff",
                 "coat_weight", "fuzz_weight"].iter().all(|name| !self.record.bound(name))
@@ -635,7 +722,7 @@ impl PendingMaterial {
         }
     }
 
-    pub(crate) fn finish(self) -> Material {
+    pub(crate) fn finish(&self) -> Material {
         let value = |name| self.record.values[value_word(param(name).0)];
         let mut features = FEATURE_SPECIALIZED;
         if self.transmissive { features |= FEATURE_TRANSMISSION; }
@@ -708,6 +795,13 @@ impl PendingMaterial {
                 0
             };
         let scattering=self.scattering();
+        // A black diffuse lobe with all other scattering weights zero
+        // contributes only emission. Keep every dynamic or bound input
+        // conservative so a material edit cannot reuse an obsolete plan.
+        let black_diffuse=self.record.tag[0]==0 && self.unique.is_none() && !self.hair
+            && !self.record.bound("base_color") && self.record.get("base_color")==[0.;3]
+            && ["specular_weight","base_metalness","coat_weight","fuzz_weight","transmission_weight","subsurface_weight","thin_film_weight"]
+                .iter().all(|name| !self.record.bound(name) && self.record.get(name)[0]==0.);
         let source_emission=self.emits();
         Material {
             zero_opacity: self.zero_opacity(),
@@ -717,10 +811,18 @@ impl PendingMaterial {
             physical_hair: self.physical_hair,
             subsurface,
             scattering,
+            receives_lighting:scattering && !black_diffuse,
             features: features | FeatureMask::from(shading),
             #[cfg(test)]
             shadow_coverage: self.surface_coverage(),
             surface_coverage: self.surface_coverage(),
+            fractional_coverage: self.record.tag[2] & vork_slang::registry::FLAG_FRACTIONAL_COVERAGE != 0,
+            coverage_inputs: self.coverage_inputs(),
+            // The compact evaluator also serves ray variants without a program
+            // or named-attribute hit evaluator. Preserve their bound inputs.
+            ray_coverage_uses_corners: self.surface_coverage()
+                && (self.record.tag[2] & FLAG_VERTEX_ALPHA != 0
+                    || self.record.bound("geometry_opacity") || self.record.bound("alpha_cutoff")),
             shadow_animated: self.surface_coverage() && self.opacity_animated,
             alpha_mask: self.alpha_mask,
             dithered: self.record.extra[1]==2.,
@@ -992,7 +1094,7 @@ impl<'a> TextureInstaller<'a> {
             })
             .collect();
         let shared =
-            file_views.map(|views| frame_materials(self.r, layout, &records, &views, &samplers,false,0));
+            file_views.map(|views| frame_materials(self.r, layout, &records, &views, &samplers,false,0,false));
         Ok(MaterialTable {
             shared,
             records,
@@ -1109,7 +1211,13 @@ impl<'a> TextureInstaller<'a> {
             }
             crate::texture_source::TextureSource::Media {name,file,time} => {
                 if !self.footage.contains_key(name) {
-                    self.footage.insert(name.clone(), crate::footage::Installed::new(self.r,name,&base.join(file),time.clone(),image.srgb,image.color_space,self.fps,&self.opened)?);
+                    let path = base.join(file);
+                    let installed = crate::footage::Installed::new(self.r,name,&path,time.clone(),image.srgb,image.color_space,self.fps,&self.opened)
+                        .map_err(|error| crate::source_error(error, || {
+                            use vork_scene::v2::diagnostics::{file_reference, member};
+                            file_reference(&format!("{}.file", member("images", name)), &file.to_string_lossy(), &path)
+                        }, |error| error))?;
+                    self.footage.insert(name.clone(), installed);
                 }
                 self.footage[name].view.clone().into()
             }
@@ -1358,7 +1466,7 @@ impl<'a> TextureInstaller<'a> {
             usage,
             view_formats: &[],
         });
-        self.r.queue.write_texture(
+        self.r.uploads.write_texture(
             texture.as_image_copy(),
             texels,
             wgpu::TexelCopyBufferLayout {
@@ -1748,7 +1856,8 @@ pub(crate) fn install_gltf(
         | u32::from(alpha) * FLAG_VERTEX_ALPHA
         | constants::FLAG_VERTEX_COLOR
         | if unlit { vork_slang::registry::FLAG_GLTF_UNLIT } else { 0 };
-    if b.record.inputs[..OPENPBR.len()].iter().any(|v| v & constants::MATERIAL_TAP_INDEX_MASK != 0) {
+    // An occlusion-only texture varies across covered samples too.
+    if b.record.inputs[..=OCCLUSION_INPUT].iter().any(|v| v & constants::MATERIAL_TAP_INDEX_MASK != 0) {
         b.record.tag[2] |= vork_slang::registry::FLAG_SAMPLE_MATERIAL;
     }
     let mut pending = PendingMaterial {
@@ -1775,6 +1884,7 @@ pub(crate) fn install_gltf(
     };
     if blend || alpha_mode == AlphaMode::Mask {pending.integrate_opacity(None,pending.transmissive,false);}
     if alpha_mode == AlphaMode::Mask && !pending.transmissive {pending.record.extra[1]=3.;}
+    pending.install_builtin_blocker();
     Ok(pending)
 }
 
@@ -2676,7 +2786,7 @@ pub(crate) fn openpbr_values(
     b.record.extra[0] = f32::from_bits(material.priority as u32);
     let name = name.unwrap_or("default OpenPBR");
     ensure!(
-        material.program == "std/openpbr",
+        material.implementation() == ::vork_scene::v2::MaterialImplementation::OpenPbr,
         "material {name}: install program materials through programs.rs"
     );
     for input in animated.iter().filter(|input| !OpenPbrParam::find(input).is_some_and(|p| p.approximated)) {
@@ -2794,30 +2904,121 @@ pub(crate) fn openpbr_values(
 /// An authored or default std/openpbr material as a record with its textures in the scene
 /// table. No per-object override carries any of it. `animated` names the inputs tracks
 /// write: they reserve blending, transmission or shader features, and keep the record distinct.
+/// Facts consulted before the material table exists, alongside the final draw features.
+#[derive(PartialEq)]
+pub(crate) struct OpenPbrFacts {
+    material: Material,
+    receiver: u32,
+    constant_emission: bool,
+    spatial_subsurface: bool,
+    previs_path: bool,
+    spectral: bool,
+    header: [u32; 4],
+    extra: [u32; 4],
+    input_modes: [u32; constants::MATERIAL_INPUT_WORDS],
+}
+
+pub(crate) enum BindingSignature {
+    OpenPbr(Box<OpenPbrFacts>),
+    Program(std::sync::Arc<vork_slang::Program>, crate::programs::ProgramFacts, Vec<usize>),
+}
+
+type InputValues = std::collections::BTreeMap<String, serde_json::Value>;
+
+fn input_values(material: &vork_scene::v2::Material) -> Result<InputValues> {
+    material.inputs.iter().map(|(key, value)| Ok((key.clone(), serde_json::to_value(value)?))).collect()
+}
+
+impl BindingSignature {
+    pub(crate) fn edit(&self, before: &vork_scene::v2::Material, next: &vork_scene::v2::Scene, name: &str, installed_words: impl FnOnce(usize) -> Vec<u32>) -> Result<Option<Vec<u32>>> {
+        match self {
+            Self::OpenPbr(installed) => {
+                let (facts, words) = static_openpbr(next, name)?;
+                Ok((**installed == facts).then_some(words))
+            }
+            Self::Program(program, installed, unit_alpha_words) => {
+                let values = input_values(&next.materials[name])?;
+                let words = program.inputs.effect_words(&values, &Default::default())?;
+                if *installed != crate::programs::ProgramFacts::from_probe(&program.effect_probe()?, &words, unit_alpha_words) { return Ok(None); }
+                let pack = |values: &InputValues| program.inputs.pack(values, |_,_| Ok(0));
+                let mut words = installed_words(program.inputs.words);
+                // Preserve installed resource addresses outside the changed numeric inputs.
+                for ((word, old), new) in words.iter_mut().zip(pack(&input_values(before)?)?).zip(pack(&values)?) {
+                    if old != new { *word = new; }
+                }
+                Ok(Some(words))
+            }
+        }
+    }
+}
+
+fn static_openpbr(scene: &vork_scene::v2::Scene, name: &str) -> Result<(OpenPbrFacts, Vec<u32>)> {
+    let tracks = Default::default();
+    // The caller has compared the resource bindings. No image decoding or
+    // descriptor lookup is needed to evaluate constant input words.
+    let values = openpbr_values(scene, Some(name), &tracks, |_| Ok(0))?;
+    let spatial_subsurface = values.spatial_subsurface();
+    let previs_path = values.previs_requires_path(&tracks);
+    let pending = openpbr_pending_unreported(scene, Some(name), &tracks, values);
+    let record = pending.record;
+    let facts = openpbr_facts(&pending, spatial_subsurface, previs_path, openpbr_spectral(&scene.materials[name], &tracks));
+    Ok((facts, record.values.iter().map(|v| v.to_bits()).collect()))
+}
+
+pub(crate) fn openpbr_spectral(material: &vork_scene::v2::Material, varying: &std::collections::BTreeSet<String>) -> bool {
+    let active = |field: &str| varying.contains(field) || match material.inputs.get(field) {
+        None => false, Some(vork_scene::v2::Input::Number(v)) => *v != 0., _ => true,
+    };
+    active("transmission_weight") && active("transmission_dispersion_scale")
+}
+
+fn openpbr_facts(pending: &PendingMaterial, spatial_subsurface: bool, previs_path: bool, spectral: bool) -> OpenPbrFacts {
+    let record = &pending.record;
+    OpenPbrFacts {
+        receiver: pending.emission_receiver_mask(),
+        constant_emission: pending.constant_source_emission(),
+        spectral,
+        spatial_subsurface, previs_path,
+        header: record.tag, extra: record.extra.map(f32::to_bits), input_modes: record.inputs.map(|word| {
+            // Different images can share a tap in the descriptor-free edit probe.
+            // The authored resource comparison already proves the actual binding.
+            let mask = constants::MATERIAL_TAP_INDEX_MASK;
+            (word & !mask) | u32::from(word & mask != 0)
+        }),
+        material: pending.finish(),
+    }
+}
+
 pub(crate) fn install_openpbr(
     t: &mut TextureInstaller,
     scene: &::vork_scene::v2::Scene,
     name: Option<&str>,
     base: &Path,
     animated: &std::collections::BTreeSet<String>,
-) -> Result<PendingMaterial> {
+    editable: bool,
+) -> Result<(PendingMaterial, Option<BindingSignature>)> {
     let values = openpbr_values(scene, name, animated, |image| {
         let image_def = &scene.images[image];
         let (view, sampler) = t.scene_image(image, image_def, base)?;
         Ok(t.slot(view, sampler))
     })?;
-    Ok(openpbr_pending(scene, name, animated, values))
+    let spatial_subsurface = values.spatial_subsurface();
+    let previs_path = values.previs_requires_path(animated);
+    let pending = openpbr_pending(scene, name, animated, values);
+    let signature = name.filter(|_| editable).map(|name| BindingSignature::OpenPbr(Box::new(openpbr_facts(
+        &pending, spatial_subsurface, previs_path, openpbr_spectral(&scene.materials[name], animated),
+    ))));
+    Ok((pending, signature))
 }
 
-pub(crate) fn openpbr_pending(
+pub(crate) fn openpbr_warnings(
     scene: &::vork_scene::v2::Scene,
-    name: Option<&str>,
+    name: &str,
     animated: &std::collections::BTreeSet<String>,
-    values: OpenPbrRecord,
-) -> PendingMaterial {
+) -> Vec<crate::warnings::RenderWarning> {
     // Approximation-only inputs never reach the GPU table or change its layout.
     // Conservatively warn for varying values; a zero attribute factor is neutral.
-    let material = name.and_then(|name| scene.materials.get(name));
+    let material = scene.materials.get(name);
     let nonzero = |input: &::vork_scene::v2::Input| match input {
         ::vork_scene::v2::Input::Number(x) => *x != 0.,
         ::vork_scene::v2::Input::Vector(v) => v.iter().any(|x| *x != 0.),
@@ -2832,12 +3033,36 @@ pub(crate) fn openpbr_pending(
         .filter(|p| animated.contains(p.name)
             || material.and_then(|m| m.inputs.get(p.name)).is_some_and(nonzero))
         .map(|p| p.name).collect();
-    if !approximated.is_empty() {
-        let material_name = name.unwrap_or("default OpenPBR");
-        crate::warnings::approximated("openpbr_approximation",
-            serde_json::json!({"material":material_name,"inputs":approximated}),
-            format!("material {material_name}: OpenPBR approximation for {}; using Lambert diffuse and Beer-only transmission without interior scattering", approximated.join(", ")));
+    if approximated.is_empty() {
+        return Vec::new();
     }
+    vec![crate::warnings::RenderWarning {
+        code: "openpbr_approximation",
+        requested: serde_json::json!({"material":name,"inputs":approximated}),
+        dropped: format!("material {name}: OpenPBR approximation for {}; using Lambert diffuse and Beer-only transmission without interior scattering", approximated.join(", ")),
+    }]
+}
+
+pub(crate) fn openpbr_pending(
+    scene: &::vork_scene::v2::Scene,
+    name: Option<&str>,
+    animated: &std::collections::BTreeSet<String>,
+    values: OpenPbrRecord,
+) -> PendingMaterial {
+    if let Some(name) = name {
+        crate::warnings::refreshable(crate::warnings::WarningSource::OpenPbr(name.to_owned()),
+            openpbr_warnings(scene, name, animated));
+    }
+    openpbr_pending_unreported(scene, name, animated, values)
+}
+
+fn openpbr_pending_unreported(
+    scene: &::vork_scene::v2::Scene,
+    name: Option<&str>,
+    animated: &std::collections::BTreeSet<String>,
+    values: OpenPbrRecord,
+) -> PendingMaterial {
+    let material = name.and_then(|name| scene.materials.get(name));
     let record = values.builder.record;
     let mut pending = PendingMaterial {
         uv_sources: [0, 1],
@@ -2876,6 +3101,7 @@ pub(crate) fn openpbr_pending(
         pending.integrate_opacity(material.and_then(|m|m.opacity), values.transmissive, false);
     }
     if pending.record.tag[0]==0 && pending.record.get("alpha_cutoff")[0]>=0. && !pending.record.bound("alpha_cutoff") && !animated.contains("alpha_cutoff") && !pending.transmissive {pending.record.extra[1]=3.;}
+    pending.install_builtin_blocker();
     pending
 }
 
@@ -3125,17 +3351,18 @@ fn dielectric_spills_preserve_records_and_return_every_slot() -> Result<()> {
     let mut installer=TextureInstaller::new(&r,&images);
     let material_layout=r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:None,entries:&crate::pipelines::material_entries(false)});
     let table=installer.table(&material_layout,vec![0;16],true)?;
-    let materials=table.frame_with_images(&r,&[],0);
+    let materials=table.frame_with_images(&r,&[],0,false);
     let output_layout=r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:None,entries:&[crate::pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})]});
     let buffer=|label,size,usage|crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some(label),size,usage,mapped_at_creation:false});
     let output=buffer("interior test results",128,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
     let readback=buffer("interior test readback",128+materials.shader_errors.size(),wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ);
     let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&output_layout,entries:&[entry(0,output.as_entire_binding())]});
     let layout=r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:None,bind_group_layouts:&[Some(&output_layout),Some(&material_layout)],immediate_size:0});
-    let source=r#"import path_boundary;
+    let source=r#"import vork_constants;
+import path_boundary;
 [[vk::binding(0,0)]] RWStructuredBuffer<uint> results : register(u0);
 [shader("compute")][numthreads(32,1,1)] void interior_test(uint3 id:SV_DispatchThreadID) {
-    PathOccupancy<8> state={};uint good=1u;let count=17u+id.x;
+    PathOccupancy<REG_PATH_BOUNDED_BOUNDARIES+1u> state={};uint good=1u;let count=17u+id.x;
     for(uint repeat=0u;repeat<4u;repeat++) {
         for(uint i=0u;i<count;i++) {
             var b=path_air();b.object=id.x*64u+i;b.ior=1.+float(i)/64.;b.reference_ior=b.ior;
@@ -3179,5 +3406,44 @@ fn dielectric_spills_preserve_records_and_return_every_slot() -> Result<()> {
     let groups=(heap.len()-2)/(1+32*vork_slang::registry::PATH_BOUNDARY_NODE_WORDS as usize);
     assert_eq!(heap[0] as usize,groups);
     assert!(heap[2..2+groups].iter().all(|&word|word==0),"completed invocations leaked interior slots");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn phased_programs_keep_their_material_prefix() -> Result<()> {
+    let renderer = crate::test_renderer()?;
+    let fixture = include_str!("../tests/fixtures/phased-grouping.json");
+    let surface = "struct Inputs {float3 base_color;}; Closure surface(ShadingContext ctx, Inputs i) {Closure c={}; c.base_color=i.base_color;";
+    for (body, flag, prefix) in [
+        ("return c;} Closure lit(ShadingContext ctx, Inputs i, Lighting l) {return unlit(i.base_color);}",
+            vork_slang::registry::FLAG_LIT_HOOK, 3),
+        ("c.transmission_weight=1.; c.specular_ior=1.62; return c;}",
+            vork_slang::registry::FLAG_CONSTANT_BOUNDARY, 10),
+    ] {
+        let mut document: serde_json::Value = serde_json::from_str(fixture)?;
+        document["programs"] = serde_json::json!({"paint":{"source":format!("{surface}{body}")}});
+        document["materials"]["cards_surface"]["program"] = "paint".into();
+        let scene = crate::test_scene(document, Path::new("."))?;
+        let installed = renderer.install(scene, Path::new("."))?;
+        let table = &installed.material_table.records;
+        let words: &[u32] = bytemuck::cast_slice(table);
+        let block = |object: usize| {
+            let slot = installed.objects[object].material_index[0] as usize;
+            let start = slot * std::mem::size_of::<MaterialRecord>();
+            let record: MaterialRecord = bytemuck::pod_read_unaligned(
+                &table[start..start + std::mem::size_of::<MaterialRecord>()]);
+            assert_ne!(record.tag[2] & flag, 0);
+            let inputs = record.tag[3] as usize;
+            (inputs, &words[inputs - prefix..inputs + 3])
+        };
+        let (ordinary, expected) = block(0);
+        for object in [1, 2] {
+            let (phased, actual) = block(object);
+            assert_ne!(ordinary, phased);
+            assert_eq!(actual, expected, "material prefix and inputs for object {object}");
+        }
+    }
     Ok(())
 }

@@ -8,9 +8,11 @@ import variant;
 #define VORK_ATTRIBUTES 0
 #endif
 __exported import vork_material_table;
+// One-based destination of the accepted camera hit in the material output table.
+static uint material_output_offset=0u;
 uint material_record(uint object) {return objects[object].material_index;}
 MaterialUv material_uv(Varying v) {
-    let uv1=select(abs(v.TANGENT.w)>=2.,float2(0.),v.TEXCOORD_1);
+    let uv1=v.TEXCOORD_1;
     return material_uv(v,ddx(v.TEXCOORD_0),ddy(v.TEXCOORD_0),ddx(uv1),ddy(uv1));
 }
 // Explicit footprints: raster derivatives or a ray hit's pixel footprint.
@@ -47,7 +49,7 @@ MaterialUv material_uv(Varying v, float2 dx0, float2 dy0, float2 dx1, float2 dy1
 #endif
 #endif
     material_instance_attributes(objects[v.object].reserved);
-    let uv1=select(abs(v.TANGENT.w)>=2.,float2(0.),v.TEXCOORD_1);
+    let uv1=v.TEXCOORD_1;
     return MaterialUv(v.TEXCOORD_0,uv1,dx0,dy0,dx1,dy1,filter);
 }
 float material_opacity<V:IVariant>(Varying v, MaterialUv m) {return material_alpha<V>(material_record(v.object),m,v.COLOR_0.a);}
@@ -57,9 +59,10 @@ bool material_varying_opacity<V:IVariant>(uint material, float3 alpha) {
 }
 // glTF occlusion: linear red-channel visibility at the record's strength, indirect light only.
 float material_occlusion<V:IVariant>(Varying v, MaterialUv m) {
-    let r=material_record(v.object);let b=material_byte<V>(r,MATERIAL_OCCLUSION);
-    if ((b&15u)==0u) {return 1.;}
-    return lerp(1.,material_sample(material_tap(r,b&15u,m)).r,material_records[r].extra.z);
+    let r=material_record(v.object);
+    let tap=material_byte<V>(r,MATERIAL_OCCLUSION)&REG_MATERIAL_TAP_INDEX_MASK;
+    if (tap==0u) {return 1.;}
+    return lerp(1.,material_sample(material_tap(r,tap,m)).r,material_records[r].extra.z);
 }
 
 // Current local bounds enclose every triangle used by raster and ray queries.

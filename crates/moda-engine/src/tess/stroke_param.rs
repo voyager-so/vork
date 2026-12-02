@@ -7,9 +7,9 @@
 //!   centreline, as a fraction of its sub-path's length (each sub-path runs
 //!   0 → 1 from its start, as Illustrator's compound paths do). On a closed
 //!   sub-path, a triangle straddling the start/end seam has its low values
-//!   lifted by 1 so it interpolates through the seam instead of back across
-//!   the whole ramp; the shader wraps values past 1 (`along − 1`), so the seam
-//!   is the hard edge Illustrator draws at a closed path's start.
+//!   lifted by 1 so it interpolates through the seam. All three values are
+//!   then negated to mark the seam triangle. Paint decodes the sign before
+//!   wrapping the seam, whose hard edge lies at the closed path's start.
 //! - `across` — 0 on the stroke's left edge (walking the path's direction),
 //!   1 on its right, measured against the stroke's own extent at that arc
 //!   length: the signed perpendicular offsets of the tessellation's vertices,
@@ -18,8 +18,8 @@
 //!   outline) stretches the ramp over its local width, as Illustrator does.
 //!
 //! The coordinates ride a third vertex stream (`TessellatedGeometry::
-//! stroke_uv`), which only the path-gradient pipeline reads; fill vertices
-//! carry zeros.
+//! stroke_uv`), consumed by along/across gradients and programmed paints.
+//! Fill vertices carry zeros.
 
 use super::moda_engine_path_types::PathCmd;
 use super::{Contour, PathClosure, PathContours};
@@ -171,71 +171,96 @@ struct Foot {
     d: f64,
 }
 
-/// A uniform grid over the segments' boxes: the nearest segment to a point is
-/// found ring by ring outward from its cell.
-struct Grid {
+/// Bounding-volume hierarchy with one leaf entry per segment.
+struct SegmentIndex {
     segs: Vec<Seg>,
-    origin: [f64; 2],
-    cell: f64,
-    cols: usize,
-    rows: usize,
-    cells: Vec<Vec<u32>>,
+    nodes: Vec<SegmentNode>,
 }
 
-impl Grid {
-    fn new(line: &Centerline) -> Option<Grid> {
+struct SegmentNode {
+    bounds: [f64; 4],
+    span: std::ops::Range<usize>,
+    children: Option<[usize; 2]>,
+}
+
+impl SegmentIndex {
+    fn new(line: &Centerline) -> Option<Self> {
         let mut segs = Vec::new();
-        for (i, sub) in line.subs.iter().enumerate() {
-            for k in 1..sub.pts.len() {
-                segs.push(Seg {
-                    a: sub.pts[k - 1],
-                    b: sub.pts[k],
-                    sub: i,
-                    s0: sub.cum[k - 1],
-                });
+        for (sub, path) in line.subs.iter().enumerate() {
+            for (points, &s0) in path.pts.windows(2).zip(&path.cum) {
+                segs.push(Seg { a: points[0], b: points[1], sub, s0 });
             }
         }
         if segs.is_empty() {
             return None;
         }
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for s in &segs {
-            for p in [s.a, s.b] {
-                lo = [lo[0].min(p[0]), lo[1].min(p[1])];
-                hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+        let mut nodes = Vec::new();
+        Self::build(&mut segs, &mut nodes, 0);
+        Some(Self { segs, nodes })
+    }
+
+    fn build(segs: &mut [Seg], nodes: &mut Vec<SegmentNode>, start: usize) -> usize {
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut centers = bounds;
+        for seg in segs.iter() {
+            for p in [seg.a, seg.b] {
+                for axis in 0..2 {
+                    bounds[axis] = bounds[axis].min(p[axis]);
+                    bounds[axis + 2] = bounds[axis + 2].max(p[axis]);
+                }
+            }
+            for axis in 0..2 {
+                let middle = seg.a[axis].midpoint(seg.b[axis]);
+                centers[axis] = centers[axis].min(middle);
+                centers[axis + 2] = centers[axis + 2].max(middle);
             }
         }
-        let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-6);
-        // About as many cells as segments, at most 256 a side.
-        let side = ((segs.len() as f64).sqrt().ceil() as usize).clamp(1, 256);
-        let cell = extent / side as f64;
-        let cols = (((hi[0] - lo[0]) / cell).floor() as usize + 1).min(257);
-        let rows = (((hi[1] - lo[1]) / cell).floor() as usize + 1).min(257);
-        let mut cells = vec![Vec::new(); cols * rows];
-        let at = |v: f64, o: f64, n: usize| (((v - o) / cell).floor().max(0.0) as usize).min(n - 1);
-        for (i, s) in segs.iter().enumerate() {
-            let (c0, c1) = (
-                at(s.a[0].min(s.b[0]), lo[0], cols),
-                at(s.a[0].max(s.b[0]), lo[0], cols),
-            );
-            let (r0, r1) = (
-                at(s.a[1].min(s.b[1]), lo[1], rows),
-                at(s.a[1].max(s.b[1]), lo[1], rows),
-            );
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    cells[r * cols + c].push(i as u32);
+        let index = nodes.len();
+        nodes.push(SegmentNode { bounds, span: start..start + segs.len(), children: None });
+        if segs.len() > 8 {
+            let axis = usize::from(centers[3] - centers[1] > centers[2] - centers[0]);
+            let middle = |s: &Seg| s.a[axis].midpoint(s.b[axis]);
+            let mid = segs.len() / 2;
+            segs.select_nth_unstable_by(mid, |a, b| middle(a).total_cmp(&middle(b)));
+            let (left, right) = segs.split_at_mut(mid);
+            let left = Self::build(left, nodes, start);
+            let right = Self::build(right, nodes, start + mid);
+            nodes[index].children = Some([left, right]);
+        }
+        index
+    }
+
+    fn box_distance(&self, index: usize, [x, y]: [f64; 2]) -> f64 {
+        let [x0, y0, x1, y1] = self.nodes[index].bounds;
+        (x0 - x).max(x - x1).max(0.0).hypot((y0 - y).max(y - y1).max(0.0))
+    }
+
+    fn visit(
+        &self,
+        index: usize,
+        p: [f64; 2],
+        limit: &mut f64,
+        emit: &mut impl FnMut(f64, Foot, &mut f64),
+    ) {
+        if self.box_distance(index, p) > *limit {
+            return;
+        }
+        if let Some([a, b]) = self.nodes[index].children {
+            let (near, far) = if self.box_distance(a, p) <= self.box_distance(b, p) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            self.visit(near, p, limit, emit);
+            self.visit(far, p, limit, emit);
+        } else {
+            for i in self.nodes[index].span.clone() {
+                let (distance, foot) = self.foot_on(i, p);
+                if distance <= *limit {
+                    emit(distance, foot, limit);
                 }
             }
         }
-        Some(Grid {
-            segs,
-            origin: lo,
-            cell,
-            cols,
-            rows,
-            cells,
-        })
     }
 
     fn foot_on(&self, i: usize, p: [f64; 2]) -> (f64, Foot) {
@@ -267,66 +292,45 @@ impl Grid {
         )
     }
 
-    fn nearest(&self, p: [f64; 2]) -> Foot {
-        self.nearest_near(p, None)
+    fn closest(&self, p: [f64; 2]) -> (f64, Foot) {
+        let mut best = f64::INFINITY;
+        let mut answer = Foot { sub: 0, s: 0.0, d: 0.0 };
+        self.visit(0, p, &mut best, &mut |distance, foot, best| {
+            if distance < *best || foot_order(foot, answer).is_lt() {
+                *best = distance;
+                answer = foot;
+            }
+        });
+        (best, answer)
     }
 
-    /// The closest centreline point to `p`. Points within [`TIE`] of the
-    /// closest (an inner join's vertex sits as near one leg as the other)
-    /// resolve toward `near` — the arc position of the triangle the vertex
-    /// belongs to — so a triangle measures against the leg it lies along.
-    fn nearest_near(&self, p: [f64; 2], near: Option<Foot>) -> Foot {
-        // A wide cap on a short (or zero-length) subpath can be arbitrarily far outside the
-        // segment grid. Start at the closest grid cell, but measure every foot against p.
-        let last_col = self.cols as i64 - 1;
-        let last_row = self.rows as i64 - 1;
-        let cell_at = |axis: usize, last| {
-            (((p[axis] - self.origin[axis]) / self.cell).floor() as i64).clamp(0, last)
-        };
-        let cx = cell_at(0, last_col);
-        let cy = cell_at(1, last_row);
-        let mut found: Vec<(f64, Foot)> = Vec::new();
-        let mut best = f64::INFINITY;
-        let max_ring = cx.max(last_col - cx).max(cy).max(last_row - cy);
-        for ring in 0..=max_ring {
-            // Every point in a cell `ring` away is at least (ring − 1) cells from p.
-            if (ring - 1) as f64 * self.cell > best + TIE {
-                break;
-            }
-            for r in (cy - ring).max(0)..=(cy + ring).min(last_row) {
-                let mut visit = |c: i64| {
-                    for &i in &self.cells[r as usize * self.cols + c as usize] {
-                        let (dist, foot) = self.foot_on(i as usize, p);
-                        best = best.min(dist);
-                        found.push((dist, foot));
-                    }
-                };
-                if (r - cy).abs() == ring {
-                    for c in (cx - ring).max(0)..=(cx + ring).min(last_col) {
-                        visit(c);
-                    }
-                } else {
-                    if cx >= ring { visit(cx - ring); }
-                    if cx + ring <= last_col { visit(cx + ring); }
-                }
-            }
-        }
-        let gap = |f: &Foot| match near {
-            Some(n) if n.sub == f.sub => (f.s - n.s).abs(),
-            Some(_) => f64::INFINITY,
-            None => 0.0,
-        };
-        found
-            .into_iter()
-            .filter(|(d, _)| *d <= best + TIE)
-            .min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1)).then(a.0.total_cmp(&b.0)))
-            .map(|(_, f)| f)
-            .unwrap_or(Foot {
-                sub: 0,
-                s: 0.0,
-                d: 0.0,
-            })
+    fn nearest(&self, p: [f64; 2]) -> Foot {
+        self.closest(p).1
     }
+
+    /// Among vertices within TIE of the nearest foot, prefer the incident
+    /// leg of the triangle. The second traversal needs no candidate array.
+    fn nearest_near(&self, p: [f64; 2], near: Option<Foot>) -> Foot {
+        let (best, mut answer) = self.closest(p);
+        let Some(near) = near else { return answer; };
+        let gap = |f: Foot| if near.sub == f.sub { (f.s - near.s).abs() } else { f64::INFINITY };
+        let mut answer_distance = best;
+        self.visit(0, p, &mut (best + TIE), &mut |distance, foot, _| {
+            if gap(foot).total_cmp(&gap(answer))
+                .then(distance.total_cmp(&answer_distance))
+                .then(foot_order(foot, answer))
+                .is_lt()
+            {
+                answer = foot;
+                answer_distance = distance;
+            }
+        });
+        answer
+    }
+}
+
+fn foot_order(a: Foot, b: Foot) -> std::cmp::Ordering {
+    a.sub.cmp(&b.sub).then(a.s.total_cmp(&b.s))
 }
 
 /// Distances (px) closer than this to the nearest count as ties.
@@ -432,7 +436,7 @@ const MIN_EDGE: f64 = 1.5;
 const WIDTH_RATIO: f64 = 1.02;
 
 struct Emit<'a> {
-    grid: &'a Grid,
+    index: &'a SegmentIndex,
     line: &'a Centerline,
     extents: &'a Extents,
     positions: Vec<f32>,
@@ -475,7 +479,7 @@ impl Emit<'_> {
             self.budget -= 3;
             let (a, b, c) = (v[k], v[(k + 1) % 3], v[(k + 2) % 3]);
             let m = [(a.0[0] + b.0[0]) / 2.0, (a.0[1] + b.0[1]) / 2.0];
-            let mf = self.grid.nearest_near(m, Some(near));
+            let mf = self.index.nearest_near(m, Some(near));
             self.triangle([a, (m, mf), c], near, depth + 1);
             self.triangle([(m, mf), b, c], near, depth + 1);
             return;
@@ -498,17 +502,16 @@ impl Emit<'_> {
             self.types.push(1.0);
             self.uv.extend([along as f32, across as f32]);
         }
-        // A closed sub-path's seam: a triangle across it interpolates through
-        // the start (values past 1 wrap in the shader) instead of back over
-        // the whole ramp.
+        // A closed seam triangle interpolates over a short unwrapped interval
+        // around 1. Negate the whole interval to distinguish it from ordinary
+        // UVs, which can overshoot 1 slightly during raster interpolation.
         if v.iter().all(|(_, f)| f.sub == v[0].1.sub) && self.line.subs[v[0].1.sub].closed {
             let a = [self.uv[start], self.uv[start + 2], self.uv[start + 4]];
             let (lo, hi) = (a[0].min(a[1]).min(a[2]), a[0].max(a[1]).max(a[2]));
             if hi - lo > 0.5 {
-                for j in 0..3 {
-                    if a[j] < 0.5 {
-                        self.uv[start + 2 * j] += 1.0;
-                    }
+                for (j, along) in a.into_iter().enumerate() {
+                    let unwrapped = if along < 0.5 { along + 1.0 } else { along };
+                    self.uv[start + 2 * j] = -unwrapped;
                 }
             }
         }
@@ -531,21 +534,21 @@ pub fn stroke_uv(
 ) -> Option<TessellatedGeometry> {
     let n = geometry.vertex_types.len();
     let first = geometry.vertex_types.iter().position(|t| *t > 0.5)?;
-    let grid = Grid::new(line)?;
+    let index = SegmentIndex::new(line)?;
     let at = |v: usize| {
         [
             geometry.positions[2 * v] as f64,
             geometry.positions[2 * v + 1] as f64,
         ]
     };
-    let feet: Vec<Foot> = (first..n).map(|v| grid.nearest(at(v))).collect();
+    let feet: Vec<Foot> = (first..n).map(|v| index.nearest(at(v))).collect();
     let extents = if uniform {
         Extents::uniform(line, &feet)
     } else {
         Extents::new(line, &feet)
     };
     let mut emit = Emit {
-        grid: &grid,
+        index: &index,
         line,
         extents: &extents,
         positions: geometry.positions[..2 * first].to_vec(),
@@ -560,8 +563,8 @@ pub fn stroke_uv(
             (p[0][0] + p[1][0] + p[2][0]) / 3.0,
             (p[0][1] + p[1][1] + p[2][1]) / 3.0,
         ];
-        let near = grid.nearest(centroid);
-        let tri = p.map(|q| (q, grid.nearest_near(q, Some(near))));
+        let near = index.nearest(centroid);
+        let tri = p.map(|q| (q, index.nearest_near(q, Some(near))));
         emit.triangle(tri, near, 0);
         v += 3;
     }
@@ -573,6 +576,7 @@ pub fn stroke_uv(
         bounds: geometry.bounds,
         fill_dropped: geometry.fill_dropped.clone(),
         stroke_dropped: geometry.stroke_dropped.clone(),
+        stroke_warning: geometry.stroke_warning,
         stroke_uv: emit.uv,
     })
 }
@@ -582,10 +586,8 @@ pub fn stroke_uv(
 /// vertices anyway.
 pub const CENTERLINE_TOLERANCE: f64 = 0.1;
 
-/// `geometry` re-emitted by [`stroke_uv`] against the centreline `line`
-/// builds, when
-/// `node`'s top stroke is a linear or radial gradient laid along or across it
-/// (and the stream is not there yet); else `geometry` itself.
+/// Annotate `geometry` against the centreline built by `line` when the
+/// stroke paint needs coordinates and the stream is not there yet.
 pub fn with_stroke_uv(
     geometry: std::sync::Arc<TessellatedGeometry>,
     node: &moda_scene::types::RawNode,
@@ -601,8 +603,7 @@ pub fn with_stroke_uv(
     }
 }
 
-/// Whether `node`'s top stroke is a visible linear or radial gradient laid
-/// along or across it.
+/// Whether `node`'s top stroke reads along/across coordinates.
 pub fn needs_stroke_uv(node: &moda_scene::types::RawNode) -> bool {
     if moda_scene::paint::with_top_stroke(node, |s| s.is_some_and(|s|
         matches!(s.paint, moda_scene::paint::Paint::Program(p) if p.stroke_uv))) {
@@ -685,6 +686,42 @@ mod tests {
     }
 
     #[test]
+    fn cap_style_and_dashes_keep_the_subpath_coordinate() {
+        use crate::tess::moda_engine_path_types::{FillRule, LineCap, LineJoin, StrokeAlign};
+        use crate::tess::{sampled_dash::DashPattern, tessellator::tessellate_with_pattern_cached};
+
+        let points = [
+            PathCmd::Move { x: 0.0, y: 0.0 },
+            PathCmd::Line { x: 100.0, y: 0.0 },
+        ];
+        // Native dash units are scaled by stroke width / 2.
+        let dashes = [5.0, 5.0];
+        for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+            for dash in [None, Some(DashPattern::Static(&dashes))] {
+                let band = tessellate_with_pattern_cached(
+                    &points, 8.0, false, None, dash, 0.0, cap, LineJoin::Miter,
+                    FillRule::NonZero, StrokeAlign::Center, true,
+                );
+                let mut first = 1.0f32;
+                let mut last = 0.0f32;
+                for (p, uv) in band.positions.chunks_exact(2).zip(band.stroke_uv.chunks_exact(2)) {
+                    let expected = (p[0] / 100.0).clamp(0.0, 1.0);
+                    assert!((uv[0] - expected).abs() < 1e-6, "{cap:?}, {p:?}: {uv:?}");
+                    first = first.min(uv[0]);
+                    last = last.max(uv[0]);
+                }
+                assert_eq!((first, last), (0.0, 1.0), "{cap:?}");
+                for endpoint in [0.0, 100.0] {
+                    assert!(
+                        band.positions.chunks_exact(2).any(|p| p[0] == endpoint),
+                        "{cap:?} must retain the cap/body boundary at {endpoint}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn zero_length_segment_parameterizes_its_cap() {
         let line = centerline(
             &[PathCmd::Move { x: 4.0, y: 3.0 }, PathCmd::Line { x: 4.0, y: 3.0 }],
@@ -706,9 +743,10 @@ mod tests {
         let line = centerline(&cmds, true, CENTERLINE_TOLERANCE);
         let g = geometry(&[[2.0, -2.0], [-2.0, 2.0], [-2.0, 10.0]]);
         let uv = stroke_uv(&g, &line, true).unwrap().stroke_uv;
-        // (2, -2) is 2 px along (0.005); (-2, 10) sits on the last side, 10 px before the end (0.975): lifted to 1.005.
-        assert!((uv[0] - 1.005).abs() < 1e-4, "{uv:?}");
-        assert!(uv[4] > 0.9 && uv[4] < 1.0, "{uv:?}");
+        // (2, -2) unwraps from 0.005 to 1.005. (-2, 10) stays at 0.975.
+        // The full interval is negated to distinguish it from open endpoints.
+        assert!((uv[0] + 1.005).abs() < 1e-4, "{uv:?}");
+        assert!((uv[4] + 0.975).abs() < 1e-4, "{uv:?}");
     }
 
     #[test]

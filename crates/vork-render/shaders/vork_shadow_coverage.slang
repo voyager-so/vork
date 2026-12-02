@@ -9,9 +9,6 @@ public float candidate_scalar_opacity(uint r, float alpha) {
     if (material_records[r].extra.y==0.) {return 1.;}
     return alpha;
 }
-public float shadow_opacity(uint r, MaterialUv m, float vertex_alpha) {
-    return candidate_scalar_opacity(r,material_alpha(r,m,vertex_alpha));
-}
 public bool coverage_accepts(float opacity, uint2 seed, uint sample_index, uint sample_count, uint stream=REG_SAMPLING_STREAM_SHADOW_ALPHA) {
     if (opacity>=1.) {return true;}
     if (opacity<=0.) {return false;}

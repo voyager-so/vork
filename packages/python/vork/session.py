@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import threading
 from typing import Any, Mapping, Optional, Sequence, Union
 
 from ._call_keys import CALL_KEYS as _CALL_KEYS
@@ -40,8 +41,10 @@ class Session:
                 f"vork executable not found: {executable!r}. Add the directory containing "
                 "vork to PATH (for example, export PATH=\"$HOME/.local/bin:$PATH\"), "
                 "or set VORK_BIN to the full path to the vork executable.") from None
+        self._lock = threading.Lock()
         self._next = 1
         self._closed = False
+        self._terminal_error: Optional[str] = None
 
     def __enter__(self):
         return self
@@ -103,28 +106,36 @@ class Session:
 
     def close(self) -> None:
         """Release the document and end the worker."""
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._request(op='close', _closing=True)
-        finally:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
-                if self._process.stdin:
-                    try:
-                        self._process.stdin.close()
-                    except BrokenPipeError:
-                        pass  # The worker may already have exited.
+                if self._terminal_error is None:
+                    self._exchange(op='close')
             finally:
                 try:
-                    if self._process.stdout:
-                        self._process.stdout.close()
+                    if self._process.stdin:
+                        try:
+                            self._process.stdin.close()
+                        except BrokenPipeError:
+                            pass  # The worker may already have exited.
                 finally:
-                    self._process.wait()
+                    try:
+                        if self._process.stdout:
+                            self._process.stdout.close()
+                    finally:
+                        self._process.wait()
 
-    def _request(self, _closing: bool = False, **body: Any) -> dict:
-        if self._closed and not _closing:
-            raise RuntimeError('vork session is closed')
+    def _request(self, **body: Any) -> dict:
+        with self._lock:
+            if self._terminal_error is not None:
+                raise SessionError('device', self._terminal_error)
+            if self._closed:
+                raise RuntimeError('vork session is closed')
+            return self._exchange(**body)
+
+    def _exchange(self, **body: Any) -> dict:
         request_id = self._next
         message = json.dumps({'id': request_id, **body}, allow_nan=False) + '\n'
         self._next += 1
@@ -141,5 +152,6 @@ class Session:
         if reply.get('id') != request_id:
             raise RuntimeError(f"vork session replied out of order (expected {request_id}, got {reply.get('id')})")
         if reply.get('ok') is not True:
+            self._terminal_error = reply.get('terminal_error')
             raise SessionError(str(reply.get('kind')), str(reply.get('error')))
         return reply

@@ -12,7 +12,7 @@
 //! canvas→pixel scale (the export scale, or the editor camera's zoom × dpr),
 //! quantised up to a power of two so zooming re-renders a mask only when it
 //! crosses a power of two and panning never does, and capped by the device's
-//! texture limit and [`MAX_MASK_TEXELS`]. The coverage draw is 4× MSAA
+//! texture limit. Native coverage cores read feather halos. The coverage draw is 4× MSAA
 //! resolved into the r8 texture, so a mask's edge is anti-aliased at output
 //! resolution (it used to be a dpr-1 single-sample staircase, magnified — the
 //! old web-golden quirk Q-20, dropped).
@@ -171,6 +171,10 @@ impl<'a> MaskInputs<'a> {
         if references.iter().any(|id| !sources.contains(id)) { return None; }
         let mut outside_clips = Vec::new();
         for id in sources.iter().copied().chain(ancestors.iter().map(String::as_str)) {
+            // A rendered matte explicitly selects its root. Other owners of
+            // that root are disabled in this camera; readers of its children
+            // still affect the ordinary display list.
+            if id == root { continue; }
             if let Some((target, owners)) = membership.owners.get_key_value(id) {
                 for owner in owners {
                     if !sources.contains(owner.as_str()) && !ancestors.contains(owner) {
@@ -182,7 +186,7 @@ impl<'a> MaskInputs<'a> {
         Some(Self { sources, outside_clips })
     }
 
-    fn document(&self, scene: &Scene, root: &str, ancestors: &[String], membership: &MaskMembership) -> Option<moda_scene::types::SceneDocument> {
+    fn document(&self, scene: &Scene, root: &str, ancestors: &[String], membership: &MaskMembership) -> Option<(moda_scene::types::SceneDocument, std::collections::HashSet<u32>)> {
         use moda_scene::types::{is_page_bg_id, SceneDocument};
         let doc = scene.doc();
         if !membership.ambiguous.is_empty() || !self.outside_clips.is_empty()
@@ -216,6 +220,7 @@ impl<'a> MaskInputs<'a> {
         }
         let mut nodes = Vec::with_capacity(included.len() + children.len());
         for id in &included { nodes.push(scene.node(id)?.mask_snapshot()); }
+        let mut pruned = std::collections::HashSet::new();
         for (id, kept) in children {
             if included.contains(id) { continue; }
             let node = scene.node(id)?;
@@ -230,6 +235,7 @@ impl<'a> MaskInputs<'a> {
             };
             fields.insert("children".into(), moda_scene::value::json!(ordered));
             nodes.push(node.with_fields(fields));
+            pruned.insert(scene.row_of(id)?);
         }
         nodes.sort_unstable_by_key(|node| scene.row_of(node.id()));
         // Page order and dimensions position even a source on an otherwise empty page.
@@ -246,11 +252,11 @@ impl<'a> MaskInputs<'a> {
             projected
         }).collect();
         let canvas = doc.canvas_root_node_ids.iter().filter(|id| roots.contains(&id.as_str())).cloned().collect();
-        Some(SceneDocument {
+        Some((SceneDocument {
             nodes, pages, config: doc.config.clone(), canvas_root_node_ids: canvas,
             layout_mode: doc.layout_mode.clone(), grid_columns: doc.grid_columns,
             unknown_envelope_keys: Vec::new(), unknown_node_types: Vec::new(),
-        })
+        }, pruned))
     }
 }
 
@@ -285,7 +291,152 @@ impl MaskPageScope {
 }
 
 /// Per-page mask planning state: builds `MaskPlan`s lazily per owner.
-pub(crate) type RetainedMaskLookup<'a> = &'a dyn Fn(&str) -> Option<&'a MaskPlan>;
+pub(crate) enum RetainedMask<'a> { Current(&'a MaskPlan), Place(&'a MaskPlan), Project(&'a MaskPlan) }
+pub(crate) type MatteSources = std::cell::RefCell<HashMap<String, std::sync::Weak<crate::seams::MatteSource>>>;
+pub(crate) struct RetainedMaskLookup<'a> {
+    pub get: &'a dyn Fn(&str) -> Option<RetainedMask<'a>>,
+    pub sources: &'a MatteSources,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct PathPlacement {
+    local: (f64, f64, f64, f64),
+    bands: tess::curve_quality::PathBands,
+    opacity: f32,
+}
+
+impl PathPlacement {
+    fn place(self, scene: &Scene, node: &RawNode, mask: &MaskPlan) -> Option<MaskPlan> {
+        let affine = scene.node_canvas_affine(node.id())?;
+        if !self.bands.matches(&affine) || self.opacity.to_bits() != mask_opacity(node).to_bits() { return None; }
+        let (x0, y0, x1, y1) = transform::transformed_aabb(self.local, affine);
+        let (x, y, w, h) = union_aabb(Some((x0, y0, x1 - x0, y1 - y0)),
+            positions_canvas_aabb(scene, node, &mask.positions))?;
+        if !(w > 0.0 && h > 0.0) { return None; }
+        let mut mask = mask.clone();
+        mask.origin = [x, y];
+        mask.size = [w, h];
+        mask.model_matrix = coverage_matrix(affine);
+        Some(mask)
+    }
+}
+
+fn same_vector_path(a: &RawNode, b: &RawNode) -> bool {
+    fn fields(node: &RawNode) -> impl Iterator<Item = (&moda_scene::value::Key, &moda_scene::value::Value)> {
+        node.fields().iter().filter(|(key, _)| !matches!(key.as_str(), "id" | "x" | "y" | "rotation" | "scaleX" | "scaleY"))
+    }
+    let shared_points = matches!((a.shared_points(), b.shared_points()), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b));
+    (shared_points || a.same_field(b, "points")) && fields(a).eq(fields(b))
+}
+
+fn mask_opacity(node: &RawNode) -> f32 {
+    node.f64("opacity").filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0) as f32
+}
+
+impl MaskPlan {
+    pub(crate) fn needs_coverage_filter(&self) -> bool {
+        self.invert || self.feather > 0.0
+    }
+
+    pub(crate) fn placement_current(&self, scene: &Scene, at: u64) -> bool {
+        use moda_scene::stamps::Group;
+        self.path_placement.is_some() && scene.row_of(&self.source_node_id).is_some_and(|row| scene.placeable(row)
+            && [Group::Content, Group::Paint, Group::Structure].into_iter().all(|g| scene.stamps().current(row, g, at)))
+    }
+
+    /// A named path has no bounding-box or rounded-frame clip baked into its
+    /// consumers. Placement changes its coverage and sampling table together.
+    pub(crate) fn place_named_path(&self, scene: &Scene, at: u64) -> Option<Self> {
+        let owner = scene.node(&self.owner_node_id)?;
+        if owner.node_type() != "group" || owner.str("clipMaskNodeId") != Some(self.source_node_id.as_str())
+            || !self.placement_current(scene, at) { return None; }
+        self.path_placement?.place(scene, scene.node(&self.source_node_id)?, self)
+    }
+}
+
+fn coverage_matrix(a: moda_scene::types::Affine) -> [f32; 16] {
+    [a.a as f32, a.b as f32, 0., 0., a.c as f32, a.d as f32, 0., 0.,
+        0., 0., 1., 0., a.e as f32, a.f as f32, 0., 1.]
+}
+
+/// Canonical row addresses of a bounded isolated camera. A new field snapshot
+/// can use this projection while content selectors and hierarchy still stand.
+struct MatteCamera {
+    document: std::sync::Weak<moda_scene::types::SceneDocument>,
+    scene: moda_scene::scene::MaskCamera,
+}
+
+pub(crate) struct MatteProjection {
+    camera: std::sync::Mutex<Option<Box<MatteCamera>>>,
+    document: Vec<(u32, bool)>,
+    sources: Vec<u32>,
+    ancestors: Vec<u32>,
+}
+
+impl MatteProjection {
+    pub(crate) fn bytes(&self, first: &mut impl FnMut(usize) -> bool) -> usize {
+        let camera = self.camera.lock().unwrap();
+        camera.as_ref().map_or(0, |c| std::mem::size_of::<MatteCamera>() + c.scene.retained_heap(first)) +
+        self.document.capacity() * std::mem::size_of::<(u32, bool)>() + (self.sources.capacity() + self.ancestors.capacity()) * std::mem::size_of::<u32>()
+    }
+
+    fn compile(scene: &Scene, doc: &moda_scene::types::SceneDocument, pruned: &std::collections::HashSet<u32>, reads: &MaskInputs, ancestors: &[String]) -> Option<Self> {
+        Some(Self {
+            camera: Default::default(),
+            document: doc.nodes.iter().map(|n| scene.row_of(n.id()).map(|r| (r, pruned.contains(&r)))).collect::<Option<_>>()?,
+            sources: reads.sources.iter().map(|id| scene.row_of(id)).collect::<Option<_>>()?,
+            ancestors: ancestors.iter().map(|id| scene.row_of(id)).collect::<Option<_>>()?,
+        })
+    }
+
+    pub(crate) fn with_camera<T>(projection: Option<&Self>, doc: &std::sync::Arc<moda_scene::types::SceneDocument>,
+        work: impl FnOnce(&Scene) -> T) -> anyhow::Result<T> {
+        let Some(projection) = projection else { return Ok(work(&Scene::from_document((**doc).clone())?)); };
+        let mut slot = projection.camera.lock().unwrap();
+        let key = std::sync::Arc::downgrade(doc);
+        if !slot.as_ref().is_some_and(|camera| camera.document.ptr_eq(&key)) {
+            let rebound = slot.as_mut().is_some_and(|camera|
+                camera.document.upgrade().is_some_and(|old| camera.scene.try_rebind(&old, doc)));
+            if !rebound {
+                *slot = Some(Box::new(MatteCamera { scene: moda_scene::scene::MaskCamera::new(doc)?, document: key.clone() }));
+            }
+            slot.as_mut().unwrap().document = key;
+        }
+        Ok(slot.as_mut().unwrap().scene.read(work))
+    }
+
+    fn current(&self, scene: &Scene, source: &crate::seams::MatteSource) -> bool {
+        use moda_scene::stamps::Group;
+        [Group::Structure, Group::Content].into_iter().all(|g| scene.stamps().latest(g) <= source.projected_at)
+            && scene.stamps().all() <= source.projected_at
+    }
+
+    fn snapshot(&self, scene: &Scene, source: &crate::seams::MatteSource) -> Option<moda_scene::types::SceneDocument> {
+        let mut doc = (*source.document).clone();
+        for (&(row, pruned), old) in self.document.iter().zip(&mut doc.nodes) {
+            if scene.stamps().row_revision(row) <= source.projected_at { continue; }
+            let mut node = scene.row(row)?.mask_snapshot();
+            // The isolated document may have pruned siblings. Reinstall its
+            // original child list on the freshly read canonical fields.
+            if pruned {
+                let children = old.json_field("children")?;
+                let mut fields = node.fields().iter().filter(|(k, _)| *k != "children")
+                    .map(|(k, v)| (k.clone(), v.clone())).collect::<moda_scene::types::JsonMap>();
+                fields.insert("children".into(), children.clone());
+                node = node.with_fields(fields);
+            }
+            if self.ancestors.contains(&row) { strip_matte_ancestor(&mut node); }
+            *old = node;
+        }
+        Some(doc)
+    }
+}
+
+fn strip_matte_ancestor(node: &mut RawNode) {
+    let fields = node.fields_mut();
+    for name in ["clipMaskNodeId", "clipContent", "clipToBelow", "effects", "blendMode"] { fields.remove(name); }
+    fields.insert("opacity".into(), moda_scene::value::json!(1));
+}
 
 pub struct PlanMasks<'a> {
     pub(crate) scope: MaskPageScope,
@@ -293,6 +444,10 @@ pub struct PlanMasks<'a> {
     /// Sources already proved current by the parent unit's ordinary row dependencies.
     pub(crate) retained: Option<RetainedMaskLookup<'a>>,
     owner_to_id: HashMap<String, Option<usize>>,
+    sources: MatteSources,
+    // Named vector paths can share local triangles and draw records across
+    // their placed rows in the same tessellation band.
+    vector_paths: HashMap<(u64, tess::curve_quality::PathBands), usize>,
     /// Actual mask reads made by the shared planner while recording retained units.
     reads: Option<Vec<usize>>,
     /// Fail-closed mask refusals (`PlanWarnings::dropped`): a mask whose
@@ -337,6 +492,8 @@ impl Default for PlanMasks<'_> {
             masks: Vec::new(),
             retained: None,
             owner_to_id: HashMap::new(),
+            sources: Default::default(),
+            vector_paths: Default::default(),
             reads: None,
             dropped: Vec::new(),
             skipped: Vec::new(),
@@ -442,15 +599,7 @@ impl PlanMasks<'_> {
     /// The reference to mask `id` of this table.
     fn mask_ref_at(&mut self, id: usize) -> MaskRef {
         if let Some(reads) = &mut self.reads { reads.push(id); }
-        let m = &self.masks[id];
-        MaskRef {
-            mask_id: id as u64,
-            origin: [m.origin[0] as f32, m.origin[1] as f32],
-            inv_size: [
-                if m.size[0] > 0.0 { 1.0 / m.size[0] } else { 0.0 } as f32,
-                if m.size[1] > 0.0 { 1.0 / m.size[1] } else { 0.0 } as f32,
-            ],
-        }
+        MaskRef { mask_id: id as u64 }
     }
 
     /// Build (or fetch) the mask plan for `owner`. Returns the index into `self.masks`, or None when the owner
@@ -521,17 +670,46 @@ impl PlanMasks<'_> {
         ancestor: Option<usize>,
         empty: bool,
     ) -> Option<usize> {
-        if let Some(previous) = self.retained.and_then(|get| get(owner_id))
-            .filter(|mask| mask.source_node_id == mask_node_id && mask.mask_type == mask_type)
-        {
-            let mut mask = previous.clone();
+        let prior = self.retained.as_ref().and_then(|r| (r.get)(owner_id)).and_then(|input| {
+            let previous = match input { RetainedMask::Current(m) | RetainedMask::Place(m) | RetainedMask::Project(m) => m };
+            if previous.source_node_id != mask_node_id || previous.mask_type != mask_type { return None; }
+            match input {
+                RetainedMask::Current(m) if empty == m.positions.is_empty() => Some(m.clone()),
+                RetainedMask::Place(m) if !empty => m.path_placement?.place(scene, scene.node(mask_node_id)?, m),
+                _ => None,
+            }
+        });
+        if let Some(mut mask) = prior {
             mask.ancestor = ancestor;
             let id = self.masks.len();
             self.masks.push(mask);
             return Some(id);
         }
-        let id = self.build_mask_of_inner(scene, owner_id, mask_node_id, mask_type, ancestor, empty)?;
         let node = scene.effective_node(mask_node_id)?;
+        let shared = (mask_type == MaskType::Vector && !empty && node.node_type() == "path")
+            .then(|| {
+                let source = node.json_field("vorkMaskSource")?.as_u64()?;
+                let affine = scene.node_canvas_affine(mask_node_id)?;
+                Some((source, tess::curve_quality::PathBands::record(&affine)))
+            }).flatten();
+        let reused = shared.and_then(|key| {
+            let previous = &self.masks[*self.vector_paths.get(&key)?];
+            let previous_node = scene.effective_node(&previous.source_node_id)?;
+            if !same_vector_path(node, previous_node) { return None; }
+            previous.path_placement?.place(scene, node, previous)
+        });
+        if let Some(mut mask) = reused {
+            mask.source_node_id = mask_node_id.to_owned();
+            mask.owner_node_id = owner_id.to_owned();
+            mask.ancestor = ancestor;
+            let i = self.masks.len();
+            self.masks.push(mask);
+            return Some(i);
+        }
+        let id = self.build_mask_of_inner(scene, owner_id, mask_node_id, mask_type, ancestor, empty)?;
+        if let Some(key) = shared.filter(|_| self.masks[id].path_placement.is_some()) {
+            self.vector_paths.insert(key, id);
+        }
         let invert = node.truthy("maskInvert");
         let feather = node.f64("maskFeather").filter(|value| value.is_finite()).unwrap_or(0.0).max(0.0);
         if !invert && feather == 0.0 {
@@ -594,12 +772,15 @@ impl PlanMasks<'_> {
                 || mask_reads_store_image(mask_node)
                 || crate::layer_blur::plan::needs_layer_capture(mask_node)
                 || (mask_node.node_type() == "container" && scene.children_by_parent().get(mask_node.id()).is_some_and(|children| !children.is_empty()))
-                || (mask_node.node_type() == "line" && mask_node.str("textContent").is_some_and(|text| !text.is_empty()))
+                || (mask_node.node_type() == "line" && (mask_node.str("textContent").is_some_and(|text| !text.is_empty())
+                    || gradient_line_matte(mask_node)))
                 || crate::effects::shadow::has_drop_shadow_quad(mask_node))
         {
             return self.build_rendered_mask(scene, owner_id, &mask_node_id, mask_type, ancestor, empty);
         }
         let geometry = mask_geometry_positions(mask_node, Some(scene));
+        let warning_counts = (self.dropped.len(), self.skipped.len());
+        let mut same_vertices = mask_type == MaskType::Vector;
 
         // Canvas-space AABB of the mask node (Scene.getNodeBoundsCanvas),
         // grown to the drawn geometry: a stroke reaches past the outline (and a
@@ -636,9 +817,7 @@ impl PlanMasks<'_> {
         // (moda_text::degraded). The coverage quad is `(0,0,logicalSize)`
         // at the node affine and `textOrigin` is the node's canvas
         // position — verticalAlign does NOT move the silhouette (top-left
-        // anchored; see the quirk ledger). The raster is opaque for
-        // uniform-alpha runs (`fill_alpha` is a display-quad concern) —
-        // masks clip at full coverage, exactly like the browser texture.
+        // anchored; see the quirk ledger). The raster carries the authored fill alpha.
         let text = if mask_node.node_type() == "richtext" {
             if !self.text_masks_available {
                 return None;
@@ -742,11 +921,7 @@ impl PlanMasks<'_> {
         // mask, a refused one, and the full-quad fallback draw their geometry
         // at the node's opacity (vector: full coverage); an alpha or luminance
         // shape draws each paint layer on its own geometry.
-        let node_opacity = mask_node
-            .f64("opacity")
-            .filter(|o| o.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0) as f32;
+        let node_opacity = mask_opacity(mask_node);
         let vector = mask_type == MaskType::Vector;
         let count = (positions.len() / 2) as u32;
         let whole = |paint: MaskPaint| {
@@ -758,13 +933,13 @@ impl PlanMasks<'_> {
         };
         let white = |a: f32| MaskPaint::Solid([1.0, 1.0, 1.0, a]);
         let mut image = None;
-        let draws = if let Some(t) = &text {
+        let draws = if text.is_some() {
             // Vector: the glyph outlines (the raster's coverage); alpha and
-            // luminance: the rendered text, with its uniform run alpha.
+            // luminance: the rendered text, with its per-source fill alpha.
             let opacity = if vector {
                 1.0
             } else {
-                node_opacity * t.raster.fill_alpha
+                node_opacity
             };
             whole(MaskPaint::Source { opacity })
         } else if vector {
@@ -793,6 +968,7 @@ impl PlanMasks<'_> {
                     self.skipped
                         .push(format!("mask {} (clips {owner_id}): {n}", mask_node.id()));
                 }
+                same_vertices = positions == layered.positions;
                 positions = layered.positions;
                 image = layered.image;
                 layered.draws
@@ -814,27 +990,24 @@ impl PlanMasks<'_> {
         };
 
         let affine = scene.node_canvas_affine(&mask_node_id)?;
-        let model_matrix = [
-            affine.a as f32,
-            affine.b as f32,
-            0.0,
-            0.0,
-            affine.c as f32,
-            affine.d as f32,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            affine.e as f32,
-            affine.f as f32,
-            0.0,
-            1.0,
-        ];
+        let model_matrix = coverage_matrix(affine);
+        // These paints and outlines read only their canonical row and tessellation
+        // band. Bounds use the same two ordered reductions on every placement.
+        let path_placement = (!empty && mode == 0 && same_vertices && !quad && !positions.is_empty()
+            && mask_node.node_type() == "path" && scene.row_of(mask_node.id()).is_some_and(|row| scene.placeable(row))
+            && mask_node.str("_transformSourceId").is_none() && crate::paint::node_distort(mask_node).is_none()
+            && !mask_node.truthy("maskInvert") && mask_node.f64("maskFeather").unwrap_or(0.) == 0.
+            && warning_counts == (self.dropped.len(), self.skipped.len())
+            && moda_scene::paint::node_strokes_shared(mask_node).is_empty()
+            && moda_scene::paint::node_fills_shared(mask_node).iter().all(|fill| matches!(fill.paint,
+                moda_scene::paint::Paint::Solid(_) | moda_scene::paint::Paint::Linear(_)
+                | moda_scene::paint::Paint::Radial(_) | moda_scene::paint::Paint::Conic(_) | moda_scene::paint::Paint::Diamond(_))))
+            .then(|| local_path_box(mask_node).map(|local| PathPlacement { local, bands: tess::curve_quality::PathBands::record(&affine), opacity: node_opacity })).flatten();
 
         let id = self.masks.len();
         self.masks.push(MaskPlan {
+            visible_grid: None,
+            path_placement,
             source_node_id: mask_node_id.to_string(),
             owner_node_id: owner_id.to_string(),
             origin: [bx, by],
@@ -864,123 +1037,26 @@ impl PlanMasks<'_> {
         ancestor: Option<usize>,
         empty: bool,
     ) -> Option<usize> {
-        let ancestors = scene.transform_parent_chain(mask_node_id);
-        let membership = self.scope.membership(scene);
-        let document_context = membership.document_context;
-        let inputs = MaskInputs::read(scene, mask_node_id, &ancestors, membership);
-        let mut document = inputs.as_ref().and_then(|reads| reads.document(scene, mask_node_id, &ancestors, membership))
-            .unwrap_or_else(|| scene.doc().mask_snapshot());
-        for node in &mut document.nodes {
-            if ancestors.iter().any(|id| id == node.id()) {
-                let fields = node.fields_mut();
-                fields.remove("clipMaskNodeId");
-                fields.remove("clipContent");
-                fields.remove("clipToBelow");
-                fields.remove("effects");
-                fields.remove("blendMode");
-                fields.insert("opacity".into(), moda_scene::value::json!(1));
-            }
-        }
-        let capture_scene = Scene::from_document(document.clone()).ok()?;
-        let isolate = std::collections::HashSet::from([mask_node_id]);
-        let mut bounds: Option<(f64, f64, f64, f64)> = None;
-        let mut camera_modes = Vec::new();
-        let mut lists: Vec<_> = capture_scene.doc().pages.iter()
-            .map(|page| {
-                if inputs.is_none() {
-                    return moda_scene::display_list::build_display_list(&capture_scene, page.id());
-                }
-                let mut mode = [false; 3];
-                let list = moda_scene::display_list::build_page_list(&capture_scene, page.id(), true, |node| {
-                    observe_camera_mode(&capture_scene, node, &mut mode);
+        let sources = self.retained.as_ref().map_or(&self.sources, |r| r.sources);
+        let existing = sources.borrow().get(mask_node_id).and_then(std::sync::Weak::upgrade);
+        let source = match existing {
+            Some(source) => source,
+            None => {
+                let previous = self.retained.as_ref().and_then(|r| match (r.get)(owner_id)? {
+                    RetainedMask::Project(m) if m.source_node_id == mask_node_id => m.image.as_ref()?.rendered.as_deref(),
+                    _ => None,
                 });
-                camera_modes.push(mode);
-                list
-            })
-            .collect();
-        lists.push(moda_scene::display_list::build_display_list_for_canvas(&capture_scene));
-        if inputs.is_some() && capture_scene.is_freeform() {
-            let mut mode = [false; 3];
-            for id in capture_scene.flattened_z_order_for_canvas() {
-                if let Some(node) = capture_scene.effective_node(&id) { observe_camera_mode(&capture_scene, node, &mut mode); }
+                let source = std::sync::Arc::new(self.project_matte(scene, mask_node_id, previous)?);
+                self.retained.as_ref().map_or(&self.sources, |r| r.sources).borrow_mut()
+                    .insert(mask_node_id.to_owned(), std::sync::Arc::downgrade(&source));
+                source
             }
-            camera_modes.push(mode);
-        }
-        for item in lists.iter().flat_map(|list| &list.items) {
-            if !capture_scene.is_node_isolated(&item.node_id, &isolate) {
-                continue;
-            }
-            if let Some(node) = capture_scene.effective_node(&item.node_id).filter(|node| node.node_type() == "blend") {
-                if let moda_scene::blend::BlendExpansion::Paths { page_index, nodes } = moda_scene::blend::expand_blend_node(
-                    &capture_scene, node, &|source| crate::frame::blend_shape_to_abs_points(&capture_scene, source),
-                ) {
-                    let (px, py) = page_index.map_or((0.0, 0.0), |index| capture_scene.page_position(index));
-                    for step in nodes {
-                        let geometry = mask_geometry_positions(&step, Some(&capture_scene));
-                        if let Some([x0, y0, x1, y1]) = crate::geometry_bounds::positions_bounds(&geometry.positions) {
-                            bounds = union_aabb(bounds, Some((x0 + px, y0 + py, x1 - x0, y1 - y0)));
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Some(node) = capture_scene.effective_node(&item.node_id).filter(|node| node.node_type() == "richtext") {
-                match crate::text_draw::host_text_bounds(node) {
-                    Ok(Some([x0, y0, x1, y1])) => {
-                        if let Some(m) = capture_scene.node_canvas_affine(node.id()) {
-                            let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-                                .map(|(x, y)| (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f));
-                            let lo_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-                            let lo_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-                            let hi_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-                            let hi_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-                            bounds = union_aabb(bounds, Some((lo_x, lo_y, hi_x - lo_x, hi_y - lo_y)));
-                            continue;
-                        }
-                    }
-                    Err(error) => { self.dropped.push(format!("mask {mask_node_id}: {error:#}")); return None; }
-                    Ok(None) => {}
-                }
-            }
-            let visual = crate::cull::item_visual_bounds(&capture_scene, item);
-            let candidate = if visual.iter().all(|value| value.is_finite()) {
-                Some((visual[0], visual[1], visual[2] - visual[0], visual[3] - visual[1]))
-            } else {
-                item.bounds_canvas.as_ref().map(|rect| (rect.x, rect.y, rect.width, rect.height))
-            };
-            bounds = union_aabb(bounds, candidate);
-            if !visual.iter().all(|value| value.is_finite()) {
-                if let Some(node) = capture_scene.effective_node(&item.node_id) {
-                    let geometry = mask_geometry_positions(node, Some(&capture_scene));
-                    bounds = union_aabb(bounds, positions_canvas_aabb(&capture_scene, node, &geometry.positions));
-                }
-            }
-        }
-        let (bx, by, bw, bh) = bounds.unwrap_or((0.0, 0.0, 1.0, 1.0));
-        // Capture on the canvas pixel grid. Fractional viewports round their texture dimensions
-        // upward, then rescale the glyph coverage when sampled back into the mask atlas.
-        let (right, bottom) = ((bx + bw).ceil(), (by + bh).ceil());
-        let (bx, by) = (bx.floor(), by.floor());
-        let bw = (right - bx).max(1.0);
-        let bh = (bottom - by).max(1.0);
-        let id = self.masks.len();
-        let source_fingerprint = match &inputs {
-            Some(reads) => fingerprint_rows(scene, reads.sources.iter().copied()),
-            None => rendered_mask_fingerprint(scene, mask_node_id),
         };
-        let cache_key = inputs.as_ref().and_then(|reads| {
-            use std::hash::{Hash, Hasher};
-            let mut key = rustc_hash::FxHasher::default();
-            document_context.hash(&mut key);
-            for id in &ancestors {
-                crate::residency::node_hashes_in(scene, scene.effective_node(id)?).full.hash(&mut key);
-            }
-            source_fingerprint.hash(&mut key);
-            reads.outside_clips.hash(&mut key);
-            camera_modes.hash(&mut key);
-            Some(key.finish())
-        });
+        let [bx, by, bw, bh] = source.bounds;
+        let id = self.masks.len();
         self.masks.push(MaskPlan {
+            visible_grid: None,
+            path_placement: None,
             source_node_id: mask_node_id.to_string(),
             owner_node_id: owner_id.to_string(),
             origin: [bx, by],
@@ -997,8 +1073,7 @@ impl PlanMasks<'_> {
                 dims: [bw as f32, bh as f32], scale: [1.0; 2], rotation_rad: 0.0,
                 surface: Some(format!("rendered-mask:{owner_id}")),
                 rendered: Some(std::sync::Arc::new(crate::seams::RenderedMask {
-                    document: std::sync::Arc::new(document), node_id: mask_node_id.to_string(),
-                    shader_time_s: self.shader_time_s, source_fingerprint, cache_key,
+                    source, shader_time_s: self.shader_time_s,
                     prepared: Default::default(), shader_clock: Default::default(), asset_reads: Default::default(),
                 })),
             }),
@@ -1006,6 +1081,178 @@ impl PlanMasks<'_> {
             ancestor,
         });
         Some(id)
+    }
+
+    fn project_matte(&mut self, scene: &Scene, mask_node_id: &str, previous: Option<&crate::seams::RenderedMask>) -> Option<crate::seams::MatteSource> {
+        let membership = self.scope.membership(scene);
+        let document_context = membership.document_context;
+        let retained = previous.and_then(|m| Some((m, m.projection.as_ref()?)))
+            .filter(|(m, projection)| projection.current(scene, m));
+        let (ancestors, inputs, mut document, projection) = if let Some((m, projection)) = retained {
+            let ancestors = projection.ancestors.iter().map(|&r| Some(scene.row(r)?.id().to_owned())).collect::<Option<Vec<_>>>()?;
+            let sources = projection.sources.iter().map(|&r| Some(scene.row(r)?.id())).collect::<Option<_>>()?;
+            (ancestors, Some(MaskInputs { sources, outside_clips: Vec::new() }), projection.snapshot(scene, m)?, Some(projection.clone()))
+        } else {
+            let ancestors = scene.transform_parent_chain(mask_node_id);
+            let inputs = MaskInputs::read(scene, mask_node_id, &ancestors, membership);
+            let projected = inputs.as_ref().and_then(|reads| reads.document(scene, mask_node_id, &ancestors, membership));
+            let projection = projected.as_ref().and_then(|(doc, pruned)| MatteProjection::compile(scene, doc, pruned, inputs.as_ref()?, &ancestors))
+                .map(std::sync::Arc::new);
+            let mut doc = projected.map(|(doc, _)| doc).unwrap_or_else(|| scene.doc().mask_snapshot());
+            for node in &mut doc.nodes {
+                if ancestors.iter().any(|id| id == node.id()) { strip_matte_ancestor(node); }
+            }
+            (ancestors, inputs, doc, projection)
+        };
+        for node in &mut document.nodes {
+            if node.node_type() == "group" && node.str("clipMaskNodeId") == Some(mask_node_id) {
+                // The capture draws the source itself. A second owner can
+                // otherwise hide it globally even after its parents are stripped.
+                node.fields_mut().remove("clipMaskNodeId");
+            }
+        }
+        let document = std::sync::Arc::new(document);
+        let measure = |capture_scene: &Scene| {
+            let mut paint_bindings = Vec::new();
+            let isolate = std::collections::HashSet::from([mask_node_id]);
+            let mut bounds: Option<(f64, f64, f64, f64)> = None;
+            let mut camera_modes = Vec::new();
+            let mut lists: Vec<_> = capture_scene.doc().pages.iter()
+                .map(|page| {
+                    if inputs.is_none() {
+                        return moda_scene::display_list::build_display_list(capture_scene, page.id());
+                    }
+                    let mut mode = [false; 3];
+                    let list = moda_scene::display_list::build_page_list(capture_scene, page.id(), true, |node| {
+                        observe_camera_mode(capture_scene, node, &mut mode);
+                    });
+                    camera_modes.push(mode);
+                    list
+                })
+                .collect();
+            lists.push(moda_scene::display_list::build_display_list_for_canvas(capture_scene));
+            if inputs.is_some() && capture_scene.is_freeform() {
+                let mut mode = [false; 3];
+                for id in capture_scene.flattened_z_order_for_canvas() {
+                    if let Some(node) = capture_scene.effective_node(&id) { observe_camera_mode(capture_scene, node, &mut mode); }
+                }
+                camera_modes.push(mode);
+            }
+            for item in lists.iter().flat_map(|list| &list.items) {
+                if !capture_scene.is_node_isolated(&item.node_id, &isolate) {
+                    continue;
+                }
+                if let Some(node) = capture_scene.effective_node(&item.node_id).filter(|node| node.node_type() == "blend") {
+                    if let moda_scene::blend::BlendExpansion::Paths { page_index, nodes } = moda_scene::blend::expand_blend_node(
+                        capture_scene, node, &|source| crate::frame::blend_shape_to_abs_points(capture_scene, source),
+                    ) {
+                        let (px, py) = page_index.map_or((0.0, 0.0), |index| capture_scene.page_position(index));
+                        for step in nodes {
+                            let geometry = mask_geometry_positions(&step, Some(capture_scene));
+                            if let Some([x0, y0, x1, y1]) = crate::geometry_bounds::positions_bounds(&geometry.positions) {
+                                bounds = union_aabb(bounds, Some((x0 + px, y0 + py, x1 - x0, y1 - y0)));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(node) = capture_scene.effective_node(&item.node_id).filter(|node| node.node_type() == "richtext") {
+                    match crate::text_draw::host_text_batch(node).map(|batch| batch.and_then(|batch| {
+                        paint_bindings.extend(batch.paint_bindings().copied());
+                        batch.local_bounds()
+                    })) {
+                        Ok(Some([x0, y0, x1, y1])) => {
+                            if let Some(m) = capture_scene.node_canvas_affine(node.id()) {
+                                let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                                    .map(|(x, y)| (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f));
+                                let lo_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                                let lo_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                                let hi_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                                let hi_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                                bounds = union_aabb(bounds, Some((lo_x, lo_y, hi_x - lo_x, hi_y - lo_y)));
+                                continue;
+                            }
+                        }
+                        Err(error) => { self.dropped.push(format!("mask {mask_node_id}: {error:#}")); return None; }
+                        Ok(None) => {}
+                    }
+                }
+                let visual = crate::cull::item_visual_bounds(capture_scene, item);
+                let candidate = if visual.iter().all(|value| value.is_finite()) {
+                    Some((visual[0], visual[1], visual[2] - visual[0], visual[3] - visual[1]))
+                } else {
+                    item.bounds_canvas.as_ref().map(|rect| (rect.x, rect.y, rect.width, rect.height))
+                };
+                bounds = union_aabb(bounds, candidate);
+                if !visual.iter().all(|value| value.is_finite()) {
+                    if let Some(node) = capture_scene.effective_node(&item.node_id) {
+                        let geometry = mask_geometry_positions(node, Some(capture_scene));
+                        bounds = union_aabb(bounds, positions_canvas_aabb(capture_scene, node, &geometry.positions));
+                    }
+                }
+            }
+            let (bx, by, bw, bh) = bounds.unwrap_or((0.0, 0.0, 1.0, 1.0));
+            // Capture on the canvas pixel grid. Fractional viewports round their texture dimensions
+            // upward, then rescale the glyph coverage when sampled back into the mask atlas.
+            let (right, bottom) = ((bx + bw).ceil(), (by + bh).ceil());
+            let (bx, by) = (bx.floor(), by.floor());
+            let bw = (right - bx).max(1.0);
+            let bh = (bottom - by).max(1.0);
+            let source_fingerprint = match &inputs {
+                Some(reads) => fingerprint_rows(scene, reads.sources.iter().copied()),
+                None => rendered_mask_fingerprint(scene, mask_node_id),
+            };
+            let cache_key = inputs.as_ref().and_then(|reads| {
+                use std::hash::{Hash, Hasher};
+                let mut key = rustc_hash::FxHasher::default();
+                document_context.hash(&mut key);
+                for id in &ancestors {
+                    crate::residency::node_hashes_in(scene, scene.effective_node(id)?).full.hash(&mut key);
+                }
+                source_fingerprint.hash(&mut key);
+                reads.outside_clips.hash(&mut key);
+                camera_modes.hash(&mut key);
+                Some(key.finish())
+            });
+            // The same isolated source rows that own this capture key supply its
+            // program bindings. Unbounded sources retain the full document.
+            let mut publications = std::collections::BTreeSet::new();
+            for row in &document.nodes {
+                if inputs.as_ref().is_some_and(|reads| !reads.sources.contains(row.id())) { continue; }
+                let Some(node) = capture_scene.effective_node(row.id()) else { continue };
+                let fills = moda_scene::paint::node_fills_shared(node);
+                let strokes = moda_scene::paint::node_strokes_shared(node);
+                for paint in fills.iter().map(|f| &f.paint).chain(strokes.iter().map(|s| &s.paint)) {
+                    match paint {
+                        moda_scene::paint::Paint::Program(binding) => paint_bindings.push(*binding),
+                        moda_scene::paint::Paint::Image(image) => {
+                            if inputs.is_some() || capture_scene.is_node_isolated(row.id(), &isolate) {
+                                publications.extend(image.src.iter().filter(|s| s.starts_with(PIXEL_SINK_SRC_PREFIX)).cloned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut rows = Vec::new();
+            if let Some(reads) = inputs.filter(|_| cache_key.is_some()) {
+                for id in reads.sources.into_iter().chain(ancestors.iter().map(String::as_str)) {
+                    rows.push(scene.row_of(id)?);
+                }
+                rows.sort_unstable();
+                rows.dedup();
+            }
+            Some(([bx, by, bw, bh], source_fingerprint, cache_key, paint_bindings, publications, rows))
+        };
+        let (bounds, source_fingerprint, cache_key, paint_bindings, publications, rows) =
+            MatteProjection::with_camera(projection.as_deref(), &document, measure).ok()??;
+        let named_source = scene.effective_node(mask_node_id).and_then(|n| n.json_field("vorkMaskSource")?.as_u64())
+            .zip(scene.node_canvas_affine(mask_node_id)).map(|(id, a)| (id, [a.a, a.b, a.c, a.d, a.e, a.f].map(f64::to_bits)));
+        Some(crate::seams::MatteSource {
+            named_source, publications,
+            document, node_id: mask_node_id.to_owned(), source_fingerprint,
+            cache_key, paint_bindings, rows, projection, projected_at: scene.stamps().clock(), bounds,
+        })
     }
 }
 
@@ -1035,6 +1282,7 @@ fn rendered_mask_fingerprint(scene: &Scene, mask_node_id: &str) -> u64 {
             pending.extend(children.iter().cloned());
         }
         if let Some(node) = scene.effective_node(&node_id) {
+            pending.extend(node.str("clipMaskNodeId").filter(|id| !id.is_empty()).map(str::to_owned));
             if node.node_type() == "blend" {
                 pending.extend(moda_scene::blend::dependency_ids(node).into_iter().map(str::to_string));
             }
@@ -1233,8 +1481,7 @@ fn node_canvas_aabb(scene: &Scene, node: &RawNode) -> Option<(f64, f64, f64, f64
         }
     }
     let local: (f64, f64, f64, f64) = if node.node_type() == "path" {
-        let b = tess::drawn_node_path_bounds(node)?;
-        (b.min_x, b.min_y, b.max_x - b.min_x, b.max_y - b.min_y)
+        local_path_box(node)?
     } else {
         let w = node.f64("width")?;
         let h = node.f64("height")?;
@@ -1242,6 +1489,11 @@ fn node_canvas_aabb(scene: &Scene, node: &RawNode) -> Option<(f64, f64, f64, f64
     };
     let (x0, y0, x1, y1) = transform::transformed_aabb(local, affine);
     Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+fn local_path_box(node: &RawNode) -> Option<(f64, f64, f64, f64)> {
+    let b = tess::drawn_node_path_bounds(node)?;
+    Some((b.min_x, b.min_y, b.max_x - b.min_x, b.max_y - b.min_y))
 }
 
 /// Coverage geometry of a mask node. `fill_dropped` is the fail-closed
@@ -1332,50 +1584,42 @@ fn mask_geometry_positions_inner(node: &RawNode, scene: Option<&Scene>) -> MaskG
     if node.node_type() == "line" {
         use tess::line_to_path as ltp;
         let mut spec = ltp::LineSpec::from_json(|k| node.json_field(k));
-        // Brush plan §4.9: a line with a width profile / taper / wave masks with its body's
-        // outline (built on the undashed body, dash as arc-length windows), as it draws.
-
-        let parts_of = |spec: &ltp::LineSpec| -> Vec<ltp::LinePart> {
-            if spec.has_arrows() {
-                let mut v = vec![ltp::convert_line_body(spec)];
-                v.extend(ltp::convert_arrow_heads(spec));
-                v
-            } else {
-                vec![ltp::convert_line_to_path(spec)]
-            }
-        };
-        let parts = parts_of(&spec);
-        let mut positions: Vec<f32> = Vec::new();
-        let mut fill_dropped: Option<String> = None;
-        let mut note: Option<String> = None;
+        let dash = spec.dash.take();
+        let parts = ltp::line_parts(&spec);
+        let parameterized = tess::stroke_param::needs_stroke_uv(node);
+        let reference = parameterized.then(|| crate::frame::line_stroke_centerline(&parts));
+        let trim = tess::curve_quality::trim_params_from_node(node);
+        let dash_offset = moda_scene::paint::node_stroke_style(node).dash_offset.unwrap_or(0.0);
+        let mut result = MaskGeometry::default();
         for part in &parts {
-
-            let geometry = tess::tessellate_combined(
-                &part.cmds,
-                part.stroke_width,
-                part.closed,
-                pt::line_cap_from_str(part.line_cap.as_deref()),
-                pt::line_join_from_str(part.line_join.as_deref()),
-                pt::FillRule::NonZero,
-                pt::stroke_align_from_str(None),
-            );
-            if fill_dropped.is_none() {
-                fill_dropped = geometry.fill_dropped;
+            if part.kind == ltp::LinePartKind::Body {
+                result.path_bounds = tess::path_bounds(&part.cmds);
             }
-            positions.extend(geometry.positions);
+            let mut geometry = crate::frame::tessellate_line_part(
+                part, trim, dash.as_deref(), dash_offset, parameterized);
+            let is_fill = part.kind == ltp::LinePartKind::ArrowFill;
+            let split = geometry.vertex_types.partition_point(|&kind| kind < 0.5);
+            if is_fill {
+                geometry.positions.truncate(2 * split);
+                geometry.vertex_types.truncate(split);
+            } else {
+                geometry.positions.drain(..2 * split);
+                geometry.vertex_types.drain(..split);
+            }
+            let dropped = if is_fill { geometry.fill_dropped.take() } else { geometry.stroke_dropped.take() };
+            result.stroke_dropped = result.stroke_dropped.or(dropped);
+            // Arrow fills also use the line's stroke paint and its coordinates.
+            geometry.vertex_types.fill(1.0);
+            if let Some(line) = &reference {
+                if let Some(projected) = tess::stroke_param::stroke_uv(&geometry, line, true) {
+                    geometry = projected;
+                }
+                result.stroke_uv.extend_from_slice(&geometry.stroke_uv);
+            }
+            result.vertex_types.extend_from_slice(&geometry.vertex_types);
+            result.positions.extend_from_slice(&geometry.positions);
         }
-        // A line paints only strokes (its arrowheads fill with the stroke
-        // paint), so every vertex is stroke.
-        let vertex_types = vec![1.0; positions.len() / 2];
-        return MaskGeometry {
-            positions,
-            vertex_types,
-            path_bounds: None,
-            box_fallback: false,
-            fill_dropped,
-            note,
-            ..Default::default()
-        };
+        return result;
     }
     if node.node_type() == "path" {
         let cmds = tess::path_cmds_for_node(node);
@@ -1486,8 +1730,24 @@ fn mask_reads_store_image(node: &RawNode) -> bool {
             && !src.starts_with(PIXEL_SINK_SRC_PREFIX)
             && moda_assets::engine_seam::resolve_streaming(src).is_some())
     };
-    sp::node_fills(node).iter().any(|f| sp::shown(f.visible, f.opacity) && stored(&f.paint))
-        || sp::node_strokes(node).iter().any(|s| sp::shown(s.visible, s.opacity) && s.width > 0. && stored(&s.paint))
+    sp::node_fills(node).iter().any(|f| sp::evaluates(&f.paint, f.visible, f.opacity) && stored(&f.paint))
+        || sp::node_strokes(node).iter().any(|s| sp::evaluates(&s.paint, s.visible, s.opacity) && s.width > 0. && stored(&s.paint))
+}
+
+/// Line gradients use the visible line renderer's stroke coordinates, including
+/// the body bounds for box gradients and the centreline for along/across modes.
+fn gradient_line_matte(node: &RawNode) -> bool {
+    use moda_scene::paint::{evaluates, node_strokes_shared, Paint};
+    let strokes = node_strokes_shared(node);
+    let mut visible = strokes.iter().filter(|s| s.width > 0. && evaluates(&s.paint, s.visible, s.opacity));
+    let gradient = |paint: &Paint| matches!(paint, Paint::Linear(_) | Paint::Radial(_) | Paint::Diamond(_));
+    let mut found = false;
+    for stroke in &mut visible {
+        // Programmed line strokes are evaluated by the coverage path.
+        if matches!(stroke.paint, Paint::Program(_)) { return false; }
+        found |= gradient(&stroke.paint);
+    }
+    found
 }
 
 /// One solid or programmable fill or stroke can compute its colour on the coverage triangles.
@@ -1504,10 +1764,10 @@ fn one_color_layer(node: &RawNode) -> bool {
     let fills: Vec<sp::Fill> = if node.node_type() == "line" {
         Vec::new()
     } else {
-        sp::node_fills(node).into_iter().filter(|f| sp::shown(f.visible, f.opacity)).collect()
+        sp::node_fills(node).into_iter().filter(|f| sp::evaluates(&f.paint, f.visible, f.opacity)).collect()
     };
     let strokes: Vec<sp::Stroke> =
-        sp::node_strokes(node).into_iter().filter(|s| sp::shown(s.visible, s.opacity) && s.width > 0.0).collect();
+        sp::node_strokes(node).into_iter().filter(|s| sp::evaluates(&s.paint, s.visible, s.opacity) && s.width > 0.0).collect();
     fills.len() + strokes.len() <= 1
         && fills.iter().all(|fill| authored(&fill.paint))
         && strokes.iter().all(|stroke| authored(&stroke.paint))
@@ -1559,12 +1819,12 @@ fn paint_layer_draws(scene: &Scene, node: &RawNode, node_opacity: f32) -> LayerD
     } else {
         sp::node_fills(node)
             .into_iter()
-            .filter(|f| sp::shown(f.visible, f.opacity))
+            .filter(|f| sp::evaluates(&f.paint, f.visible, f.opacity))
             .collect()
     };
     let strokes: Vec<sp::Stroke> = sp::node_strokes(node)
         .into_iter()
-        .filter(|s| sp::shown(s.visible, s.opacity) && s.width > 0.0)
+        .filter(|s| sp::evaluates(&s.paint, s.visible, s.opacity) && s.width > 0.0)
         .collect();
     let fill_stroke_width = crate::paint::painted_stroke_width(node);
     // The mask has one source texture: the topmost image fill samples it.
@@ -1646,7 +1906,7 @@ fn layer_paint(
                     .filter(|(_, types)| types.iter().all(|t| *t == 1.))
                     .flat_map(|(triangle, _)| triangle.iter().copied()).collect()
             } else { Default::default() };
-            MaskPaint::Program { body: crate::seams::ProgramBody { binding: *binding, bounds }, opacity, stroke, stroke_uv }
+            MaskPaint::Program { body: crate::seams::ProgramBody { binding: *binding, bounds, stroke }, opacity, stroke_uv }
         }
         Paint::Solid(_) => {
             let c = crate::paint::gradient::solid_fill_color(Some(paint));
@@ -1659,7 +1919,6 @@ fn layer_paint(
                 start: gp.gradient_start,
                 end: gp.gradient_end,
                 rotation: gp.gradient_rotation,
-                num_stops: gp.num_stops,
                 stops: gp.gradient_stops,
                 bounds: crate::paint::gradient_box(
                     g.path_bounds,
@@ -1740,14 +1999,16 @@ fn image_mask_source(node: &RawNode, image: &moda_scene::paint::ImagePaint) -> O
     // #1702): its pixels are in the installed asset store, and a layer clipped to it, or masked by it, follows its
     // drawn alpha (a blurred base clips softly), not the rectangle.
     if src.starts_with(PIXEL_SINK_SRC_PREFIX) {
-        let resolved = moda_assets::engine_seam::resolve(src)?;
+        let publication = crate::external_texture::published_asset(src);
+        let frame_slot = publication.is_some();
+        let resolved = publication.or_else(|| moda_assets::engine_seam::resolve(src))?;
         if resolved.state != moda_assets::ImageFillState::Loaded {
             return None;
         }
         // Its pixels on the heap, or (a 3D unit kept on the GPU) its registered texture.
         let (rgba, surface) = match resolved.pixels {
             moda_assets::engine_seam::ResolvedPixels::Heap(rgba) => (rgba, None),
-            _ if crate::external_texture::capture_texture(src).is_some() => (Default::default(), Some(src.to_string())),
+            _ if frame_slot || crate::external_texture::capture_texture(src).is_some() => (Default::default(), Some(src.to_string())),
             _ => return None,
         };
         let (w, h) = (resolved.width, resolved.height);
@@ -2195,17 +2456,14 @@ fn intersect_rect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 
 /// WGSL `Globals` byte size (`wgsl/mask-coverage.wgsl`: the mask's placement
 /// and source, then the draw's paint, E7.18) and the per-draw slot stride.
-const MASK_GLOBALS_BYTE_SIZE: u64 = 384;
+const MASK_PROJECTION_OFFSET: usize = 224;
+const MASK_PROGRAM_OFFSET: usize = MASK_PROJECTION_OFFSET + 16;
+const MASK_GLOBALS_BYTE_SIZE: u64 = (MASK_PROGRAM_OFFSET + 16) as u64;
 const MASK_GLOBALS_ALIGNMENT: u64 = 512;
 
 /// MSAA sample count of the coverage draw (resolved into the r8 texture).
 /// 4 is guaranteed for r8unorm render + resolve by WebGPU.
 pub const MASK_SAMPLE_COUNT: u32 = 4;
-
-/// Texel budget of one coverage texture (16 Mi texels = 16 MB r8, plus a
-/// transient 4× MSAA target while it renders). A mask whose texture at the
-/// frame's scale would exceed it renders at a lower power of two.
-pub const MAX_MASK_TEXELS: u64 = 1 << 24;
 
 /// Where a coverage texture sits in canvas space and how many texels it has.
 /// `origin` / `size` are the mask box snapped out to the texel grid (a texel
@@ -2220,9 +2478,12 @@ pub struct CoveragePlacement {
     pub scale: f64,
 }
 
-/// The coverage resolution for a frame whose canvas→pixel scale is
-/// `px_scale`: the next power of two at or above it (so a mask re-renders
-/// only when zoom crosses a power of two), within [1/16, 64].
+mod budget;
+pub(crate) use budget::{device_coverage_budget, CoverageRequest};
+mod exact;
+use exact::mandatory_coverage_bytes;
+use exact::{coverage_attachment, MASK_BATCH_BYTES};
+
 /// Side of a shared mask atlas target (texels): a live frame's small masks share one coverage pass per atlas.
 const MASK_ATLAS_DIM: u32 = 2048;
 /// Masks larger than this on a side get a pass (and target) of their own.
@@ -2268,6 +2529,7 @@ struct MaskAtlasTarget {
     level: usize,
     size: [u32; 2],
     slots: Vec<usize>,
+    layers: u32,
 }
 
 /// Where each mask (slot) sits in an atlas (`None`: rendered on its own), and the atlases.
@@ -2299,7 +2561,7 @@ fn pack_mask_atlases(levels: &MaskLevels, sizes: &[[u32; 2]], dim: u32, on: bool
                 shelf = 0;
             }
             if current.is_none() || y + h > dim {
-                atlases.push(MaskAtlasTarget { level, size: [0, 0], slots: Vec::new() });
+                atlases.push(MaskAtlasTarget { level, size: [0, 0], slots: Vec::new(), layers: 1 });
                 current = Some(atlases.len() - 1);
                 (x, y, shelf) = (0, 0, 0);
             }
@@ -2322,6 +2584,59 @@ fn pack_mask_atlases(levels: &MaskLevels, sizes: &[[u32; 2]], dim: u32, on: bool
     MaskAtlasPacking { spot, atlases }
 }
 
+/// Ancestors precede children. A white texel represents the child's entire
+/// box only when its ancestor also supplies white throughout that box.
+fn full_rect_masks(masks: &[MaskPlan], projection: [f64; 4]) -> Vec<bool> {
+    let mut full = Vec::with_capacity(masks.len());
+    for mask in masks {
+        full.push(is_full_rect(mask, projection) && mask.ancestor.is_none_or(|a|
+            full.get(a) == Some(&true) && box_contains(&masks[a], mask)));
+    }
+    full
+}
+
+/// Shared geometry for coverage allocation and pixel rendering. Ancestors precede their children.
+pub(crate) fn coverage_layout(
+    masks: &[MaskPlan],
+    px_scale: f64,
+    projection: [f32; 4],
+    coverage_projection: [f64; 4],
+    max_dim: u32,
+) -> Result<(Vec<bool>, Vec<CoveragePlacement>)> {
+    let scale = coverage_scale(px_scale);
+    let full_rect = full_rect_masks(masks, coverage_projection);
+    let mut placements = Vec::with_capacity(masks.len());
+    for (i, m) in masks.iter().enumerate() {
+        // A full-rect mask binds the 1×1 white texture over exactly its box.
+        let placement = if full_rect[i] {
+            CoveragePlacement {
+                origin: m.origin,
+                size: m.size,
+                tex: [1, 1],
+                scale: 1.0,
+            }
+        } else {
+            // The source is already rasterized. Its coverage must use the same
+            // canvas-to-pixel grid. Recovering scale from the f32 clip-space
+            // projection can promote e.g. 48/48 just above one, which rebuilds
+            // a 2x mask and filters its edge again on the way back.
+            let scale = if m.reads_group_publication() {
+                let [sx, sy, ..] = projection;
+                coverage_scale(f64::from(sx.abs().max(sy.abs())))
+            } else {
+                scale
+            };
+            match m.visible_grid {
+                Some(grid) => grid,
+                None => coverage_placement(m.origin, m.size, scale, max_dim)
+                    .with_context(|| format!("mask {}", m.owner_node_id))?,
+            }
+        };
+        placements.push(placement);
+    }
+    Ok((full_rect, placements))
+}
+
 /// Mask coverage passes per command buffer when a frame renders many masks ([`MaskAtlas`] build).
 const MASK_PASSES_PER_SUBMIT: usize = 128;
 #[cfg(test)]
@@ -2339,44 +2654,223 @@ pub fn coverage_scale(px_scale: f64) -> f64 {
     if !px_scale.is_finite() || px_scale <= 0.0 {
         return 1.0;
     }
-    px_scale.log2().ceil().clamp(-4.0, 6.0).exp2()
+    px_scale.log2().ceil().max(-4.0).exp2()
 }
 
-/// The texture placement of a mask box `(origin, size)` at coverage scale
-/// `scale`, halving the scale until the texture fits `max_dim` per side and
-/// [`MAX_MASK_TEXELS`] overall.
-pub fn coverage_placement(origin: [f64; 2], size: [f64; 2], scale: f64, max_dim: u32) -> CoveragePlacement {
-    let max_dim = max_dim.max(1);
-    let end = [origin[0] + size[0], origin[1] + size[1]];
-    let fallback = CoveragePlacement { origin, size, tex: [1, 1], scale: 1.0 };
-    // A snapped axis spanning zero always needs at least two texels.
-    if max_dim == 1 && (0..2).any(|axis| origin[axis] < 0.0 && end[axis] > 0.0) {
-        return fallback;
+/// Snap the requested window outwards while preserving its projected density.
+pub fn coverage_placement(
+    origin: [f64; 2],
+    size: [f64; 2],
+    scale: f64,
+    max_dim: u32,
+) -> Result<CoveragePlacement> {
+    anyhow::ensure!(
+        scale.is_finite() && scale > 0.,
+        "mask coverage scale must be finite and positive"
+    );
+    let mut grid = CoveragePlacement {
+        origin,
+        size,
+        tex: [1; 2],
+        scale,
+    };
+    for i in 0..2 {
+        let lo = (origin[i] * scale).floor();
+        let hi = ((origin[i] + size[i]) * scale).ceil();
+        anyhow::ensure!(
+            lo.is_finite() && hi.is_finite(),
+            "mask coordinates exceed the coverage grid's precision"
+        );
+        let width = (hi - lo).max(1.);
+        anyhow::ensure!(
+            width <= f64::from(max_dim),
+            "mask binding needs {width} texels on axis {i}, device side is {max_dim}"
+        );
+        grid.origin[i] = lo / scale;
+        grid.size[i] = width / scale;
+        grid.tex[i] = width as u32;
     }
-    let mut s = scale;
-    loop {
-        let x0 = (origin[0] * s).floor();
-        let y0 = (origin[1] * s).floor();
-        let x1 = (end[0] * s).ceil();
-        let y1 = (end[1] * s).ceil();
-        if !(s > 0.0 && s.is_finite() && [x0, y0, x1, y1].iter().all(|v| v.is_finite())) {
-            return fallback;
+    Ok(grid)
+}
+
+/// Crop only where the complete mask cannot fit a sampled texture. The coverage relative
+/// to the original geometry and the rendered source's UVs stay on the same canvas grid.
+pub(crate) fn visible_masks(
+    masks: &[MaskPlan],
+    view: [f64; 4],
+    pixel_scale: f64,
+    coverage_projection: [f64; 4],
+    device_side: u32,
+) -> Result<Option<Vec<MaskPlan>>> {
+    let scale = coverage_scale(pixel_scale);
+    let mut cropped: Option<Vec<MaskPlan>> = None;
+    let full = full_rect_masks(masks, coverage_projection);
+    for (i, m) in masks.iter().enumerate() {
+        if full[i] || m.visible_grid.is_some()
+            || coverage_placement(m.origin, m.size, scale, device_side).is_ok()
+        {
+            continue;
         }
-        let w = (x1 - x0).max(1.0);
-        let h = (y1 - y0).max(1.0);
-        if w <= max_dim as f64 && h <= max_dim as f64 && w * h <= MAX_MASK_TEXELS as f64 {
-            let bounds = [x0 / s, y0 / s, w / s, h / s];
-            if bounds.iter().any(|v| !v.is_finite()) {
-                return fallback;
+        // A filtered texel can read past the visible window. Keep that surround
+        // and a texel for bilinear sampling when the geometry ends beyond it.
+        let pad = 1.5 * m.feather + 2. / pixel_scale;
+        let mut origin = [0.; 2];
+        let mut size = [0.; 2];
+        for k in 0..2 {
+            let end = m.origin[k] + m.size[k];
+            origin[k] = (view[k] - pad).clamp(m.origin[k], end);
+            let hi = (view[k] + view[k + 2] + pad).clamp(origin[k], end);
+            size[k] = hi - origin[k];
+        }
+        let grid = coverage_placement(origin,size,scale,device_side)
+            .or_else(|_| coverage_placement(origin,size,pixel_scale,device_side))
+            .with_context(|| format!("visible mask {} including its feather halo", m.owner_node_id))?;
+        let mask = &mut cropped.get_or_insert_with(|| masks.to_vec())[i];
+        mask.visible_grid = Some(grid);
+        if let Some(image) = mask.image.as_mut().filter(|img| img.rendered.is_some()) {
+            for k in 0..2 {
+                image.offset[k] += (grid.origin[k] - mask.origin[k]) as f32;
+                image.dims[k] = grid.size[k] as f32;
             }
-            return CoveragePlacement {
-                origin: [bounds[0], bounds[1]],
-                size: [bounds[2], bounds[3]],
-                tex: [w as u32, h as u32],
-                scale: s,
-            };
+            mask.origin = grid.origin;
+            mask.size = grid.size;
         }
-        s *= 0.5;
+    }
+    Ok(cropped)
+}
+
+/// One output core and the larger input rectangle needed by its separable feather.
+#[derive(Clone, Copy)]
+struct MaskTile {
+    grid: CoveragePlacement,
+    source: [u32; 2],
+    dest: [u32; 2],
+    size: [u32; 2],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MaskTiles {
+    grid: CoveragePlacement,
+    halo: u32,
+    stride: [u32; 2],
+}
+
+pub(crate) fn mask_tiles(
+    grid: CoveragePlacement,
+    feather: f64,
+    side: u32,
+    device_side: u32,
+) -> MaskTiles {
+    let halo = if feather > 0. {
+        ((1.5 * feather * grid.scale).ceil() as u32).saturating_add(1)
+    } else {
+        0
+    };
+    let side = side
+        .max(halo.saturating_mul(4).saturating_add(1))
+        .min(device_side);
+    let core = side.saturating_sub(2u32.saturating_mul(halo)).max(1);
+    MaskTiles {
+        grid,
+        halo,
+        stride: grid.tex.map(|n| if n <= side { n } else { core }),
+    }
+}
+
+impl MaskTiles {
+    fn len(self)->usize {
+        self.grid.tex[0].div_ceil(self.stride[0]) as usize * self.grid.tex[1].div_ceil(self.stride[1]) as usize
+    }
+    fn tile(self, index: usize) -> MaskTile {
+        let Self { grid, halo, stride } = self;
+        let columns = grid.tex[0].div_ceil(stride[0]) as usize;
+        let dest = [(index % columns) as u32 * stride[0], (index / columns) as u32 * stride[1]];
+        let end = std::array::from_fn::<_, 2, _>(|i| dest[i].saturating_add(stride[i]).min(grid.tex[i]));
+        let lo = dest.map(|v| v.saturating_sub(halo));
+        let hi = std::array::from_fn::<_, 2, _>(|i| end[i].saturating_add(halo).min(grid.tex[i]));
+        let tex = [hi[0] - lo[0], hi[1] - lo[1]];
+        MaskTile {
+            grid: CoveragePlacement {
+                origin: std::array::from_fn(|i| grid.origin[i] + f64::from(lo[i]) / grid.scale),
+                size: tex.map(|n| f64::from(n) / grid.scale), tex, scale: grid.scale,
+            },
+            source: [dest[0] - lo[0], dest[1] - lo[1]], dest, size: [end[0] - dest[0], end[1] - dest[1]],
+        }
+    }
+
+    /// Only the outside cores and their neighbours can have clipped halos.
+    /// On a split axis the stride is larger than the halo.
+    fn attachment_sizes(self) -> impl Iterator<Item = [u32; 2]> {
+        let [nx, ny] = std::array::from_fn(|i| self.grid.tex[i].div_ceil(self.stride[i]) as usize);
+        let edges = |n: usize| [0, 1.min(n - 1), n.saturating_sub(2), n - 1];
+        edges(ny).into_iter().flat_map(move |y| {
+            edges(nx).into_iter().map(move |x| self.tile(y * nx + x).grid.tex)
+        })
+    }
+
+    #[cfg(test)]
+    fn iter(self) -> impl Iterator<Item = MaskTile> {
+        (0..self.len()).map(move |i| self.tile(i))
+    }
+}
+
+/// XY pairs packed directly into mapped device buffers. Page boundaries fall
+/// between triangles, and the source slices remain borrowed during upload.
+struct MaskVertices {
+    pages: Vec<wgpu::Buffer>,
+    per_page: u64,
+}
+impl MaskVertices {
+    fn upload(device: &wgpu::Device, label: &str, slices: &[&[f32]]) -> Result<Self> {
+        let per_page = device.limits().max_buffer_size / 24 * 3;
+        let mut total = 0u64;
+        for slice in slices {
+            anyhow::ensure!(
+                slice.len() % 6 == 0,
+                "mask triangle stream has a partial triangle"
+            );
+            total = total
+                .checked_add((slice.len() / 2) as u64)
+                .context("mask vertex address overflow")?;
+        }
+        let mut pages = Vec::new();
+        let mut input = slices.iter().copied().filter(|s| !s.is_empty());
+        let mut current = input.next().unwrap_or(&[]);
+        for page in 0..total.div_ceil(per_page) {
+            let count = (total - page * per_page).min(per_page);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: count * 8,
+                usage: wgpu::BufferUsages::VERTEX,
+                mapped_at_creation: true,
+            });
+            let mut mapped = buffer.slice(..).get_mapped_range_mut();
+            let mut written = 0;
+            while written < count as usize * 2 {
+                let n = current.len().min(count as usize * 2 - written);
+                mapped
+                    .slice(written * 4..(written + n) * 4)
+                    .copy_from_slice(bytemuck::cast_slice(&current[..n]));
+                written += n;
+                current = &current[n..];
+                if current.is_empty() {
+                    current = input.next().unwrap_or(&[]);
+                }
+            }
+            drop(mapped);
+            buffer.unmap();
+            crate::gpu_profile::count_buffer_write(count as usize * 8);
+            pages.push(buffer);
+        }
+        Ok(Self { pages, per_page })
+    }
+
+    fn bind(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32, at: u64, count: u32) -> u32 {
+        let page = &self.pages[(at / self.per_page) as usize];
+        let offset = (at % self.per_page) * 8;
+        let n = ((page.size() - offset) / 8).min(u64::from(count)) as u32;
+        pass.set_vertex_buffer(slot, page.slice(offset..offset + u64::from(n) * 8));
+        n
     }
 }
 
@@ -2413,6 +2907,8 @@ pub struct MaskAtlas {
 /// cache holds more than [`MASK_CACHE_BUDGET_BYTES`] of textures; a single frame's
 /// working set is never evicted during that frame.
 pub struct MaskCache {
+    layered_pipeline: Option<wgpu::RenderPipeline>,
+    working: Option<moda_shaders::WorkingColor>,
     pipeline: wgpu::RenderPipeline,
     linear_clamp: wgpu::Sampler,
     white_rgba_view: wgpu::TextureView,
@@ -2423,7 +2919,7 @@ pub struct MaskCache {
     tick: u64,
     /// The last atlas built for a plan (by identity) at a coverage scale, when every mask came from the cache: a
     /// frame of the same plan at the same scale (a pan) binds it again without keying every mask.
-    memo: Option<(std::sync::Weak<crate::seams::CoveragePlan>, (u64, [u32; 4]), Vec<(wgpu::BindGroup, wgpu::Texture)>)>,
+    memo: Option<(std::sync::Weak<crate::seams::CoveragePlan>, (u64, [u64; 4], Vec<Option<u64>>), Vec<(wgpu::BindGroup, wgpu::Texture)>)>,
     /// Counters for benches: masks served from the cache, rendered, and full-rect.
     pub hits: u64,
     pub renders: u64,
@@ -2487,6 +2983,7 @@ impl MaskCache {
             "mask fallback ancestor texture",
         );
         Ok(MaskCache {
+            layered_pipeline: None, working: working.copied(),
             pipeline,
             linear_clamp,
             white_rgba_view: white_rgba.create_view(&Default::default()),
@@ -2532,8 +3029,8 @@ impl MaskCache {
 
 /// Whether `m` is a geometry mask that covers its whole texture: an axis-aligned
 /// rectangle (two triangles) exactly spanning its canvas AABB.
-fn is_full_rect(m: &MaskPlan) -> bool {
-    if m.invert || m.feather > 0.0 { return false; }
+fn is_full_rect(m: &MaskPlan, projection: [f64; 4]) -> bool {
+    if m.needs_coverage_filter() { return false; }
     if m.mode != 0 || m.positions.len() != 12 || m.image.is_some() || m.text.is_some() {
         return false;
     }
@@ -2556,32 +3053,30 @@ fn is_full_rect(m: &MaskPlan) -> bool {
         return false;
     }
     let (a, d, e, f) = (mm[0] as f64, mm[5] as f64, mm[12] as f64, mm[13] as f64);
-    let mut min = [f64::INFINITY; 2];
-    let mut max = [f64::NEG_INFINITY; 2];
-    let mut area = 0.0;
-    let p: Vec<(f64, f64)> = m
-        .positions
-        .chunks_exact(2)
-        .map(|v| (a * v[0] as f64 + e, d * v[1] as f64 + f))
-        .collect();
-    for (x, y) in &p {
-        min = [min[0].min(*x), min[1].min(*y)];
-        max = [max[0].max(*x), max[1].max(*y)];
+    let [left, top] = m.origin;
+    let right = left + m.size[0];
+    let bottom = top + m.size[1];
+    let [sx, sy, tx, ty] = projection;
+    if !(left < right && top < bottom && sx > 0.0 && sy > 0.0)
+        || [(left, sx, tx), (right, sx, tx), (top, sy, ty), (bottom, sy, ty)]
+            .into_iter().any(|(edge, scale, offset)| (edge * scale + offset).fract() != 0.0)
+    {
+        return false;
     }
-    for t in p.chunks_exact(3) {
-        let (x0, y0) = t[0];
-        let (x1, y1) = t[1];
-        let (x2, y2) = t[2];
-        area += ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs() / 2.0;
+
+    // Each triangle must have three distinct corners, with the two triangles
+    // meeting on a diagonal. Comparing total area cannot prove that.
+    let corners = [[left, top], [right, top], [left, bottom], [right, bottom]];
+    let mut triangles = [0u8; 2];
+    for (triangle, vertices) in triangles.iter_mut().zip(m.positions.chunks_exact(6)) {
+        for v in vertices.chunks_exact(2) {
+            let point = [a * f64::from(v[0]) + e, d * f64::from(v[1]) + f];
+            let Some(corner) = corners.iter().position(|&p| p == point) else { return false };
+            *triangle |= 1 << corner;
+        }
     }
-    let [ox, oy] = m.origin;
-    let [w, h] = m.size;
-    let tol = 1e-6 * (1.0 + ox.abs().max(oy.abs()).max(w).max(h));
-    (min[0] - ox).abs() <= tol
-        && (min[1] - oy).abs() <= tol
-        && (max[0] - (ox + w)).abs() <= tol
-        && (max[1] - (oy + h)).abs() <= tol
-        && (area - w * h).abs() <= tol * (w + h)
+    triangles.iter().all(|t| t.count_ones() == 3)
+        && matches!(triangles[0] & triangles[1], 0b1001 | 0b0110)
 }
 
 /// Whether `outer`'s canvas box contains `inner`'s.
@@ -2612,6 +3107,17 @@ fn coverage_model(m: &MaskPlan, p: &CoveragePlacement) -> [f32; 16] {
     model
 }
 
+impl MaskPlan {
+    pub(crate) fn paint_bindings(&self) -> impl Iterator<Item = &moda_scene::paint::PathProgram> {
+        let draws = self.draws.iter().filter_map(|d| match &d.paint {
+            MaskPaint::Program { body, .. } => Some(&body.binding),
+            _ => None,
+        });
+        draws.chain(self.image.iter().filter_map(|i| i.rendered.as_ref())
+            .flat_map(|source| &source.paint_bindings))
+    }
+}
+
 /// Cache key for a geometry mask's texels. Local coverage excludes absolute
 /// placement; its consumption uniform is rebound when that placement changes.
 /// `ancestor_key` includes ancestor placement (`None` = uncacheable ancestor).
@@ -2630,7 +3136,7 @@ fn content_key(
         picture_projection.map(f32::to_bits).hash(&mut h);
     }
     full_rect.hash(&mut h);
-    if m.invert || m.feather > 0.0 {
+    if m.needs_coverage_filter() {
         m.invert.hash(&mut h);
         m.feather.to_bits().hash(&mut h);
     }
@@ -2684,12 +3190,12 @@ fn hash_paint(p: &MaskPaint, h: &mut impl std::hash::Hasher) {
         }
     };
     match p {
-        MaskPaint::Program { body, opacity, stroke, stroke_uv } => {
+        MaskPaint::Program { body, opacity, stroke_uv } => {
             3u8.hash(h);
             body.binding.hash(h);
             floats(h, &body.bounds);
             floats(h, &[*opacity]);
-            stroke.hash(h);
+            body.stroke.hash(h);
             floats(h, stroke_uv);
         }
         MaskPaint::Solid(c) => {
@@ -2705,16 +3211,15 @@ fn hash_paint(p: &MaskPaint, h: &mut impl std::hash::Hasher) {
             start,
             end,
             rotation,
-            num_stops,
             stops,
             bounds,
             opacity,
         } => {
             2u8.hash(h);
             floats(h, &[*fill_type, start[0], start[1], end[0], end[1], *rotation, *opacity]);
-            num_stops.hash(h);
+            stops.len().hash(h);
             floats(h, bounds);
-            for st in stops {
+            for st in stops.iter() {
                 floats(h, st);
             }
         }
@@ -2724,6 +3229,8 @@ fn hash_paint(p: &MaskPaint, h: &mut impl std::hash::Hasher) {
 #[derive(Default)]
 pub struct MaskPrograms {
     pub(crate) picture_projection: [f32; 4],
+    pub(crate) coverage_projection: [f64; 4],
+    pub(crate) revisions: Vec<Option<u64>>,
     pub(crate) pipelines: std::sync::Arc<HashMap<(u32, bool), wgpu::RenderPipeline>>,
     pub(crate) inputs: Option<wgpu::BindGroup>,
 }
@@ -2809,10 +3316,10 @@ impl MaskAtlas {
         if masks.is_empty() {
             return Ok(MaskAtlas::empty());
         }
-        let projection = if programs.inputs.is_some() { programs.picture_projection } else { [0.; 4] };
-        let memo_projection = (px_scale.to_bits(), projection.map(f32::to_bits));
-        if let Some((plan, scale, bind_groups)) = &cache.memo {
-            if plan.as_ptr() == std::sync::Arc::as_ptr(identity) && *scale == memo_projection && live {
+        let coverage_projection = programs.coverage_projection.map(f64::to_bits);
+        if let Some((plan, (scale, projection, revisions), bind_groups)) = &cache.memo {
+            if plan.as_ptr() == std::sync::Arc::as_ptr(identity) && *scale == px_scale.to_bits()
+                && *projection == coverage_projection && *revisions == programs.revisions && live {
                 return Ok(MaskAtlas {
                     bind_groups: bind_groups.clone(),
                     _textures: Vec::new(),
@@ -2822,7 +3329,7 @@ impl MaskAtlas {
         }
         let atlas = Self::build_cached(device, queue, encoder, mask_bgl, masks, px_scale, cache, live, surfaces, scratch, programs)?;
         cache.memo = (live && atlas._textures.is_empty() && atlas._buffers.is_empty()).then(|| {
-            (std::sync::Arc::downgrade(identity), memo_projection, atlas.bind_groups.clone())
+            (std::sync::Arc::downgrade(identity), (px_scale.to_bits(), coverage_projection, programs.revisions.clone()), atlas.bind_groups.clone())
         });
         Ok(atlas)
     }
@@ -2856,34 +3363,13 @@ impl MaskAtlas {
     ) -> Result<MaskAtlas> {
         let n = masks.len();
         let atlas_on = live && mask_atlas_enabled();
-        let scale = coverage_scale(px_scale);
         let max_dim = device.limits().max_texture_dimension_2d;
         // Full-rect masks, texture placements and cache keys, ancestors first (an
         // ancestor always has a smaller index).
-        let mut full_rect = vec![false; n];
+        let (full_rect, placements) =
+            coverage_layout(masks, px_scale, programs.picture_projection, programs.coverage_projection, max_dim)?;
         let mut keys: Vec<Option<u64>> = vec![None; n];
-        let mut placements: Vec<CoveragePlacement> = Vec::with_capacity(n);
-        for i in 0..n {
-            let m = &masks[i];
-            // Full-rect masks bind the shared 1×1 white texture in every lane (an
-            // export too): a rendered texture's snapped, anti-aliased border would
-            // differ from it, and the retained lane must match a fresh build.
-            full_rect[i] = is_full_rect(m)
-                && m.ancestor.is_none_or(|a| {
-                    a < i && full_rect[a] && masks.get(a).is_some_and(|am| box_contains(am, m))
-                });
-            // A full-rect mask binds the 1×1 white texture over exactly its box.
-            let placement = if full_rect[i] {
-                CoveragePlacement {
-                    origin: m.origin,
-                    size: m.size,
-                    tex: [1, 1],
-                    scale: 1.0,
-                }
-            } else {
-                coverage_placement(m.origin, m.size, scale, max_dim)
-            };
-            placements.push(placement);
+        for (i, m) in masks.iter().enumerate() {
             // Without retention only full-rect masks are keyed (their white-view
             // entry lives in the frame-local cache); everything else renders.
             if retain || full_rect[i] {
@@ -2899,7 +3385,10 @@ impl MaskAtlas {
                         h.finish()
                     })
                 });
-                keys[i] = content_key(m, full_rect[i], anc, &placement, programs.picture_projection);
+                keys[i] = content_key(m, full_rect[i], anc, &placements[i], programs.picture_projection);
+            }
+            if let Some(Some(revision)) = programs.revisions.get(i) {
+                keys[i] = keys[i].map(|key| crate::paint::revised_key(key, *revision));
             }
         }
 
@@ -2966,20 +3455,57 @@ impl MaskAtlas {
         // multisampled targets their coverage draws resolve from.
         let mut render_views: Vec<wgpu::TextureView> = Vec::with_capacity(to_render.len());
         let mut render_textures: Vec<wgpu::Texture> = Vec::with_capacity(to_render.len());
-        let mut msaa_views: Vec<Option<wgpu::TextureView>> = Vec::with_capacity(to_render.len());
-        // The multisampled target is scratch (cleared at the start of each coverage pass, resolved at its end and
-        // never read after): masks of the same size share one. At fit, a card grid's masks are all one size, and
-        // creating a target per mask was a large part of a first frame's mask cost.
-        let mut msaa_scratch: HashMap<[u32; 2], wgpu::TextureView> = HashMap::new();
         // A live frame's small masks, by nesting level, packed into shared atlas targets: one pass per atlas
         // instead of one per mask (`pack_mask_atlases`).
         let levels = mask_levels(masks, &to_render);
-        let packing = pack_mask_atlases(
-            &levels,
-            &to_render.iter().map(|&i| if masks[i].invert || masks[i].feather > 0.0 { [0, 0] } else { placements[i].tex }).collect::<Vec<_>>(),
-            MASK_ATLAS_DIM.min(max_dim),
-            atlas_on,
-        );
+        let sizes: Vec<_> = to_render.iter().map(|&i| {
+            let mask = &masks[i];
+            if mask.needs_coverage_filter() || (!atlas_on && mask.draws.iter().any(|d| matches!(d.paint, MaskPaint::Program { .. }))) {
+                [0, 0]
+            } else { placements[i].tex }
+        }).collect();
+        let layers = device.limits().max_multiview_view_count.min(device.limits().max_texture_array_layers).min(8);
+        #[cfg(test)]
+        let layers = layers.min(MASK_CHUNK.get() as u32);
+        let headroom = scratch.native_headroom();
+        let inputs: Vec<_> = to_render.iter().map(|&i| {
+            let mask = &masks[i];
+            CoverageRequest::new(placements[i], mask)
+        }).collect();
+        let price = |[w, h]: [u32; 2], layers, samples, usage| scratch.texture_price(device,
+            crate::scratch::TexKey::capture(w, h, layers, samples, wgpu::TextureFormat::R8Unorm, usage));
+        let budget = device_coverage_budget(&inputs, device, scratch, headroom)?;
+        let mut tiles = budget.tiles;
+        let mut packing = if !live && to_render.len() > 1 && layers >= 2
+            && device.features().contains(wgpu::Features::MULTIVIEW | wgpu::Features::MULTISAMPLE_ARRAY) {
+            let packing = exact::pack(device, queue, scratch, &levels, &sizes, layers,
+                budget.bytes,
+                MASK_CACHE_BUDGET_BYTES.saturating_sub(cache.tex_bytes));
+            if !packing.atlases.is_empty() && cache.layered_pipeline.is_none() {
+                cache.layered_pipeline = Some(make_coverage_pipeline(device, cache.working.as_ref(), None, std::num::NonZeroU32::new((1 << layers) - 1))?);
+            }
+            packing
+        } else {
+            pack_mask_atlases(&levels, &sizes, MASK_ATLAS_DIM.min(max_dim), atlas_on)
+        };
+        // A packed pass cannot be split across uniform windows. Live atlases
+        // also need room for the extra pair, just like exact layered targets.
+        let mut atlas_room = headroom.unwrap_or(u64::MAX).saturating_sub(budget.bytes);
+        let mut admitted = std::collections::HashSet::new();
+        packing.atlases.retain(|atlas| {
+            let draws: usize = atlas.slots.iter().map(|&slot| inputs[slot].draws).sum();
+            let extra = if atlas_on && !admitted.contains(&atlas.size) {
+                [1, MASK_SAMPLE_COUNT].into_iter().map(|samples|
+                    price(atlas.size, 1, samples, coverage_attachment(atlas.size, 1, samples).usage)).sum()
+            } else { 0 };
+            if draws > budget.record_capacity || extra > atlas_room {
+                for &slot in &atlas.slots { packing.spot[slot] = None; }
+                return false;
+            }
+            admitted.insert(atlas.size);
+            atlas_room -= extra;
+            true
+        });
         // Which rendered masks come out approximate: those in an atlas, and those composing an approximate ancestor
         // (ancestors first: an ancestor has a smaller index).
         let mut approx = vec![false; to_render.len()];
@@ -2988,7 +3514,14 @@ impl MaskAtlas {
                 Source::Render(r) => approx[r],
                 Source::Cached => keys[a].and_then(|k| cache.entries.get(&k)).is_some_and(|e| e.approx),
             });
-            approx[slot] = packing.spot[slot].is_some() || ancestor_approx;
+            approx[slot] = (atlas_on && packing.spot[slot].is_some()) || ancestor_approx;
+        }
+        // Each admitted attachment covers its entire mask at native resolution.
+        for (slot, spot) in packing.spot.iter().enumerate() {
+            if spot.is_some() && tiles[slot].len() > 1 {
+                let i = to_render[slot];
+                tiles[slot] = mask_tiles(placements[i], masks[i].feather, max_dim, max_dim);
+            }
         }
         for (slot, &i) in to_render.iter().enumerate() {
             let m = &masks[i];
@@ -3006,7 +3539,7 @@ impl MaskAtlas {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R8Unorm,
-                usage: if in_atlas {
+                usage: if in_atlas || tiles[slot].len() > 1 {
                     wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
                 } else {
                     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
@@ -3015,28 +3548,6 @@ impl MaskAtlas {
             });
             render_views.push(tex.create_view(&Default::default()));
             render_textures.push(tex);
-            if in_atlas {
-                msaa_views.push(None);
-                continue;
-            }
-            if let Some(v) = msaa_scratch.get(&[width, height]) {
-                msaa_views.push(Some(v.clone()));
-                continue;
-            }
-            let msaa = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(&format!("MaskTextureMsaa:{}", m.owner_node_id)),
-                size,
-                mip_level_count: 1,
-                sample_count: MASK_SAMPLE_COUNT,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let view = msaa.create_view(&Default::default());
-            msaa_scratch.insert([width, height], view.clone());
-            msaa_views.push(Some(view));
-            textures.push(msaa);
         }
         // The coverage view of mask `i` for this frame (an ancestor's, when composing).
         let view_of = |i: usize, cache: &MaskCache| -> wgpu::TextureView {
@@ -3100,32 +3611,24 @@ impl MaskAtlas {
                 }));
             }
 
-            // Packed globals buffer: one slot per coverage draw of the masks rendered
-            // this frame (the mask's placement and source, then the draw's paint).
-            let draw_slots: Vec<usize> = to_render
-                .iter()
-                .scan(0usize, |next, &i| {
-                    let first = *next;
-                    *next += masks[i].draws.len();
-                    Some(first)
-                })
-                .collect();
-            let slot_count = to_render.iter().map(|&i| masks[i].draws.len()).sum::<usize>().max(1);
-            let globals = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("MaskGlobalsUB (Packed)"),
-                size: MASK_GLOBALS_ALIGNMENT * slot_count as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            for (slot, &i) in to_render.iter().enumerate() {
-                let m = &masks[i];
+            let mut gradient_stops = Vec::new();
+            let stop_ranges: Vec<Vec<_>> = to_render.iter().map(|&i| {
+                masks[i].draws.iter().map(|draw| match &draw.paint {
+                    MaskPaint::Gradient { stops, .. } =>
+                        moda_scene::paint::append_gradient_stops(&mut gradient_stops, stops),
+                    _ => [0, 0],
+                }).collect()
+            }).collect();
+            let records_per_page = (device.limits().max_buffer_size.min(1 << 32) / MASK_GLOBALS_ALIGNMENT) as usize;
+            let write_tile = |records: &mut [wgpu::QueueWriteBufferView], slot: usize, tile: MaskTile, first: usize| {
+                let m = &masks[to_render[slot]];
                 let mut buf = [0u8; MASK_GLOBALS_BYTE_SIZE as usize];
                 let f = |b: &mut [u8], off: usize, v: f32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 let u = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                for (j, v) in coverage_model(m, &placements[i]).iter().enumerate() {
+                for (j, v) in coverage_model(m, &tile.grid).iter().enumerate() {
                     f(&mut buf, j * 4, *v);
                 }
-                let pl = &placements[i];
+                let pl = &tile.grid;
                 let local = local_coverage(m, pl);
                 f(&mut buf, 64, if local { 0.0 } else { pl.origin[0] as f32 });
                 f(&mut buf, 68, if local { 0.0 } else { pl.origin[1] as f32 });
@@ -3163,7 +3666,7 @@ impl MaskAtlas {
                 u(&mut buf, 148, (m.mask_type == MaskType::Luminance) as u32);
                 for (d, draw) in m.draws.iter().enumerate() {
                     let mut buf = buf;
-                    write_draw_paint(&mut buf, &draw.paint, m.mode);
+                    write_draw_paint(&mut buf, &draw.paint, m.mode, stop_ranges[slot][d]);
                     if matches!(draw.paint, MaskPaint::Program { .. }) {
                         let spot = packing.spot[slot].unwrap_or([0, 0]);
                         for axis in 0..2 {
@@ -3171,57 +3674,52 @@ impl MaskAtlas {
                             let gain = scale / pl.scale;
                             let offset = f64::from(programs.picture_projection[2 + axis])
                                 + pl.origin[axis] * scale - f64::from(spot[axis]) * gain;
-                            f(&mut buf, 352 + axis * 4, gain as f32);
-                            f(&mut buf, 360 + axis * 4, offset as f32);
+                            f(&mut buf, MASK_PROJECTION_OFFSET + axis * 4, gain as f32);
+                            f(&mut buf, MASK_PROJECTION_OFFSET + 8 + axis * 4, offset as f32);
                         }
                     }
-                    crate::gpu_profile::count_buffer_write(buf.len());
-                    crate::scratch::write_buffer(device, queue, &globals, MASK_GLOBALS_ALIGNMENT * (draw_slots[slot] + d) as u64, &buf);
+                    let index = first + d;
+                    let offset = MASK_GLOBALS_ALIGNMENT as usize * (index % records_per_page);
+                    records[index / records_per_page].slice(offset..offset + buf.len()).copy_from_slice(&buf);
                 }
-            }
+            };
+
+            anyhow::ensure!(std::mem::size_of_val(gradient_stops.as_slice()) as u64
+                <= u64::from(device.limits().max_storage_buffer_binding_size),
+                "mask gradient stops exceed the device storage binding size");
+            use wgpu::util::DeviceExt;
+            let stop_bytes = bytemuck::cast_slice(&gradient_stops);
+            let stop_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Mask gradient stops"),
+                contents: if stop_bytes.is_empty() { &[0; 4] } else { stop_bytes },
+                usage: wgpu::BufferUsages::STORAGE,
+            });
 
             // Vertex buffers.
             // One vertex buffer for every mask rendered this frame, each at its own range.
-            let mut vranges: Vec<(u64, u64)> = Vec::with_capacity(to_render.len());
-            let mut all_positions: Vec<f32> = Vec::new();
-            for &i in &to_render {
-                let m = &masks[i];
-                let start = (all_positions.len() * 4) as u64;
-                all_positions.extend_from_slice(&m.positions);
-                vranges.push((start, (m.positions.len() * 4) as u64));
-            }
-            let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("MaskGeomVB"),
-                size: ((all_positions.len() * 4).max(4) as u64).div_ceil(4) * 4,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            if !all_positions.is_empty() {
-                crate::gpu_profile::count_buffer_write(all_positions.len() * 4);
-                crate::scratch::write_buffer(device, queue, &vbuf, 0, bytemuck::cast_slice(&all_positions));
-            }
-            drop(all_positions);
-
-            let mut stroke_stream = Vec::new();
-            let mut uv_ranges = HashMap::new();
+            let mut position_slices = Vec::with_capacity(to_render.len());
+            let mut position_start = Vec::with_capacity(to_render.len());
+            let mut position_count = 0u64;
+            let mut uv_slices = Vec::new();
+            let mut uv_start = HashMap::new();
+            let mut uv_count = 0u64;
             for (slot, &i) in to_render.iter().enumerate() {
-                for draw in masks[i].draws.iter() {
-                    if let MaskPaint::Program { body, stroke: true, stroke_uv, .. } = &draw.paint {
-                        if !body.binding.stroke_uv || draw.count == 0 { continue; }
+                let mask = &masks[i];
+                position_start.push(position_count);
+                position_slices.push(mask.positions.as_slice());
+                position_count += (mask.positions.len() / 2) as u64;
+                for draw in mask.draws.iter() {
+                    if let MaskPaint::Program { body, stroke_uv, .. } = &draw.paint {
+                        if !body.stroke || !body.binding.stroke_uv || draw.count == 0 { continue; }
                         anyhow::ensure!(stroke_uv.len() == 2 * draw.count as usize, "missing stroke coordinates for programmed matte");
-                        let start = stroke_stream.len() as u64 * 4;
-                        stroke_stream.extend_from_slice(stroke_uv);
-                        uv_ranges.insert((slot, draw.first), start..stroke_stream.len() as u64 * 4);
+                        uv_start.insert((slot, draw.first),uv_count);
+                        uv_slices.push(&stroke_uv[..]);
+                        uv_count += u64::from(draw.count);
                     }
                 }
             }
-            let stroke_buffer = (!stroke_stream.is_empty()).then(|| {
-                use wgpu::util::DeviceExt;
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Mask stroke coordinates"), contents: bytemuck::cast_slice(&stroke_stream),
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-            });
+            let positions = MaskVertices::upload(device, "mask positions", &position_slices)?;
+            let uvs = MaskVertices::upload(device, "mask stroke coordinates", &uv_slices)?;
 
             // Coverage passes, ancestors-first (plan guarantees ancestor index <
             // descendant index; a cached or full-rect ancestor's view is ready).
@@ -3249,29 +3747,38 @@ impl MaskAtlas {
                         .map(CoveragePass::Alone),
                 );
             }
-            // The bind groups mask `slot` draws with: one globals group a draw, its coverage source (masks without
-            // a source image share one) and its ancestor (masks under the same ancestor, or none, share one).
+            impl CoveragePass {
+                fn slots<'a>(&'a self, packing: &'a MaskAtlasPacking) -> &'a [usize] {
+                    match self {
+                        Self::Alone(slot) => std::slice::from_ref(slot),
+                        Self::Atlas(index) => &packing.atlases[*index].slots,
+                    }
+                }
+            }
+            let draws = |item: &CoveragePass| -> usize {
+                item.slots(&packing).iter().map(|&slot| inputs[slot].draws).sum()
+            };
+            let record_capacity = budget.record_capacity.min(
+                work.iter().map(&draws).max().unwrap_or(0).saturating_mul(per_submit).max(1));
+            let globals: Vec<_> = (0..record_capacity).step_by(records_per_page).map(|first| device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mask tile uniforms"),
+                size: MASK_GLOBALS_ALIGNMENT * (record_capacity - first).min(records_per_page) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            })).collect();
+            let globals_groups: Vec<_> = globals.iter().map(|buffer| device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mask globals bg"), layout: &globals_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer, offset: 0, size: wgpu::BufferSize::new(MASK_GLOBALS_BYTE_SIZE),
+                    }),
+                }, wgpu::BindGroupEntry {
+                    binding: 1, resource: stop_buffer.as_entire_binding(),
+                }],
+            })).collect();
             let slot_binds = |slot: usize,
                               shared_bg1: &mut Option<wgpu::BindGroup>,
-                              shared_bg2: &mut HashMap<Option<usize>, wgpu::BindGroup>|
-             -> (Vec<wgpu::BindGroup>, wgpu::BindGroup, wgpu::BindGroup) {
+                              shared_bg2: &mut HashMap<Option<usize>, wgpu::BindGroup>| {
                 let m = &masks[to_render[slot]];
-                let bg0: Vec<wgpu::BindGroup> = (0..m.draws.len())
-                    .map(|d| {
-                        device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("mask globals bg"),
-                            layout: &globals_bgl,
-                            entries: &[wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &globals,
-                                    offset: MASK_GLOBALS_ALIGNMENT * (draw_slots[slot] + d) as u64,
-                                    size: wgpu::BufferSize::new(MASK_GLOBALS_BYTE_SIZE),
-                                }),
-                            }],
-                        })
-                    })
-                    .collect();
                 let make_bg1 = |coverage_view: &wgpu::TextureView| {
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("mask coverage-source bg"),
@@ -3316,40 +3823,41 @@ impl MaskAtlas {
                         })
                     })
                     .clone();
-                (bg0, bg1, bg2)
+                (bg1, bg2)
             };
             let draw_mask = |pass: &mut wgpu::RenderPass<'_>,
-                             slot: usize,
-                             (bg0, bg1, bg2): &(Vec<wgpu::BindGroup>, wgpu::BindGroup, wgpu::BindGroup)| {
+                             slot: usize, first_record: usize, layer: Option<u32>,
+                             (bg1, bg2): &(wgpu::BindGroup, wgpu::BindGroup)| {
                 let m = &masks[to_render[slot]];
 
-                let (vstart, vlen) = vranges[slot];
-                if vlen > 0 {
-                    pass.set_vertex_buffer(0, vbuf.slice(vstart..vstart + vlen));
-                }
                 let vertices = (m.positions.len() / 2) as u32;
-                for (draw, bg0) in m.draws.iter().zip(bg0) {
+                for (d, draw) in m.draws.iter().enumerate() {
                     let end = (draw.first + draw.count).min(vertices);
                     if draw.first >= end {
                         continue;
                     }
-                    let uv = uv_ranges.get(&(slot, draw.first));
+                    let uv = uv_start.get(&(slot, draw.first));
+                    let instance = layer.unwrap_or(0);
                     if let MaskPaint::Program { body, .. } = &draw.paint {
                         pass.set_pipeline(&programs.pipelines[&(body.binding.unit, uv.is_some())]);
                         pass.set_bind_group(3, programs.inputs.as_ref().expect("installed path inputs"), &[]);
                     } else {
-                        pass.set_pipeline(&cache.pipeline);
+                        pass.set_pipeline(if layer.is_some() { cache.layered_pipeline.as_ref().unwrap() } else { &cache.pipeline });
                     }
-                    pass.set_bind_group(0, bg0, &[]);
+                    let index = first_record + d;
+                    let offset = (index % records_per_page) as u64 * MASK_GLOBALS_ALIGNMENT;
+                    pass.set_bind_group(0, &globals_groups[index / records_per_page], &[offset as u32]);
                     pass.set_bind_group(1, bg1, &[]);
                     pass.set_bind_group(2, bg2, &[]);
-                    if let Some(range) = uv {
-                        let start = vstart + u64::from(draw.first) * 8;
-                        pass.set_vertex_buffer(0, vbuf.slice(start..vstart + vlen));
-                        pass.set_vertex_buffer(1, stroke_buffer.as_ref().unwrap().slice(range.clone()));
-                        pass.draw(0..end - draw.first, 0..1);
-                        pass.set_vertex_buffer(0, vbuf.slice(vstart..vstart + vlen));
-                    } else { pass.draw(draw.first..end, 0..1); }
+                    let mut first=draw.first;
+                    while first < end {
+                        let mut n=positions.bind(pass,0,position_start[slot]+u64::from(first),end-first);
+                        if let Some(start) = uv {
+                            n=uvs.bind(pass,1,*start+u64::from(first-draw.first),n);
+                        }
+                        pass.draw(0..n,instance..instance+1);
+                        first+=n;
+                    }
                 }
             };
             let clear = wgpu::Operations {
@@ -3367,107 +3875,75 @@ impl MaskAtlas {
             // source draws, and the page continues in the encoder holding the last chunk.
             let mut shared_bg1: Option<wgpu::BindGroup> = None;
             let mut shared_bg2: HashMap<Option<usize>, wgpu::BindGroup> = HashMap::new();
-            let mut atlas_msaa: HashMap<[u32; 2], wgpu::TextureView> = HashMap::new();
+            let mut atlas_targets = HashMap::new();
+            let mut tile_msaa = HashMap::new();
+            let mut tile_resolves = HashMap::new();
+            let mut filter = None;
             let mut atlas_passes = 0u64;
-            for (p, item) in work.iter().enumerate() {
-                if p > 0 && p % per_submit == 0 {
-                    let next = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mask coverage chunk"),
-                    });
-                    let done = std::mem::replace(encoder, next);
-                    crate::scratch::submit(queue, [done.finish()]);
+            let mut physical = work.iter().flat_map(|item| {
+                let count = match item {
+                    CoveragePass::Alone(slot) => tiles[*slot].len(),
+                    CoveragePass::Atlas(_) => 1,
+                };
+                (0..count).map(move |tile| (item, tile))
+            }).peekable();
+            let mut batch = Vec::new();
+            while physical.peek().is_some() {
+                let mut records = 0;
+                batch.clear();
+                while batch.len() < per_submit {
+                    let Some(&(item, tile)) = physical.peek() else { break };
+                    let count = draws(item);
+                    if count > record_capacity - records { break; }
+                    batch.push((item, tile, records));
+                    records += count;
+                    physical.next();
                 }
-                if p % per_submit == 0 {
-                    let inputs = work[p..work.len().min(p + per_submit)].iter().flat_map(|pass| {
-                        match pass {
-                            CoveragePass::Alone(slot) => std::slice::from_ref(slot),
-                            CoveragePass::Atlas(index) => &packing.atlases[*index].slots[..],
-                        }
-                    }).flat_map(|&slot| {
-                        let image = image_views[slot].as_ref().map(|v| v.texture().clone());
-                        let ancestor = masks[to_render[slot]].ancestor.map(|a| view_of(a, cache).texture().clone());
-                        [image, ancestor].into_iter().flatten()
-                    }).collect();
-                    scratch.record_storage(encoder, queue, 0, inputs);
-                }
-                match *item {
-                    CoveragePass::Alone(slot) => {
-                        let binds = slot_binds(slot, &mut shared_bg1, &mut shared_bg2);
-                        let profile_ts = crate::gpu_profile::pass_timestamps();
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some(&format!("MaskCoveragePass:{}", masks[to_render[slot]].owner_node_id)),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: msaa_views[slot].as_ref().expect("a mask rendered on its own has a target"),
-                                resolve_target: Some(&render_views[slot]),
-                                ops: clear,
-                                depth_slice: None,
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: crate::gpu_profile::render_writes(&profile_ts),
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-                        draw_mask(&mut pass, slot, &binds);
-                        drop(pass);
-                        let index = to_render[slot];
-                        let mask = &masks[index];
-                        if mask.invert || mask.feather > 0.0 {
-                            let ancestor_view = mask.ancestor.map(|ancestor| view_of(ancestor, cache));
-                            super::mask_filter::apply(device, encoder, &render_views[slot], &placements[index], mask,
-                                ancestor_view.as_ref(), mask.ancestor.map(|ancestor| &placements[ancestor]));
+                if let Some(bytes) = wgpu::BufferSize::new(records as u64 * MASK_GLOBALS_ALIGNMENT) {
+                    let mut upload = Vec::with_capacity(records.div_ceil(records_per_page));
+                    for (page, first) in (0..records).step_by(records_per_page).enumerate() {
+                        let len = (records - first).min(records_per_page) as u64 * MASK_GLOBALS_ALIGNMENT;
+                        upload.push(queue.write_buffer_with(&globals[page], 0, wgpu::BufferSize::new(len).unwrap())
+                            .context("allocating mask tile uniform staging")?);
+                    }
+                    for &(item, tile, mut first) in &batch {
+                        for &slot in item.slots(&packing) {
+                            write_tile(&mut upload, slot, tiles[slot].tile(tile), first);
+                            first += inputs[slot].draws;
                         }
                     }
-                    CoveragePass::Atlas(k) => {
-                        // The atlas's masks in one pass, each through a viewport and scissor over its own rect (on
-                        // whole texels, cleared as a target of its own is), then copied out to its own texture.
-                        let atlas = &packing.atlases[k];
-                        let size = wgpu::Extent3d {
-                            width: atlas.size[0],
-                            height: atlas.size[1],
-                            depth_or_array_layers: 1,
-                        };
-                        let resolve = device.create_texture(&wgpu::TextureDescriptor {
-                            label: Some("MaskAtlas"),
-                            size,
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::R8Unorm,
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                            view_formats: &[],
-                        });
-                        let resolve_view = resolve.create_view(&Default::default());
-                        let msaa_view = match atlas_msaa.get(&atlas.size) {
-                            Some(v) => v.clone(),
-                            None => {
-                                let msaa = device.create_texture(&wgpu::TextureDescriptor {
-                                    label: Some("MaskAtlasMsaa"),
-                                    size,
-                                    mip_level_count: 1,
-                                    sample_count: MASK_SAMPLE_COUNT,
-                                    dimension: wgpu::TextureDimension::D2,
-                                    format: wgpu::TextureFormat::R8Unorm,
-                                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                                    view_formats: &[],
-                                });
-                                let v = msaa.create_view(&Default::default());
-                                atlas_msaa.insert(atlas.size, v.clone());
-                                textures.push(msaa);
-                                v
-                            }
-                        };
-                        let binds: Vec<_> = atlas
-                            .slots
-                            .iter()
-                            .map(|&slot| slot_binds(slot, &mut shared_bg1, &mut shared_bg2))
-                            .collect();
-                        {
+                    crate::gpu_profile::count_buffer_write(bytes.get() as usize);
+                }
+                let sources = batch.iter().flat_map(|(item, _, _)| item.slots(&packing)).flat_map(|&slot| {
+                    let image = image_views[slot].as_ref().map(|v| v.texture().clone());
+                    let ancestor = masks[to_render[slot]].ancestor.map(|a| view_of(a, cache).texture().clone());
+                    [image, ancestor].into_iter().flatten()
+                }).collect();
+                scratch.record_storage(encoder, queue, 0, sources);
+                for &(item, tile_index, first_record) in &batch {
+                    match *item {
+                        CoveragePass::Alone(slot) => {
+                            let binds = slot_binds(slot, &mut shared_bg1, &mut shared_bg2);
+                            let tile = tiles[slot].tile(tile_index);
+                            let size = tile.grid.tex;
+                            let msaa = tile_msaa.entry(size).or_insert_with(|| {
+                                let desc = coverage_attachment(size,1,MASK_SAMPLE_COUNT);
+                                scratch.view(&scratch.texture(device,&desc))
+                            });
+                            let copy = tiles[slot].len() > 1;
+                            let target = if copy {
+                                &*tile_resolves.entry(size).or_insert_with(|| {
+                                    let mut desc = coverage_attachment(size,1,1);
+                                    desc.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+                                    scratch.view(&scratch.texture(device,&desc))
+                                })
+                            } else { &render_views[slot] };
                             let profile_ts = crate::gpu_profile::pass_timestamps();
                             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("MaskCoverageAtlasPass"),
+                                label: Some(&format!("MaskCoveragePass:{}", masks[to_render[slot]].owner_node_id)),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &msaa_view,
-                                    resolve_target: Some(&resolve_view),
+                                    view: msaa,
+                                    resolve_target: Some(target),
                                     ops: clear,
                                     depth_slice: None,
                                 })],
@@ -3476,45 +3952,116 @@ impl MaskAtlas {
                                 occlusion_query_set: None,
                                 multiview_mask: None,
                             });
-                            for (&slot, binds) in atlas.slots.iter().zip(&binds) {
-                                let [x, y] = packing.spot[slot].expect("an atlas slot");
-                                let [w, h] = placements[to_render[slot]].tex;
-                                pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
-                                pass.set_scissor_rect(x, y, w, h);
-                                draw_mask(&mut pass, slot, binds);
+                            draw_mask(&mut pass, slot, first_record, None, &binds);
+                            drop(pass);
+                            let index = to_render[slot];
+                            let mask = &masks[index];
+                            if mask.needs_coverage_filter() {
+                                let ancestor_view = mask.ancestor.map(|ancestor| view_of(ancestor, cache));
+                                filter.get_or_insert_with(|| super::mask_filter::Filter::new(device)).apply(scratch, device, encoder, target, &tile.grid, mask,
+                                    ancestor_view.as_ref(), mask.ancestor.map(|ancestor| &placements[ancestor]));
+                            }
+                            if copy {
+                                let at = |[x,y]: [u32;2]| wgpu::Origin3d { x,y,z:0 };
+                                let mut source = target.texture().as_image_copy();
+                                source.origin = at(tile.source);
+                                let mut dest = render_textures[slot].as_image_copy();
+                                dest.origin = at(tile.dest);
+                                encoder.copy_texture_to_texture(source,dest,wgpu::Extent3d {
+                                    width:tile.size[0],height:tile.size[1],depth_or_array_layers:1,
+                                });
                             }
                         }
-                        for &slot in &atlas.slots {
-                            let [x, y] = packing.spot[slot].expect("an atlas slot");
-                            let [w, h] = placements[to_render[slot]].tex;
-                            encoder.copy_texture_to_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: &resolve,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d { x, y, z: 0 },
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: &render_textures[slot],
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::Extent3d {
-                                    width: w,
-                                    height: h,
-                                    depth_or_array_layers: 1,
-                                },
-                            );
+                        CoveragePass::Atlas(k) => {
+                            // The atlas's masks in one pass, each through a viewport and scissor over its own rect (on
+                            // whole texels, cleared as a target of its own is), then copied out to its own texture.
+                            let atlas = &packing.atlases[k];
+                            let (msaa_view, resolve_view) = atlas_targets.entry((atlas.size, atlas.layers)).or_insert_with(|| {
+                                let view = |samples| {
+                                    let texture = scratch.texture(device, &coverage_attachment(atlas.size, atlas.layers, samples));
+                                    scratch.view(&texture)
+                                };
+                                (view(MASK_SAMPLE_COUNT), view(1))
+                            });
+                            let layered = atlas.layers > 1;
+                            let binds: Vec<_> = atlas
+                                .slots
+                                .iter()
+                                .map(|&slot| slot_binds(slot, &mut shared_bg1, &mut shared_bg2))
+                                .collect();
+                            {
+                                let profile_ts = crate::gpu_profile::pass_timestamps();
+                                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some(if layered { "MaskCoverageLayerPass" } else { "MaskCoverageAtlasPass" }),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: msaa_view,
+                                        resolve_target: Some(resolve_view),
+                                        ops: clear,
+                                        depth_slice: None,
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: crate::gpu_profile::render_writes(&profile_ts),
+                                    occlusion_query_set: None,
+                                    multiview_mask: layered.then(|| std::num::NonZeroU32::new((1 << atlas.layers) - 1).unwrap()),
+                                });
+                                let mut first = first_record;
+                                for (layer, (&slot, binds)) in atlas.slots.iter().zip(&binds).enumerate() {
+                                    let [x, y] = packing.spot[slot].expect("an atlas slot");
+                                    let [w, h] = placements[to_render[slot]].tex;
+                                    pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                                    pass.set_scissor_rect(x, y, w, h);
+                                    draw_mask(
+                                        &mut pass,
+                                        slot,
+                                        first,
+                                        layered.then_some(layer as u32),
+                                        binds,
+                                    );
+                                    first += inputs[slot].draws;
+                                }
+                            }
+                            for (layer, &slot) in atlas.slots.iter().enumerate() {
+                                let [x, y] = packing.spot[slot].expect("an atlas slot");
+                                let [w, h] = placements[to_render[slot]].tex;
+                                encoder.copy_texture_to_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: resolve_view.texture(),
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d { x, y, z: if layered { layer as u32 } else { 0 } },
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: &render_textures[slot],
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::Extent3d {
+                                        width: w,
+                                        height: h,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                            }
+                            atlas_passes += 1;
                         }
-                        textures.push(resolve);
-                        atlas_passes += 1;
                     }
+                }
+                if physical.peek().is_some() {
+                    // Held frame commands include producer draws for these masks.
+                    // Publish in order and retire the upload before reusing its window.
+                    let next = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("mask coverage chunk"),
+                    });
+                    crate::scratch::submit(queue, [std::mem::replace(encoder, next).finish()]);
+                    scratch.submit_capture_prefix(queue);
+                    moda_text_draw::device::wait(device, None).context("retiring mask coverage chunk")?;
                 }
             }
             cache.atlas_passes += atlas_passes;
-            buffers.push(globals);
-            buffers.push(vbuf);
+            buffers.extend(globals);
+            buffers.extend(positions.pages);
+            buffers.extend(uvs.pages);
         }
 
         // Consumption bind groups (engine mask_bgl). A rendered mask with a key moves
@@ -3651,8 +4198,13 @@ impl Drop for MaskAtlas {
 /// A coverage draw's paint into its globals slot (offsets per
 /// `wgsl/mask-coverage.wgsl`): source @80 (0 paint, 1 text, 2 image),
 /// color @160, gradType @176, gradRotation @180, gradStart @184,
-/// gradEnd @192, numStops @200, gradBounds @208, stops @224.
-fn write_draw_paint(buf: &mut [u8], paint: &MaskPaint, mode: u32) {
+/// gradEnd @192, stopRange @200, gradBounds @208.
+fn write_draw_paint(
+    buf: &mut [u8],
+    paint: &MaskPaint,
+    mode: u32,
+    stop_range: moda_scene::paint::GradientStopRange,
+) {
     let f = |b: &mut [u8], off: usize, v: f32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
     let u = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
     let color = |b: &mut [u8], c: [f32; 4]| {
@@ -3661,12 +4213,12 @@ fn write_draw_paint(buf: &mut [u8], paint: &MaskPaint, mode: u32) {
         }
     };
     match paint {
-        MaskPaint::Program { body, opacity, stroke, .. } => {
+        MaskPaint::Program { body, opacity, .. } => {
             color(buf, [1., 1., 1., *opacity]);
             for (i, v) in body.bounds.into_iter().enumerate() { f(buf, 208 + i * 4, v); }
             let binding = body.binding;
-            for (i, v) in [binding.inputs, binding.clock, binding.site, u32::from(*stroke)].into_iter().enumerate() {
-                u(buf, 368 + i * 4, v);
+            for (i, v) in [binding.inputs, binding.clock, binding.site, u32::from(body.stroke)].into_iter().enumerate() {
+                u(buf, MASK_PROGRAM_OFFSET + i * 4, v);
             }
         }
         MaskPaint::Solid(c) => {
@@ -3682,8 +4234,7 @@ fn write_draw_paint(buf: &mut [u8], paint: &MaskPaint, mode: u32) {
             start,
             end,
             rotation,
-            num_stops,
-            stops,
+            stops: _,
             bounds,
             opacity,
         } => {
@@ -3695,14 +4246,11 @@ fn write_draw_paint(buf: &mut [u8], paint: &MaskPaint, mode: u32) {
             f(buf, 188, start[1]);
             f(buf, 192, end[0]);
             f(buf, 196, end[1]);
-            u(buf, 200, *num_stops);
+            let [base, count] = stop_range;
+            u(buf, 200, base);
+            u(buf, 204, count);
             for (k, v) in bounds.iter().enumerate() {
                 f(buf, 208 + k * 4, *v);
-            }
-            for (j, stop) in stops.iter().enumerate() {
-                for (k, v) in stop.iter().enumerate() {
-                    f(buf, 224 + j * 16 + k * 4, *v);
-                }
             }
         }
     }
@@ -3722,6 +4270,14 @@ fn inv_or_zero(v: f64) -> f32 {
 pub(crate) fn coverage_pipeline(
     device: &wgpu::Device, working: Option<&moda_shaders::WorkingColor>,
     program: Option<(&crate::paint::PathProgramSource, bool, &wgpu::BindGroupLayout)>,
+) -> Result<wgpu::RenderPipeline> {
+    make_coverage_pipeline(device, working, program, None)
+}
+
+fn make_coverage_pipeline(
+    device: &wgpu::Device, working: Option<&moda_shaders::WorkingColor>,
+    program: Option<(&crate::paint::PathProgramSource, bool, &wgpu::BindGroupLayout)>,
+    views: Option<std::num::NonZeroU32>,
 ) -> Result<wgpu::RenderPipeline> {
     let src = moda_shaders::module_source("mask-coverage")
         .ok_or_else(|| anyhow!("no extracted WGSL module 'mask-coverage'"))?;
@@ -3746,6 +4302,12 @@ pub(crate) fn coverage_pipeline(
 
     let source = match program {
         Some((code, _, _)) => format!("{}\n{}\n{}", src.source, code.mask_library()?, include_str!("../paint/mask-program.wgsl")).into(),
+        None if views.is_some() => format!("{}\n{}", src.source, r#"
+@vertex fn vs_layer(input: VSIn, @builtin(view_index) view: u32, @builtin(instance_index) layer: u32) -> VSOut {
+    var output = maskVertex(input);
+    if view != layer { output.position = vec4f(0.0, 0.0, -1.0, 1.0); }
+    return output;
+}"#).into(),
         None => src.source.into(),
     };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3760,6 +4322,15 @@ pub(crate) fn coverage_pipeline(
             visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: None,
+            },
+            count: None,
+        }, wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
@@ -3796,7 +4367,7 @@ pub(crate) fn coverage_pipeline(
         array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &wgpu::vertex_attr_array![0 => Float32x2],
     }];
-    let mut vs_entry = vs_entry;
+    let mut vs_entry = if views.is_some() { "vs_layer" } else { vs_entry };
     let mut fs_entry = fragment.entry_point.as_str();
     if let Some((_, stroke_uv, inputs)) = program {
         groups.push(Some(inputs));
@@ -3861,7 +4432,7 @@ pub(crate) fn coverage_pipeline(
                 count: MASK_SAMPLE_COUNT,
                 ..Default::default()
             },
-            multiview_mask: None,
+            multiview_mask: views,
             cache: None,
         }),
     )
@@ -4188,44 +4759,6 @@ mod tests {
     }
 
     #[test]
-    fn local_mask_key_preserves_phase_and_content() {
-        let s = scene(moda_scene::value::json!({
-            "nodes":[
-                {"id":"g","type":"group","x":40,"y":30,"children":["m","c"],"clipMaskNodeId":"m"},
-                {"id":"m","type":"ellipse","width":60,"height":40,
-                 "fills":[{"id":"f","paint":{"type":"solid","color":"#ffffff"}}]},
-                {"id":"c","type":"rectangle","width":80,"height":80}
-            ],
-            "pages":[{"id":"p","width":300,"height":200,"nodeIds":["g"]}]
-        }));
-        let mut masks = PlanMasks::default();
-        let r = masks.mask_ref_for_node(&s, "c").unwrap();
-        let mut m = masks.masks[r.mask_id as usize].clone();
-        let key = |m: &MaskPlan| {
-            let p = coverage_placement(m.origin, m.size, 1., 8192);
-            content_key(m, false, None, &p, [1., 1., 0., 0.]).unwrap()
-        };
-        assert!(local_coverage(&m, &coverage_placement(m.origin, m.size, 1., 8192)));
-        let initial = key(&m);
-        m.origin[0] += 23.;
-        m.model_matrix[12] += 23.;
-        assert_eq!(key(&m), initial);
-        m.origin[0] += 0.25;
-        m.model_matrix[12] += 0.25;
-        assert_ne!(key(&m), initial, "fractional translation redraws");
-        m.origin[0] -= 0.25;
-        m.model_matrix[12] -= 0.25;
-        let previous = &masks.masks[r.mask_id as usize];
-        assert!(std::sync::Arc::ptr_eq(&m.positions, &previous.positions));
-        std::sync::Arc::make_mut(&mut m.positions)[0] += 0.5;
-        assert!(std::sync::Arc::ptr_eq(&m.draws, &previous.draws));
-        assert_eq!(key(previous), initial, "an issued frame keeps its geometry");
-        assert_ne!(key(&m), initial, "geometry changes redraw");
-        m.ancestor = Some(0);
-        assert!(!local_coverage(&m, &coverage_placement(m.origin, m.size, 1., 8192)));
-    }
-
-    #[test]
     fn empty_supported_mask_geometry_stays_empty() {
         // Coincident opposite windings have a positive box but no nonzero fill.
         for points in [
@@ -4343,24 +4876,49 @@ mod tests {
     }
 
     #[test]
-    fn mask_ref_uses_canvas_aabb() {
-        let s = group_clip_scene();
-        let mut pm = PlanMasks::default();
-        let r = pm.mask_ref_for_node(&s, "c").expect("masked");
-        let m = &pm.masks[r.mask_id as usize];
-        // Group at (240,160) on the page; page origin (0,0) for page 0.
-        assert_eq!(m.origin, [240.0, 160.0]);
-        assert_eq!(m.size, [480.0, 360.0]);
-        assert_eq!(m.mode, 0);
-        assert!(m.ancestor.is_none());
-        assert!((r.inv_size[0] - 1.0 / 480.0).abs() < 1e-9);
-        // The coverage texture follows the frame's pixel scale (no dpr-1 pin).
-        let at = |px: f64| coverage_placement(m.origin, m.size, coverage_scale(px), 16384);
-        assert_eq!(at(1.0).tex, [480, 360]);
-        assert_eq!(at(2.0).tex, [960, 720]);
-        // 1.5× rounds up to the next power of two; 0.3× down-sizes to 0.5×.
-        assert_eq!(at(1.5).tex, [960, 720]);
-        assert_eq!(at(0.3).tex, [240, 180]);
+    fn mask_budget_accounts_for_the_output_and_work_before_recording_tiles() {
+        let grid = coverage_placement([0.; 2], [1920., 1080.], 1., 8192).unwrap();
+        let price = |[w, h]: [u32; 2], samples, _| u64::from(w) * u64::from(h) * u64::from(samples);
+        let plan = |room| budget::coverage_budget(&[CoverageRequest { grid, feather: 0., filtered: false, draws: 1 }], 8192, Some(room), price);
+        let destination = 1920 * 1080;
+        for room in [0, 1, destination, destination + MASK_GLOBALS_ALIGNMENT] {
+            let Err(error) = plan(room) else { panic!("admitted {room} bytes"); };
+            assert!(error.to_string().contains("insufficient mask coverage headroom"));
+        }
+        let room = destination + 2 * 1024 * 1024;
+        let budget = plan(room).unwrap();
+        let tiles = budget.tiles[0];
+        assert!(tiles.len() > 1 && tiles.len() < 128);
+        assert!(budget.bytes <= room);
+        assert_eq!(tiles.iter().map(|t| u64::from(t.size[0]) * u64::from(t.size[1])).sum::<u64>(), destination);
+        let attachments = mandatory_coverage_bytes([(tiles, false)].into_iter(), price);
+        assert!(budget.bytes >= attachments + 2 * budget.record_capacity as u64 * MASK_GLOBALS_ALIGNMENT
+            + 3 * tiles.len() as u64 * budget::COMMAND_ALLOWANCE_BYTES);
+    }
+
+    #[test]
+    fn full_width_rectangle_uses_white_before_sizing_visible_coverage() {
+        let scene = scene(moda_scene::value::json!({
+            "nodes":[{"id":"g","type":"group","children":["m","c"],"clipMaskNodeId":"m"},
+                {"id":"m","type":"rectangle","x":-10,"width":8212,"height":64,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]},
+                {"id":"c","type":"ellipse","width":8192,"height":64}],
+            "pages":[{"id":"p","width":8192,"height":64,"nodeIds":["g"]}]
+        }));
+        let mut plan = PlanMasks::default();
+        plan.mask_ref_for_node(&scene, "c").unwrap();
+        let mut masks = plan.masks;
+        let view = [0., 0., 8192., 64.];
+        let mut child = masks[0].clone();
+        child.ancestor = Some(0);
+        masks.push(child);
+        assert!(visible_masks(&masks, view, 1., [1., 1., 0., 0.], 8192).unwrap().is_none());
+        let (full, placement) = coverage_layout(&masks, 1., [1., 1., 0., 0.], [1., 1., 0., 0.], 8192).unwrap();
+        assert_eq!(full, [true, true]);
+        assert!(placement.iter().all(|p| p.tex == [1, 1]));
+        masks[0].invert = true;
+        assert_eq!(full_rect_masks(&masks, [1., 1., 0., 0.]), [false, false]);
+        assert!(visible_masks(&masks, view, 1., [1., 1., 0., 0.], 8192).is_err());
     }
 
     /// A luminance mask is the luminance of the mask's picture as sRGB. In an sRGB plan a lone shape's paints
@@ -4401,62 +4959,36 @@ mod tests {
     }
 
     #[test]
-    fn coverage_scale_is_a_power_of_two_at_or_above_the_pixel_scale() {
-        assert_eq!(coverage_scale(1.0), 1.0);
-        assert_eq!(coverage_scale(2.0), 2.0);
-        assert_eq!(coverage_scale(2.01), 4.0);
-        assert_eq!(coverage_scale(0.26), 0.5);
-        assert_eq!(coverage_scale(1e-9), 1.0 / 16.0);
-        assert_eq!(coverage_scale(1e9), 64.0);
-        assert_eq!(coverage_scale(f64::NAN), 1.0);
-        assert_eq!(coverage_scale(0.0), 1.0);
-    }
-
-    #[test]
-    fn coverage_placement_snaps_to_the_texel_grid_and_fits_the_limits() {
-        // A fractional box snaps out to whole texels at 2×.
-        let p = coverage_placement([10.3, 20.6], [100.0, 50.0], 2.0, 16384);
-        assert_eq!(p.scale, 2.0);
-        assert_eq!(p.origin, [10.0, 20.5]);
+    fn coverage_placement_preserves_native_density_and_outward_snap() {
+        let p = coverage_placement([10.3, 20.6], [100.0, 50.0], 2.0, 16384).unwrap();
+        assert_eq!(p.origin, [10., 20.5]);
         assert_eq!(p.tex, [201, 101]);
-        assert_eq!(p.size, [100.5, 50.5]);
-        assert!(p.origin[0] + p.size[0] >= 110.3 && p.origin[1] + p.size[1] >= 70.6);
-        // Past the per-side device limit, the scale halves until it fits.
-        let p = coverage_placement([0.0, 0.0], [5000.0, 10.0], 4.0, 8192);
-        assert_eq!((p.scale, p.tex), (1.0, [5000, 10]));
-        // Past the texel budget likewise.
-        let p = coverage_placement([0.0, 0.0], [4096.0, 4096.0], 2.0, 16384);
-        assert_eq!((p.scale, p.tex), (1.0, [4096, 4096]));
-        assert!(u64::from(p.tex[0]) * u64::from(p.tex[1]) <= MAX_MASK_TEXELS);
+        let p = coverage_placement([0.; 2], [7680., 4320.], 1., 8192).unwrap();
+        assert_eq!(p.tex, [7680, 4320]);
+        assert_eq!(p.scale, 1.);
+        assert!(coverage_placement([0.; 2], [9000., 100.], 1., 8192).is_err());
+        assert!(coverage_placement([0.; 2], [10.; 2], f64::NAN, 8192).is_err());
     }
 
     #[test]
-    fn huge_masks_keep_the_far_corner_inside_both_texture_limits() {
-        let half = 8_388_608.0;
-        let origin = [-half; 2];
-        let size = [2.0 * half; 2];
-        let p = coverage_placement(origin, size, 1.0, 8192);
-        assert_eq!(p.tex, [4096; 2]);
-        assert_eq!(p.scale, 1.0 / 4096.0);
-        assert_eq!(p.origin, origin);
-        assert_eq!(p.size, size);
-
-        let p = coverage_placement(origin, size, 1.0, 2048);
-        assert_eq!(p.tex, [2048; 2]);
-        assert_eq!(p.origin, origin);
-        assert_eq!(p.size, size);
-    }
-
-    #[test]
-    fn mask_placement_terminates_for_an_impossible_grid_or_scale() {
-        let origin = [-1.0; 2];
-        let size = [2.0; 2];
-        for (scale, limit) in [(1.0, 1), (0.0, 8192), (-1.0, 8192), (f64::NAN, 8192), (f64::INFINITY, 8192)] {
-            let p = coverage_placement(origin, size, scale, limit);
-            assert_eq!(p.tex, [1; 2]);
-            assert_eq!(p.origin, origin);
-            assert_eq!(p.size, size);
+    fn feather_tiles_cover_every_output_texel_with_its_filter_support() {
+        let grid = coverage_placement([0.; 2], [237., 181.], 1., 512).unwrap();
+        let tiles = mask_tiles(grid, 4., 64, 512);
+        let mut visits = vec![0u8; 237 * 181];
+        for t in tiles.iter() {
+            for axis in 0..2 {
+                let lo = t.dest[axis] - t.source[axis];
+                let hi = lo + t.grid.tex[axis];
+                assert!(lo == 0 || t.source[axis] >= 6);
+                assert!(hi == grid.tex[axis] || hi - t.dest[axis] - t.size[axis] >= 6);
+            }
+            for y in t.dest[1]..t.dest[1] + t.size[1] {
+                for x in t.dest[0]..t.dest[0] + t.size[0] {
+                    visits[(237 * y + x) as usize] += 1;
+                }
+            }
         }
+        assert!(visits.into_iter().all(|n| n == 1));
     }
 
     #[test]
@@ -4860,6 +5392,19 @@ mod tests {
             positions.chunks(2).any(|p| p[1] < -1.0),
             "expected stroke coverage above the line's y=0 spine"
         );
+    }
+
+    #[test]
+    fn a_pending_mask_surface_keeps_its_pixel_read() {
+        let slot = crate::external_texture::CaptureTexture::pending([48, 32]);
+        let node = RawNode::from_value(moda_scene::value::json!({
+            "id":"m","type":"rectangle","width":48,"height":32,
+            "fills":[{"id":"f","paint":{"type":"image","src":slot.key(),"placement":{"repeat":"no-repeat"}}}]
+        })).unwrap();
+        let moda_scene::paint::Paint::Image(image) = moda_scene::paint::top_fill(&node).unwrap().paint else { unreachable!() };
+        let mask = image_mask_source(&node, &image).unwrap();
+        assert_eq!(mask.surface.as_deref(), Some(slot.key()));
+        assert_eq!([mask.width, mask.height], [48, 32]);
     }
 
     #[test]

@@ -116,6 +116,27 @@ impl CommandEncoder {
         }
     }
 
+    /// Record a submission-retained Vulkan trace with the path pass's three bind groups.
+    ///
+    /// # Safety
+    /// The pipeline must belong to this device, accept these group layouts in
+    /// sets 0, 1 and 3, and support the supplied trace dimensions.
+    #[cfg(wgpu_core)]
+    pub unsafe fn trace_path(&mut self, pipeline: Arc<dyn hal::PathTraceExecutable>,
+        groups: [&BindGroup; 3], offset: u32, dimensions: [u32; 3]) {
+        unsafe { self.trace_path_sequence(groups, alloc::vec![hal::PathTraceLaunch { pipeline, offset, dimensions }]); }
+    }
+
+    /// Record a dependent series of native launches sharing the same resources.
+    /// # Safety
+    /// Every launch must meet the device and layout requirements of trace_path.
+    #[cfg(wgpu_core)]
+    pub unsafe fn trace_path_sequence(&mut self, groups:[&BindGroup;3], launches:alloc::vec::Vec<hal::PathTraceLaunch>) {
+        self.admit_pass();
+        self.inner.as_core_mut_opt().expect("path trace requires wgpu-core")
+            .trace_path(groups, launches);
+    }
+
     /// Build a TLAS from GPU-written native instance descriptors without CPU staging.
     /// Core validates the range, capacity, TLAS_INPUT usage, devices and declared BLAS
     /// dependencies, and retains/tracks every resource through submission. Portable

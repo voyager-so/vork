@@ -459,6 +459,8 @@ pub fn active_canvas(root: &crate::value::Map) -> Option<&crate::value::Map> {
 /// transient expansion — the moda-scene equivalent of the TS `Scene` object
 /// in its render-ready state.
 pub struct Scene {
+    /// Compiled path bodies supplied by a typed host, keyed by their placement row.
+    path_instances: HashMap<NodeId, (std::sync::Arc<crate::path_instances::PathInstances>, u64)>,
         ///   pages and transients.
     /// - A writer that writes nothing marks nothing.
     /// - Inside this crate, code that writes a field directly or calls [`Scene::store_resolved`] itself must
@@ -514,6 +516,92 @@ pub struct Scene {
     pub(crate) worlds: crate::worlds::Worlds,
 }
 
+/// A read-only isolated camera. Its hierarchy is reusable across immutable
+/// input documents that differ only in canonical numeric transforms. The
+/// caller owns the document membership and serializes use of the camera.
+pub struct MaskCamera(Scene);
+
+impl MaskCamera {
+    pub fn new(doc: &SceneDocument) -> Result<Self, crate::value::Error> {
+        Scene::from_document(doc.clone()).map(Self)
+    }
+
+    pub fn read<T>(&mut self, work: impl FnOnce(&Scene) -> T) -> T {
+        let result = work(&self.0);
+        // Parsed paint stacks belong to the emitted plan. Keep the structural
+        // camera measured in the same representation as projected documents.
+        let scene = &mut self.0;
+        for node in scene.doc.nodes.iter_mut().chain(scene.resolved_by_id.values_mut())
+            .chain(scene.transient_by_id.values_mut()).chain(scene.boolean_source_by_id.values_mut())
+            .chain(scene.group_appearance_by_id.values_mut()) {
+            node.clear_mask_memo();
+        }
+        result
+    }
+
+    /// Both documents come from the same compiled row and page selection.
+    /// A reader of an older retained plan can reinstall that revision as well.
+    pub fn try_rebind(&mut self, old: &SceneDocument, new: &SceneDocument) -> bool {
+        let scene = &mut self.0;
+        if !scene.resolved_by_id.is_empty() || !scene.boolean_source_by_id.is_empty()
+            || !scene.group_appearance_by_id.is_empty() || !scene.text_flow.wrap_ids.is_empty() || !scene.text_flow.thread_ids.is_empty()
+            || scene.transient_by_id.keys().any(|id| !crate::types::is_page_bg_id(id))
+            || old.nodes.len() != new.nodes.len() { return false; }
+        let mut edits = Vec::new();
+        for (row, (before, after)) in old.nodes.iter().zip(&new.nodes).enumerate() {
+            if before == after { continue; }
+            let row = row as u32;
+            if !scene.placeable(row) || scene.rederived_by(after.id(), Some(after)).any()
+                || before.fields().keys().any(|key| !after.has(key)) { return false; }
+            let mut fields = Vec::new();
+            for (name, value) in after.fields().iter() {
+                if before.same_field(after, name) { continue; }
+                let Some(key) = crate::value::K::lookup(name).filter(|&key| transform_field(key)) else { return false };
+                if value.as_f64().is_none_or(|v| !v.is_finite()) { return false; }
+                fields.push((key, value));
+            }
+            edits.push((row, fields));
+        }
+        // Validate the whole snapshot before editing. A later reader can seek
+        // backwards through the same canonical rows.
+        for (row, fields) in edits {
+            if scene.write_row(row, |edit| {
+                for (key, value) in fields { edit.set_known(key, value.clone()); }
+            }).is_err() { return false; }
+        }
+        true
+    }
+
+    pub fn retained_heap(&self, first: &mut impl FnMut(usize) -> bool) -> usize {
+        use std::mem::size_of;
+        fn strings(v: &Vec<String>) -> usize { v.capacity() * size_of::<String>() + v.iter().map(String::capacity).sum::<usize>() }
+        fn map<K,V>(m: &HashMap<K,V>) -> usize {
+            if m.capacity() == 0 { return 0; }
+            // HashMap::capacity excludes the empty buckets needed for probing.
+            (m.capacity() + 1).next_power_of_two() * (size_of::<(K,V)>() + 1) + 16
+        }
+        let s = &self.0;
+        let mut bytes = s.doc.retained_heap(first) + s.stamps.mask_heap() + strings(&s.node_order)
+            + map(&s.node_index) + s.node_index.keys().map(String::capacity).sum::<usize>()
+            + strings(&s.text_flow.wrap_ids) + strings(&s.text_flow.thread_ids);
+        for m in [&s.parent_map, &s.page_id_by_node, &s.transient_parent_of, &s.transient_page_of] {
+            bytes += map(m) + m.iter().map(|(k,v)| k.capacity() + v.capacity()).sum::<usize>();
+        }
+        for m in [&s.children_by_parent, &s.transient_by_parent] {
+            bytes += map(m) + m.iter().map(|(k,v)| k.capacity() + strings(v)).sum::<usize>();
+        }
+        for m in [&s.resolved_by_id, &s.transient_by_id, &s.boolean_source_by_id, &s.group_appearance_by_id] {
+            bytes += map(m) + m.iter().map(|(k,v)| k.capacity() + v.mask_heap(first)).sum::<usize>();
+        }
+        bytes
+    }
+}
+
+fn transform_field(key: crate::value::K) -> bool {
+    use crate::value::K;
+    matches!(key, K::X | K::Y | K::Rotation | K::ScaleX | K::ScaleY | K::Scale | K::SkewX)
+}
+
 /// The column group a write to field `key` of `node` belongs to ([`crate::stamps::Group`]): the one
 /// classification every in-place write stamps by ([`Scene::write_row`], [`Scene::write_placement`]).
 ///
@@ -525,7 +613,7 @@ pub struct Scene {
 fn field_group(node: &RawNode, key: crate::value::K) -> crate::stamps::Group {
     use crate::value::K;
     match key {
-        K::X | K::Y | K::Rotation | K::ScaleX | K::ScaleY | K::Scale | K::SkewX => crate::stamps::Group::Placement,
+        key if transform_field(key) => crate::stamps::Group::Placement,
         K::Opacity if !is_parent_node(node) => crate::stamps::Group::Placement,
         K::Opacity if is_opacity_group(node) => crate::stamps::Group::Paint,
         K::VorkPaint if node.node_type() == "richtext" => crate::stamps::Group::Paint,
@@ -661,6 +749,38 @@ impl Scene {
     pub fn doc(&self) -> &SceneDocument {
         &self.doc
     }
+    pub fn path_instances(&self, id: &str) -> Option<&std::sync::Arc<crate::path_instances::PathInstances>> {
+        self.path_instances.get(id).map(|(run, _)| run)
+    }
+
+    /// Compare a source set with a dispatch threshold in authored occurrences.
+    /// Ordinary scenes and sets already above the threshold need no source lookups.
+    pub fn has_occurrences<'a>(&self, minimum: usize, mut sources: impl ExactSizeIterator<Item = &'a str>) -> bool {
+        let mut remaining = minimum.saturating_sub(sources.len());
+        remaining == 0 || !self.path_instances.is_empty() && sources.any(|id| {
+            if let Some(run) = self.path_instances(id) {
+                remaining = remaining.saturating_sub(run.occurrences.len().saturating_sub(1));
+            }
+            remaining == 0
+        })
+    }
+
+    pub fn path_instance_hash(&self, id: &str) -> Option<u64> {
+        self.path_instances.get(id).map(|(_, hash)| *hash)
+    }
+
+    /// Install the geometry and paint of a native path row under its ordinary content stamp.
+    pub fn set_path_instances(&mut self, row: u32, run: std::sync::Arc<crate::path_instances::PathInstances>) -> bool {
+        let node = self.row(row).expect("bound path row");
+        if self.path_instances(node.id()).is_some_and(|old| std::sync::Arc::ptr_eq(old, &run) || **old == *run) {
+            return false;
+        }
+        let hash = run.fingerprint();
+        self.path_instances.insert(node.id().to_owned(), (run, hash));
+        self.stamps.mark(row, crate::stamps::Group::Content);
+        true
+    }
+
     pub fn stamps(&self) -> &crate::stamps::Stamps {
         &self.stamps
     }
@@ -828,6 +948,7 @@ impl Scene {
         let children_by_parent = build_children_index(&doc.pages, &doc.nodes);
 
         let mut scene = Scene {
+            path_instances: Default::default(),
             stamps: crate::stamps::Stamps::new(doc.nodes.len(), 0),
             doc,
             node_order,
@@ -1679,7 +1800,7 @@ impl Scene {
 
     pub(crate) fn hides_paint_subtree(node: &RawNode) -> bool {
         use crate::types::PlacementField;
-        RawNode::value_truthy(node.placement_field(PlacementField::Hidden)) || node.placement_number(PlacementField::Opacity) == Some(0.0)
+        RawNode::value_truthy(node.placement_field(PlacementField::Hidden)) || (node.placement_number(PlacementField::Opacity) == Some(0.0) && !node.truthy("evaluatesPaint"))
     }
 
     fn visit_z(
@@ -2549,7 +2670,7 @@ impl Scene {
 /// other.
 pub fn is_opacity_group(node: &RawNode) -> bool {
     let o = node.f64("opacity").unwrap_or(1.0);
-    o > 0.0
+    (o > 0.0 || node.truthy("evaluatesPaint"))
         && o < 1.0
         && match node.node_type() {
             "group" => true,

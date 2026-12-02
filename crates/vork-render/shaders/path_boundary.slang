@@ -5,6 +5,14 @@ import vork_material_table;
 import vork_spectrum;
 import vork_prelude;
 __exported import dielectric_interface;
+struct RgbMedium { float3 color; float depth; };
+struct SampledMedium { float3 color; float depth; };
+SampledMedium prepare_for_wavelength(RgbMedium rgb) {
+    SampledMedium sampled={rgb.color,rgb.depth};
+    if (vork_path_wavelength>0.)
+        sampled.color=spectral_value(rgb.color,vork_path_wavelength,false);
+    return sampled;
+}
 struct PathBoundary {
     uint object;
     uint medium; // Shared material-record handle; participating coefficients reuse it.
@@ -15,14 +23,13 @@ struct PathBoundary {
 #endif
     float dispersion_scale;
     float dispersion_abbe;
-    float3 color;
-    float depth;
+    SampledMedium attenuation;
 };
 PathBoundary path_air() {PathBoundary air={};air.object=0xffffffffu;air.medium=0xffffffffu;air.ior=1.;
 #ifndef VORK_UNIT_BOUNDARY_IOR
     air.reference_ior=1.;air.specular_weight=1.;
 #endif
-    air.color=float3(1.);return air;}
+    air.attenuation.color=float3(1.);return air;}
 PathBoundary path_boundary(uint object, Closure c, uint medium=0xffffffffu) {
     PathBoundary b;b.object=object;b.medium=medium;
 #ifdef VORK_UNIT_BOUNDARY_IOR
@@ -32,7 +39,9 @@ PathBoundary path_boundary(uint object, Closure c, uint medium=0xffffffffu) {
     b.reference_ior=c.specular_ior;b.specular_weight=c.specular_weight;
 #endif
     b.dispersion_scale=c.transmission_dispersion_scale;b.dispersion_abbe=c.transmission_dispersion_abbe_number;
-    b.color=c.transmission_color;b.depth=c.transmission_depth;return b;
+    RgbMedium rgb={c.transmission_color,c.transmission_depth};
+    b.attenuation=prepare_for_wavelength(rgb);
+    return b;
 }
 float boundary_ior(PathBoundary b) {return spectral_ior(b.ior,vork_path_wavelength,b.dispersion_scale,b.dispersion_abbe);}
 float boundary_material_ior(Closure c,PathBoundary incident) {
@@ -48,10 +57,7 @@ Closure boundary_closure(Closure c,PathBoundary incident,PathBoundary transmitte
 #endif
     return dielectric_interface(c,optical_incident,solid ? reference : c.specular_ior,optical_transmitted/optical_incident);
 }
-DielectricSegment path_segment(PathBoundary b) {DielectricSegment s;s.color=b.color;s.depth=b.depth;s.ior=boundary_ior(b);s.reference_ior=b.ior;return s;}
-DielectricInterface path_interface(PathBoundary incident,PathBoundary transmitted) {
-    DielectricInterface media;media.incident=path_segment(incident);media.transmitted=path_segment(transmitted);return media;
-}
+DielectricSegment path_segment(PathBoundary b) {DielectricSegment s;s.color=b.attenuation.color;s.depth=b.attenuation.depth;s.ior=boundary_ior(b);s.reference_ior=b.ior;return s;}
 float3 boundary_attenuation(PathBoundary b,float distance) {return segment_attenuation(path_segment(b),distance);}
 // Priority is a material fact, addressed by the handle already in each medium;
 // do not grow every live descriptor for a value used only at crossings.
@@ -81,14 +87,21 @@ void boundary_memory_fence() {
 }
 uint boundary_heap_groups() {return shader_errors[REG_SHADER_DIAGNOSTICS_WORDS];}
 uint boundary_node_at(uint node) {return 2u+boundary_heap_groups()+(node-1u)*boundary_node_words;}
-uint boundary_allocate() {
+// The staged list takes four contiguous descriptors per allocation. Other
+// users of the shared heap still claim individual bitmap bits.
+uint boundary_allocate<let width:uint=1u>() {
     let groups=boundary_heap_groups();if(groups==0u) return 0u;
     uint first;InterlockedAdd(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+1],1u,first);first%=groups;
     for(uint i=0u;i<groups;i++) {
         let group=(first+i)%groups;uint used;
         InterlockedOr(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+2u+group],0u,used);
-        while(used!=0xffffffffu) {
-            let bit=firstbitlow(~used);let mask=1u<<bit;uint previous;
+        for(;;) {
+            uint available=~used;
+            if(width==4u) available=(available & (available>>1u) & (available>>2u) & (available>>3u)) & 0x11111111u;
+            if(available==0u) break;
+            let bit=firstbitlow(available);
+            let mask=((1u<<width)-1u)<<bit;
+            uint previous;
             InterlockedCompareExchange(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+2u+group],used,used|mask,previous);
             if(previous==used) {boundary_memory_fence();return group*32u+bit+1u;}
             used=previous;
@@ -96,48 +109,55 @@ uint boundary_allocate() {
     }
     return 0u;
 }
-void boundary_free(uint node) {
+void boundary_free<let width:uint=1u>(uint node) {
     // Finish all accesses before another invocation can claim this slot.
     boundary_memory_fence();
     let slot=node-1u;
-    InterlockedAnd(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+2u+slot/32u],~(1u<<(slot%32u)));
+    InterlockedAnd(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+2u+slot/32u],~(((1u<<width)-1u)<<(slot%32u)));
 }
 struct BoundaryEntry {PathBoundary boundary;uint tag;float exit_distance;};
-struct PathOccupancy<let capacity:uint> {
-    BoundaryEntry active[capacity>0u ? capacity : 1u];
+// The queued boundary stage retains only a node handle and count between
+// launches. Its first interior uses the same reusable arena as deeper ones.
+static const uint sparse_path_boundaries = 0xffffffffu;
+struct PathOccupancy<let overlap:uint> {
+    static const bool can_spill=overlap>REG_PATH_BOUNDED_BOUNDARIES;
+    static const uint capacity=overlap==sparse_path_boundaries ? overlap : (can_spill ? REG_PATH_REGISTER_BOUNDARIES : overlap);
+    static const uint inline_count = capacity == sparse_path_boundaries ? 0u : capacity;
+    BoundaryEntry active[inline_count>0u ? inline_count : 1u];
+    static const uint page_size = capacity == sparse_path_boundaries ? 4u : 1u;
     uint count;uint spill;
     uint node(uint index) {
         var result=spill;
-        for(uint i=count-1u;i>index;i--) result=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(result)];
-        return result;
+        for(uint i=(count-1u)/page_size;i>index/page_size;i--) result=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(result)];
+        return result+index%page_size;
     }
     BoundaryEntry entry(uint index) {
-        if(capacity<REG_PATH_REGISTER_BOUNDARIES || index<capacity) {
+        if(!can_spill || index<inline_count) {
             BoundaryEntry result={};
-            [unroll] for(uint i=0u;i<capacity;i++) {if(i==index) result=active[i];}
+            [unroll] for(uint i=0u;i<inline_count;i++) {if(i==index) result=active[i];}
             return result;
         }
         let at=boundary_node_at(node(index));BoundaryEntry e;
         e.boundary.object=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+1u];e.boundary.medium=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+2u];
         e.boundary.ior=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+3u]);
         e.boundary.dispersion_scale=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+4u]);e.boundary.dispersion_abbe=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+5u]);
-        e.boundary.color=asfloat(uint3(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+6u],shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+7u],shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+8u]));
-        e.boundary.depth=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+9u]);e.tag=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+10u];e.exit_distance=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+11u]);
+        e.boundary.attenuation.color=asfloat(uint3(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+6u],shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+7u],shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+8u]));
+        e.boundary.attenuation.depth=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+9u]);e.tag=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+10u];e.exit_distance=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+11u]);
 #ifndef VORK_UNIT_BOUNDARY_IOR
         e.boundary.reference_ior=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+12u]);e.boundary.specular_weight=asfloat(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+13u]);
 #endif
         return e;
     }
     [mutating] void set_entry(uint index,BoundaryEntry e) {
-        if(capacity<REG_PATH_REGISTER_BOUNDARIES || index<capacity) {
-            [unroll] for(uint i=0u;i<capacity;i++) {if(i==index) active[i]=e;}
+        if(!can_spill || index<inline_count) {
+            [unroll] for(uint i=0u;i<inline_count;i++) {if(i==index) active[i]=e;}
             return;
         }
         let at=boundary_node_at(node(index));
         shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+1u]=e.boundary.object;shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+2u]=e.boundary.medium;shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+3u]=asuint(e.boundary.ior);
         shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+4u]=asuint(e.boundary.dispersion_scale);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+5u]=asuint(e.boundary.dispersion_abbe);
-        shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+6u]=asuint(e.boundary.color.x);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+7u]=asuint(e.boundary.color.y);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+8u]=asuint(e.boundary.color.z);
-        shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+9u]=asuint(e.boundary.depth);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+10u]=e.tag;shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+11u]=asuint(e.exit_distance);
+        shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+6u]=asuint(e.boundary.attenuation.color.x);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+7u]=asuint(e.boundary.attenuation.color.y);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+8u]=asuint(e.boundary.attenuation.color.z);
+        shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+9u]=asuint(e.boundary.attenuation.depth);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+10u]=e.tag;shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+11u]=asuint(e.exit_distance);
 #ifndef VORK_UNIT_BOUNDARY_IOR
         shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+12u]=asuint(e.boundary.reference_ior);shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+at+13u]=asuint(e.boundary.specular_weight);
 #endif
@@ -145,33 +165,72 @@ struct PathOccupancy<let capacity:uint> {
     PathBoundary at(uint index) {return entry(index).boundary;}
     [mutating] void set(uint index,PathBoundary b) {var e=entry(index);e.boundary=b;set_entry(index,e);}
     uint tag(uint index) {return entry(index).tag;}
-    [mutating] void set_tag(uint index,uint value) {var e=entry(index);e.tag=value;set_entry(index,e);resolve_iors();}
+    [mutating] void set_tag(uint index,uint value) {
+        uint previous;
+        if(capacity==sparse_path_boundaries) {
+            let address=REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(index))+10u;
+            previous=shader_errors[address];
+            shader_errors[address]=value;
+        } else {
+            var e=entry(index);
+            previous=e.tag;
+            e.tag=value;
+            set_entry(index,e);
+        }
+        let was_owner=previous!=1u && previous!=3u;
+        let is_owner=value!=1u && value!=3u;
+        if(was_owner!=is_owner) resolve_iors_from(index);
+    }
     // Existing priority/entry order is authoritative. Cache each bulk d-line
     // index before dispersion; provisional exits cannot surround the next owner.
-    [mutating] void resolve_iors() {
+    [mutating] void resolve_iors() {resolve_iors_from(0u);}
+    [mutating] void resolve_iors_from(uint first) {
 #ifndef VORK_UNIT_BOUNDARY_IOR
         var surrounding=path_air();
-        for(uint i=0u;i<count;i++) {
+        if(first>=count) return;
+        for(uint i=first;i>0u;i--) {
+            let e=entry(i-1u);
+            if(e.tag!=1u && e.tag!=3u) {surrounding=e.boundary;break;}
+        }
+        for(uint i=first;i<count;i++) {
             var e=entry(i);if(e.tag==1u || e.tag==3u) continue;
             e.boundary.ior=dielectric_bulk_ior(e.boundary.reference_ior,e.boundary.specular_weight,surrounding.ior);
             if(e.boundary.specular_weight==0.) {
                 e.boundary.dispersion_scale=surrounding.dispersion_scale;
                 e.boundary.dispersion_abbe=surrounding.dispersion_abbe;
             }
-            surrounding=e.boundary;set_entry(i,e);
+            surrounding=e.boundary;
+            if(capacity==sparse_path_boundaries) {
+                let address=REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(i));
+                shader_errors[address+3u]=asuint(e.boundary.ior);
+                if(e.boundary.specular_weight==0.) {
+                    shader_errors[address+4u]=asuint(e.boundary.dispersion_scale);
+                    shader_errors[address+5u]=asuint(e.boundary.dispersion_abbe);
+                }
+            } else set_entry(i,e);
         }
 #endif
     }
     // Reserve before shifting entries: every set() addresses owned storage.
     [mutating] bool append(BoundaryEntry e) {
-        if(count>=capacity) {
-            if(capacity<REG_PATH_REGISTER_BOUNDARIES) return false;
-            let allocated=boundary_allocate();if(allocated==0u) return false;
+        if(count>=inline_count && count%page_size==0u) {
+            if(!can_spill) return false;
+            let allocated=boundary_allocate<page_size>();if(allocated==0u) return false;
             shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(allocated)]=spill;spill=allocated;
         }
         count++;set_entry(count-1u,e);return true;
     }
     uint find(uint object) {
+        if(capacity==sparse_path_boundaries) {
+            uint link=spill;
+            for(uint i=count;i>0u;i--) {
+                let at=REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(link);
+                let offset=(i-1u)%page_size;
+                if(shader_errors[at+offset*boundary_node_words+1u]==object) return i-1u;
+                if(offset==0u) link=shader_errors[at];
+            }
+            return count;
+        }
         for(uint i=0u;i<count;i++) {if(at(i).object==object) return i;}
         return count;
     }
@@ -198,29 +257,56 @@ struct PathOccupancy<let capacity:uint> {
         let slot=find(b.object);
         if(entering) {
             if(slot<count) return true;
-            BoundaryEntry e={};e.boundary=b;
-            if(!append(e)) return false;
-            var insert=count-1u;
-            while(insert>0u) {
-                let previous=entry(insert-1u);
-                if(P.priority(previous.boundary.medium)<=P.priority(b.medium)) break;
-                set_entry(insert,previous);insert--;
-            }
-            set_entry(insert,e);
-            resolve_iors();
+            let inserted=insert_boundary<P>(b);
+            return inserted<count;
         } else if(slot<count) remove(slot);
         return true;
     }
+    // The caller has already established that this solid is absent.
+    [mutating] uint insert_boundary<P:IBoundaryPriority>(PathBoundary b) {
+        BoundaryEntry e={};e.boundary=b;
+        if(!append(e)) return count;
+        var insert=count-1u;
+        while(insert>0u) {
+            let previous=entry(insert-1u);
+            if(P.priority(previous.boundary.medium)<=P.priority(b.medium)) break;
+            set_entry(insert,previous);insert--;
+        }
+        if(insert!=count-1u) set_entry(insert,e);
+        resolve_iors_from(insert);
+        return insert;
+    }
     [mutating] void remove(uint slot) {
+        erase(slot);
+        resolve_iors_from(slot);
+    }
+    [mutating] void erase(uint slot) {
         for(uint i=slot+1u;i<count;i++) set_entry(i-1u,entry(i));
-        if(capacity>=REG_PATH_REGISTER_BOUNDARIES && count>capacity) {
-            let released=spill;spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];boundary_free(released);
+        pop();
+    }
+    [mutating] void pop() {
+        if(can_spill && count>inline_count && (count-1u)%page_size==0u) {
+            let released=spill;spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];boundary_free<page_size>(released);
         }
         count--;
-        resolve_iors();
+    }
+    // Prepared IORs describe the transmitted set. Committing only unlinks
+    // exits. On reflection, recompute once after restoring the incident set.
+    [mutating] void finish_sparse(bool transmitted) {
+        bool restore=false;
+        for(uint i=count;i>0u;i--) {
+            let slot=i-1u;
+            let at=REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(slot));
+            let kind=shader_errors[at+10u];
+            if(kind==0u) continue;
+            restore=restore || kind==1u || kind==2u;
+            if(kind==3u || kind==(transmitted ? 1u : 2u)) erase(slot);
+            else shader_errors[at+10u]=0u;
+        }
+        if(!transmitted && restore) resolve_iors();
     }
     [mutating] void clear() {
-        while(capacity>=REG_PATH_REGISTER_BOUNDARIES && spill!=0u) {let released=spill;spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];boundary_free(released);}
+        while(can_spill && spill!=0u) {let released=spill;spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];boundary_free<page_size>(released);}
         count=0u;
     }
 };

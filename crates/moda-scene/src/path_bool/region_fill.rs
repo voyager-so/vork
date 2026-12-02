@@ -84,7 +84,7 @@ use i_overlay::mesh::float::style::{LineCap, LineJoin, OutlineStyle, StrokeStyle
 use crate::value::{json, Map, Value};
 
 use super::convert::points_to_subpaths;
-use super::overlay::{FIT_TOLERANCE, FLATTEN_TOLERANCE};
+use super::overlay::{overlay_fill, FIT_TOLERANCE, FLATTEN_TOLERANCE};
 use super::solve::err;
 use super::{BooleanError, Bounds, FillRule, PathPoint};
 use crate::blend::flatten_path_to_polyline;
@@ -489,13 +489,6 @@ fn local_polylines(points: &[PathPoint], tol: f64) -> Contours {
         out.push(cur);
     }
     out
-}
-
-fn overlay_fill(rule: FillRule) -> OverlayFill {
-    match rule {
-        FillRule::NonZero => OverlayFill::NonZero,
-        FillRule::EvenOdd => OverlayFill::EvenOdd,
-    }
 }
 
 fn flat(shapes: Vec<Shape>) -> Contours {

@@ -17,9 +17,8 @@ from ._validate import helper_options as _helper_options
 from .session import Session, SessionError
 from .ask import ask
 
-# SDK authoring choice shared with @voyager-so/vork: externalize buffers of at least 4 KiB.
+# SDK authoring choice: externalize buffers of at least 4 KiB.
 BINARY_BUFFER_MIN_BYTES = 4096
-_WIDTHS = {'f32': 1, 'i32': 1, 'u32': 1, 'vec2': 2, 'vec3': 3, 'vec4': 4, 'uvec4': 4, 'mat4': 16}
 
 
 def _identity(path: str) -> str:
@@ -31,79 +30,332 @@ def _identity(path: str) -> str:
         return path if parent == path else os.path.join(_identity(parent), os.path.basename(path))
 
 
-def _scene_buffers(value, path='scene', seen=None):
-    """Visit each buffer object once, preserving shared-reference path semantics."""
-    if seen is None:
-        seen = set()
-    if isinstance(value, (dict, list, tuple)):
-        if id(value) in seen:
-            return
-        seen.add(id(value))
+def _scene_buffers(value):
+    """Visit each buffer object once, preserving shared references."""
+    for path, buffer, _ in _visit_buffers(value, 'scene', set()):
+        yield path, buffer
+
+
+def _is_array(value):
+    return isinstance(value, (list, tuple))
+
+
+def _is_string(value):
+    return isinstance(value, str)
+
+
+def _is_integer(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and (
+        isinstance(value, int) or value.is_integer()
+    )
+
+
+def _is_dimension(value):
+    return type(value) is int
+
+
+def _is_finite_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and (isinstance(value, int) or math.isfinite(value)))
+
+
+def _field(value, key):
+    return value.get(key) if isinstance(value, dict) else None
+
+
+def _layout(kind):
+    return _BUF_TYPES.get(kind) if isinstance(kind, str) else None
+
+
+def _first_visit(value, seen):
+    if not isinstance(value, (dict, list, tuple)) or id(value) in seen:
+        return False
+    seen.add(id(value))
+    return True
+
+
+def _children(value, path):
     if isinstance(value, dict):
-        if isinstance(value.get('type'), str) and value['type'] in _WIDTHS and (isinstance(value.get('data'), (list, tuple)) or isinstance(value.get('file'), str)):
-            yield path, value
-        else:
-            for key, child in value.items():
-                yield from _scene_buffers(child, f'{path}.{key}', seen)
-    elif isinstance(value, (list, tuple)):
+        for key, child in value.items():
+            yield f'{path}.{key}', child
+    else:
         for index, child in enumerate(value):
-            yield from _scene_buffers(child, f'{path}[{index}]', seen)
+            yield f'{path}[{index}]', child
 
 
-def _external_buffers(scene: dict, file: str) -> Optional[bytes]:
-    """Pack inline buffers of at least 4 KiB into one little-endian sidecar (mutates the copy)."""
-    parts = []
+def _buffer_error(name, message):
+    return ValueError(f'buffer {name}: {message}')
+
+
+def _pack_scalar(packed, at, scalar, value, name):
+    try:
+        _SCALAR_PACKERS[scalar].pack_into(packed, at, value if scalar == 'f32' else int(value))
+    except (struct.error, OverflowError):
+        expected = 'finite f32' if scalar == 'f32' else scalar
+        raise _buffer_error(name, 'expected ' + expected) from None
+
+
+_allocate = bytearray
+_new_seen = set
+_new_parts = list
+_new_packed_index = dict
+_lookup_bytes = dict.get
+_equal_bytes = bytearray.__eq__
+_push_bytes = list.append
+
+
+def _hash_bytes(packed):
+    return hashlib.sha256(packed).digest()
+
+
+def _index_bytes(shared, key, packed, offset):
+    shared[key] = packed, offset
+
+
+def _set_sidecar(buffer, file, offset, count):
+    del buffer['data']
+    buffer.update(file=file, offset=offset, count=count)
+
+
+def _join_bytes(parts, offset):
+    return b''.join(parts) if offset else None
+
+
+# The TypeScript writer is generated from this buffer contract.
+_SCALAR_BYTES = 4
+_LITTLE_ENDIAN = True
+_DIMENSIONS = 3
+_BUF_TYPES = {
+    'f32': (1, 'f32'),
+    'i32': (1, 'i32'),
+    'u32': (1, 'u32'),
+    'vec2': (2, 'f32'),
+    'vec3': (3, 'f32'),
+    'vec4': (4, 'f32'),
+    'uvec4': (4, 'u32'),
+    'mat4': (16, 'f32'),
+}
+_INT_RANGES = {
+    'i32': (-2147483648, 2147483647),
+    'u32': (0, 4294967295),
+}
+_SCALAR_PACKERS = {
+    scalar: struct.Struct(('<' if _LITTLE_ENDIAN else '>') + code)
+    for scalar, code in {'f32': 'f', 'i32': 'i', 'u32': 'I'}.items()
+}
+
+
+def _visit_buffers(value, path, seen):
+    if not _first_visit(value, seen):
+        return
+    layout = _layout(_field(value, 'type'))
+    if layout is not None:
+        if _is_array(_field(value, 'data')) or _is_string(_field(value, 'file')):
+            yield (path, value, layout)
+            return
+    for child_path, child in _children(value, path):
+        yield from _visit_buffers(child, child_path, seen)
+
+
+def _pack_row(packed, at, end, layout, row, name):
+    if _is_array(row):
+        start = at
+        for value in row:
+            at += _pack_row(packed, at, end, layout, value, name)
+        return at - start
+    width, scalar = layout
+    if at >= end:
+        raise _buffer_error(name, 'element width must be ' + str(width))
+    if not _is_finite_number(row):
+        raise _buffer_error(name, 'expected finite numbers')
+    if scalar != 'f32':
+        minimum, maximum = _INT_RANGES[scalar]
+        if not _is_integer(row) or row < minimum or row > maximum:
+            raise _buffer_error(name, 'expected ' + scalar)
+    _pack_scalar(packed, at, scalar, row, name)
+    return _SCALAR_BYTES
+
+
+def _pack_buffer(name, buffer, layout):
+    data = _field(buffer, 'data')
+    if not _is_array(data):
+        return None
+    width = layout[0]
+    count = len(data)
+    stride = width * _SCALAR_BYTES
+    size = count * stride
+    if size < BINARY_BUFFER_MIN_BYTES:
+        return None
+    if count > _INT_RANGES['u32'][1]:
+        raise _buffer_error(name, 'element count must fit u32')
+    offset = _field(buffer, 'offset')
+    if _field(buffer, 'file') is not None or _field(buffer, 'count') is not None or (
+        offset is not None and (not _is_integer(offset) or offset != 0)
+    ):
+        raise _buffer_error(name, 'inline data cannot have file, offset or count')
+
+    dims = _field(buffer, 'dims')
+    if dims is not None:
+        if not _is_array(dims) or len(dims) != _DIMENSIONS:
+            raise _buffer_error(name, 'data length must match positive dims product')
+        product = 1
+        for dim in dims:
+            if not _is_dimension(dim) or dim <= 0 or dim > _INT_RANGES['u32'][1]:
+                raise _buffer_error(name, 'data length must match positive dims product')
+            product *= dim
+        if product != count:
+            raise _buffer_error(name, 'data length must match positive dims product')
+
+    packed = _allocate(size)
+    at = 0
+    for row in data:
+        if _pack_row(packed, at, at + stride, layout, row, name) != stride:
+            raise _buffer_error(name, 'element width must be ' + str(width))
+        at += stride
+    return (packed, count)
+
+
+def _external_buffers(scene, file):
+    parts = _new_parts()
     offset = 0
-    shared = {}
-    for name, buffer in _scene_buffers(scene):
-        data = buffer.get('data')
-        if data is None:
+    shared = _new_packed_index()
+    for name, buffer, layout in _visit_buffers(scene, 'scene', _new_seen()):
+        result = _pack_buffer(name, buffer, layout)
+        if result is None:
             continue
-        width = _WIDTHS[buffer['type']]
-        size = len(data) * width * 4
-        if size < BINARY_BUFFER_MIN_BYTES:
-            continue
-        if buffer.get('file') or (buffer.get('offset') or 0) != 0 or buffer.get('count') is not None:
-            raise ValueError(f'buffer {name}: inline data cannot have file, offset or count')
-        dims = buffer.get('dims')
-        if dims is not None and (len(dims) != 3 or any(type(n) is not int or n <= 0 for n in dims)
-                                 or dims[0] * dims[1] * dims[2] != len(data)):
-            raise ValueError(f'buffer {name}: data length must match positive dims product')
-        kind = buffer['type']
-        code = {'u32': 'I', 'uvec4': 'I', 'i32': 'i'}.get(kind, 'f')
-        packed = bytearray()
-        for row in data:
-            values = []
-            stack = [row]
-            while stack:
-                value = stack.pop()
-                if isinstance(value, (list, tuple)):
-                    stack.extend(reversed(value))
-                else:
-                    values.append(value)
-            if len(values) != width:
-                raise ValueError(f'buffer {name}: element width must be {width}')
-            for value in values:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise ValueError(f'buffer {name}: expected finite numbers')
-                if code != 'f' and not float(value).is_integer():
-                    raise ValueError(f'buffer {name}: expected {"u32" if code == "I" else "i32"}')
-                try:
-                    packed += struct.pack('<' + code, int(value) if code != 'f' else value)
-                except (struct.error, OverflowError):
-                    raise ValueError(f'buffer {name}: expected {"u32" if code == "I" else "i32" if code == "i" else "finite f32"}') from None
-        packed = bytes(packed)
-        key = hashlib.sha256(packed).digest()
-        previous = shared.get(key)
-        same = previous is not None and previous[0] == packed
-        at_offset = previous[1] if same else offset
-        del buffer['data']
-        buffer.update(file=file, offset=at_offset, count=len(data))
-        if not same:
-            shared[key] = (packed, offset)
-            parts.append(packed)
-            offset += size
-    return b''.join(parts) if parts else None
+        packed, count = result
+        key = _hash_bytes(packed)
+        previous = _lookup_bytes(shared, key)
+        if previous is not None and _equal_bytes(previous[0], packed):
+            _set_sidecar(buffer, file, previous[1], count)
+        else:
+            _set_sidecar(buffer, file, offset, count)
+            _index_bytes(shared, key, packed, offset)
+            _push_bytes(parts, packed)
+            offset += len(packed)
+    return _join_bytes(parts, offset)
+
+
+def _generate_ts_buffer_writer(path, *, check=False):
+    """Emit the buffer contract as TypeScript using its small, explicit syntax subset."""
+    import ast
+    import inspect
+    from pathlib import Path
+
+    signatures = {
+        _visit_buffers: '*(value: unknown, path: string, seen: WeakSet<object>): Generator<[string, object, Layout]>',
+        _pack_row: '(packed: DataView, at: number, end: number, layout: Layout, row: unknown, name: string): number',
+        _pack_buffer: '(name: string, buffer: object, layout: Layout): [DataView, number] | null',
+        _external_buffers: '(scene: Scene, file: string): Buffer | null',
+    }
+    operators = {
+        ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Or: '||', ast.And: '&&',
+        ast.Eq: '===', ast.NotEq: '!==',
+        ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=',
+    }
+
+    def expr(node):
+        match node:
+            case ast.Constant(value=value):
+                return json.dumps(value)
+            case ast.Name(id=name):
+                return name
+            case ast.BinOp(left=left, op=op, right=right):
+                return f'({expr(left)} {operators[type(op)]} {expr(right)})'
+            case ast.BoolOp(op=op, values=values):
+                return '(' + f' {operators[type(op)]} '.join(map(expr, values)) + ')'
+            case ast.Compare(left=left, ops=[ast.Is()], comparators=[ast.Constant(value=None)]):
+                return f'{expr(left)} == null'
+            case ast.Compare(left=left, ops=[ast.IsNot()], comparators=[ast.Constant(value=None)]):
+                return f'{expr(left)} != null'
+            case ast.Compare(left=left, ops=[op], comparators=[right]):
+                return f'{expr(left)} {operators[type(op)]} {expr(right)}'
+            case ast.UnaryOp(op=ast.Not(), operand=operand):
+                return f'!{expr(operand)}'
+            case ast.Call(func=ast.Name(id=name), args=args, keywords=[]):
+                return f'{name}(' + ', '.join(map(expr, args)) + ')'
+            case ast.Tuple(elts=items):
+                return '[' + ', '.join(map(expr, items)) + ']'
+            case ast.Subscript(value=value, slice=index):
+                return f'{expr(value)}[{expr(index)}]'
+            case ast.Yield(value=value):
+                return f'yield {expr(value)}'
+            case ast.YieldFrom(value=value):
+                return f'yield* {expr(value)}'
+        raise ValueError(f'Unsupported buffer contract expression: {ast.dump(node)}')
+
+    def block(statements, mutable, indent=1):
+        prefix = '  ' * indent
+
+        def nested(statements):
+            return block(statements, mutable, indent + 1)
+
+        for node in statements:
+            match node:
+                case ast.Assign(targets=[target], value=value):
+                    declaration = 'let' if isinstance(target, ast.Name) and target.id in mutable else 'const'
+                    yield f'{prefix}{declaration} {expr(target)} = {expr(value)};'
+                case ast.AugAssign(target=target, op=op, value=value):
+                    yield f'{prefix}{expr(target)} {operators[type(op)]}= {expr(value)};'
+                case ast.If(test=test, body=body, orelse=otherwise):
+                    condition = expr(test)
+                    if not isinstance(test, ast.BoolOp):
+                        condition = f'({condition})'
+                    yield f'{prefix}if {condition} {{'
+                    yield from nested(body)
+                    if otherwise:
+                        yield f'{prefix}}} else {{'
+                        yield from nested(otherwise)
+                    yield f'{prefix}}}'
+                case ast.For(target=target, iter=items, body=body, orelse=[]):
+                    yield f'{prefix}for (const {expr(target)} of {expr(items)}) {{'
+                    yield from nested(body)
+                    yield f'{prefix}}}'
+                case ast.Return(value=value):
+                    yield f'{prefix}return{(" " + expr(value)) if value else ""};'
+                case ast.Raise(exc=error, cause=None):
+                    yield f'{prefix}throw {expr(error)};'
+                case ast.Continue():
+                    yield f'{prefix}continue;'
+                case ast.Expr(value=value):
+                    yield f'{prefix}{expr(value)};'
+                case _:
+                    raise ValueError(f'Unsupported buffer contract statement: {ast.dump(node)}')
+
+    path = Path(path)
+    constants = path.with_name('constants.ts').read_text(encoding='utf-8')
+    threshold = re.search(r'^export const BINARY_BUFFER_MIN_BYTES = (\d+);$', constants, re.MULTILINE)
+    if threshold is None or int(threshold[1]) != BINARY_BUFFER_MIN_BYTES:
+        raise ValueError('The SDK binary buffer thresholds must match')
+
+    def table(name, entries):
+        return [f'const {name} = {{',
+                *(f'  {key}: {json.dumps(value)},' for key, value in entries.items()),
+                '} as const;']
+
+    lines = [
+        'const _SCALAR_BYTES = ' + str(_SCALAR_BYTES) + ';',
+        'const _LITTLE_ENDIAN = ' + json.dumps(_LITTLE_ENDIAN) + ';',
+        'const _DIMENSIONS = ' + str(_DIMENSIONS) + ';',
+        *table('_BUF_TYPES', _BUF_TYPES),
+        *table('_INT_RANGES', _INT_RANGES),
+    ]
+    for function, signature in signatures.items():
+        tree = ast.parse(inspect.getsource(function)).body[0]
+        mutable = {node.target.id for node in ast.walk(tree)
+                   if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)}
+        star = '*' if signature.startswith('*') else ''
+        lines.extend(['', f'function{star} {function.__name__}{signature.removeprefix("*")} {{',
+                      *block(tree.body, mutable), '}'])
+    source = path.read_text(encoding='utf-8')
+    marker = '// BEGIN GENERATED BUFFER CONTRACT\n'
+    prefix, _ = source.split(marker, 1)
+    generated = prefix + marker + '\n'.join(lines) + '\n'
+    if check:
+        if source != generated:
+            raise ValueError(f'{path} has a stale generated buffer contract')
+    else:
+        path.write_text(generated, encoding='utf-8')
 
 
 def _previous_sidecars(path):
@@ -148,28 +400,9 @@ def write_scene(scene: Scene, path: str, base_dir: Optional[str] = None) -> str:
     # Generated from the Rust scene schema, shared with the TypeScript writer.
     from importlib.resources import files
     graph = json.loads(files(__package__).joinpath('_resource_slots.json').read_text())
-    slots = {}
-
-    def walk(value, node, parent=None, key=None):
-        if node.get('file') and isinstance(value, str) and parent is not None:
-            slots[(id(parent), key)] = (parent, key)
-        if 'ref' in node:
-            walk(value, graph['defs'][node['ref']])
-        for branch in node.get('branches', []):
-            walk(value, branch, parent, key)
-        if isinstance(value, dict):
-            for field, child in node.get('properties', {}).items():
-                if field in value:
-                    walk(value[field], child, value, field)
-            if 'values' in node:
-                for field, child in value.items():
-                    walk(child, node['values'], value, field)
-        elif isinstance(value, (list, tuple)) and 'items' in node:
-            for index, child in enumerate(value):
-                walk(child, node['items'], value, index)
-
-    walk(result, graph['root'])
-    for parent, key in slots.values():
+    from ._files import resource_slots
+    slots = resource_slots(result, graph)
+    for parent, key in slots:
         parent[key] = asset_path(parent[key])
     previous = _previous_sidecars(physical)
     # Publish a complete pair before retiring obsolete generated siblings.
@@ -204,7 +437,7 @@ def write_scene(scene: Scene, path: str, base_dir: Optional[str] = None) -> str:
         if binary_created:
             os.unlink(binary_path)
         raise
-    retained = {os.path.realpath(os.path.join(scene_dir, parent[key])) for parent, key in slots.values()}
+    retained = {os.path.realpath(os.path.join(scene_dir, parent[key])) for parent, key in slots}
     for old in previous:
         if os.path.realpath(old) not in retained:
             try:
@@ -321,11 +554,14 @@ def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], **opti
 
 @_helper_options
 def environment_image(file: str, output: str, *, name: str = 'environment', threshold: float = 10,
-                      color_space: Optional[str] = None, fps: float = 24) -> dict:
-    """Preprocess HDR lighting into an ordinary image program and declared sun."""
+                      color_space: Optional[str] = None, fps: float = 24,
+                      scene_dir: Optional[str] = None) -> dict:
+    """Preprocess HDR lighting. Image references are relative to scene_dir or the working directory."""
     options = dict(file=file, output=output, name=name, threshold=threshold, fps=fps)
     if color_space is not None:
         options['color_space'] = color_space
+    if scene_dir is not None:
+        options['scene_dir'] = scene_dir
     return std('environment', options)
 
 

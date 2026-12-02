@@ -13,7 +13,9 @@ RENDERING
 vork render SCENE --out PATH [--at SECONDS | [--frame-start N] [--frame-end N]] [--profile P]
   [--set KEY=VALUE ...] [--channels LIST] [--exr-codec CODEC] [--png-depth 8|16] [--diagnostics]
 For multiple destinations, repeat --out PATH. Use .png for a still (t=0 unless --at),
+<!-- generated-frame-field:start -->
 a directory for NNNNNN.png frames, PATH/%06d.exr for EXR, .mp4 for opaque video,
+<!-- generated-frame-field:end -->
 or .mov for alpha. Channels: color (default), depth, object_index, view_normal,
 motion, camera, shadow_catcher, aov:NAME; all includes render.aovs. --channels applies to every --out.
 Encoding and sidecars: vork help outputs.
@@ -29,7 +31,7 @@ vork check SCENE|- [--profile P] [--shaders]    Validate on CPU
 vork ask SCENE QUESTIONS|-                    Read values without rendering
 vork export SCENE --out ASSET.glb [--root NODE] [--at SECONDS]
 vork std FUNCTION JSON    JSON argument and result; '-' reads stdin
-vork setup                Check GPU/tools and warm the std/final starter and path engine (10 min shader budget)
+vork setup                Check GPU/tools and warm the std/final starter and shared path shaders (10 min hardware shader budget)
 vork setup --all          Warm bundled programs/profiles and built-in descriptors without a shader time limit
 vork setup --skip-warmup  Check GPU/tools only; add --verbose for raw encoder probes
 vork help [TOPIC [--all] | field PATH]
@@ -100,7 +102,7 @@ Node {
   time.start: number|rational string|null; parent seconds where local = offset; null = active window start, else 0; shifts loop phase
   translation: [x,y,z] = [0,0,0]; parent frame
   visible: bool = true; false hides the subtree and disables its lights; animatable (step)
-  visible_camera: bool = true
+  visible_camera: bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields
   type: node|mesh|asset|camera|light|text|path = "node"
 }
 
@@ -129,14 +131,14 @@ Light (type: light) {
 
 Text (type: text, canvas) {
   content: string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines
-  fill: "none"|CSS colour|CSS gradient|{image, fit} = #000
+  fill: "none"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material} = #000
   font: file-path|file-path[]; .ttf/.otf; a list offers faces font-weight and font-style choose from
   width: number|null; px; lines wrap and align in it; null = no wrapping
 }
 
 Path (type: path, canvas) {
   d: string = none; SVG path data, px; "none" or empty paints nothing
-  fill: paint = #000; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit}|{material}
+  fill: paint = #000; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}
 }
 
 Material {
@@ -185,12 +187,12 @@ contract: validation and installation
 nodes: assets, skins, morphs, object IDs
 cameras: optics and focus
 lights: lighting and sky
-materials: surface inputs and media ownership
-paint: 2D path fill and stroke programs
-fog: medium programs and admission
-geometry: mesh attributes and implicit fields
+materials: surface inputs, true displacement and media ownership
+paint: 2D path and text fill and stroke programs
+fog: medium programs, authored surfaces with finite fog
+geometry: mesh attributes, implicit fields and rounded sweep elbows
 buffers: binary and computed data
-images: textures and render-to-texture
+images: texture tiling and rotation, render-to-texture
 animation: tracks, clips, layers
 render: timing and render fields
 profiles: quality, samples, denoising
@@ -215,7 +217,7 @@ export: glTF assets
 springs, sequences, captions: animation recipes
 blender: imported shader nodes
 
-Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.6.3/packages/ts/scene.schema.json"
+Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.7.0/packages/ts/scene.schema.json"
 vork init adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
 
 UPDATE NOTICES

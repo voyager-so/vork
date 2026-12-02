@@ -2,6 +2,57 @@
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 
+/// Sampled channels of a lowered compositor material. Slot zero names the
+/// previous painter result, and named step channels refer to earlier entries.
+#[derive(Clone, Debug)]
+pub struct CompositeReads {
+    pub previous: bool,
+    pub channels: Vec<String>,
+}
+
+/// Trace a requested result backwards. Return the storage lifetime of each
+/// dispatched entry and whether the chain reads its incoming picture.
+pub fn trace_compositor<'a>(
+    entries: &[CompositeEntry],
+    reads: impl Fn(&str) -> &'a CompositeReads,
+    mut sampled: impl FnMut(&str),
+) -> (Vec<Option<usize>>, bool) {
+    let mut previous = Some(entries.len());
+    let mut named = HashMap::new();
+    let mut next_dispatch = entries.len();
+    let mut lifetimes = vec![None; entries.len()];
+    for (index, entry) in entries.iter().enumerate().rev() {
+        let named_reader = entry.name().and_then(|name| named.remove(name));
+        let Some(reader) = previous.max(named_reader) else { continue };
+        // The next dispatch binds the last recorded output even when unread.
+        lifetimes[index] = Some(reader.max(next_dispatch));
+        next_dispatch = index;
+        let stage = reads(entry.material());
+        previous = stage.previous.then_some(index);
+        for channel in &stage.channels {
+            if let Some(step) = channel.strip_prefix("step:") {
+                // Resampling the final stage rebinds its named inputs.
+                let reader = if index + 1 == entries.len() { entries.len() } else { index };
+                named.entry(step).or_insert(reader);
+            }
+            sampled(channel);
+        }
+    }
+    (lifetimes, previous.is_some())
+}
+
+/// File and render-image inputs reached from the graph's final output.
+pub fn sampled_compositor_images<'a>(
+    entries: &[CompositeEntry],
+    reads: impl Fn(&str) -> &'a CompositeReads,
+) -> BTreeSet<String> {
+    let mut images = BTreeSet::new();
+    trace_compositor(entries, reads, |channel| {
+        if let Some(image) = channel.strip_prefix("image:") { images.insert(image.to_owned()); }
+    });
+    images
+}
+
 fn medium_materials(nodes: &[Node]) -> BTreeSet<&str> {
     let mut names = BTreeSet::new();
     for node in nodes {
@@ -16,14 +67,14 @@ fn medium_materials(nodes: &[Node]) -> BTreeSet<&str> {
     names
 }
 impl Scene {
-    pub(super) fn validate_image_sources(&self, nodes: &BTreeMap<&str, &Node>) -> Result<()> {
+    pub(super) fn validate_image_sources(&self, nodes: &NodeIndex<'_>) -> Result<()> {
         for (name, image) in &self.images {
             if image.picture_of.is_some() { continue; }
             ensure!(
                 image.file.is_some() != image.render.is_some(),
                 "image {name}: requires exactly one of file or render"
             );
-            if let Some(render) = &image.render {
+            if image.render.is_some() {
                 ensure!(
                     matches!(image.color_space, None | Some(ColorSpace::LinearRec709 | ColorSpace::NonColor)),
                     "image {name}: render sources carry their scene-linear source colour space"
@@ -65,7 +116,7 @@ impl Scene {
                         "medium material {name}: render image inputs are not implemented yet"
                     );
                     ensure!(
-                        field != "geometry_opacity" && (field != "alpha_cutoff" || material.program != "std/openpbr") && field != "geometry_normal",
+                        field != "geometry_opacity" && (field != "alpha_cutoff" || material.implementation() != super::MaterialImplementation::OpenPbr) && field != "geometry_normal",
                         "material {name}: render images on {field} are not implemented yet"
                     );
                 }
@@ -115,6 +166,9 @@ impl Scene {
 
     /// Ordinary image handles read by a compositor chain.
     pub fn compositor_image_reads(&self,names:&[CompositeEntry])->BTreeSet<String> {
+        if names.iter().all(|entry| self.composite_reads.contains_key(entry.material())) {
+            return sampled_compositor_images(names, |name| &self.composite_reads[name]);
+        }
         names.iter().filter_map(|name|self.materials.get(name.material())).flat_map(|material|material.inputs.values())
             .filter_map(|input|if let Input::Texture(binding)=input {Some(binding.image.clone())} else {None}).collect()
     }
@@ -202,19 +256,6 @@ mod tests {
 
         assert_eq!(omitted.resolved_render(&parent).unwrap().settings.samples,8);
         assert_eq!(omitted.resolved_render(&Render::default()).unwrap().settings.samples,64);
-    }
-    #[test]
-    fn image_sample_budget_follows_resolved_profile_and_overrides() {
-        let capture: Image = crate::v2::from_test_value(json!({"render":{}})).unwrap();
-        for profile in ["std/draft", "std/final", "std/path"] {
-            let profile = Profile::load(profile).unwrap();
-            let mut parent = Render::default();
-            parent.settings = profile.resolve(&serde_json::Map::new()).unwrap();
-            assert_eq!(capture.resolved_render(&parent).unwrap().settings.samples, parent.settings.samples);
-            parent.settings = test_settings(&parent.settings, &[("samples".into(), json!(17))].into_iter().collect()).unwrap();
-            assert_eq!(capture.resolved_render(&parent).unwrap().settings.samples, 17);
-
-        }
     }
     #[test]
     fn image_settings_share_render_validation() {

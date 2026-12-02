@@ -61,38 +61,15 @@ pub(crate) fn cached_tubes(
 }
 
 fn decode(payload: &[u8]) -> Option<crate::geometry::Geometry> {
-    let header = payload.get(..16)?;
-    let vertices = usize::try_from(u64::from_ne_bytes(header[..8].try_into().ok()?)).ok()?;
-    let indices = usize::try_from(u64::from_ne_bytes(header[8..].try_into().ok()?)).ok()?;
-    let vertex_end =
-        16usize.checked_add(vertices.checked_mul(std::mem::size_of::<CachedVertex>())?)?;
-    let end = vertex_end.checked_add(indices.checked_mul(4)?)?;
-    if end != payload.len() || indices % 3 != 0 {
-        return None;
-    }
-    let vertices: Vec<Vertex> = payload[16..vertex_end]
-        .chunks_exact(std::mem::size_of::<CachedVertex>())
-        .map(|bytes| {
-            let v: CachedVertex = bytemuck::pod_read_unaligned(bytes);
-            Vertex {
-                POSITION: v.POSITION,
-                NORMAL: v.NORMAL,
-                TEXCOORD_0: v.TEXCOORD_0,
-                TEXCOORD_1: v.fiber,
-                pad: [0.; 2],
-                COLOR_0: [1.; 4],
-                TANGENT: v.TANGENT,
-            }
-        })
-        .collect();
-    let indices: Vec<u32> = payload[vertex_end..]
-        .chunks_exact(4)
-        .map(bytemuck::pod_read_unaligned)
-        .collect();
-    if indices.iter().any(|&i| i as usize >= vertices.len()) {
-        return None;
-    }
-    Some(crate::geometry::Geometry::new(vertices, indices, 3))
+    crate::geometry::decode_cached_mesh(payload, 3, |v: CachedVertex| Vertex {
+        POSITION: v.POSITION,
+        NORMAL: v.NORMAL,
+        TEXCOORD_0: v.TEXCOORD_0,
+        TEXCOORD_1: v.fiber,
+        pad: [0.; 2],
+        COLOR_0: [1.; 4],
+        TANGENT: v.TANGENT,
+    })
 }
 
 pub(crate) fn tubes(
@@ -117,7 +94,8 @@ pub(crate) fn tubes(
     })?;
     ensure!(
         total == positions.len() && total == widths.len(),
-        "curve point counts and width count must match positions"
+        "expected curve vertex counts and width count to match {} positions, found {total} curve vertices and {} widths",
+        positions.len(), widths.len()
     );
     ensure!(
         positions.iter().flatten().all(|v| v.is_finite())
@@ -230,10 +208,11 @@ mod tests {
         scene.validate()?;
         let data = crate::buffers::SceneBuffers::decode(&scene, Path::new("."))?;
         let mesh = crate::buffers::geometry_v2(
+            &scene,
+            "hair",
             &data,
-            &scene.geometry["hair"],
             &["rough".into()],
-            8,
+            256, // Point-sphere projection must never affect curve rings.
             None,
         )?;
         let sides = 8 + 1;
@@ -257,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_payload_reconstructs_mesh_and_rejects_truncation() -> Result<()> {
+    fn cache_payload_reconstructs_mesh_and_rejects_malformed_data() -> Result<()> {
         let mesh = tubes(&[[0., 0., 0.], [0., 1., 0.]], &[0.2, 0.1], &[2], 8)?;
         let mut payload =
             bytemuck::cast_slice(&[mesh.vertices.len() as u64, mesh.indices.len() as u64]).to_vec();
@@ -281,6 +260,18 @@ mod tests {
             bytemuck::cast_slice::<_, u8>(&mesh.vertices)
         );
         assert!(decode(&payload[..payload.len() - 1]).is_none());
+        let mut oversized_count = payload.clone();
+        oversized_count[..8].copy_from_slice(&u64::MAX.to_ne_bytes());
+        assert!(decode(&oversized_count).is_none());
+
+        let mut incomplete_triangle = payload.clone();
+        incomplete_triangle[8..16].copy_from_slice(&(mesh.indices.len() as u64 - 1).to_ne_bytes());
+        incomplete_triangle.truncate(payload.len() - 4);
+        assert!(decode(&incomplete_triangle).is_none());
+
+        let last_index = payload.len() - 4;
+        payload[last_index..].copy_from_slice(&(mesh.vertices.len() as u32).to_ne_bytes());
+        assert!(decode(&payload).is_none());
         Ok(())
     }
 
@@ -329,6 +320,30 @@ fn radial_sides(projected_radius: f32) -> usize {
 /// One retained mesh per geometry, sized for every camera, image resolution and
 /// instance. Swept origin spheres bound animated distance independently of
 /// orientation; animation envelopes include cubic overshoot and scale.
+pub(crate) struct ProjectionGeometry {
+    positions: Vec<[f32;3]>,
+    width: f32,
+    instances: Vec<Mat4>,
+}
+
+pub(crate) fn projection_geometry(scene: &Scene, nodes: &[crate::install::EvalNode], buffers: &crate::buffers::SceneBuffers) -> Result<std::collections::HashMap<usize,ProjectionGeometry>> {
+    let mut result = std::collections::HashMap::new();
+    for (index,node) in nodes.iter().enumerate() {
+        let NodeKind::Mesh {geometry, instances, ..} = &node.node.kind else {continue};
+        let geometry = &scene.geometry[geometry];
+        if !matches!(geometry.topology, vork_scene::Topology::Points) {continue;}
+        let positions = buffers.data[&geometry.attributes["POSITION"]].floats::<3>()?;
+        let width = buffers.data[geometry.widths.as_ref().context("curve/point widths")?].floats::<1>()?
+            .iter().map(|v|v[0]).fold(0., f32::max);
+        let instances = if let Some(instances) = instances {
+            crate::buffers::instance_transforms(instances,buffers)?
+        } else {vec![Mat4::IDENTITY]};
+        result.insert(index,ProjectionGeometry {positions,width,instances});
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
 pub(crate) fn projected_sides(
     scene: &Scene,
     nodes: &[crate::install::EvalNode],
@@ -336,13 +351,19 @@ pub(crate) fn projected_sides(
     animation: &crate::animation::Plan,
     views: &std::collections::BTreeMap<String,Vec<[u32;2]>>,
 ) -> Result<std::collections::HashMap<String, usize>> {
+    project(scene,nodes,&projection_geometry(scene,nodes,buffers)?,animation,views)
+}
+
+pub(crate) fn project(
+    scene: &Scene,
+    nodes: &[crate::install::EvalNode],
+    meshes: &std::collections::HashMap<usize,ProjectionGeometry>,
+    animation: &crate::animation::Plan,
+    views: &std::collections::BTreeMap<String,Vec<[u32;2]>>,
+) -> Result<std::collections::HashMap<String, usize>> {
     use vork_scene::{NodeProperty as P, TrackTarget};
     let mut result = std::collections::HashMap::new();
-    if !scene
-        .geometry
-        .values()
-        .any(|g| matches!(g.topology, vork_scene::Topology::Curves | vork_scene::Topology::Points))
-    {
+    if meshes.is_empty() {
         return Ok(result);
     }
     let moving: std::collections::HashSet<_> = animation
@@ -412,6 +433,21 @@ pub(crate) fn projected_sides(
         }
     }
     let nodes=&planned_nodes;
+    let material_inputs = animation.material_inputs();
+    let animated_optics: std::collections::HashMap<_, _> = nodes.iter().enumerate()
+        .filter_map(|(index, node)| {
+            let NodeKind::Camera { material: Some(material), focus_object } = &node.node.kind else {
+                return None;
+            };
+            let inputs: Vec<_> = material_inputs.iter().filter(|(name, _)| name == material)
+                .map(|(_, input)| input.as_str()).collect();
+            if inputs.is_empty() {
+                return None;
+            }
+            Some((index, node.camera.as_ref().and_then(|state| {
+                state.aperture_envelope(animation, material, &inputs, focus_object.is_some())
+            })))
+        }).collect();
     let mut dynamic = vec![false; nodes.len()];
     let mut linear_dynamic = vec![false; nodes.len()];
     let mut max_scale = vec![1.; nodes.len()];
@@ -467,33 +503,14 @@ pub(crate) fn projected_sides(
                 || node.parent.is_some_and(|p| dynamic[p]);
     }
     for (mesh_index, mesh) in nodes.iter().enumerate() {
-        let NodeKind::Mesh {
-            geometry: name,
-            instances,
-            ..
-        } = &mesh.node.kind
-        else {
-            continue;
-        };
+        let Some(ProjectionGeometry {positions,width,instances}) = meshes.get(&mesh_index) else {continue};
+        let width = *width;
+        let NodeKind::Mesh {geometry:name,..} = &mesh.node.kind else {unreachable!()};
         let geometry = &scene.geometry[name];
-        if !matches!(geometry.topology, vork_scene::Topology::Curves | vork_scene::Topology::Points) {
-            continue;
-        }
-        let positions = buffers.data[&geometry.attributes["POSITION"]].floats::<3>()?;
-        let width = buffers.data[geometry.widths.as_ref().context("curve/point widths")?]
-            .floats::<1>()?
-            .iter()
-            .map(|v| v[0])
-            .fold(0., f32::max);
         let computed = crate::compute::spatial_instances(scene, &mesh.node)
             || crate::computed_geometry::spatial(scene, geometry);
         let computed_width = geometry.widths.as_ref().is_some_and(|name|crate::compute::writes_buffer(scene,name))
             || (width>0. && crate::compute::writes_instance_attributes(scene,&mesh.node,&["SCALE"]));
-        let instances = if let Some(instances) = instances {
-            crate::buffers::instance_transforms(instances, buffers)?
-        } else {
-            vec![Mat4::IDENTITY]
-        };
         let norm = |m: Mat4| {
             (m.x_axis.truncate().length_squared()
                 + m.y_axis.truncate().length_squared()
@@ -511,11 +528,16 @@ pub(crate) fn projected_sides(
                         mesh.node.name, camera.node.name))?.flatten() else {
                     radius_pixels=radius_pixels.max(w.hypot(h));continue;
                 };
-                let optics_animated=matches!(&camera.node.kind,NodeKind::Camera {material:Some(name),..} if animation.material_inputs().iter().any(|(material,_)|material==name));
+                let optics = animated_optics.get(&camera_index);
+                let bounded_optics = optics.and_then(|state| state.as_ref())
+                    .and_then(|state| state.calibration(w/h).ok().flatten());
                 // Unknown centres still have a finite projected bound when widths
                 // are authored: the near plane below bounds their approach.
-                // Unknown widths or instance scales need the screen-domain fallback.
-                if computed_width || optics_animated {radius_pixels=radius_pixels.max(w.hypot(h));}
+                // Unknown widths, instance scales or optics need the screen-domain fallback.
+                if computed_width || (optics.is_some() && bounded_optics.is_none()) {
+                    radius_pixels=radius_pixels.max(w.hypot(h));
+                }
+                let c = bounded_optics.unwrap_or(c);
                 let near=c[1][0];let pixels_per_unit=h*c[0][1]*0.5;let ortho=c[1][2]!=0.;
                 // Focus uses world camera-axis metres, exactly as the evaluator,
                 // rather than camera-space Z (which includes inherited scale).
@@ -572,8 +594,8 @@ pub(crate) fn projected_sides(
                                 - focus_offset).max(0.)
                         } else { 0. };
                         ensure!(c[2][0] == 0. || lower > crate::constants::MIN_FOCUS_DISTANCE,
-                            "node {:?}, camera {:?}: animated focus object {:?} has no positive camera-axis depth bound; use numeric material.inputs.focus_distance, constrain the camera/target motion, or disable DOF",
-                            mesh.node.name, camera.node.name, target);
+                            "node {:?}, camera {:?}: animated focus object {:?} has camera-axis depth lower bound {lower} m, expected > {} m; use numeric material.inputs.focus_distance, constrain the camera/target motion, or disable DOF",
+                            mesh.node.name, camera.node.name, target, crate::constants::MIN_FOCUS_DISTANCE);
                         if c[2][0] > 0. {
                             // A loose but positive envelope must not resurrect
                             // the near-zero-focus allocation blowup. Certify the
@@ -592,7 +614,7 @@ pub(crate) fn projected_sides(
                     (1.+((1.+c[0][2].abs())/c[0][0]+blur).powi(2)
                         +((1.+c[0][3].abs())/c[0][1]+blur).powi(2)).sqrt()
                 };
-                for instance in &instances {
+                for instance in instances {
                     let camera_view = if crate::buffers::node_collapsed(nodes, camera_index) {
                         let worlds: Vec<_> = nodes.iter().map(|node| node.world).collect();
                         crate::values::node_view(camera_index, nodes, &worlds)?
@@ -607,7 +629,20 @@ pub(crate) fn projected_sides(
                     };
                     let radius = width * 0.5 * scale;
                     // Compute placements have no authored motion envelope.
-                    let depth = if computed {near} else if animated {
+                    let depth = if computed {near} else if animated
+                        && !linear_dynamic[mesh_index] && !linear_dynamic[camera_index] {
+                        // Translation moves every vertex by the same offset. Project
+                        // the two origin envelopes onto the fixed camera depth axis.
+                        let axis = camera_view.transpose().z_axis.truncate();
+                        let offset = origin_centres[mesh_index] - origin_centres[camera_index];
+                        let travel = origin_radii[mesh_index] + origin_radii[camera_index];
+                        let mesh_axis = glam::Mat3::from_mat4(mesh.world).transpose() * axis;
+                        let local_axis = glam::Mat3::from_mat4(*instance).transpose() * mesh_axis;
+                        let nearest = positions.iter().map(|p| -local_axis.dot(Vec3::from(*p)))
+                            .fold(f32::INFINITY, f32::min);
+                        (nearest - mesh_axis.dot(instance.w_axis.truncate()) - axis.dot(offset)
+                            - travel * axis.length() - radius).max(near)
+                    } else if animated {
                         // For any visible point, radial distance / the view-cone
                         // secant bounds camera-space depth. Swept spheres retain
                         // real approach motion without putting every rotation at
@@ -623,7 +658,7 @@ pub(crate) fn projected_sides(
                             // even when vertices are far from the object's origin.
                             let mut low=Vec3::splat(f32::INFINITY);
                             let mut high=Vec3::splat(f32::NEG_INFINITY);
-                            for p in &positions {
+                            for p in positions {
                                 let q=mesh.world.transform_vector3(instance.transform_point3(Vec3::from(*p)));
                                 low=low.min(q);high=high.max(q);
                             }
@@ -654,7 +689,7 @@ pub(crate) fn projected_sides(
         );
         // Both angular directions contribute sphere chord error. Refining
         // each against twice the radius bounds their combined radial loss.
-        if matches!(geometry.topology, vork_scene::Topology::Points) { radius_pixels *= 2.; }
+        radius_pixels *= 2.;
         result
             .entry(name.clone())
             .and_modify(|s: &mut usize| *s = (*s).max(radial_sides(radius_pixels)))
@@ -666,6 +701,73 @@ pub(crate) fn projected_sides(
 #[cfg(test)]
 mod projected_tests {
     use super::*;
+
+    #[test]
+    fn animated_aperture_bounds_curves_and_points() -> Result<()> {
+        let mut scene: Scene = vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2,
+            "render":{"resolution":[1920,1080]},
+            "nodes":[
+                {"type":"camera","name":"camera","translation":[0,0,1],"material":"lens"},
+                {"type":"mesh","name":"hair","geometry":"hair"},
+                {"type":"mesh","name":"pollen","geometry":"pollen"}
+            ],
+            "materials":{"lens":{"program":"std/camera","inputs":{
+                "use_dof":true,"focus_distance":1.,"aperture_fstop":8.,"clip_start":0.1
+            }}},
+            "buffers":{
+                "p":{"type":"vec3","data":[[0,0,0],[0,0.1,0]]},
+                "w":{"type":"f32","data":[0.01,0.01]},
+                "c":{"type":"u32","data":[2]}
+            },
+            "geometry":{
+                "hair":{"topology":"curves","curve_vertex_counts":"c","widths":"w","attributes":{"POSITION":"p"}},
+                "pollen":{"topology":"points","widths":"w","attributes":{"POSITION":"p"}}
+            }
+        }))?;
+        let program = std::sync::Arc::new(vork_slang::Compiler::discover().compile_camera(
+            &crate::programs::abi(), vork_slang::module_source("std/camera").unwrap(),
+            Path::new("std/camera.slang"), "animatedaperturebounds",
+        )?);
+        let detail = |scene: &Scene| -> Result<_> {
+            let values = scene.materials["lens"].inputs.iter()
+                .map(|(name, input)| Ok((name.clone(), serde_json::to_value(input)?)))
+                .collect::<Result<_>>()?;
+            let words = program.inputs.pack(&values, |name, _| anyhow::bail!("unexpected image input {name}"))?;
+            let nodes: Vec<_> = scene.nodes.iter().enumerate().map(|(index, node)| crate::install::EvalNode {
+                node: node.clone(), parent: None, world: node.transform.matrix(), dynamic: false, embedded: None,
+                camera: (index == 0).then(|| crate::camera_program::State {
+                    node: node.name.as_str().into(),
+                    program: program.clone(), standard_camera: true, words: words.clone(),
+                    offset: 0, focus: -1., time: None, evaluated: Default::default(),
+                }),
+            }).collect();
+            let plan = crate::animation::Plan::compile(scene, Path::new("."))?;
+            let views = crate::camera_program::views(scene, &nodes, &plan, 0., &[]);
+            let buffers = crate::buffers::SceneBuffers::decode(scene, Path::new("."))?;
+            projected_sides(scene, &nodes, &buffers, &plan, &views)
+        };
+        let initial = detail(&scene)?;
+        for (input, start, end) in [
+            ("focus_distance", 1., 0.001),
+            ("aperture_fstop", 8., 0.1),
+        ] {
+            scene.animation = vork_scene::v2::from_test_value(serde_json::json!([{"tracks":[{
+                "path":["materials","lens","inputs",input],"keys":[[0,start],[1,end]]
+            }]}]))?;
+            let animated = detail(&scene)?;
+            scene.animation.clear();
+            let inputs = &mut scene.materials.get_mut("lens").unwrap().inputs;
+            inputs.insert(input.into(), vork_scene::v2::Input::Number(end));
+            assert_eq!(animated, detail(&scene)?);
+            assert!(!animated.contains_key("hair"));
+            assert!(animated["pollen"] > initial["pollen"]);
+            scene.materials.get_mut("lens").unwrap().inputs
+                .insert(input.into(), vork_scene::v2::Input::Number(start));
+        }
+        Ok(())
+    }
+
     #[test]
     fn chord_error_is_subpixel_across_projected_widths() {
         for radius in [0., 0.25, 1., 10., 100., 1000., 10000.] {
@@ -698,7 +800,7 @@ mod projected_tests {
     }
 
     #[test]
-    fn object_focus_depth_bounds_cover_curves_points_and_capture_views() -> Result<()> {
+    fn object_focus_depth_bounds_cover_points_and_capture_views() -> Result<()> {
         let program = std::sync::Arc::new(vork_slang::Compiler::discover().compile_camera(
             &crate::programs::abi(), vork_slang::module_source("std/camera").unwrap(),
             Path::new("std/camera.slang"), "objectfocusbounds")?);
@@ -709,8 +811,7 @@ mod projected_tests {
                 {"type":"mesh","name":"groom","geometry":"g"}],
             "buffers":{"p":{"type":"vec3","data":[[0,0,0],[0,1,0]]},
                 "w":{"type":"f32","data":[0.02,0.02]},"n":{"type":"u32","data":[2]}},
-            "geometry":{"g":{"topology":"curves","attributes":{"POSITION":"p"},
-                "widths":"w","curve_vertex_counts":"n"}}
+            "geometry":{"g":{"topology":"points","attributes":{"POSITION":"p"},"widths":"w"}}
         });
         let detail = |mut value:serde_json::Value, focus:f32, resolution:[u32;2]| -> Result<usize> {
             value["nodes"].as_array_mut().unwrap().push(serde_json::json!({
@@ -736,22 +837,19 @@ mod projected_tests {
             for node in &mut nodes {
                 if matches!(node.node.kind,NodeKind::Camera {..}) {
                     node.camera=Some(crate::camera_program::State {
-                        program:program.clone(),words:words.clone(),offset:0,focus:-1.,time:0.,evaluated:Default::default(),
+                        node:node.node.name.as_str().into(),
+                        program:program.clone(),standard_camera:true,words:words.clone(),offset:0,focus:-1.,time:None,evaluated:Default::default(),
                     });
                 }
             }
             let buffers=crate::buffers::SceneBuffers::decode(&scene,Path::new("."))?;
             let plan=crate::animation::Plan::compile(&scene,Path::new("."))?;
-            let views=crate::camera_program::views(&scene,&nodes,&plan,0.);
+            let views=crate::camera_program::views(&scene,&nodes,&plan,0., &["feed".into()]);
             assert_eq!(views["cam"],vec![resolution]);
             Ok(projected_sides(&scene,&nodes,&buffers,&plan,&views)?["g"])
         };
-        for points in [false,true] {
-            let mut numeric=base.clone();
-            if points {
-                numeric["geometry"]["g"]["topology"]=serde_json::json!("points");
-                numeric["geometry"]["g"].as_object_mut().unwrap().remove("curve_vertex_counts");
-            }
+        {
+            let numeric=base;
             let mut object=numeric.clone();
             object["nodes"][0]["focus_object"]=serde_json::json!("focus");
             for resolution in [[640,480],[2048,1024]] {
@@ -782,7 +880,7 @@ mod projected_tests {
             }]}]);
             assert!(detail(approach.clone(),10.,[640,480]).is_ok());
             approach["animation"][0]["tracks"][0]["keys"][1][1]=serde_json::json!([0,0,0.01]);
-            assert!(detail(approach.clone(),10.,[640,480]).is_err(),"a positive near-zero bound must be rejected before expansion too");
+            assert!(detail(approach.clone(),10.,[640,480]).is_ok(),"standard macro optics permit positive focus below the focal length");
             approach["animation"][0]["tracks"][0]["keys"][1][1]=serde_json::json!([0,0,0]);
             assert!(detail(approach,10.,[640,480]).is_err());
             // Translation-only focus motion has a finite axis-depth envelope.
@@ -847,7 +945,7 @@ mod projected_tests {
             let mut nodes:Vec<_>=scene.nodes.iter().map(|node|crate::install::EvalNode {node:node.clone(),camera:None,parent:None,world:Mat4::from_translation(Vec3::from(node.transform.translation)),dynamic:false,embedded:None}).collect();
             let buffers=crate::buffers::SceneBuffers::decode(scene,Path::new("."))?;
             let plan=crate::animation::Plan::compile(scene,Path::new("."))?;
-            let views=crate::camera_program::views(scene,&nodes,&plan,0.);
+            let views=crate::camera_program::views(scene,&nodes,&plan,0., &[]);
             crate::camera_program::install(&r,scene,&mut nodes,Path::new("."),&views)?;
             let sides=projected_sides(scene,&nodes,&buffers,&plan,&views)?;
             crate::buffers::admit_points(scene,&buffers,&sides)?;
@@ -883,7 +981,7 @@ mod projected_tests {
             "render":{"resolution":[128,128]},
             "nodes":[{"type":"camera","name":"camera","translation":[0,0,5]},{"type":"mesh","name":"hair","geometry":"hair"}],
             "buffers":{"p":{"type":"vec3","data":[[0,0,0],[0,1,0]]},"w":{"type":"f32","data":[0.2,0.2]},"c":{"type":"u32","data":[2]},"instances":{"type":"vec3","data":[[4,4,4]]}},
-            "geometry":{"hair":{"topology":"curves","curve_vertex_counts":"c","widths":"w","attributes":{"POSITION":"p"}}}
+            "geometry":{"hair":{"topology":"points","widths":"w","attributes":{"POSITION":"p"}}}
         }))?;
         let abi=crate::programs::abi();
         let program=std::sync::Arc::new(vork_slang::Compiler::discover().compile_camera(
@@ -895,7 +993,8 @@ mod projected_tests {
                 .nodes
                 .iter()
                 .map(|n| crate::install::EvalNode { camera: matches!(n.kind,NodeKind::Camera {..}).then(||crate::camera_program::State {
-                    program:program.clone(), words:words.clone(), offset:0, focus:-1., time:0., evaluated:Default::default(),
+                    node:n.name.as_str().into(),
+                    program:program.clone(), standard_camera:true, words:words.clone(), offset:0, focus:-1., time:None, evaluated:Default::default(),
                 }),
                     node: n.clone(),
                     parent: None,
@@ -906,7 +1005,7 @@ mod projected_tests {
                 .collect();
             let buffers = crate::buffers::SceneBuffers::decode(scene, Path::new("."))?;
             let plan = crate::animation::Plan::compile(scene, Path::new("."))?;
-            let views=crate::camera_program::views(scene,&nodes,&plan,0.);
+            let views=crate::camera_program::views(scene,&nodes,&plan,0., &[]);
             Ok(projected_sides(scene, &nodes, &buffers, &plan, &views)?["hair"])
         };
         let small = detail(&scene)?;
@@ -943,6 +1042,13 @@ mod projected_tests {
         scene.buffers.get_mut("w").unwrap().data = Some(vec![serde_json::json!(0.001); 2]);
         let fine = detail(&scene)?;
         assert_eq!(fine, 8);
+        let mut wide = scene.clone();
+        wide.buffers.get_mut("p").unwrap().data = Some(vec![
+            serde_json::json!([-10.,0.,0.]), serde_json::json!([10.,0.,0.])]);
+        wide.animation = vork_scene::v2::from_test_value(serde_json::json!([{"tracks":[{
+            "path":["nodes","camera","translation"],"keys":[[0,[0,0,5]],[1,[0.18,0,5]]]
+        }]}]))?;
+        assert_eq!(detail(&wide)?, fine, "lateral camera travel over a wide groom");
         scene.nodes[0].target = Some(vork_scene::AimTarget::Point([0.,0.,0.]));
         assert_eq!(detail(&scene)?, fine);
         for interpolation in ["STEP", "LINEAR", "CUBICSPLINE"] {

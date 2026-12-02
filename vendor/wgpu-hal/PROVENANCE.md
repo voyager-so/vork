@@ -238,3 +238,5 @@ Local patch: command encoders expose whether buffer or texture transitions can
 record commands. Metal opts out alongside its two empty transition methods.
 Other backends default to explicit transitions. Used by wgpu-core's lazy
 pre-pass recording. Remove with the corresponding upstream pre-pass change.
+
+The Metal completion latch retains the native command-buffer code and serializes failure publication with commit. Submissions stop on the first failed buffer. A native observer receives every completion error, including a timeout that follows a logical-device OOM.

@@ -65,7 +65,7 @@ pub enum LayerPlan {
     Stack(Vec<PaintLayer>),
 }
 
-use moda_scene::paint::shown as shows;
+
 
 fn layer_opacity(opacity: Option<f64>) -> f64 {
     opacity.unwrap_or(1.0).clamp(0.0, 1.0)
@@ -248,11 +248,11 @@ pub fn plan_at(node: &RawNode, opacity: f64) -> LayerPlan {
     } else {
         all_fills
             .iter()
-            .filter(|f| shows(f.visible, f.opacity) && !(drop_clear_fills && paints_nothing(f)))
+            .filter(|f| sp::evaluates(&f.paint, f.visible, f.opacity) && !(drop_clear_fills && paints_nothing(f)))
             .cloned()
             .collect()
     };
-    if fills.len() != all_fills.iter().filter(|f| shows(f.visible, f.opacity)).count() {
+    if fills.len() != all_fills.iter().filter(|f| sp::evaluates(&f.paint, f.visible, f.opacity)).count() {
         changed = true;
     }
     // A renderable source-mask shader effect replaces the fill (`paint::classify_fill`): it paints once, in the
@@ -260,7 +260,7 @@ pub fn plan_at(node: &RawNode, opacity: f64) -> LayerPlan {
     let fills = fold_fills(fills, &mut changed);
     let strokes: Vec<Stroke> = all_strokes
         .iter()
-        .filter(|s| shows(s.visible, s.opacity))
+        .filter(|s| sp::evaluates(&s.paint, s.visible, s.opacity))
         .cloned()
         .collect();
 
@@ -378,21 +378,15 @@ fn appearance_stack(node: &RawNode) -> Option<LayerPlan> {
     if !ap::has_custom_stack(node, &fills, &strokes) {
         return None;
     }
-    let visible_fills: Vec<Fill> = fills
-        .iter()
-        .filter(|f| shows(f.visible, f.opacity))
-        .cloned()
-        .collect();
-
     let top_video = fills
         .iter()
-        .rposition(|f| shows(f.visible, f.opacity) && matches!(f.paint, Paint::Video(_)));
+        .rposition(|f| sp::evaluates(&f.paint, f.visible, f.opacity) && matches!(f.paint, Paint::Video(_)));
     let mut layers = Vec::new();
     for entry in ap::ordered_entries(node, &fills, &strokes, false) {
         match entry {
             ap::Entry::Fill(i) => {
                 let f = &fills[i];
-                if !shows(f.visible, f.opacity) {
+                if !sp::evaluates(&f.paint, f.visible, f.opacity) {
                     continue;
                 }
                 // A source-mask shader effect replaces the fill: it paints once, in the top fill's slot.
@@ -422,7 +416,7 @@ fn appearance_stack(node: &RawNode) -> Option<LayerPlan> {
             }
             ap::Entry::Stroke(i) => {
                 let s = &strokes[i];
-                if !shows(s.visible, s.opacity) {
+                if !sp::evaluates(&s.paint, s.visible, s.opacity) {
                     continue;
                 }
                 let effects = ap::stroke_effects(s);
@@ -500,7 +494,7 @@ pub fn text_fill_paint(node: &RawNode) -> Option<Paint> {
     }
     let fills: Vec<Fill> = sp::parse_fills(node.json_field("textFills"))
         .into_iter()
-        .filter(|f| shows(f.visible, f.opacity))
+        .filter(|f| sp::evaluates(&f.paint, f.visible, f.opacity))
         .collect();
     let mut changed = false;
     let mut folded = fold_fills(fills, &mut changed);
@@ -565,7 +559,7 @@ fn layer_base(node: &RawNode, k: usize) -> Map {
 pub fn widest_stroke(node: &RawNode) -> Option<Stroke> {
     sp::node_strokes(node)
         .into_iter()
-        .filter(|s| shows(s.visible, s.opacity))
+        .filter(|s| sp::evaluates(&s.paint, s.visible, s.opacity))
         .max_by(|a, b| a.width.total_cmp(&b.width))
 }
 

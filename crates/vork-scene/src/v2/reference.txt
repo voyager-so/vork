@@ -23,7 +23,7 @@ buffer.type: f32|i32|u32|vec2|vec3|vec4|uvec4|mat4; JSON shape: "f32"|"i32"|"u32
 node.focus_object (camera): node-name|null; camera-axis depth supplied to the program at sample time; default null; JSON shape: string|null
 node.material (camera): material-name|inline material|null; omitted = std/camera; optics are program inputs; default null; JSON shape: string|Material object|null
 composition.color_space: Linear Rec.709|Linear Rec.2020|ACEScg|sRGB|Display P3; omitted: worlds Linear Rec.709, canvases sRGB; JSON shape: "Linear Rec.709"|"Linear Rec.2020"|"ACEScg"|"sRGB"|"Display P3"
-composition.compositor: (material-name|{material,name?,resolution?})[]; ordered image graph in the working space, before the view; last is the output; material may be inline; a canvas's graph works in the canvas's working encoding (sRGB code values by default); JSON shape: (string|Material object|CompositeNode object)[]
+composition.compositor: (material-name|{material,name?,resolution?})[]; ordered image graph in the working space, before the view; last is the output; material may be inline; a 2D group with entries draws its children over transparent black on a render-sized local grid and places the result in painter order; values are premultiplied in its working encoding (sRGB by default); JSON shape: (string|Material object|CompositeNode object)[]
 composition.preserveAspectRatio: string|null; none, or x(Min|Mid|Max)Y(Min|Mid|Max) then meet|slice; null = xMidYMid meet; unsupported on a canvas inside a canvas; JSON shape: string|null
 composition.space: 2d|3d; 2d: a canvas, top-left origin, y down, painted in node order; 3d: a standalone or nested closed world; JSON shape: "2d"|"3d"
 composition.view: material-name|inline material; local default: worlds std/agx, canvases std/standard; never inherited; JSON shape: string|Material object
@@ -39,9 +39,9 @@ geometry.face_vertex_counts: u32[]|null; polygon corner counts; absent = triangl
 geometry.ids: u32 buffer|null; points only; one unique identity per live point; matches previous poses across compact rows; births use current-pose motion placeholders; JSON shape: string|Buffer object|null
 geometry.indices: u32-buffer-name|inline buffer|null; JSON shape: string|Buffer object|null
 geometry.material_ranges: {start,count,material_index}[]; partition indices into node.materials slots; empty = one material; default []; JSON shape: MaterialRange object[]
-geometry.material_ranges.count: u32; whole triangles; JSON shape: integer
+geometry.material_ranges.count: u32; number of indices, a multiple of 3; JSON shape: integer
 geometry.material_ranges.material_index: u32; node.materials slot; JSON shape: integer
-geometry.material_ranges.start: u32; first index; JSON shape: integer
+geometry.material_ranges.start: u32; first index offset, a multiple of 3; JSON shape: integer
 geometry.morphs: {name:{POSITION,NORMAL?}}; default {}; JSON shape: {name: Morph object}
 geometry.morphs.NORMAL: buffer-name|inline buffer|null; JSON shape: string|Buffer object|null
 geometry.morphs.POSITION: vec3-buffer-name|inline buffer; JSON shape: string|Buffer object
@@ -66,8 +66,8 @@ image.render.camera: camera-node-name|null; null = the only authored camera, els
 image.render.resolution: uvec2; default [1920,1080]; JSON shape: [integer, integer]
 image.render.root: node-name|null; only this subtree draws and is lit; objects outside still cast shadows; null = whole scene; default null; JSON shape: string|null
 image.time: number|rational string|null; seconds from first displayed frame; null follows scene time; animatable; subframes hold; out-of-range holds ends; default null; JSON shape: number|string|null
-image.wrap_s: repeat|clamp_to_edge|mirrored_repeat; default repeat; JSON shape: "repeat"|"clamp_to_edge"|"mirrored_repeat"
-image.wrap_t: repeat|clamp_to_edge|mirrored_repeat; default repeat; JSON shape: "repeat"|"clamp_to_edge"|"mirrored_repeat"
+image.wrap_s: repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge; default repeat; JSON shape: "repeat"|"clamp_to_edge"|"mirrored_repeat"
+image.wrap_t: repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge; default repeat; JSON shape: "repeat"|"clamp_to_edge"|"mirrored_repeat"
 node.angle (light): number; sun full angular diameter in radians; 0 = sharp shadows; default 0.009180432; JSON shape: number
 node.color (light): RGB; JSON shape: [number, number, number]|null
 node.energy (light): number|null; sun W/m²; local W; environment multiplier; JSON shape: number|null
@@ -164,8 +164,8 @@ node.composition: composition|null; 2d: a canvas, its children painted to one pi
 node.content (text): string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines; JSON shape: string|Run object[]
 node.d (path): string; SVG path data, px; "none" or empty paints nothing; default none; JSON shape: string
 node.direction (text): ltr|rtl; default ltr; JSON shape: "ltr"|"rtl"
-node.fill (path): paint; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit}|{material}; default #000; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
-node.fill (text): "none"|CSS colour|CSS gradient|{image, fit}; default #000; JSON shape: "none"|string|ImagePaint object
+node.fill (path): paint; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}; default #000; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
+node.fill (text): "none"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material}; default #000; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
 node.fill-opacity (path): number; 0..1; default 1; JSON shape: number
 node.fill-rule (path): nonzero|evenodd; default nonzero; JSON shape: "nonzero"|"evenodd"
 node.filter: string|null; 2D; blur(), brightness(), contrast(), drop-shadow(), grayscale(), hue-rotate(), invert(), opacity(), saturate(), sepia(); nonzero lengths require px; blur length is the Gaussian standard deviation before transforms; JSON shape: string|null
@@ -176,7 +176,7 @@ node.font-style (text): normal|italic|oblique; default normal; JSON shape: "norm
 node.font-variation-settings (text): string; default normal; JSON shape: string
 node.font-weight (text): number|normal|bold; default normal; JSON shape: "normal"|"bold"|number
 node.is_holdout: bool; RGB 0; alpha 0 on transparent background, 1 on opaque background; default false; JSON shape: boolean
-node.is_shadow_catcher: bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented; default false; JSON shape: boolean
+node.is_shadow_catcher: bool; shadow_catcher channel is material light with CG / without CG, unclamped; zero baseline gives neutral 1; CG light on an otherwise unlit catcher cannot be represented. In fog, the shadow ratio matches the change in light on a real surface under the same conditions. The plate drawn on opaque film can look too bright because it skips dimming by fog in front of the catcher. Composite over the photograph or use a real surface for the final picture. Bounded fog shadows the catcher like any other rendered object. For haze already in the photograph, set `is_shadow_catcher: true` on the fog's carrier node to include it on both sides of the ratio, like world fog, and avoid adding its shadow to the plate; default false; JSON shape: boolean
 node.isolation: auto|isolate; default auto; JSON shape: "auto"|"isolate"
 node.letter-spacing (text): number; px; default 0; JSON shape: number
 node.light_link_tags: string[]; matched by light illuminates/shadowed_by; inherited; default []; JSON shape: string[]
@@ -201,8 +201,8 @@ node.pass_index: u32|null; 1..65535; object ID; JSON shape: integer|null
 node.pathLength (path): number|null; the author's total length of d; dash lengths and offset scale by computed/pathLength; JSON shape: number|null
 node.rotation: [x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ); default [0,0,0,1]; JSON shape: [number, number, number, number]|object
 node.scale: [x,y,z]; any zero world-scale component hides geometry, including children; default [1,1,1]; JSON shape: [number, number, number]
-node.stroke (path): paint; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit}|{material}; default none; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
-node.stroke (text): "none"|CSS colour|CSS gradient|{image, fit}; the glyph outlines; default none; JSON shape: "none"|string|ImagePaint object
+node.stroke (path): paint; "none"|CSS colour|CSS linear-/radial-/conic-gradient()|{image, fit: contain|cover|fill|none|null}|{material}; default none; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
+node.stroke (text): "none"|CSS colour|CSS gradient|{image, fit: contain|cover|fill|none|null}|{material}; the glyph outlines; default none; JSON shape: "none"|string|ImagePaint object|MaterialPaint object
 node.stroke-dasharray (path): "none"|number[]; px; an odd count repeats; scaled by pathLength; default none; JSON shape: "none"|number[]
 node.stroke-dashoffset (path): number; px; default 0; JSON shape: number
 node.stroke-linecap (path): butt|round|square; default butt; JSON shape: "butt"|"round"|"square"
@@ -222,7 +222,7 @@ node.time.speed: number|rational string; keyable >= 0 and integrated; a constant
 node.time.start: number|rational string|null; parent seconds where local = offset; null = active window start, else 0; shifts loop phase; JSON shape: number|string|null
 node.translation: [x,y,z]; parent frame; default [0,0,0]; JSON shape: [number, number, number]
 node.visible: bool; false hides the subtree and disables its lights; animatable (step); default true; JSON shape: boolean
-node.visible_camera: bool; default true; JSON shape: boolean
+node.visible_camera: bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields; JSON shape: boolean
 node.visible_diffuse: bool; default true; JSON shape: boolean
 node.visible_glossy: bool; default true; JSON shape: boolean
 node.visible_shadow: bool; lights must stay true (a light without shadows: shadowed_by []); default true; JSON shape: boolean
@@ -236,9 +236,9 @@ output.display: sRGB|Display P3|Rec.2100-PQ|Rec.2100-HLG; omitted: sRGB for view
 output.file: path; format follows extension; JSON shape: string
 output.peak_luminance: positive cd/m²; omitted: SDR 100, HDR 1000; JSON shape: number
 output.reference_white: positive cd/m², at most peak_luminance; omitted: SDR 100, HDR 203; JSON shape: number
-paint.fit: contain|cover|fill|none|null; centred in the shape's box; null = natural size from the box's top-left, repeated as the image's wrap_s and wrap_t say; JSON shape: "contain"|"cover"|"fill"|"none"|null
-paint.image: image-name; PNG or JPEG, sRGB; clipped by the shape; JSON shape: string
-paint.material: material-name|inline material; path fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA; JSON shape: string|Material object
+paint.fit: contain = fit inside; cover = fill and crop; fill = stretch; none = natural size; all centred; null or omitted = natural size from the box's top-left with image.wrap_s and image.wrap_t; JSON shape: "contain"|"cover"|"fill"|"none"|null
+paint.image: image-name; still, movie or frame sequence; clipped by the shape; JSON shape: string
+paint.material: material-name|inline material; path or text fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA; JSON shape: string|Material object
 profile.description: string; default ""; JSON shape: string
 profile.level: u8; 0..3; quality/cost level; 3 is previs; JSON shape: integer
 profile.settings: Settings; seed, samples and denoise only; default {}; JSON shape: Settings object
@@ -262,7 +262,7 @@ render.motion_blur.shutter: number; frames; default 0.5; JSON shape: number
 render.resolution: uvec2; default [1920,1080]; JSON shape: [integer, integer]
 render.root: node-name|null; only this subtree draws and is lit; objects outside still cast shadows; null = whole scene; default null; JSON shape: string|null
 run.content: string; JSON shape: string
-run.fill: "none"|CSS colour|CSS gradient|{image, fit}; default the node's; JSON shape: "none"|string|ImagePaint object|null
+run.fill: "none"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's; JSON shape: "none"|string|ImagePaint object|MaterialPaint object|null
 run.font: file-path|file-path[]; default the node's; JSON shape: string|string[]|null
 run.font-feature-settings: string; default the node's; JSON shape: string|null
 run.font-size: number; px; default the node's; JSON shape: number|null
@@ -270,7 +270,7 @@ run.font-style: normal|italic|oblique; default the node's; JSON shape: "normal"|
 run.font-variation-settings: string; default the node's; JSON shape: string|null
 run.font-weight: number|normal|bold; default the node's; JSON shape: "normal"|"bold"|number|null
 run.letter-spacing: number; px; default the node's; JSON shape: number|null
-run.stroke: "none"|CSS colour|CSS gradient|{image, fit}; default the node's; JSON shape: "none"|string|ImagePaint object|null
+run.stroke: "none"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's; JSON shape: "none"|string|ImagePaint object|MaterialPaint object|null
 scene.$schema: string; editor schema URL; JSON shape: string|null
 scene.animation: layer[]; default []; JSON shape: Layer object[]
 scene.buffers: {name:buffer}; default {}; JSON shape: {name: Buffer object}
@@ -338,7 +338,7 @@ std/openpbr.transmission_scatter_anisotropy: number; Henyey-Greenstein anisotrop
 std/openpbr.transmission_weight: number; Mix weight between translucent base and opaque base slabs; range [0,1]; units dimensionless; constant|texture|attribute; animatable; default 0
 animation.track.path properties: node translation|rotation|scale|visible|visible_camera|visible_shadow|visible_diffuse|visible_glossy|visible_transmission|morph_weights,<morph>, camera/light numeric fields (camera optics are material inputs); canvas: filter, clip-path, mask, mask-type, mix-blend-mode, isolation, all path/text style fields; imported nodes: translation|rotation|scale|morph_weights|visible
 animation.track.path render properties: camera|background (RGB; CSS colour on a canvas)|motion_blur,shutter
-animation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image paint; transform-origin CSS, default the ink box centre
+animation.track.path text pieces: fill and stroke [r,g,b,a] 0..1 or CSS colour/gradient or image or material paint; transform-origin CSS, default the ink box centre
 coordinates: glTF right-handed Y-up; cameras look along local -Z
 image.render restrictions: shared parent pose; aperture sampling is renderer-selected; geometry_opacity/alpha_cutoff/geometry_normal/environment image inputs unsupported
 lights: with no environment light the world is RGB [0.05,0.05,0.05]

@@ -156,9 +156,9 @@ export type LightShape = "sun" | "point" | "spot" | "rectangle" | "ellipse" | "e
  */
 export type Content = string | Run[];
 /**
- * Paints admitted in shaped text positions.
+ * Path or text fill or stroke. Material paints shade the existing coverage.
  */
-export type TextPaint = NoPaint | string | ImagePaint;
+export type Paint = NoPaint | string | ImagePaint | MaterialPaint;
 /**
  * The string `"none"` (SVG `fill="none"`): nothing is painted.
  */
@@ -176,7 +176,7 @@ export type FontFiles = string | string[];
  */
 export type FontStyle = "normal" | "italic" | "oblique";
 /**
- * CSS `font-weight`: a number from 1 to 1000, `normal` (400) or `bold` (700).
+ * CSS `font-weight`: a numeric weight, `normal` (400) or `bold` (700).
  */
 export type FontWeight = FontWeightKeyword | number;
 export type FontWeightKeyword = "normal" | "bold";
@@ -205,10 +205,6 @@ export type WhiteSpace = "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line" |
  * CSS `word-break`.
  */
 export type WordBreak = "normal" | "break-all" | "keep-all" | "break-word";
-/**
- * Path fill or stroke. Material paints shade the path's existing coverage.
- */
-export type Paint = NoPaint | string | ImagePaint | MaterialPaint;
 /**
  * SVG `fill-rule`.
  */
@@ -1156,7 +1152,7 @@ export interface TextNode {
   composition?: Composition | null;
   content: Content;
   direction?: Direction;
-  fill?: TextPaint;
+  fill?: Paint;
   /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
    * The blur length is the Gaussian standard deviation before transforms.
@@ -1203,7 +1199,7 @@ export interface TextNode {
    * @maxItems 3
    */
   scale?: [number, number, number];
-  stroke?: TextPaint;
+  stroke?: Paint;
   "stroke-width"?: number;
   target?: AimTarget | null;
   "text-align"?: TextAlign;
@@ -1234,7 +1230,7 @@ export interface TextNode {
  */
 export interface Run {
   content: string;
-  fill?: TextPaint | null;
+  fill?: Paint | null;
   font?: FontFiles | null;
   "font-feature-settings"?: string | null;
   "font-size"?: number | null;
@@ -1242,7 +1238,7 @@ export interface Run {
   "font-variation-settings"?: string | null;
   "font-weight"?: FontWeight | null;
   "letter-spacing"?: number | null;
-  stroke?: TextPaint | null;
+  stroke?: Paint | null;
 }
 /**
  * An image as a paint: bound as every image is (`{image: name}`), drawn in the shape's bounding box
@@ -1251,6 +1247,12 @@ export interface Run {
 export interface ImagePaint {
   fit?: Fit | null;
   image: string;
+}
+/**
+ * A canvas fragment program, evaluated inside the fill or stroke coverage.
+ */
+export interface MaterialPaint {
+  material: NameOr;
 }
 /**
  * 2D canvas only (END-STATE-API §7, path): SVG 2's path data and paint properties, with SVG's
@@ -1348,12 +1350,6 @@ export interface PathNode {
   visible_glossy?: boolean;
   visible_shadow?: boolean;
   visible_transmission?: boolean;
-}
-/**
- * A path fragment program, evaluated inside the fill or stroke coverage.
- */
-export interface MaterialPaint {
-  material: NameOr;
 }
 export interface Propagation {
   /**

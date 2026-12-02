@@ -111,7 +111,10 @@ dependencies, set `VORK_GPU_TESTS=1` and use
 `cargo test -p vork-render -p vork-cli -- --include-ignored --nocapture`.
 
 OIDN is loaded at runtime, not required to compile. For denoised renders and
-GPU tests that exercise denoising, install the pinned runtime with the same Python:
+GPU tests that exercise denoising, install the pinned runtime beside the executable with the same Python.
+For the default release directory, run `"$PYTHON" scripts/install-oidn target/release/oidn`
+after building. For a runtime shared among builds, install it separately and set
+`VORK_OIDN` to the library's absolute path:
 
 ```sh
 "$PYTHON" scripts/install-oidn "$HOME/.local/share/vork/oidn"
@@ -158,23 +161,9 @@ the ordinary setup catalogue and a bounded set of starter/example scenes run
 against a no-op wgpu device with Slang. The scene set in `scripts/prepare-shaders`
 uses normal installation at `std/final` and `std/path`, capturing installed material
 unions and linked cameras that isolated library-program jobs cannot cover.
-A path kernel's key also names two facts that are not the scene's materials: its
-light kinds and whether a camera can start inside a solid. Each prepared path
-scene therefore compiles its kernel at every covered case of both
-(`ProgramKernel::release_cases`): a single sun, area lights only and every kind
-(the key of no analytic light or any mix), and, where solids are installed, the
-camera proof held and not held. A scene with the same materials and one of those
-cases starts without compiling its own kernel. Points or spots alone use a covering
-kernel while their exact kernel compiles in the background.
 The bundle holds each artifact as one XZ stream (`<entry>.xz`), expanded when a
 render asks for it and checked against the entry's digest; a render reads only the
-few it needs. Each prepared path scene also contributes covering kernels with its
-material and resource family unchanged and refinement capabilities enabled.
-Hair, subsurface and null-connection unions retain their proofs; every prepared
-family supplies all eight combinations to preserve sampler arithmetic and speed.
-Scenes differing only in those refinements can use the stored covering code while their exact
-pipeline specializes in the background. Existing exact light/camera cases remain
-in the bundle so their current hits retain the same kernel.
+few it needs.
 Shared portable artifacts deduplicate by their existing content keys; arbitrary
 authored programs and uncommon configurations still compile on demand. Preparation runs
 without opening a GPU driver, OIDN device or executing shaders. Denoiser
@@ -281,6 +270,11 @@ oldest entries after a successful run; eviction only causes recompilation.
 Lock files and the fixed-compiler event log are separate metadata.
 
 ### VideoToolbox canvas footage on macOS
+
+Media inspection uses the same libavformat ABI as the native reader on Mac and Linux.
+The Linux inspection build needs the FFmpeg development headers even when the
+CUDA kernel cannot be built. Builds without matching headers or runtime libraries
+use the FFprobe route. Portable pixel and audio decoding still use FFmpeg.
 
 For a local source build with FFmpeg in a custom prefix, expose its
 `libavformat.pc` on `PKG_CONFIG_PATH` before building. The native reader

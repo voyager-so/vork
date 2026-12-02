@@ -17,9 +17,6 @@
 //! - Combined bounds always spread the fill bounds even when the fill is
 //!   empty (`{minX:0,…}`), so stroke-only paths get bounds that include the
 //!   origin (:177-183). Quirk Q-49.
-//! - When a subpath exceeds MAX_PATH_SEGMENTS, the curve/quadratic/arc cases
-//!   `break` out of the *switch*, skipping the command WITHOUT updating the
-//!   current point (:954-957, :983-986, :1019-1023). Quirk Q-50.
 //! - Dashed strokes are dashed per sub-path with one running phase (a dash
 //!   runs through a vertex and takes the join there), a closed sub-path's
 //!   wrapping dash is stitched through the seam, and a dash that never turns
@@ -28,29 +25,19 @@
 //! - Open subpaths are filled as if closed (:478-497). Quirk Q-51.
 
 use moda_scene::path_length::{distance_tolerance, elevated_controls};
+use super::memory;
 use super::arc::{arc_to_beziers, ArcParams};
 use super::sampled_dash::{CompactDash, ContourDash, DashPattern};
 use super::dash::{
-    aligned_dash_intervals, cubic_arc_length, dash_pieces, extract_path_segments_by_arc_length,
+    aligned_dash_intervals, cubic_arc_length, extract_path_segments_by_arc_length,
     intervals_as_walk_pattern, normalize_dash_pattern, quadratic_arc_length, scale_dash_pattern,
-    segment_corner_positions, split_cubic, walk_path_by_arc_length, walk_path_by_arc_length_phased, walk_path_runs,
+    segment_corner_positions, split_cubic, visit_path_runs, WalkCmd,
     Cubic, PathSegment, Pt, Seg, BASE_DASH_STROKE_WIDTH,
 };
 use super::moda_engine_path_types::*;
 use super::trim_axis::{self, TrimBy};
 use crate::seams::TessellatedGeometry;
 
-// MIRRORED: `_FLATNESS_TOLERANCE_PT` in backend/app/services/pdf_import/extract.py
-// converts this into page points to predict the edge count this produces. Move that
-// one with this one; a finer threshold here means more edges than the importer
-// expects, and it stops refusing nodes this will refuse. The importer's estimate
-// covers FILLS (always this threshold) and 1× strokes. Two stroke-only departures
-// it does not model: wide curved strokes also split at the turn limit
-// (`Flat::stroke`, a few more edges at 1×), and above 1× strokes flatten finer
-// per zoom band. Neither can refuse a node the importer keeps: when a stroke's
-// flattening would hit a cap, `stroke_within_caps` gives bands back and, as a
-// last resort, flattens exactly as before both (this threshold, no turn limit).
-// Below 1× everything flattens coarser (fewer edges than the estimate).
 const FLATNESS_THRESHOLD: f64 = 0.5; // :55 — canvas units at 1×
 
 /// How finely curves are flattened. `dist`: the control points' largest
@@ -64,10 +51,8 @@ pub(crate) struct Flat {
 }
 
 impl Flat {
-    /// The pre-band flattening: 0.5 units at every scale, no turn limit —
-    /// what main drew; the last resort of `stroke_within_caps` and
-    /// `fill_within_caps`.
-    pub(crate) fn legacy() -> Flat {
+    #[cfg(test)]
+    fn legacy() -> Flat {
         Flat {
             dist: FLATNESS_THRESHOLD,
             turn: None,
@@ -80,9 +65,6 @@ impl Flat {
     /// at a 2× export or when zoomed in, and cost less zoomed out. No turn
     /// limit (a fill has no offset).
     pub(crate) fn fill() -> Flat {
-        if LEGACY.with(std::cell::Cell::get) {
-            return Flat::legacy();
-        }
         Flat {
             dist: flatness_tolerance(),
             turn: None,
@@ -91,227 +73,17 @@ impl Flat {
 
     /// The stroke flattening for a stroke of half-width `half`: the outer
     /// offset of a chord turning θ sags `half·(1 − cos θ/2)`, kept within the
-    /// same tolerance. Under `stroke_within_caps`' last resort it is the
-    /// pre-band flattening (0.5 units, no turn limit), which draws whatever
-    /// main drew.
+    /// same tolerance.
     pub(crate) fn stroke(half: f64) -> Flat {
-        if LEGACY.with(std::cell::Cell::get) {
-            return Flat::legacy();
-        }
         let dist = flatness_tolerance();
-        let turn = (half > dist).then(|| 2.0 * (1.0 - dist / half).clamp(-1.0, 1.0).acos());
+        let turn = (half > dist).then(|| 4.0 * (0.5 * dist / half).sqrt().asin());
         Flat { dist, turn }
     }
 }
 
-/// Chord tolerance (canvas units) for the current render scale (F4.1): half a
-/// device pixel at every zoom band, i.e. `0.5 / 2^band` units. Band 0 (1×) is
-/// the studio-golden 0.5 units, unchanged; a 2× export or a 4× canvas zoom
-/// flattens to a quarter / eighth of a unit, and a 1/4× zoom-out to 2 units,
-/// so curves are not over-flattened when they are small on screen. The scale
-/// is `zoom × dpr` for the canvas and the export pixel ratio for exports, in
-/// the zoom bands the outlined strokes use (`outline::current_band`, clamped
-/// to `MIN_BAND..=MAX_BAND`: 8 units at 1/16× and below, 1/1024 unit at 512×
-/// and above). The camera plan keys and the per-node tess caches fold the band
-/// in.
-///
-/// Only bands above 1× give bands back when a cap is hit (`COARSEN`): below
-/// 1× the flattening is already coarser than the 1× one.
+/// Half a device pixel at the upper end of the projected scale band.
 pub(crate) fn flatness_tolerance() -> f64 {
-    FLATNESS_THRESHOLD / 2f64.powi(flatten_band())
-}
-
-/// The zoom band curves flatten at: the render band below 1×, and above it
-/// the render band less the bands `stroke_within_caps` / `fill_path` gave
-/// back (never below 1×).
-fn flatten_band() -> i32 {
-    let band = super::curve_quality::current_band();
-    if band < 0 {
-        band
-    } else {
-        (band - COARSEN.with(std::cell::Cell::get)).max(0)
-    }
-}
-
-thread_local! {
-    /// Zoom bands given back for the stroke being tessellated: a stroke whose
-    /// band flattening would hit a cap (`MAX_PATH_SEGMENTS`,
-    /// `MAX_STROKE_VERTICES`) is redone coarser, band by band, down to the 1×
-    /// flattening — never truncated or dropped because of the zoom.
-    static COARSEN: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
-    /// Set when flattening or stroking hit a cap during the current attempt.
-    static CAP_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The last resort: strokes flatten as before zoom bands and the turn
-    /// limit (0.5 units, no turn limit).
-    static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Attempts the last `stroke_within_caps` made (tests / diagnostics).
-    static ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-fn note_cap_hit() {
-    CAP_HIT.with(|c| c.set(true));
-}
-
-/// Run `stroke` at the finest flattening that fits the caps, never worse
-/// than before zoom bands:
-/// - The band's flattening (with the turn limit) is tried first, unless an
-///   up-front estimate of its flattened size (`estimate_flattened`) already
-///   exceeds `MAX_PATH_SEGMENTS` / `MAX_STROKE_VERTICES`; then it starts at
-///   the first coarser band the estimate fits, so a huge stroke at 64× costs
-///   one or two attempts, not seven.
-/// - An attempt that still hits a cap is redone one band coarser, down to 1×.
-/// - The last resort is the pre-band flattening (0.5 units, no turn limit),
-///   whose result is accepted only if its outline is complete.
-///
-/// Straight-only paths run once (flattening does not apply).
-fn stroke_within_caps(
-    points: &[PathCmd],
-    reach: f64,
-    on_fraction: f64,
-    stroke: impl Fn() -> (Vec<f64>, [f64; 4]),
-) -> Result<(Vec<f64>, [f64; 4]), String> {
-    ATTEMPTS.with(|a| a.set(0));
-    let attempt = |c: i32, legacy: bool| {
-        COARSEN.with(|k| k.set(c));
-        LEGACY.with(|k| k.set(legacy));
-        CAP_HIT.with(|k| k.set(false));
-        ATTEMPTS.with(|a| a.set(a.get() + 1));
-        let out = stroke();
-        let fits = !CAP_HIT.with(std::cell::Cell::get) && out.0.len() / 2 <= MAX_STROKE_VERTICES;
-        (out, fits)
-    };
-    let prev = (
-        COARSEN.with(std::cell::Cell::get),
-        LEGACY.with(std::cell::Cell::get),
-    );
-    let restore = || {
-        COARSEN.with(|k| k.set(prev.0));
-        LEGACY.with(|k| k.set(prev.1));
-    };
-    if !has_curve_cmds(points) {
-        let (out, _) = attempt(0, false);
-        let complete = !CAP_HIT.with(std::cell::Cell::get);
-        restore();
-        return if complete { Ok(out) } else { Err(INCOMPLETE_PATH.into()) };
-    }
-    let band = super::curve_quality::current_band().max(0);
-    // Up-front estimate: the first level whose flattening fits.
-    let fits_estimate = |c: i32| {
-        COARSEN.with(|k| k.set(c));
-        LEGACY.with(|k| k.set(false));
-        let (worst_subpath, total) = estimate_flattened(points, Flat::stroke(reach));
-        worst_subpath <= MAX_PATH_SEGMENTS
-            && (total as f64) * EST_VERTS_PER_SEGMENT * on_fraction <= MAX_STROKE_VERTICES as f64
-    };
-    let start = (0..=band).find(|&c| fits_estimate(c));
-    if let Some(start) = start {
-        for c in start..=band {
-            let (out, fits) = attempt(c, false);
-            if fits {
-                restore();
-                return Ok(out);
-            }
-        }
-    }
-    let (out, _) = attempt(band, true);
-    let complete = !CAP_HIT.with(std::cell::Cell::get);
-    restore();
-    if complete { Ok(out) } else { Err(INCOMPLETE_PATH.into()) }
-}
-
-/// Stroke vertices per flattened segment, for the up-front estimate: two
-/// triangles per piece plus a miter / bevel join (round joins and caps add
-/// more, which the retry covers).
-const EST_VERTS_PER_SEGMENT: f64 = 9.0;
-
-/// Estimated flattened size of `points` at `flat`: (the largest subpath's
-/// segment count, the total). Mirrors `visit_flat_cubics`' midpoint
-/// recursion: control-point deviation shrinks ~4× per level, the control
-/// polygon's turn ~2× per level.
-fn estimate_flattened(points: &[PathCmd], flat: Flat) -> (usize, usize) {
-    let cubic = |p0: P, p1: P, p2: P, p3: P| -> usize {
-        let dev = cubic_deviation(p0, p1, p2, p3);
-        let mut depth = 0u32;
-        if dev > flat.dist {
-            depth = (dev / flat.dist).log(4.0).ceil().max(0.0) as u32;
-        }
-        if let Some(t) = flat.turn {
-            let turn = control_turn(p0, p1, p2, p3);
-            if turn > t {
-                depth = depth.max((turn / t).log2().ceil().max(0.0) as u32);
-            }
-        }
-        1usize << depth.min(MAX_RECURSION_DEPTH)
-    };
-    let (mut worst, mut total, mut here) = (0usize, 0usize, 0usize);
-    let mut cur: P = [0.0, 0.0];
-    for p in points {
-        let n = match p {
-            PathCmd::Move { x, y } => {
-                worst = worst.max(here);
-                here = 0;
-                cur = [*x, *y];
-                continue;
-            }
-            PathCmd::Line { .. } => 1,
-            PathCmd::Curve { x, y, cp1, cp2 } => {
-                cubic(cur, [cp1.0, cp1.1], [cp2.0, cp2.1], [*x, *y])
-            }
-            PathCmd::Quadratic { x, y, cp } => {
-                let c1 = [
-                    cur[0] + (2.0 / 3.0) * (cp.0 - cur[0]),
-                    cur[1] + (2.0 / 3.0) * (cp.1 - cur[1]),
-                ];
-                let c2 = [
-                    *x + (2.0 / 3.0) * (cp.0 - *x),
-                    *y + (2.0 / 3.0) * (cp.1 - *y),
-                ];
-                cubic(cur, c1, c2, [*x, *y])
-            }
-            PathCmd::Arc {
-                x,
-                y,
-                rx,
-                ry,
-                x_axis_rotation,
-                large_arc,
-                sweep,
-            } => {
-                let arc = ArcParams {
-                    rx: *rx,
-                    ry: *ry,
-                    x_axis_rotation: *x_axis_rotation,
-                    large_arc: *large_arc,
-                    sweep: *sweep,
-                    x: *x,
-                    y: *y,
-                };
-                let beziers = arc_to_beziers(cur[0], cur[1], &arc);
-                let mut b0 = cur;
-                let mut n = beziers.is_empty() as usize;
-                for b in &beziers {
-                    n += cubic(
-                        b0,
-                        [b.cp1[0], b.cp1[1]],
-                        [b.cp2[0], b.cp2[1]],
-                        [b.end[0], b.end[1]],
-                    );
-                    b0 = [b.end[0], b.end[1]];
-                }
-                n
-            }
-        };
-        here += n;
-        total += n;
-        if let PathCmd::Line { x, y }
-        | PathCmd::Curve { x, y, .. }
-        | PathCmd::Quadratic { x, y, .. }
-        | PathCmd::Arc { x, y, .. } = p
-        {
-            cur = [*x, *y];
-        }
-    }
-    (worst.max(here), total)
+    FLATNESS_THRESHOLD * 2f64.powi(-super::curve_quality::current_band())
 }
 
 /// Largest distance from a control point to the finite chord, including overshoots.
@@ -326,57 +98,12 @@ fn cubic_deviation(p0: P, p1: P, p2: P, p3: P) -> f64 {
     distance_squared(p1).max(distance_squared(p2)).sqrt()
 }
 
-fn has_curve_cmds(points: &[PathCmd]) -> bool {
-    points
-        .iter()
-        .any(|p| !matches!(p, PathCmd::Move { .. } | PathCmd::Line { .. }))
-}
-/// Cap on the vertices a fill may emit — both the UNIQUE vertices lyon
-/// creates and the EXPANDED stream the renderer consumes (three references
-/// per triangle). Enforced inside lyon's sweep by `BoundedFillBuilder`, so a
-/// pathological outline aborts the moment it crosses either bound instead of
-/// after an unbounded sweep, and every overflow is a `fill_dropped` refusal
-/// that keeps the stroke. Public so the guardrail suite can assert against it.
-///
-/// It bounds memory (4 MB of f32 positions), not work: the sweep's work is
-/// bounded by `MAX_FILL_SWEEP_COST` and the cells. It was 50,000, the TS
-/// renderer's cap, and ordinary compound art ran past that: 16 fern fronds as
-/// one path (~2,500 points, overlapping leaflets) need 52,000 and drew nothing
-/// (#2151); 26 fronds need 115,000 and fill in ~30 ms.
-pub const MAX_FILL_VERTICES: usize = 500_000; // :59
+// Each submitted triangle list is addressed by a u32 vertex offset.
+const INDEXED_VERTICES: usize = u32::MAX as usize;
 
-// Conservative pre-sweep envelope for ONE lyon sweep. Each overlapping pair may
-// intersect and each resulting event may scan the active set. Charge
-// active-width squared when an edge enters; a sweep over it never starts. It
-// bounds a sweep, not a fill: a fill over it is split into cells that each fit
-// (`fill_cells`), which is what lets a line of text or a 600-path union — many
-// edges sharing one vertical range — fill at all. What still refuses a fill is
-// the vertex cap (dense self-crossings make a vertex per crossing) or a cell
-// that is over this bound at the deepest split.
-//
-// `_MAX_FILL_SWEEP_COST` in backend/app/services/pdf_import/extract.py used to
-// mirror this as a WHOLE-fill limit, so the PDF importer would not build a node
-// the engine refused. It is now stricter than the engine (it refuses nodes that
-// fill in cells) and can be retired; a refused fill also no longer fails the
-// page (the CLI draws the rest and reports it).
+// Work estimate at which to bisect a fill before invoking lyon. A cell
+// already smaller than the projection tolerance is swept directly.
 const MAX_FILL_SWEEP_COST: usize = 2_000_000;
-// The flattening target for a stroke's curves: `stroke_within_caps` coarsens a curved stroke band by band until it
-// fits. Not a drop cap (that is `MAX_STROKE_STREAM_VERTICES`).
-const MAX_STROKE_VERTICES: usize = 100_000; // :60
-/// The most vertices one path's stroke stream may hold. The TS stroker's cap was `MAX_STROKE_VERTICES` and it
-/// emptied the stroke past it with no reason: a contour field of a few thousand polylines in one `<path d>` (round
-/// joins and caps cost ~30 vertices per vertex, bevels ~12) drew nothing at all. The GPU upload splits a stream
-/// over the device's buffer limit into chunks (`tests/vertex_chunks.rs`), so this only bounds memory: 4M vertices
-/// is 32 MB of positions. Past it the stroke is refused with a `stroke_dropped` reason, never silently.
-pub const MAX_STROKE_STREAM_VERTICES: usize = 4_000_000;
-const MAX_TOTAL_VERTICES: usize = MAX_FILL_VERTICES + MAX_STROKE_STREAM_VERTICES; // :61
-                                           // MIRRORED as `MAX_RESULT_POINTS` in moda-scene's `path_bool/solve.rs`, where
-                                           // the boolean solver refuses to EMIT a path this one would silently truncate
-                                           // (see the slice below). `cap_parity_tests` at the bottom of this file fails if
-                                           // they drift.
-const MAX_PATH_SEGMENTS: usize = 10_000; // :62
-                                         // MIRRORED as `_MAX_FLATTEN_DEPTH` in backend/app/services/pdf_import/extract.py.
-const MAX_RECURSION_DEPTH: u32 = 12; // :1093
 const MITER_LIMIT: f64 = 4.0; // :1830 — the default (`miterLimit` absent)
 
 thread_local! {
@@ -550,8 +277,6 @@ pub(super) fn tessellate_with_pattern_cached<'a>(
 
     struct Entry {
         geometry: Arc<TessellatedGeometry>,
-        cap_hit: bool,
-        attempts: u32,
         vertex_peak: usize,
         cell_count: usize,
     }
@@ -569,15 +294,28 @@ pub(super) fn tessellate_with_pattern_cached<'a>(
 
     let closure = closure.into();
     let build = || {
-        let geometry = geometry_from_oracle(tessellate_pattern(points, stroke_width, closure,
-            trim, dash, dash_offset, line_cap, line_join, fill_rule, stroke_align));
-        let annotated = stroke_uv.then(|| {
-            let line = super::stroke_param::centerline(points, closure, super::stroke_param::CENTERLINE_TOLERANCE);
-            super::stroke_param::stroke_uv(&geometry, &line, true)
-        }).flatten();
-        Arc::new(annotated.unwrap_or(geometry))
+        let mut generated_uv = Vec::new();
+        let mut geometry = geometry_from_oracle(tessellate_pattern(
+            points, stroke_width, closure, trim, dash, dash_offset,
+            line_cap, line_join, fill_rule, stroke_align, stroke_uv,
+            stroke_uv.then_some(&mut generated_uv),
+        ));
+        if !generated_uv.is_empty() {
+            if let Some(first) = geometry.vertex_types.iter().position(|&t| t > 0.5) {
+                debug_assert_eq!(geometry.positions.len() - 2 * first, generated_uv.len());
+                geometry.stroke_uv.resize(2 * first, 0.0);
+                geometry.stroke_uv.append(&mut generated_uv);
+            }
+        } else if stroke_uv {
+            let line = super::stroke_param::centerline(
+                points, closure, super::stroke_param::CENTERLINE_TOLERANCE,
+            );
+            if let Some(annotated) = super::stroke_param::stroke_uv(&geometry, &line, true) {
+                geometry = annotated;
+            }
+        }
+        Arc::new(resolve_stroke_coverage(geometry, stroke_width))
     };
-    if CAP_HIT.with(std::cell::Cell::get) { return build(); }
 
     let mut key = vec![
         stroke_width.to_bits(), dash_offset.to_bits(), line_cap as u64,
@@ -587,9 +325,8 @@ pub(super) fn tessellate_with_pattern_cached<'a>(
         DASH_ALIGN_NOW.with(std::cell::Cell::get) as u64,
         SWEEP_BUDGET.with(std::cell::Cell::get) as u64,
         FILL_VERTEX_CAP.with(std::cell::Cell::get) as u64,
-        COARSEN.with(std::cell::Cell::get) as u64,
-        LEGACY.with(std::cell::Cell::get) as u64,
-        trim.is_some() as u64, stroke_uv as u64,
+        trim.is_some() as u64,
+        stroke_uv as u64,
     ];
     if let Some(trim) = trim {
         key.extend([trim.start.to_bits(), trim.end.to_bits(), trim.offset.to_bits(),
@@ -632,8 +369,6 @@ pub(super) fn tessellate_with_pattern_cached<'a>(
     if let Some(geometry) = CACHE.with(|cache| {
         let cache = cache.borrow();
         cache.entries.get(&key).map(|entry| {
-            CAP_HIT.with(|value| value.set(entry.cap_hit));
-            ATTEMPTS.with(|value| value.set(entry.attempts));
             FILL_VERTEX_PEAK.with(|value| value.set(entry.vertex_peak));
             FILL_CELL_COUNT.with(|value| value.set(entry.cell_count));
             entry.geometry.clone()
@@ -650,7 +385,7 @@ pub(super) fn tessellate_with_pattern_cached<'a>(
         + geometry.stroke_dropped.as_ref().map_or(0, String::capacity)
         + 256;
     const BUDGET: usize = 64 << 20;
-    if bytes <= BUDGET {
+    if bytes <= BUDGET && geometry.fill_dropped.is_none() && geometry.stroke_dropped.is_none() {
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             while cache.bytes + bytes > BUDGET {
@@ -662,8 +397,6 @@ pub(super) fn tessellate_with_pattern_cached<'a>(
             cache.order.push_back((key.clone(), bytes));
             cache.entries.insert(key, Entry {
                 geometry: geometry.clone(),
-                cap_hit: CAP_HIT.with(std::cell::Cell::get),
-                attempts: ATTEMPTS.with(std::cell::Cell::get),
                 vertex_peak: FILL_VERTEX_PEAK.with(std::cell::Cell::get),
                 cell_count: FILL_CELL_COUNT.with(std::cell::Cell::get),
             });
@@ -685,19 +418,41 @@ pub fn tessellate_combined_with_dash_trim<'a>(
     fill_rule: FillRule,
     stroke_align: StrokeAlign,
 ) -> TessellatedGeometry {
-    let o = tessellate_combined_oracle(
-        points,
-        stroke_width,
-        closure,
-        trim,
-        dash,
-        dash_offset,
-        line_cap,
-        line_join,
-        fill_rule,
-        stroke_align,
+    let geometry = tessellate_with_pattern(
+        points, stroke_width, closure, trim, dash.map(DashPattern::Static), dash_offset,
+        line_cap, line_join, fill_rule, stroke_align, false,
     );
-    geometry_from_oracle(o)
+    resolve_stroke_coverage(geometry, stroke_width)
+}
+
+fn resolve_stroke_coverage(mut geometry: TessellatedGeometry, stroke_width: f64) -> TessellatedGeometry {
+    if stroke_width > 0.0 {
+        geometry.stroke_warning = super::stroke_coverage::resolve(&mut geometry).err();
+    }
+    geometry
+}
+
+/// Tessellate a path with the cross-sections needed for subsequent stroke UV
+/// projection. The caller can project against a different reference path,
+/// such as a connector's uncut body.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tessellate_with_pattern<'a>(
+    points: &'a [PathCmd],
+    stroke_width: f64,
+    closure: impl Into<PathClosure<'a>>,
+    trim: Option<TrimParams>,
+    dash: Option<DashPattern<'_>>,
+    dash_offset: f64,
+    line_cap: LineCap,
+    line_join: LineJoin,
+    fill_rule: FillRule,
+    stroke_align: StrokeAlign,
+    stroke_uv: bool,
+) -> TessellatedGeometry {
+    geometry_from_oracle(tessellate_pattern(
+        points, stroke_width, closure, trim, dash, dash_offset,
+        line_cap, line_join, fill_rule, stroke_align, stroke_uv, None,
+    ))
 }
 
 fn geometry_from_oracle(o: OracleGeometry) -> TessellatedGeometry {
@@ -714,6 +469,7 @@ fn geometry_from_oracle(o: OracleGeometry) -> TessellatedGeometry {
         ],
         fill_dropped: o.fill_dropped,
         stroke_dropped: o.stroke_dropped,
+        stroke_warning: None,
         stroke_uv: Vec::new(),
     }
 }
@@ -737,6 +493,72 @@ mod exact_cache_tests {
     }
 
     #[test]
+    fn overlapping_subpaths_apply_paint_once_and_keep_their_own_stroke_uv() {
+        let mesh = |points: &[PathCmd], trim, dash| tessellate_with_pattern_cached(
+            points, 20.0, false, trim, dash, 0.0, LineCap::Butt,
+            LineJoin::Miter, FillRule::NonZero, StrokeAlign::Center, true,
+        );
+        let m = |x, y| PathCmd::Move { x, y };
+        let l = |x, y| PathCmd::Line { x, y };
+        let points = [m(10.0, 20.0), l(110.0, 20.0), m(110.0, 34.0), l(10.0, 34.0)];
+        let sample = |strokes: &TessellatedGeometry, p: P| {
+            let cross = |[ax, ay]: P, [bx, by]: P, [px, py]: P| {
+                (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+            };
+            let mut found = None;
+            for (pos, uv) in strokes.positions.chunks_exact(6).zip(strokes.stroke_uv.chunks_exact(6)) {
+                let at = |i: usize| [f64::from(pos[2 * i]), f64::from(pos[2 * i + 1])];
+                let (a, b, c) = (at(0), at(1), at(2));
+                let twice_area = cross(a, b, c);
+                let w = [cross(b, c, p), cross(c, a, p), cross(a, b, p)].map(|v| v / twice_area);
+                if w.iter().all(|&v| v > 0.0) {
+                    let along = w.iter().enumerate().map(|(i, t)| f64::from(uv[2 * i]) * t).sum::<f64>();
+                    assert!(found.replace(along).is_none(), "paint was applied twice at {p:?}");
+                }
+            }
+            found.expect("inside the stroke")
+        };
+        let cut = TrimParams { start: 0.05, end: 0.95, offset: 0.0, individual: false, by: TrimBy::Length };
+        let dash = DashPattern::Static(&[1000.0, 1.0]);
+        for (trim, dash) in [(None, None), (Some(cut), None), (Some(cut), Some(dash))] {
+            let strokes = mesh(&points, trim, dash);
+            assert!(strokes.stroke_warning.is_none());
+            for (p, expected) in [([20.5, 20.5], 0.105), ([90.5, 18.5], 0.805), ([23.5, 28.5], 0.865)] {
+                assert!((sample(&strokes, p) - expected).abs() < 1e-6, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashed_degenerate_subpath_paints_only_its_covered_cap() {
+        let move_only = [PathCmd::Move { x: 42., y: 32. }];
+        let dot = [move_only[0].clone(), PathCmd::Line { x: 42., y: 32. }];
+        let geometry = |points: &[PathCmd], offset, cap, pattern| tessellate_combined_with_dash_trim(
+            points, 12.0, false, None, pattern, offset, cap, LineJoin::Miter,
+            FillRule::NonZero, StrokeAlign::Center,
+        );
+        for cap in [LineCap::Round, LineCap::Square] {
+            let solid = geometry(&dot, 0.0, cap, None);
+            assert!(solid.vertex_count > 0);
+            assert_eq!(geometry(&dot, 0.0, cap, Some(&[2., 2.])), solid);
+            assert_eq!(geometry(&dot, 2.5, cap, Some(&[2., 2.])).vertex_count, 0);
+            assert_eq!(geometry(&move_only, 0.0, cap, Some(&[2., 2.])).vertex_count, 0);
+        }
+        assert_eq!(geometry(&dot, 0.0, LineCap::Butt, Some(&[2., 2.])).vertex_count, 0);
+    }
+
+    #[test]
+    fn empty_butt_dash_coverage_does_not_expand_gap_periods() {
+        let points = [PathCmd::Move { x: 0.0, y: 8.0 }, PathCmd::Line { x: 100.0, y: 8.0 }];
+        let mesh = tessellate_combined_with_dash(
+            &points, 2., false, Some(&[0., 1e-8]), LineCap::Butt,
+            LineJoin::Miter, FillRule::NonZero, StrokeAlign::Center,
+        );
+        assert_eq!(mesh.vertex_count, 0);
+        assert!(mesh.stroke_dropped.is_none());
+    }
+
+    #[test]
     fn mixed_closure_keeps_the_compound_fill_and_each_stroke_seam() {
         let points = [
             PathCmd::Move { x: 0., y: 0. }, PathCmd::Line { x: 8., y: 0. },
@@ -748,14 +570,29 @@ mod exact_cache_tests {
             LineCap::Round, LineJoin::Round, FillRule::EvenOdd, StrokeAlign::Center);
         let mesh = |cmds: &[PathCmd], width, closed| tessellate_combined(cmds, width, closed,
             LineCap::Round, LineJoin::Round, FillRule::EvenOdd, StrokeAlign::Center);
-        let mut expected = mesh(&points, 0., false).positions;
-        for (contour, closed) in [(&points[..3], true), (&points[3..], false)] {
-            let part = mesh(contour, 2., closed);
-            for (xy, kind) in part.positions.chunks_exact(2).zip(part.vertex_types) {
-                if kind != 0. { expected.extend_from_slice(xy); }
+        let expected_fill = mesh(&points, 0., false);
+        assert_eq!(&mixed.positions[..expected_fill.positions.len()], expected_fill.positions.as_slice());
+        let closed = mesh(&points[..3], 2., true);
+        let open = mesh(&points[3..], 2., false);
+        let coverage = |mesh: &TessellatedGeometry, p: P| {
+            mesh.positions.chunks_exact(6).zip(mesh.vertex_types.chunks_exact(3))
+                .filter(|(t, kind)| {
+                    if kind[0] == 0.0 {
+                        return false;
+                    }
+                    let [a, b, c]: [P; 3] = std::array::from_fn(|i| [f64::from(t[2 * i]), f64::from(t[2 * i + 1])]);
+                    let cross = |[ax, ay]: P, [bx, by]: P| (bx - ax) * (p[1] - ay) - (by - ay) * (p[0] - ax);
+                    let signs = [cross(a, b), cross(b, c), cross(c, a)];
+                    signs.iter().all(|&s| s > 0.0) || signs.iter().all(|&s| s < 0.0)
+                }).count()
+        };
+        for y in -4..40 {
+            for x in -4..40 {
+                let probe = [f64::from(x) * 0.25 + 0.017, f64::from(y) * 0.25 + 0.039];
+                let expected = coverage(&closed, probe) > 0 || coverage(&open, probe) > 0;
+                assert_eq!(coverage(&mixed, probe), usize::from(expected), "at {probe:?}");
             }
         }
-        assert_eq!(mixed.positions, expected);
     }
 
     #[test]
@@ -847,9 +684,13 @@ mod exact_cache_tests {
 
     #[test]
     fn fill_refusal_and_work_budgets_are_keyed() {
-        let points = [PathCmd::Move { x: 0.0, y: 0.0 }, PathCmd::Line { x: 10.0, y: 0.0 },
-            PathCmd::Line { x: 10.0, y: 10.0 }, PathCmd::Line { x: 0.0, y: 10.0 }];
-        for cap in [1, MAX_FILL_VERTICES] {
+        let points = [
+            PathCmd::Move { x: 0.0, y: 0.0 },
+            PathCmd::Line { x: 10.0, y: 0.0 },
+            PathCmd::Line { x: 10.0, y: 10.0 },
+            PathCmd::Line { x: 0.0, y: 10.0 },
+        ];
+        for cap in [1, INDEXED_VERTICES] {
             for budget in [1, MAX_FILL_SWEEP_COST] {
                 with_fill_vertex_cap(cap, || with_fill_sweep_budget(budget, || {
                     let cached = tessellate_combined_cached(&points, 0.0, true, None, None,
@@ -862,28 +703,6 @@ mod exact_cache_tests {
         }
     }
 
-    #[test]
-    fn hits_restore_tessellator_cap_and_diagnostic_state() {
-        let points = [PathCmd::Move { x: 0.0, y: 0.0 }, PathCmd::Line { x: 11.0, y: 0.0 },
-            PathCmd::Line { x: 11.0, y: 11.0 }];
-        let draw = || tessellate_combined_cached(&points, 1.0, true, None, None,
-            0.0, LineCap::Butt, LineJoin::Miter, FillRule::NonZero, StrokeAlign::Center);
-        CAP_HIT.with(|value| value.set(false));
-        let first = draw();
-        let expected = (CAP_HIT.with(std::cell::Cell::get), ATTEMPTS.with(std::cell::Cell::get),
-            last_fill_vertex_peak(), last_fill_cell_count());
-        ATTEMPTS.with(|value| value.set(999));
-        FILL_VERTEX_PEAK.with(|value| value.set(999));
-        FILL_CELL_COUNT.with(|value| value.set(999));
-        let hit = draw();
-        assert!(Arc::ptr_eq(&first, &hit));
-        assert_eq!((CAP_HIT.with(std::cell::Cell::get), ATTEMPTS.with(std::cell::Cell::get),
-            last_fill_vertex_peak(), last_fill_cell_count()), expected);
-        CAP_HIT.with(|value| value.set(true));
-        let uncached = draw();
-        assert!(!Arc::ptr_eq(&first, &uncached));
-        assert_eq!(*first, *uncached);
-    }
 }
 
 /// Full-precision variant used by the oracle dump (Moda's `examples/dump_tess.rs`; export-example-absent: Moda's example, not ported).
@@ -901,7 +720,7 @@ pub fn tessellate_combined_oracle<'a>(
     stroke_align: StrokeAlign,
 ) -> OracleGeometry {
     tessellate_pattern(points, stroke_width, closure, trim, dash.map(DashPattern::Static),
-        dash_offset, line_cap, line_join, fill_rule, stroke_align)
+        dash_offset, line_cap, line_join, fill_rule, stroke_align, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -916,6 +735,8 @@ fn tessellate_pattern<'a>(
     line_join: LineJoin,
     fill_rule: FillRule,
     stroke_align: StrokeAlign,
+    stroke_uv: bool,
+    generated_uv: Option<&mut Vec<f32>>,
 ) -> OracleGeometry {
     if points.is_empty() {
         return OracleGeometry {
@@ -926,11 +747,6 @@ fn tessellate_pattern<'a>(
             stroke_dropped: None,
         };
     }
-    // The TS tessellator sliced the command list to its first MAX_PATH_SEGMENTS (:98-101), so every subpath past
-    // command 10,000 of a big `<path d>` (a contour field of ~50k points) was dropped with no warning. Nothing is
-    // sliced here: MAX_PATH_SEGMENTS bounds each subpath's flattening (`subpath_to_line_segments`, reported through
-    // `note_cap_hit`), and the fill and stroke streams have their own caps, each refused with a reason.
-
     let path = PathContours::new(points, closure);
     // Fill (:104-112).
     let PathFill {
@@ -938,21 +754,11 @@ fn tessellate_pattern<'a>(
         bounds: fill_bounds,
         dropped: fill_dropped,
     } = fill_path(path, fill_rule);
-    // The TS post-hoc cap (:104-112) emptied the WHOLE item — fill and stroke —
-    // with no reason. `BoundedFillBuilder` now bounds the expanded stream
-    // inside the sweep, so an over-cap fill is a `fill_dropped` refusal with
-    // an empty stream and the check is unreachable.
-    debug_assert!(
-        fill_tris.len() / 2 <= MAX_FILL_VERTICES,
-        "BoundedFillBuilder let {} expanded fill vertices through",
-        fill_tris.len() / 2
-    );
-
     // Stroke (:114-150). A dashed stroke is split into pieces first: open pieces
     // (caps at their ends, joins at interior vertices) and closed pieces (a dash
     // that never turned off around a closed sub-path, stroked as the contour).
     let (stroke, stroke_dropped) = stroke_geometry(path, stroke_width, trim, dash,
-        dash_offset, line_cap, line_join, fill_rule, stroke_align);
+        dash_offset, line_cap, line_join, fill_rule, stroke_align, stroke_uv, generated_uv);
     combine(fill_tris, fill_bounds, fill_dropped, stroke, stroke_dropped)
 }
 
@@ -960,7 +766,8 @@ fn tessellate_pattern<'a>(
 fn stroke_geometry(
     path: PathContours<'_>, stroke_width: f64, trim: Option<TrimParams>,
     dash: Option<DashPattern<'_>>, dash_offset: f64, line_cap: LineCap, line_join: LineJoin,
-    fill_rule: FillRule, stroke_align: StrokeAlign,
+    fill_rule: FillRule, stroke_align: StrokeAlign, stroke_uv: bool,
+    mut generated_uv: Option<&mut Vec<f32>>,
 ) -> (Option<(Vec<f64>, [f64; 4])>, Option<String>) {
     if stroke_width <= 0.0 || stroke_width.is_nan() {
         return (None, None);
@@ -970,14 +777,9 @@ fn stroke_geometry(
     // came from closed contours so only those are clipped to the compound fill.
     let trim = trim.filter(|t| !is_trim_identity(t.start, t.end, t.offset));
     let dash = dash.filter(|d| !matches!(d, DashPattern::Static(v) if v.is_empty()));
-    let clip_aligned = stroke_align != StrokeAlign::Center && (dash.is_some() || trim.is_some());
+    let clip_aligned = stroke_align != StrokeAlign::Center
+        && (dash.is_some() || trim.is_some() || needs_compound_alignment(path));
     let trimmed = trim.map(|t| trim_contours(path, t, clip_aligned));
-    // Use one cap and retry budget for the entire stroke, including every contour.
-    let estimate = match trimmed.as_ref() {
-        Some([ordinary, aligned]) if aligned.is_empty() => ordinary.as_slice(),
-        Some([ordinary, aligned]) if ordinary.is_empty() => aligned.as_slice(),
-        _ => path.points,
-    };
     let compact = match dash {
         Some(DashPattern::Sampled(dash)) => match CompactDash::new(dash, stroke_width, line_cap, dash_alignment_now()) {
             Ok(dash) => Some(dash),
@@ -986,27 +788,12 @@ fn stroke_geometry(
         _ => None,
     };
     let dash = dash.filter(|_| !compact.as_ref().is_some_and(CompactDash::is_solid));
-    let on_fraction = match dash {
-        Some(DashPattern::Static(values)) => {
-            let n = normalize_dash_pattern(scale_dash_pattern(values, stroke_width));
-            let total: f64 = n.iter().sum();
-            let on: f64 = n.iter().step_by(2).sum();
-            if total > 0.0 { (on / total).clamp(0.0, 1.0) } else { 1.0 }
-        }
-        Some(DashPattern::Sampled(_)) => compact.as_ref().unwrap().on_fraction(),
-        None => 1.0,
-    };
-    let reach = match stroke_align {
-        StrokeAlign::Center => stroke_width / 2.0,
-        _ => stroke_width,
-    };
-    let dash_error = std::cell::RefCell::new(None);
-    let stroke = stroke_within_caps(estimate, reach, on_fraction, || {
+    let stroke = (|| -> Result<_, String> {
         let source = trimmed.is_none().then_some(path).into_iter()
-            .flat_map(PathContours::iter).map(|c| (c, clip_aligned && c.closed));
+            .flat_map(PathContours::iter).map(|c| (c, clip_aligned && c.closed, None));
         let cuts = trimmed.as_ref().into_iter().flat_map(|[ordinary, aligned]| {
-            PathContours::new(ordinary, false).iter().map(|c| (c, false))
-                .chain(PathContours::new(aligned, false).iter().map(|c| (c, true)))
+            ordinary.iter().map(|c| (c.contour(), false, Some(c.window)))
+                .chain(aligned.iter().map(|c| (c.contour(), true, Some(c.window))))
         });
         let contours = source.chain(cuts);
         let (ordinary, aligned) = if let Some(d) = dash {
@@ -1014,49 +801,93 @@ fn stroke_geometry(
                 DashPattern::Static(values) => ContourDash::Static(values),
                 DashPattern::Sampled(_) => ContourDash::Compact(compact.as_ref().unwrap()),
             };
-            let [ordinary, aligned] = match dash_contours(contours, d, stroke_width, dash_offset) {
-                Ok(pieces) => pieces,
-                Err(reason) => {
-                    *dash_error.borrow_mut() = Some(reason);
-                    return (Vec::new(), [0.0; 4]);
+            let mut meshes: [_; 4] = std::array::from_fn(|_| (Vec::new(),
+                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]));
+            let parameterized = generated_uv.is_some() && !clip_aligned;
+            let mut mesh_uvs: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
+            let mut previous = None;
+            let mut begin = [0; 4];
+            dash_contours(contours, d, stroke_width, dash_offset, line_cap, parameterized,
+                |id, clipped, closed, head, points, coordinates| {
+                    if previous != Some(id) {
+                        begin = std::array::from_fn(|i| meshes[i].0.len());
+                        previous = Some(id);
+                    }
+                    let index = 2 * usize::from(clipped) + usize::from(closed);
+                    let (tris, bounds) = &mut meshes[index];
+                    let uvs = &mut mesh_uvs[index];
+                    let mark = tris.len();
+                    let (width, align) = if clipped { (stroke_width * 2., StrokeAlign::Center) } else { (stroke_width, stroke_align) };
+                    stroke_polyline(points, closed, width, line_cap, line_join, align, stroke_uv,
+                        tris, bounds, parameterized.then_some(&mut *uvs), coordinates)?;
+                    // The final dash can wrap across the seam. It is the contour's first draw.
+                    if head {
+                        let count = tris.len() - mark;
+                        tris[begin[index]..].rotate_right(count);
+                        if parameterized {
+                            uvs[begin[index]..].rotate_right(count);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some(uv) = generated_uv.as_deref_mut().filter(|_| parameterized) {
+                for mut part in mesh_uvs {
+                    memory::reserve(uv, part.len())?;
+                    uv.append(&mut part);
                 }
-            };
-            let stroke_dashes = |pieces: &DashedStroke, width, align| {
-                generate_stroke_geometry(
-                    PathContours::new(&pieces.open, false).iter()
-                        .chain(PathContours::new(&pieces.closed, true).iter()),
-                    width, line_cap, line_join, align,
-                )
-            };
+            }
+            let [open, closed, aligned_open, aligned_closed] = meshes;
             (
-                stroke_dashes(&ordinary, stroke_width, stroke_align),
-                stroke_dashes(&aligned, stroke_width * 2.0, StrokeAlign::Center),
+                concat_strokes(open, closed)?,
+                concat_strokes(aligned_open, aligned_closed)?,
             )
         } else if clip_aligned {
             let ordinary = generate_stroke_geometry(
-                contours.clone().filter_map(|(c, aligned)| (!aligned).then_some(c)),
-                stroke_width, line_cap, line_join, stroke_align,
-            );
+                contours
+                    .clone()
+                    .filter_map(|(c, aligned, window)| (!aligned).then_some((c, window))),
+                stroke_width,
+                line_cap,
+                line_join,
+                stroke_align,
+                stroke_uv,
+                None,
+            )?;
             let aligned = generate_stroke_geometry(
-                contours.filter_map(|(c, aligned)| aligned.then_some(c)),
-                stroke_width * 2.0, line_cap, line_join, StrokeAlign::Center,
-            );
+                contours.filter_map(|(c, aligned, window)| aligned.then_some((c, window))),
+                stroke_width * 2.0,
+                line_cap,
+                line_join,
+                StrokeAlign::Center,
+                stroke_uv,
+                None,
+            )?;
             (ordinary, aligned)
         } else {
             return generate_stroke_geometry(
-                contours.map(|(c, _)| c), stroke_width, line_cap, line_join, stroke_align,
+                contours.map(|(c, _, window)| (c, window)), stroke_width, line_cap, line_join, stroke_align, stroke_uv,
+                generated_uv.as_deref_mut(),
             );
         };
-        let aligned = clip_stroke_to_shape(aligned, path, fill_rule, stroke_align);
+        let aligned = clip_stroke_to_shape(aligned, path, fill_rule, stroke_align)?;
         concat_strokes(ordinary, aligned)
-    });
-
-    if let Some(reason) = dash_error.into_inner() {
-        return (None, Some(reason));
-    }
+    })();
     let mut dropped = None;
     let stroke = filter_stroke(stroke, &mut dropped);
+    if stroke.is_none() {
+        if let Some(uv) = generated_uv {
+            uv.clear();
+        }
+    }
     (stroke, dropped)
+}
+
+/// A solid aligned stroke can use the contour's own orientation when it
+/// is the only contour. A compound fill can reverse or absorb that side.
+fn needs_compound_alignment(path: PathContours<'_>) -> bool {
+    path.iter().filter(|c| c.points.len() >= 2).nth(1).is_some()
+        && path.iter().any(|c| c.closed)
 }
 
 /// The part of a centred stroke's triangles `tris` inside the shape `points`
@@ -1069,7 +900,7 @@ fn clip_stroke_to_shape(
     path: PathContours<'_>,
     fill_rule: FillRule,
     align: StrokeAlign,
-) -> (Vec<f64>, [f64; 4]) {
+) -> Result<(Vec<f64>, [f64; 4]), String> {
     use i_overlay::core::fill_rule::FillRule as OverlayFill;
     use i_overlay::core::overlay_rule::OverlayRule;
     use i_overlay::float::simplify::SimplifyShape;
@@ -1077,7 +908,7 @@ fn clip_stroke_to_shape(
 
     let (tris, _) = &stroke;
     if tris.is_empty() {
-        return stroke;
+        return Ok(stroke);
     }
     // Every triangle wound the same way, so their nonzero union is the stroke.
     let soup: Vec<Vec<[f64; 2]>> = tris
@@ -1104,13 +935,9 @@ fn clip_stroke_to_shape(
         .filter(|c| c.points.len() >= 2)
         .map(|c| subpath_to_line_segments(c.points, false, Flat::fill()).map(clean_closed_contour))
         .collect::<Result<Vec<_>, _>>();
-    let shape: Vec<_> = match shape {
-        Ok(shape) => shape.into_iter().filter(|c| c.len() >= 3).collect(),
-        // The retry owner sees CAP_HIT and retries the entire stroke.
-        Err(_) => return (Vec::new(), [0.0; 4]),
-    };
+    let shape: Vec<_> = shape?.into_iter().filter(|c| c.len() >= 3).collect();
     if band.is_empty() || shape.is_empty() {
-        return stroke;
+        return Ok(stroke);
     }
     let region: Vec<Vec<[f64; 2]>> = shape
         .simplify_shape(match fill_rule {
@@ -1133,49 +960,47 @@ fn clip_stroke_to_shape(
         .filter(|c| c.len() >= 3)
         .collect();
     if clipped.is_empty() {
-        return (Vec::new(), [0.0; 4]);
+        return Ok((Vec::new(), [0.0; 4]));
     }
     match fill_cells(&clipped, FillRule::EvenOdd, fill_vertex_cap()) {
         Ok((t, _)) if !t.is_empty() => {
             let b = tris_bounds(&t);
-            (t, b)
+            Ok((t, b))
         }
-        Ok(_) => (Vec::new(), [0.0; 4]),
-        Err(_) => stroke,
+        Ok(_) => Ok((Vec::new(), [0.0; 4])),
+        Err(why) => Err(why),
     }
 }
 
 /// Append `b`'s stroke triangles after `a`'s. An empty stroke reports zero bounds,
 /// which must not be unioned in (it would drag the box to the origin).
-fn concat_strokes(a: (Vec<f64>, [f64; 4]), b: (Vec<f64>, [f64; 4])) -> (Vec<f64>, [f64; 4]) {
+fn concat_strokes(
+    a: (Vec<f64>, [f64; 4]),
+    b: (Vec<f64>, [f64; 4]),
+) -> Result<(Vec<f64>, [f64; 4]), String> {
     if b.0.is_empty() {
-        return a;
+        return Ok(a);
     }
     if a.0.is_empty() {
-        return b;
+        return Ok(b);
     }
     let (mut tris, bounds) = a;
+    reserve_stroke(&mut tris, b.0.len() / 6)?;
     tris.extend(b.0);
-    (tris, union_bounds(bounds, b.1))
+    Ok((tris, union_bounds(bounds, b.1)))
 }
 
-/// An empty stroke is `None`; one over [`MAX_STROKE_STREAM_VERTICES`] too, with the reason in `dropped`.
 fn filter_stroke(
-    s: Result<(Vec<f64>, [f64; 4]), String>,
+    stroke: Result<(Vec<f64>, [f64; 4]), String>,
     dropped: &mut Option<String>,
 ) -> Option<(Vec<f64>, [f64; 4])> {
-    let s = match s {
-        Ok(s) => s,
-        Err(why) => { *dropped = Some(why); return None; }
-    };
-    let n = s.0.len() / 2;
-    if n > MAX_STROKE_STREAM_VERTICES {
-        *dropped = Some(format!(
-            "the stroke needs {n} vertices, over the {MAX_STROKE_STREAM_VERTICES} cap (split the path into several)"
-        ));
-        return None;
+    match stroke {
+        Ok(stream) => (!stream.0.is_empty()).then_some(stream),
+        Err(reason) => {
+            *dropped = Some(reason);
+            None
+        }
     }
-    (n > 0).then_some(s)
 }
 
 /// Combine fill + stroke streams (:152-190), including the bounds quirk.
@@ -1189,18 +1014,30 @@ fn combine(
     let fill_count = fill_tris.len() / 2;
     let stroke_count = stroke.as_ref().map(|s| s.0.len() / 2).unwrap_or(0);
     let total = fill_count + stroke_count;
-    // The TS total cap (:152-190) emptied the item with no reason. It is
-    // unreachable here: the fill is bounded to MAX_FILL_VERTICES inside the
-    // sweep and `filter_stroke` drops a stroke over MAX_STROKE_STREAM_VERTICES
-    // (with a reason), and the two caps sum to MAX_TOTAL_VERTICES.
-    debug_assert!(
-        total <= MAX_TOTAL_VERTICES,
-        "fill ({fill_count}) + stroke ({stroke_count}) vertices exceed the total cap"
-    );
-
-    let mut positions: Vec<f32> = Vec::with_capacity(total * 2);
-    positions.extend(fill_tris.iter().map(|v| *v as f32));
-    let mut vertex_types = vec![0.0f32; fill_count];
+    let mut positions = Vec::new();
+    let mut vertex_types = Vec::new();
+    // The phase and draw records use 32-bit offsets.
+    let allocated = total <= INDEXED_VERTICES
+        && total
+            .checked_mul(2)
+            .is_some_and(|xy| memory::reserve(&mut positions, xy).is_ok())
+        && memory::reserve(&mut vertex_types, total).is_ok();
+    if !allocated {
+        let reason = if total > INDEXED_VERTICES {
+            "path exceeds the 32-bit draw vertex range"
+        } else {
+            memory::EXHAUSTED
+        };
+        return OracleGeometry {
+            positions: Vec::new(),
+            vertex_types: Vec::new(),
+            bounds: [0.; 4],
+            fill_dropped: fill_dropped.or_else(|| (fill_count > 0).then(|| reason.into())),
+            stroke_dropped: stroke_dropped.or_else(|| (stroke_count > 0).then(|| reason.into())),
+        };
+    }
+    positions.extend(fill_tris.into_iter().map(|v| v as f32));
+    vertex_types.resize(fill_count, 0.0);
     // QUIRK (:177-183): bounds start from the fill bounds even when the fill
     // is empty ({0,0,0,0}); stroke bounds are min/maxed in. A stroke-only
     // path therefore reports bounds that include the origin (Q-49).
@@ -1243,15 +1080,6 @@ fn tris_bounds(tris: &[f64]) -> [f64; 4] {
     b
 }
 
-/// Deepest bisection of one fill (cells as small as 1/256 of the outline's
-/// box on each side).
-const MAX_BAND_DEPTH: u32 = 16;
-
-/// Most regions one fill may visit while bisecting (every split counts, so
-/// this bounds the clipping and pre-sweep estimates as well as the sweeps).
-/// A line of text takes about a dozen; a 600-circle union a few dozen.
-const MAX_FILL_REGIONS: usize = 4096;
-
 /// Fill closed, flattened `contours` under `fill_rule`, emitting at most
 /// `cap` vertices, and return the triangle stream and the number of cells it
 /// took (1 = one sweep).
@@ -1275,10 +1103,8 @@ const MAX_FILL_REGIONS: usize = 4096;
 /// cut is split at a point rounded to f32 — the rounding lyon already applies
 /// to every vertex.
 ///
-/// Refusals: a cell still over the sweep bound at [`MAX_BAND_DEPTH`], more
-/// than [`MAX_FILL_REGIONS`] regions, or more than `cap` vertices in total
-/// (dense self-crossings produce a vertex per crossing, so this is what stops
-/// a pathological star). Every refusal is a `fill_dropped`, never a panic.
+/// A cell at or below the flattening tolerance still has to fit the work
+/// bound. Further partitioning for work would amplify roundoff at that scale.
 pub(crate) fn fill_cells(
     contours: &[Vec<P>],
     fill_rule: FillRule,
@@ -1308,9 +1134,8 @@ pub(crate) fn fill_cells(
         cap,
         tris: Vec::new(),
         cells: 0,
-        regions: 0,
     };
-    let outcome = cells.fill(contours, rect, 0);
+    let outcome = cells.fill(contours, rect);
     FILL_CELL_COUNT.with(|c| c.set(cells.cells));
     match outcome {
         Ok(()) => Ok((cells.tris, cells.cells.max(1))),
@@ -1337,21 +1162,14 @@ struct CellFill {
     cap: usize,
     tris: Vec<f64>,
     cells: usize,
-    regions: usize,
 }
 
 impl CellFill {
     /// Fill `contours` (already clipped to `rect` = [x0, y0, x1, y1]),
     /// bisecting while one sweep would be over the work bound.
-    fn fill(&mut self, contours: &[Vec<P>], rect: [f64; 4], depth: u32) -> Result<(), FillRefusal> {
+    fn fill(&mut self, contours: &[Vec<P>], rect: [f64; 4]) -> Result<(), FillRefusal> {
         if contours.is_empty() {
             return Ok(());
-        }
-        self.regions += 1;
-        if self.regions > MAX_FILL_REGIONS {
-            return Err(FillRefusal::Complexity(format!(
-                "fill exceeds {MAX_FILL_REGIONS} cells"
-            )));
         }
         // The stream holds x,y pairs: `tris.len() / 2` expanded vertices.
         let budget = self.cap.saturating_sub(self.tris.len() / 2);
@@ -1366,36 +1184,41 @@ impl CellFill {
         // An f32 cut, so the crossing vertices on it are exact in lyon's
         // precision on both sides.
         let mid = (0.5 * (rect[axis] + rect[axis + 2])) as f32 as f64;
-        let can_split = depth < MAX_BAND_DEPTH && mid > rect[axis] && mid < rect[axis + 2];
-        match check_fill_sweep_cost(contours, budget) {
+        let splittable = mid > rect[axis] && mid < rect[axis + 2];
+        let partition = splittable && rect[axis + 2] - rect[axis] > flatness_tolerance();
+        match check_fill_sweep_cost(contours, budget, self.sweep_scale) {
             Ok(()) => {
                 let (t, sound) = sound_sweep(contours, self.rule, budget, self.sweep_scale)?;
-                // An unsound triangulation (see `sound_sweep`) is re-cut:
-                // different cells give lyon different vertex configurations.
-                // Where the cell cannot be cut, it ships as lyon made it —
-                // what one sweep of the whole outline would have drawn.
-                if sound || !can_split {
-                    self.tris.extend(t);
+                if !sound && !splittable {
+                    return Err(FillRefusal::Failed(
+                        "fill cell cannot be triangulated at device coordinate precision".into(),
+                    ));
+                }
+                if sound {
+                    if self.tris.is_empty() {
+                        self.tris = t;
+                    } else {
+                        memory::reserve(&mut self.tris, t.len())
+                            .map_err(|why| FillRefusal::Failed(why.into()))?;
+                        self.tris.extend(t);
+                    }
                     self.cells += 1;
                     return Ok(());
                 }
             }
-            Err(over) if !can_split => return Err(over),
-            Err(_) => {}
+            Err(FillRefusal::Complexity(_)) if partition => {}
+            Err(reason) => return Err(reason),
         }
         let (mut lo, mut hi) = (rect, rect);
         lo[axis + 2] = mid;
         hi[axis] = mid;
-        let too_deep = || {
-            FillRefusal::Complexity(format!(
-                "fill exceeds {MAX_FILL_SWEEP_COST} sweep complexity budget (winds too deep to split)"
-            ))
-        };
-        let a = clip_contours(contours, axis, rect[axis], mid).ok_or_else(too_deep)?;
-        self.fill(&a, lo, depth + 1)?;
+        let a = clip_contours(contours, axis, rect[axis], mid)
+            .map_err(|why| FillRefusal::Failed(why.into()))?;
+        self.fill(&a, lo)?;
         drop(a);
-        let b = clip_contours(contours, axis, mid, rect[axis + 2]).ok_or_else(too_deep)?;
-        self.fill(&b, hi, depth + 1)
+        let b = clip_contours(contours, axis, mid, rect[axis + 2])
+            .map_err(|why| FillRefusal::Failed(why.into()))?;
+        self.fill(&b, hi)
     }
 }
 
@@ -1414,10 +1237,14 @@ impl CellFill {
 /// on, and the edges are re-linked into closed loops. Coverage and fill rule
 /// are exactly those of the Sutherland–Hodgman contours.
 ///
-/// A side carries the outline's winding number there as that many copies.
-/// `None` when the copies outnumber the real edges (plus a margin): only an
-/// outline wound thousands of times over itself does that, and it is refused.
-fn clip_contours(contours: &[Vec<P>], axis: usize, lo: f64, hi: f64) -> Option<Vec<Vec<P>>> {
+/// Each copy on a side preserves one unit of winding. The allocation grows
+/// with the required multiplicity.
+fn clip_contours(
+    contours: &[Vec<P>],
+    axis: usize,
+    lo: f64,
+    hi: f64,
+) -> Result<Vec<Vec<P>>, &'static str> {
     let o = 1 - axis;
     let mut edges: Vec<(P, P)> = Vec::new();
     // Per side: (from, to) along the side's own coordinate.
@@ -1431,25 +1258,28 @@ fn clip_contours(contours: &[Vec<P>], axis: usize, lo: f64, hi: f64) -> Option<V
         if !(b > lo && a < hi) {
             continue;
         }
-        let c = clip_half_plane(&clip_half_plane(c, axis, lo, true), axis, hi, false);
+        let c = clip_half_plane(&clip_half_plane(c, axis, lo, true)?, axis, hi, false)?;
         for i in 0..c.len() {
             let (p, q) = (c[i], c[(i + 1) % c.len()]);
             if p == q {
                 continue;
             }
             if p[axis] == lo && q[axis] == lo {
-                sides[0].push((p[o], q[o]));
+                memory::push(&mut sides[0], (p[o], q[o]))?;
             } else if p[axis] == hi && q[axis] == hi {
-                sides[1].push((p[o], q[o]));
+                memory::push(&mut sides[1], (p[o], q[o]))?;
             } else {
-                edges.push((p, q));
+                memory::push(&mut edges, (p, q))?;
             }
         }
     }
-    let mut copies_left = 2 * edges.len() + 1024;
     for (side, at) in [lo, hi].into_iter().enumerate() {
         // (coordinate, change in net coverage); 0 marks a vertex to split at.
-        let mut marks: Vec<(f64, i32)> = Vec::with_capacity(sides[side].len() * 2);
+        let mut marks: Vec<(f64, i32)> = Vec::new();
+        memory::reserve(
+            &mut marks,
+            sides[side].len().checked_mul(2).ok_or(memory::EXHAUSTED)?,
+        )?;
         for &(from, to) in &sides[side] {
             marks.push((from, 1));
             marks.push((to, -1));
@@ -1460,7 +1290,7 @@ fn clip_contours(contours: &[Vec<P>], axis: usize, lo: f64, hi: f64) -> Option<V
         for (p, q) in &edges {
             for v in [p, q] {
                 if v[axis] == at {
-                    marks.push((v[o], 0));
+                    memory::push(&mut marks, (v[o], 0))?;
                 }
             }
         }
@@ -1471,37 +1301,42 @@ fn clip_contours(contours: &[Vec<P>], axis: usize, lo: f64, hi: f64) -> Option<V
             r[o] = t;
             r
         };
-        let mut net = 0i32;
+        let mut net = 0i64;
         let mut i = 0;
         while i < marks.len() {
             let t = marks[i].0;
             while i < marks.len() && marks[i].0 == t {
-                net += marks[i].1;
+                net += i64::from(marks[i].1);
                 i += 1;
             }
             if net != 0 && i < marks.len() {
                 let (a, b) = (point(t), point(marks[i].0));
                 let e = if net > 0 { (a, b) } else { (b, a) };
                 let k = net.unsigned_abs() as usize;
-                copies_left = copies_left.checked_sub(k)?;
+                memory::reserve(&mut edges, k)?;
                 edges.extend(std::iter::repeat_n(e, k));
             }
         }
     }
-    Some(link_loops(&edges))
+    link_loops(&edges)
 }
 
 /// Re-link directed edges whose every vertex has as many edges in as out (a
 /// closed edge set) into closed contours. A walk from any unused edge can
 /// only stop where it started, so each walk is one contour.
-fn link_loops(edges: &[(P, P)]) -> Vec<Vec<P>> {
+fn link_loops(edges: &[(P, P)]) -> Result<Vec<Vec<P>>, &'static str> {
     let key = |p: &P| ((p[0] + 0.0).to_bits(), (p[1] + 0.0).to_bits());
-    let mut out: std::collections::HashMap<(u64, u64), Vec<usize>> =
-        std::collections::HashMap::with_capacity(edges.len());
+    let mut heads = std::collections::HashMap::new();
+    let mut next = Vec::new();
+    memory::reserve(&mut next, edges.len())?;
+    next.resize(edges.len(), None);
+    let mut used = Vec::new();
+    memory::reserve(&mut used, edges.len())?;
+    used.resize(edges.len(), false);
     for (i, (p, _)) in edges.iter().enumerate().rev() {
-        out.entry(key(p)).or_default().push(i);
+        heads.try_reserve(1).map_err(|_| memory::EXHAUSTED)?;
+        next[i] = heads.insert(key(p), i);
     }
-    let mut used = vec![false; edges.len()];
     let mut loops = Vec::new();
     for first in 0..edges.len() {
         if used[first] {
@@ -1512,31 +1347,34 @@ fn link_loops(edges: &[(P, P)]) -> Vec<Vec<P>> {
         let mut contour = vec![edges[first].0];
         let mut at = edges[first].1;
         while key(&at) != start {
-            let next = out.get_mut(&key(&at)).and_then(|list| {
-                while let Some(e) = list.pop() {
-                    if !used[e] {
-                        return Some(e);
-                    }
-                }
-                None
-            });
-            // Unreachable for a closed edge set; close the contour anyway.
-            let Some(e) = next else { break };
+            let head = heads
+                .get_mut(&key(&at))
+                .ok_or("fill cell has an open boundary")?;
+            let mut e = *head;
+            while used[e] {
+                e = next[e].ok_or("fill cell has an unmatched boundary edge")?;
+            }
+            *head = next[e].unwrap_or(e);
             used[e] = true;
-            contour.push(at);
+            memory::push(&mut contour, at)?;
             at = edges[e].1;
         }
         if contour.len() >= 3 {
-            loops.push(contour);
+            memory::push(&mut loops, contour)?;
         }
     }
-    loops
+    Ok(loops)
 }
 
 /// Sutherland–Hodgman against `p[axis] >= at` (`keep_above`) or `<= at`. The
 /// crossing point is computed from the edge's endpoints in a canonical order,
 /// so the two cells sharing a cut line get bit-identical vertices there.
-fn clip_half_plane(poly: &[P], axis: usize, at: f64, keep_above: bool) -> Vec<P> {
+fn clip_half_plane(
+    poly: &[P],
+    axis: usize,
+    at: f64,
+    keep_above: bool,
+) -> Result<Vec<P>, &'static str> {
     let o = 1 - axis;
     let inside = |p: &P| {
         if keep_above {
@@ -1558,49 +1396,77 @@ fn clip_half_plane(poly: &[P], axis: usize, at: f64, keep_above: bool) -> Vec<P>
         r
     };
     let n = poly.len();
-    let mut out: Vec<P> = Vec::with_capacity(n + 4);
+    let mut out = Vec::new();
+    memory::reserve(&mut out, n)?;
     for i in 0..n {
         let cur = &poly[i];
         let prev = &poly[(i + n - 1) % n];
         match (inside(prev), inside(cur)) {
-            (true, true) => out.push(*cur),
-            (true, false) => out.push(cross(prev, cur)),
+            (true, true) => memory::push(&mut out, *cur)?,
+            (true, false) => memory::push(&mut out, cross(prev, cur))?,
             (false, true) => {
-                out.push(cross(prev, cur));
-                out.push(*cur);
+                memory::push(&mut out, cross(prev, cur))?;
+                memory::push(&mut out, *cur)?;
             }
             (false, false) => {}
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
 // Dash (:205-432)
 // ---------------------------------------------------------------------------
 
-pub(super) const MAX_DASH_STEPS: usize = 1_000_000;
-pub(super) fn dash_work_error() -> String {
-    format!("stroke-dasharray expansion exceeds the {MAX_DASH_STEPS} step budget")
-}
-
 /// A dashed stroke's input, split by how it is stroked: `open` pieces (caps at
 /// both ends, joins at interior vertices) and `closed` pieces (whole contours).
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq)]
 pub struct DashedStroke {
     pub open: Vec<PathCmd>,
     pub closed: Vec<PathCmd>,
 }
 
+#[derive(Clone, Copy)]
+struct StrokeWindow {
+    start: f64,
+    length: f64,
+    full_length: f64,
+    closed: bool,
+}
+
+impl StrokeWindow {
+    fn along(self, fraction: f64) -> f64 {
+        (self.start + fraction * self.length) / self.full_length
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StrokeCoordinates<'a> {
+    along: &'a [f64],
+    window: Option<StrokeWindow>,
+}
+
+impl StrokeCoordinates<'_> {
+    fn project_cap(self, along: f32, displacement: f64) -> f32 {
+        let Some(window) = self.window else { return along; };
+        let at = f64::from(along) + displacement / window.full_length;
+        if window.closed { at as f32 } else { at.clamp(0.0, 1.0) as f32 }
+    }
+}
+
 /// `applyDashToPath` (:218-242). Each sub-path is dashed on its own so a dash
 /// never bridges the gap to the next one (a compound path's inner contour, a
 /// trimmed shape's wrap runs, a connector body split around a text-gap label).
 fn dash_contours<'a>(
-    contours: impl Iterator<Item = (Contour<'a>, bool)>,
+    contours: impl Iterator<Item = (Contour<'a>, bool, Option<StrokeWindow>)>,
     dash_pattern: ContourDash<'_>,
     stroke_width: f64,
     dash_offset: f64,
-) -> Result<[DashedStroke; 2], String> {
+    line_cap: LineCap,
+    parameterized: bool,
+    mut emit: impl FnMut(usize, bool, bool, bool, &mut Vec<P>, StrokeCoordinates<'_>) -> Result<(), String>,
+) -> Result<(), String> {
     let aligned = dash_alignment_now();
     let static_pattern;
     let normalized: &[f64] = match dash_pattern {
@@ -1608,85 +1474,156 @@ fn dash_contours<'a>(
             static_pattern = normalize_dash_pattern(scale_dash_pattern(values, stroke_width));
             &static_pattern
         }
-        ContourDash::Compact(pattern) if aligned => pattern.corners().ok_or_else(dash_work_error)?,
-        ContourDash::Compact(_) => &[],
+        ContourDash::Compact(pattern) => pattern.corners().unwrap_or(&[]),
     };
     // `dashOffset` (marching ants) is authored in the same units as the dash
     // array and scaled the same way, so one full loop = the authored pattern
     // sum.
     let scaled_offset = dash_offset * stroke_width / BASE_DASH_STROKE_WIDTH;
-    let mut out = [DashedStroke::default(), DashedStroke::default()];
-    // Bound work, including gaps and runs too short to emit vertices. The stroke vertex
-    // cap cannot bound those: tiny positive lengths can take billions of walk steps.
     let period: f64 = normalized.iter().sum();
-    let mut steps = 0.0;
-    let mut compact_steps = MAX_DASH_STEPS;
+    let on_per_period = normalized
+        .iter()
+        .step_by(2)
+        .filter(|&&length| length > 0.)
+        .count();
+    let empty_on_runs = match dash_pattern {
+        ContourDash::Static(_) => on_per_period == 0,
+        ContourDash::Compact(pattern) => pattern.has_no_on_runs(),
+    };
+    if line_cap == LineCap::Butt && empty_on_runs {
+        return Ok(());
+    }
+    let static_phase = super::dash::seed_dash_phase(normalized, if aligned { 0.0 } else { scaled_offset });
     let phase = match dash_pattern {
         ContourDash::Compact(pattern) if !aligned => Some(pattern.phase(scaled_offset)?),
         _ => None,
     };
-    for (Contour { points, closed }, clip_aligned) in contours {
+    for (id, (Contour { points, closed }, clip_aligned, window)) in contours.enumerate() {
         let raw = path_points_to_segments(points, closed);
         let total: f64 = raw.iter().map(|s| s.arc_length).sum();
-        if total == 0.0 { continue; }
-        if period > 0.0 {
-            // Each segment can start/end in a partial period; a phase adds at most one.
-            steps += ((total / period).ceil() + raw.len() as f64 + 1.0) * normalized.len() as f64;
-            if !steps.is_finite() || steps > MAX_DASH_STEPS as f64 {
-                return Err(dash_work_error());
+        if total == 0.0 {
+            // An authored zero-length segment (or close) can still paint
+            // its cap when distance zero lies in an on interval.
+            let on = phase.as_ref().map_or_else(
+                || static_phase.is_some_and(|(_, on, _)| on),
+                |phase| phase.is_on,
+            );
+            if on && line_cap != LineCap::Butt && (closed || points.len() >= 2) {
+                let mut point = subpath_to_line_segments(points, closed, Flat::fill())?;
+                point.truncate(1);
+                emit(id, clip_aligned, false, false, &mut point, StrokeCoordinates::default())?;
             }
+            continue;
+        }
+        // Every complete positive dash on an open span needs at least two
+        // triangles. Count only whole interior periods; a starting phase or
+        // seam can remove one. Stop before expanding an unaddressable mesh.
+        if !aligned && period > 0.0 {
+            let repeats = ((total / period).floor() - 1.0).max(0.0);
+            let vertices = repeats * on_per_period as f64 * 6.0;
+            if vertices > INDEXED_VERTICES as f64 {
+                return Err("stroke-dasharray exceeds the 32-bit draw vertex budget".into());
+            }
+            memory::check((vertices as usize).saturating_mul(2 * std::mem::size_of::<f64>()))?;
         }
         // Aligned dashes: the pattern is re-fitted per span between corners, as an explicit on/off run over the
         // sub-path (the offset does not apply). Corners come from the unflattened segments.
-        let aligned_pattern = aligned.then(|| {
-            let corners = segment_corner_positions(&raw, closed);
-            intervals_as_walk_pattern(&aligned_dash_intervals(total, &corners, closed, normalized), total)
-        });
+        let aligned_pattern = aligned
+            .then(|| {
+                let corners = segment_corner_positions(&raw, closed);
+                aligned_dash_intervals(total, &corners, closed, normalized)
+                    .map(|iv| intervals_as_walk_pattern(&iv, total))
+            })
+            .transpose()?;
         // Dashes follow the curve: the walk runs over the path flattened like
         // the stroke (each curve's pieces keep its measured arc length, so dash
         // positions are unchanged), and emits every vertex inside a dash —
         // not a chord between the dash's ends.
-        // The last resort (`stroke_within_caps`) dashes exactly as before
-        // curve-following dashes: chords between dash ends, far fewer vertices.
-        let segments = if LEGACY.with(std::cell::Cell::get) {
-            raw
-        } else {
-            flatten_path_segments(
-                &raw,
-                Flat::stroke(stroke_width / 2.0),
-            )
-        };
+        let segments = flatten_path_segments(&raw, Flat::stroke(stroke_width / 2.0))?;
         let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
             continue;
         };
-        let walked = if let Some(phase) = &phase {
-            let mut cursor = phase.cursor.clone();
-            walk_path_runs(&segments, phase.is_on, phase.remaining, || {
-                compact_steps = compact_steps.checked_sub(1).ok_or_else(dash_work_error)?;
-                Ok(cursor.next_length())
-            })?
-        } else if let Some(p) = &aligned_pattern {
-            walk_path_by_arc_length(&segments, p)
-        } else if dash_offset == 0.0 {
-            walk_path_by_arc_length(&segments, normalized)
-        } else {
-            walk_path_by_arc_length_phased(&segments, normalized, scaled_offset)
-        };
-        let out = &mut out[usize::from(clip_aligned)];
-        for piece in dash_pieces(&walked, closed, seg_start(&first.seg), seg_end(&last.seg)) {
-            let target = if piece.closed {
-                &mut out.closed
-            } else {
-                &mut out.open
+        let mut points = Vec::new();
+        let mut head = Vec::new();
+        let mut along = Vec::new();
+        let mut head_along = Vec::new();
+        let draw_length = if parameterized { segments.iter().map(|s| s.arc_length).sum() } else { total };
+        let window = window.unwrap_or(StrokeWindow { start: 0.0, length: draw_length,
+            full_length: draw_length, closed });
+        let coordinates = StrokeCoordinates { along: &[], window: Some(window) };
+        let start = seg_start(&first.seg);
+        let end = seg_end(&last.seg);
+        let mut at_start = true;
+        let mut sink = |cmd, distance: f64| -> Result<(), String> {
+            let p = match cmd {
+                WalkCmd::Move(p) => {
+                    if !points.is_empty() {
+                        if closed && at_start && points.first() == Some(&start) {
+                            std::mem::swap(&mut head, &mut points);
+                            std::mem::swap(&mut head_along, &mut along);
+                        } else {
+                            emit(id, clip_aligned, false, false, &mut points, StrokeCoordinates { along: &along, ..coordinates })?;
+                        }
+                        at_start = false;
+                        points.clear();
+                        along.clear();
+                    }
+                    p
+                }
+                WalkCmd::Line(p) => p,
             };
-            let mut pts = piece.points.into_iter();
-            if let Some(p) = pts.next() {
-                target.push(PathCmd::Move { x: p[0], y: p[1] });
+            // A zero chord has no strip. Keep distance and positions in step.
+            if points.last() != Some(&p) {
+                push_point(&mut points, p)?;
+                if parameterized {
+                    push_point(&mut along, window.along((distance / draw_length).clamp(0.0, 1.0)))?;
+                }
             }
-            target.extend(pts.map(|p| PathCmd::Line { x: p[0], y: p[1] }));
+            Ok(())
+        };
+        if let Some(phase) = &phase {
+            let mut cursor = phase.cursor.clone();
+            visit_path_runs(
+                &segments,
+                phase.is_on,
+                phase.remaining,
+                || Ok(cursor.next_length()),
+                &mut sink,
+            )?;
+        } else {
+            let pattern = aligned_pattern.as_deref().unwrap_or(normalized);
+            let offset = if aligned { 0.0 } else { scaled_offset };
+            let Some((mut index, on, remaining)) = super::dash::seed_dash_phase(pattern, offset) else { continue };
+            visit_path_runs(&segments, on, remaining, || {
+                index = (index + 1) % pattern.len();
+                Ok(pattern[index])
+            }, &mut sink)?;
         }
+        if !head.is_empty() && points.last() == Some(&end) {
+            points.pop();
+            memory::reserve(&mut points, head.len())?;
+            points.extend(head);
+            if parameterized {
+                along.pop();
+                memory::reserve(&mut along, head_along.len())?;
+                along.extend(head_along.into_iter().map(|s| s + 1.0));
+            }
+            emit(id, clip_aligned, false, true, &mut points, StrokeCoordinates { along: &along, ..coordinates })?;
+        } else {
+            if !head.is_empty() {
+                emit(id, clip_aligned, false, true, &mut head, StrokeCoordinates { along: &head_along, ..coordinates })?;
+            }
+            if !points.is_empty() {
+                let looped = closed
+                    && at_start
+                    && points.first() == Some(&start)
+                    && points.last() == Some(&end);
+                emit(id, clip_aligned, looped, false, &mut points, StrokeCoordinates { along: &along, ..coordinates })?;
+            }
+        }
+
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1837,15 +1774,15 @@ fn window_runs(
     closed: bool,
     a: f64,
     b: f64,
-) -> Vec<Vec<PathSegment>> {
-    let mut out: Vec<Vec<PathSegment>> = Vec::new();
+) -> Vec<(f64, Vec<PathSegment>)> {
+    let mut out = Vec::new();
     let tolerance = distance_tolerance(len);
     if b - a <= tolerance || len <= 0. {
         return out;
     }
     // Window covers the whole (or more than the whole) path → keep everything.
     if b - a >= len - tolerance {
-        out.push(segs.to_vec());
+        out.push((0.0, segs.to_vec()));
         return out;
     }
     let s = a.rem_euclid(len); // normalize start into [0, len) — wraps negatives too
@@ -1853,7 +1790,7 @@ fn window_runs(
     if e <= len + tolerance {
         let r = extract_path_segments_by_arc_length(segs, s, e.min(len));
         if !r.is_empty() {
-            out.push(r);
+            out.push((s, r));
         }
         return out;
     }
@@ -1865,23 +1802,45 @@ fn window_runs(
         let mut merged = first;
         merged.extend(second);
         if !merged.is_empty() {
-            out.push(merged);
+            out.push((s, merged));
         }
     } else {
         // Disconnected across the open path's endpoints → two separate runs.
         if !first.is_empty() {
-            out.push(first);
+            out.push((s, first));
         }
         if !second.is_empty() {
-            out.push(second);
+            out.push((0.0, second));
         }
     }
     out
 }
 
+struct TrimmedContour {
+    commands: Vec<PathCmd>,
+    window: StrokeWindow,
+}
+
+impl TrimmedContour {
+    fn new(segs: &[PathSegment], start: f64, full_length: f64, closed: bool) -> Self {
+        let mut commands = Vec::new();
+        segments_to_cmds(segs, &mut commands);
+        Self {
+            commands,
+            window: StrokeWindow {
+                start, length: segs.iter().map(|s| s.arc_length).sum(), full_length, closed,
+            },
+        }
+    }
+
+    fn contour(&self) -> Contour<'_> {
+        Contour { points: &self.commands, closed: false }
+    }
+}
+
 /// Apply trim to a path, returning new OPEN sub-paths. The result feeds the
 /// stroke pipeline only (fill is tessellated from the untrimmed `points`).
-fn trim_contours(path: PathContours<'_>, t: TrimParams, separate_closed: bool) -> [Vec<PathCmd>; 2] {
+fn trim_contours(path: PathContours<'_>, t: TrimParams, separate_closed: bool) -> [Vec<TrimmedContour>; 2] {
     // Per-subpath curve-preserving segments + arc lengths.
     let mut subs = Vec::new();
     for Contour { points, closed } in path.iter() {
@@ -1896,10 +1855,12 @@ fn trim_contours(path: PathContours<'_>, t: TrimParams, separate_closed: bool) -
         return out;
     }
     if let Some(cut) = axis_trim_runs(&subs, t) {
-        for ((segs, runs), (_, _, closed)) in cut.into_iter().zip(&subs) {
+        for ((segs, runs), (_, len, closed)) in cut.into_iter().zip(&subs) {
             let out = &mut out[usize::from(separate_closed && *closed)];
             for run in runs {
-                segments_to_cmds(&trim_axis::run_segments(segs, &run), out);
+                let start = trim_axis::run_arc_window(segs, &run).0;
+                let piece = trim_axis::run_segments(segs, &run);
+                out.push(TrimmedContour::new(&piece, start, *len, *closed));
             }
         }
         return out;
@@ -1950,8 +1911,8 @@ fn trim_contours(path: PathContours<'_>, t: TrimParams, separate_closed: bool) -
                 if hi > lo {
                     // Windows are pre-bounded to [0,len] here, so no seam wrap; still
                     // iterate for the uniform return type.
-                    for run in window_runs(segs, *len, false, lo - seg_start, hi - seg_start) {
-                        segments_to_cmds(&run, out);
+                    for (start, run) in window_runs(segs, *len, false, lo - seg_start, hi - seg_start) {
+                        out.push(TrimmedContour::new(&run, start, *len, *closed));
                     }
                 }
             }
@@ -1974,8 +1935,8 @@ fn trim_contours(path: PathContours<'_>, t: TrimParams, separate_closed: bool) -
         }
         let a = (start + off) * *len;
         let b = (end + off) * *len;
-        for run in window_runs(segs, *len, *closed, a, b) {
-            segments_to_cmds(&run, out);
+        for (start, run) in window_runs(segs, *len, *closed, a, b) {
+            out.push(TrimmedContour::new(&run, start, *len, *closed));
         }
     }
     out
@@ -2119,22 +2080,16 @@ pub(crate) fn cut_path_ends(
 }
 
 /// Flatten for drawing, measuring the actual subcurve represented by each chord.
-fn flatten_path_segments(segs: &[PathSegment], flat: Flat) -> Vec<PathSegment> {
-    // A memory bound only: dash GAPS flatten too, so the piece count says
-    // nothing about the stroke's vertices (sparse dashes on a long curve have
-    // many pieces and few vertices). Past it, `stroke_within_caps` retries
-    // coarser; its last resort (the pre-band flattening) is never cut.
-    const MAX_PIECES: usize = 1_000_000;
-    let capped = !LEGACY.with(std::cell::Cell::get);
-    let mut out = Vec::with_capacity(segs.len());
+fn flatten_path_segments(
+    segs: &[PathSegment],
+    flat: Flat,
+) -> Result<Vec<PathSegment>, &'static str> {
+    let mut out = Vec::new();
+    memory::reserve(&mut out, segs.len())?;
     for s in segs {
-        if capped && out.len() > MAX_PIECES {
-            note_cap_hit();
-            break;
-        }
         let (a, b, c, d) = match s.seg {
             Seg::Line { .. } => {
-                out.push(s.clone());
+                push_point(&mut out, s.clone())?;
                 continue;
             }
             Seg::Quadratic { p0, p1, cp } => {
@@ -2143,13 +2098,22 @@ fn flatten_path_segments(segs: &[PathSegment], flat: Flat) -> Vec<PathSegment> {
             }
             Seg::Cubic { p0, p1, cp1, cp2 } => (p0, cp1, cp2, p1),
         };
-        visit_flat_cubics((a, b, c, d), 0, flat, &mut |(a, b, c, d), depth| {
-            let arc_length = if depth == 0 { s.arc_length } else { cubic_arc_length(a, b, c, d) };
-            out.push(PathSegment { seg: Seg::Line { p0: a, p1: d }, arc_length });
-            true
-        });
+        visit_flat_cubics((a, b, c, d), false, flat, &mut |(a, b, c, d), split| {
+            let arc_length = if split {
+                cubic_arc_length(a, b, c, d)
+            } else {
+                s.arc_length
+            };
+            push_point(
+                &mut out,
+                PathSegment {
+                    seg: Seg::Line { p0: a, p1: d },
+                    arc_length,
+                },
+            )
+        })?;
     }
-    out
+    Ok(out)
 }
 
 /// `pathPointsToSegments` (:251-395).
@@ -2349,34 +2313,24 @@ impl PathFill {
     }
 }
 
-/// [`fill_path_at`] at the finest flattening that fits the caps, never worse
-/// than before zoom bands: the band's flattening first (or, when the up-front
-/// estimate already exceeds `MAX_PATH_SEGMENTS`, the first coarser band that
-/// fits), one band coarser whenever the fill is truncated or dropped over its
-/// vertex cap, and the pre-band 0.5-unit flattening as the last resort.
-/// Every attempt must produce the complete outline.
+/// Cache the complete fill at its projected tolerance.
 fn fill_path(path: PathContours<'_>, fill_rule: FillRule) -> PathFill {
-    // A cap already hit by the caller's attempt: the fill may only add to it, which the memo doesn't model.
-    if CAP_HIT.with(std::cell::Cell::get) {
-        return fill_path_uncached(path, fill_rule);
-    }
     let inputs = FillInputs::now(fill_rule);
     if let Some(hit) = FILL_MEMO.with(|m| m.borrow().get(path.points, &inputs)) {
         return hit;
     }
-    let out = fill_path_uncached(path, fill_rule);
-    FILL_MEMO.with(|m| m.borrow_mut().put(path.points, inputs, &out));
+    let out = fill_path_at(path, fill_rule);
+    if out.dropped.is_none() {
+        FILL_MEMO.with(|m| m.borrow_mut().put(path.points, inputs, &out));
+    }
     out
 }
 
-/// Everything besides the path that [`fill_path_uncached`] reads: its own arguments and the thread's flattening
-/// band, coarsening, legacy flag, sweep budget and vertex cap.
+/// Inputs that determine the current fill sweep and flattened outline.
 #[derive(Clone, Copy, PartialEq)]
 struct FillInputs {
     fill_rule: FillRule,
     band: i32,
-    coarsen: i32,
-    legacy: bool,
     sweep_budget: usize,
     vertex_cap: usize,
 }
@@ -2386,21 +2340,17 @@ impl FillInputs {
         FillInputs {
             fill_rule,
             band: super::curve_quality::current_band(),
-            coarsen: COARSEN.with(std::cell::Cell::get),
-            legacy: LEGACY.with(std::cell::Cell::get),
             sweep_budget: SWEEP_BUDGET.with(std::cell::Cell::get),
             vertex_cap: fill_vertex_cap(),
         }
     }
 }
 
-/// One remembered fill: its inputs, the result and what the fill left in the thread's cells (`CAP_HIT`, which the
-/// caller reads, and the fill-statistics test hooks).
+/// Keep statistics with the fill so a cache hit reports the same work.
 struct FillMemoEntry {
     points: Vec<PathCmd>,
     inputs: FillInputs,
     out: PathFill,
-    cap_hit: bool,
     vertex_peak: usize,
     cell_count: usize,
 }
@@ -2447,7 +2397,6 @@ impl FillMemo {
             .get(&fill_memo_hash(points, inputs))?
             .iter()
             .find(|e| e.inputs == *inputs && e.points == points)?;
-        CAP_HIT.with(|c| c.set(e.cap_hit));
         FILL_VERTEX_PEAK.with(|c| c.set(e.vertex_peak));
         FILL_CELL_COUNT.with(|c| c.set(e.cell_count));
         Some(e.out.clone())
@@ -2467,7 +2416,6 @@ impl FillMemo {
             points: points.to_vec(),
             inputs,
             out: out.clone(),
-            cap_hit: CAP_HIT.with(std::cell::Cell::get),
             vertex_peak: FILL_VERTEX_PEAK.with(std::cell::Cell::get),
             cell_count: FILL_CELL_COUNT.with(std::cell::Cell::get),
         });
@@ -2476,45 +2424,6 @@ impl FillMemo {
 
 thread_local! {
     static FILL_MEMO: std::cell::RefCell<FillMemo> = std::cell::RefCell::new(FillMemo::default());
-}
-
-fn fill_path_uncached(path: PathContours<'_>, fill_rule: FillRule) -> PathFill {
-    let prev = (
-        COARSEN.with(std::cell::Cell::get),
-        LEGACY.with(std::cell::Cell::get),
-    );
-    let set = |c: i32, legacy: bool| {
-        COARSEN.with(|k| k.set(c));
-        LEGACY.with(|k| k.set(legacy));
-    };
-    let band = super::curve_quality::current_band().max(0);
-    let out = if band == 0 || !has_curve_cmds(path.points) {
-        set(0, false);
-        fill_path_at(path, fill_rule)
-    } else {
-        let start = (0..=band).find(|&c| {
-            set(c, false);
-            estimate_flattened(path.points, Flat::fill()).0 <= MAX_PATH_SEGMENTS
-        });
-        let mut done = None;
-        if let Some(start) = start {
-            for c in start..=band {
-                set(c, false);
-                CAP_HIT.with(|k| k.set(false));
-                let f = fill_path_at(path, fill_rule);
-                if !CAP_HIT.with(std::cell::Cell::get) && f.dropped.is_none() {
-                    done = Some(f);
-                    break;
-                }
-            }
-        }
-        done.unwrap_or_else(|| {
-            set(band, true);
-            fill_path_at(path, fill_rule)
-        })
-    };
-    set(prev.0, prev.1);
-    out
 }
 
 fn fill_path_at(path: PathContours<'_>, fill_rule: FillRule) -> PathFill {
@@ -2527,7 +2436,7 @@ fn fill_path_at(path: PathContours<'_>, fill_rule: FillRule) -> PathFill {
     // hundreds of points a few pixels across drew every one of them (a 20k-layer vector document at fit was ~1 GB
     // of vertices, past the 256 MB buffer limit). Curves flatten to half the tolerance and the outline then
     // simplifies to the other half, so the fill stays within the band's half device pixel of the path.
-    let simplify = !LEGACY.with(std::cell::Cell::get) && flatten_band() < 0;
+    let simplify = super::curve_quality::current_band() < 0;
     let flat = if simplify {
         Flat {
             dist: flatness_tolerance() * 0.5,
@@ -2651,6 +2560,9 @@ fn lyon_sweep(
     FILL_VERTEX_PEAK.with(|c| c.set(c.get().max(builder.peak_vertices)));
     use lyon_tessellation::geometry_builder::GeometryBuilderError;
     use lyon_tessellation::TessellationError;
+    if builder.out_of_memory {
+        return Err(FillRefusal::Failed(memory::EXHAUSTED.into()));
+    }
     match outcome {
         // A sweep that crossed the cap is refused whether lyon aborted at the
         // next vertex or finished first (the last triangles of an outline can
@@ -2664,20 +2576,18 @@ fn lyon_sweep(
         Err(_) => return Err(FillRefusal::Failed("lyon panicked".to_string())),
     }
 
-    let mut tris = Vec::with_capacity(builder.indices.len() * 2);
+    let mut tris = Vec::new();
+    memory::reserve(&mut tris, builder.indices.len().saturating_mul(2))
+        .map_err(|why| FillRefusal::Failed(why.into()))?;
     let local_unit = scale.recip();
     for i in &builder.indices {
         let v = builder.vertices[*i as usize];
         tris.push(f64::from(v.x) * local_unit);
         tris.push(f64::from(v.y) * local_unit);
     }
-    // lyon invents vertices only at crossings. A crossing outline's vertices
-    // are placed to ~0.01 units, close enough to a neighbour to fail the
-    // check spuriously, and re-cutting a dense crossing mesh would multiply
-    // the work; the check is for crossing-free cells, where it is exact.
-    let input_vertices: usize = contours.iter().map(Vec::len).sum();
-    let sound = builder.vertices.len() > input_vertices
-        || !has_vertex_inside_a_triangle(&builder.vertices, &builder.indices);
+    // An intersection vertex is expected. It does not make a triangle
+    // containing another vertex valid, even if the crossing is elsewhere.
+    let sound = !has_vertex_inside_a_triangle(&builder.vertices, &builder.indices);
     Ok((tris, sound))
 }
 
@@ -2802,7 +2712,7 @@ fn has_vertex_inside_a_triangle(
 /// ties: horizontal/coincident edges must be charged too. A refusal here is
 /// [`FillRefusal::Complexity`]: [`fill_cells`] splits the region and asks
 /// again per cell.
-fn check_fill_sweep_cost(contours: &[Vec<P>], cap: usize) -> Result<(), FillRefusal> {
+fn check_fill_sweep_cost(contours: &[Vec<P>], cap: usize, scale: f64) -> Result<(), FillRefusal> {
     let count: usize = contours.iter().map(Vec::len).sum();
     if count > cap {
         return Err(FillRefusal::Complexity(format!(
@@ -2818,14 +2728,14 @@ fn check_fill_sweep_cost(contours: &[Vec<P>], cap: usize) -> Result<(), FillRefu
         return Ok(());
     }
     // lyon merges coincident edges into one active edge (summing their
-    // winding), so an edge repeated — a cell side that carries the outline's
-    // winding number k as k copies — is charged once.
+    // winding), so a repeated edge is charged once. Use Lyon's scaled
+    // coordinates for this comparison, including for subnormal input.
     let mut segments: Vec<[u32; 4]> = Vec::with_capacity(count);
     for contour in contours {
         for i in 0..contour.len() {
             let (p, q) = (contour[i], contour[(i + 1) % contour.len()]);
-            let a = [p[1] as f32, p[0] as f32];
-            let b = [q[1] as f32, q[0] as f32];
+            let a = [(p[1] * scale) as f32, (p[0] * scale) as f32];
+            let b = [(q[1] * scale) as f32, (q[0] * scale) as f32];
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
             segments.push([
                 (a[0] + 0.0).to_bits(),
@@ -2885,9 +2795,9 @@ pub fn with_fill_sweep_budget<T>(budget: usize, f: impl FnOnce() -> T) -> T {
 }
 
 thread_local! {
-    /// The fill vertex cap in force ([`MAX_FILL_VERTICES`] outside
+    /// The fill vertex cap in force ([`INDEXED_VERTICES`] outside
     /// [`with_fill_vertex_cap`]).
-    static FILL_VERTEX_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FILL_VERTICES) };
+    static FILL_VERTEX_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(INDEXED_VERTICES) };
 }
 
 fn fill_vertex_cap() -> usize {
@@ -2895,7 +2805,7 @@ fn fill_vertex_cap() -> usize {
 }
 
 /// Run `f` with a path fill's vertex cap set to `cap` (at most
-/// [`MAX_FILL_VERTICES`]), so the refusal suites can trip it with outlines of
+/// [`INDEXED_VERTICES`]), so the refusal suites can trip it with outlines of
 /// test size. Test hook; never set by a render lane.
 #[doc(hidden)]
 pub fn with_fill_vertex_cap<T>(cap: usize, f: impl FnOnce() -> T) -> T {
@@ -2905,7 +2815,7 @@ pub fn with_fill_vertex_cap<T>(cap: usize, f: impl FnOnce() -> T) -> T {
             FILL_VERTEX_CAP.with(|c| c.set(self.0));
         }
     }
-    let _restore = Restore(FILL_VERTEX_CAP.with(|c| c.replace(cap.min(MAX_FILL_VERTICES))));
+    let _restore = Restore(FILL_VERTEX_CAP.with(|c| c.replace(cap.min(INDEXED_VERTICES))));
     f()
 }
 
@@ -2950,6 +2860,7 @@ struct BoundedFillBuilder {
     peak_vertices: usize,
     /// The expanded stream crossed `cap`; the fill is refused.
     over_cap: bool,
+    out_of_memory: bool,
 }
 
 impl BoundedFillBuilder {
@@ -2960,6 +2871,7 @@ impl BoundedFillBuilder {
             cap,
             peak_vertices: 0,
             over_cap: false,
+            out_of_memory: false,
         }
     }
 }
@@ -2976,7 +2888,12 @@ impl lyon_tessellation::geometry_builder::GeometryBuilder for BoundedFillBuilder
         b: lyon_tessellation::VertexId,
         c: lyon_tessellation::VertexId,
     ) {
-        if self.over_cap || self.indices.len() + 3 > self.cap {
+        if self.over_cap || self.indices.len().saturating_add(3) > self.cap {
+            self.over_cap = true;
+            return;
+        }
+        if memory::reserve(&mut self.indices, 3).is_err() {
+            self.out_of_memory = true;
             self.over_cap = true;
             return;
         }
@@ -3003,17 +2920,31 @@ impl lyon_tessellation::geometry_builder::FillGeometryBuilder for BoundedFillBui
         if self.over_cap || id >= self.cap {
             return Err(lyon_tessellation::geometry_builder::GeometryBuilderError::TooManyVertices);
         }
+        if memory::reserve(&mut self.vertices, 1).is_err() {
+            self.out_of_memory = true;
+            return Err(lyon_tessellation::geometry_builder::GeometryBuilderError::TooManyVertices);
+        }
         self.vertices.push(vertex.position());
         self.peak_vertices = self.peak_vertices.max(self.vertices.len());
         Ok(lyon_tessellation::VertexId(id as u32))
     }
 }
 
-const INCOMPLETE_PATH: &str = "path flattening exceeds its segment cap (split the path into several)";
+#[inline]
+fn push_point<T>(out: &mut Vec<T>, value: T) -> Result<(), &'static str> {
+    memory::reserve(out, 1)?;
+    out.push(value);
+    Ok(())
+}
 
 /// Flatten one complete subpath, or refuse it. Never expose a partial contour.
-fn subpath_to_line_segments(points: &[PathCmd], closed: bool, flat: Flat) -> Result<Vec<P>, &'static str> {
+fn subpath_to_line_segments(
+    points: &[PathCmd],
+    closed: bool,
+    flat: Flat,
+) -> Result<Vec<P>, &'static str> {
     let mut segs: Vec<P> = Vec::new();
+    memory::reserve(&mut segs, points.len())?;
     let mut cur: P = [0.0, 0.0];
     let mut first: P = [0.0, 0.0];
     let mut has_first = false;
@@ -3026,10 +2957,10 @@ fn subpath_to_line_segments(points: &[PathCmd], closed: bool, flat: Flat) -> Res
                     first = cur;
                     has_first = true;
                 }
-                segs.push(cur);
+                push_point(&mut segs, cur)?;
             }
             PathCmd::Line { x, y } => {
-                segs.push([*x, *y]);
+                push_point(&mut segs, [*x, *y])?;
                 cur = [*x, *y];
             }
             PathCmd::Curve { x, y, cp1, cp2 } => {
@@ -3051,10 +2982,6 @@ fn subpath_to_line_segments(points: &[PathCmd], closed: bool, flat: Flat) -> Res
                 large_arc,
                 sweep,
             } => {
-                if segs.len() > MAX_PATH_SEGMENTS {
-                    note_cap_hit();
-                    return Err(INCOMPLETE_PATH);
-                }
                 let arc = ArcParams {
                     rx: *rx,
                     ry: *ry,
@@ -3067,7 +2994,7 @@ fn subpath_to_line_segments(points: &[PathCmd], closed: bool, flat: Flat) -> Res
                 let beziers = arc_to_beziers(cur[0], cur[1], &arc);
                 if beziers.is_empty() {
                     // Degenerate arc → line to endpoint (:1031).
-                    segs.push([*x, *y]);
+                    push_point(&mut segs, [*x, *y])?;
                 } else {
                     for b in &beziers {
                         append_flat_endpoints((cur, b.cp1, b.cp2, b.end), flat, &mut segs)?;
@@ -3083,38 +3010,46 @@ fn subpath_to_line_segments(points: &[PathCmd], closed: bool, flat: Flat) -> Res
     if closed && segs.len() > 2 && has_first {
         let last = segs[segs.len() - 1];
         if last[0] != first[0] || last[1] != first[1] {
-            segs.push(first);
+            push_point(&mut segs, first)?;
         }
     }
     Ok(segs)
 }
 
 fn append_flat_endpoints(curve: Cubic, flat: Flat, out: &mut Vec<P>) -> Result<(), &'static str> {
-    let complete = visit_flat_cubics(curve, 0, flat, &mut |(_, _, _, end), _| {
-        if out.len() >= MAX_PATH_SEGMENTS { return false; }
-        out.push(end);
-        true
-    });
-    if !complete {
-        note_cap_hit();
-        return Err(INCOMPLETE_PATH);
-    }
-    Ok(())
+    visit_flat_cubics(curve, false, flat, &mut |(_, _, _, end), _| push_point(out, end))
 }
 
-// Each leaf is one drawing chord. Dashes also need the controls to measure
-// the arc distance along that leaf. Stop when the destination reaches its cap.
+// Subdivide until the chord meets the distance and outer-stroke turn bounds.
+// If the midpoint arithmetic can no longer subdivide, report the precision limit.
 fn visit_flat_cubics(
-    curve: Cubic, depth: u32, flat: Flat, emit: &mut impl FnMut(Cubic, u32) -> bool,
-) -> bool {
+    curve: Cubic,
+    split: bool,
+    flat: Flat,
+    emit: &mut impl FnMut(Cubic, bool) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let (a, b, c, d) = curve;
-    if depth >= MAX_RECURSION_DEPTH || (cubic_deviation(a, b, c, d) <= flat.dist
-        && flat.turn.is_none_or(|limit| control_turn(a, b, c, d) <= limit))
+    if !split
+        && [a, b, c, d]
+            .iter()
+            .flatten()
+            .any(|v| !(*v as f32).is_finite())
     {
-        return emit(curve, depth);
+        return Err("non-finite path coordinate");
+    }
+    if cubic_deviation(a, b, c, d) <= flat.dist
+        && flat
+            .turn
+            .is_none_or(|limit| control_turn(a, b, c, d) <= limit)
+    {
+        return emit(curve, split);
     }
     let (left, right) = split_cubic(a, b, c, d, 0.5);
-    visit_flat_cubics(left, depth + 1, flat, emit) && visit_flat_cubics(right, depth + 1, flat, emit)
+    if left == curve || right == curve {
+        return Err("coordinate precision cannot represent the requested curve tolerance");
+    }
+    visit_flat_cubics(left, true, flat, emit)?;
+    visit_flat_cubics(right, true, flat, emit)
 }
 
 /// Total turn of a cubic's control polygon (an upper bound on its tangent's turn).
@@ -3255,26 +3190,46 @@ fn simplify_polyline(points: Vec<P>, tol: f64) -> Vec<P> {
 }
 
 /// A zero determinant removes no signed area, including on a retraced edge.
-fn remove_collinear(points: Vec<P>) -> Vec<P> {
-    if points.len() < 4 {
+fn remove_collinear(mut points: Vec<P>) -> Vec<P> {
+    let count = points.len();
+    if count < 4 {
         return points;
     }
-    let mut result = points;
-    let mut i = 0usize;
-    while result.len() >= 4 && i < result.len() {
-        let n = result.len();
-        let prev = result[(i + n - 1) % n];
-        let curr = result[i];
-        let next = result[(i + 1) % n];
+    let collinear = |prev: P, curr: P, next: P| {
         let area2 =
             (curr[0] - prev[0]) * (next[1] - prev[1]) - (curr[1] - prev[1]) * (next[0] - prev[0]);
-        if area2 == 0.0 {
-            result.remove(i);
-            continue;
+        area2 == 0.0
+    };
+    let mut end = 0;
+    for read in 0..count {
+        let next = points[read];
+        while end >= 2
+            && end + count - read > 3
+            && collinear(points[end - 2], points[end - 1], next)
+        {
+            end -= 1;
         }
-        i += 1;
+        points[end] = next;
+        end += 1;
     }
-    result
+
+    // The stack handled the open sequence. Close it by consuming either
+    // end when its neighbours across the seam now make it redundant.
+    let mut start = 0;
+    while end - start > 3 {
+        if collinear(points[end - 1], points[start], points[start + 1]) {
+            start += 1;
+        } else if collinear(points[end - 2], points[end - 1], points[start]) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if start != 0 {
+        points.copy_within(start..end, 0);
+    }
+    points.truncate(end - start);
+    points
 }
 
 /// `contourArea` (:768-775) — signed shoelace / 2.
@@ -3314,16 +3269,27 @@ fn calc_bounds(points: &[P]) -> [f64; 4] {
 // Stroke (:1393-1911)
 // ---------------------------------------------------------------------------
 
+/// Reserve complete triangles, checking the logical draw's index range before allocating.
+fn reserve_stroke(tris: &mut Vec<f64>, triangles: usize) -> Result<(), &'static str> {
+    let floats = triangles.checked_mul(6).ok_or(memory::EXHAUSTED)?;
+    if tris.len().saturating_add(floats) / 2 > INDEXED_VERTICES {
+        return Err("stroke exceeds the 32-bit draw vertex range");
+    }
+    memory::reserve(tris, floats)
+}
+
 /// `generateStrokeGeometry` (:1393-1595). Returns (triangle stream, bounds).
 fn generate_stroke_geometry<'a>(
-    contours: impl Iterator<Item = Contour<'a>>,
+    contours: impl Iterator<Item = (Contour<'a>, Option<StrokeWindow>)>,
     stroke_width: f64,
     line_cap: LineCap,
     line_join: LineJoin,
     stroke_align: StrokeAlign,
-) -> (Vec<f64>, [f64; 4]) {
+    stroke_uv: bool,
+    mut generated_uv: Option<&mut Vec<f32>>,
+) -> Result<(Vec<f64>, [f64; 4]), String> {
     if stroke_width <= 0.0 {
-        return (Vec::new(), [0.0; 4]);
+        return Ok((Vec::new(), [0.0; 4]));
     }
     let mut tris: Vec<f64> = Vec::new();
     let mut bounds = [
@@ -3332,7 +3298,7 @@ fn generate_stroke_geometry<'a>(
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
-    for Contour { points: sp, closed } in contours {
+    for (Contour { points: sp, closed }, window) in contours {
         if sp.len() < 2 && !closed {
             continue;
         }
@@ -3345,236 +3311,362 @@ fn generate_stroke_geometry<'a>(
         // Zoomed out, a stroke no wider than the tolerance (no turn limit) drops the centreline vertices the half
         // pixel can't see, as fills do (`fill_path_at`): curves flatten to half the tolerance, the polyline
         // simplifies to the other half.
-        let simplify = !LEGACY.with(std::cell::Cell::get)
-            && flatten_band() < 0
-            && Flat::stroke(reach).turn.is_none();
-        let segments = if simplify {
+        let simplify =
+            super::curve_quality::current_band() < 0 && Flat::stroke(reach).turn.is_none();
+        let mut segments = if simplify {
             let half_tol = flatness_tolerance() * 0.5;
             simplify_polyline(
-                match subpath_to_line_segments(sp, closed, Flat { dist: half_tol, turn: None }) {
-                    Ok(s) => s,
-                    Err(_) => return (Vec::new(), [0.0; 4]),
-                },
+                subpath_to_line_segments(
+                    sp,
+                    closed,
+                    Flat {
+                        dist: half_tol,
+                        turn: None,
+                    },
+                )?,
                 half_tol,
             )
         } else {
-            match subpath_to_line_segments(sp, closed, Flat::stroke(reach)) {
-                Ok(s) => s,
-                Err(_) => return (Vec::new(), [0.0; 4]),
-            }
+            subpath_to_line_segments(sp, closed, Flat::stroke(reach))?
         };
-        if segments.is_empty() {
-            continue;
-        }
-        let center = segments[0];
-        if segments.last() == Some(&center) && segments.iter().all(|&point| point == center) {
-            // A zero-length segment (including an explicit close) has a cap shape without a tangent.
-            // A lone move was skipped above, and a nonzero segment takes the ordinary route.
-            if line_cap != LineCap::Butt {
-                let half = stroke_width / 2.0;
-                let [x, y] = center;
-                let cap_bounds = [x - half, y - half, x + half, y + half];
-                if line_cap == LineCap::Square {
-                    let [left, top, right, bottom] = cap_bounds;
-                    tris.extend_from_slice(&[
-                        left, top, right, top, left, bottom,
-                        left, bottom, right, top, right, bottom,
-                    ]);
-                } else {
-                    let sweep = std::f64::consts::TAU;
-                    let count = round_arc_segments(half, sweep, 20).next_multiple_of(4);
-                    let point = |i| {
-                        let (sin, cos) = (sweep * (i % count) as f64 / count as f64).sin_cos();
-                        [x + half * cos, y + half * sin]
-                    };
-                    for i in 0..count {
-                        tris.extend_from_slice(&center);
-                        tris.extend_from_slice(&point(i));
-                        tris.extend_from_slice(&point(i + 1));
-                    }
-                }
-                bounds = union_bounds(bounds, cap_bounds);
-            }
-            continue;
-        }
-        let mut effective: Vec<P> = segments.clone();
-        let mut is_closed_loop = false;
-        if closed && segments.len() > 2 {
-            let first = segments[0];
-            let last = segments[segments.len() - 1];
-            if first[0] == last[0] && first[1] == last[1] {
-                effective.pop();
-                is_closed_loop = true;
-            }
-        }
-
-        // Align as asymmetric side offsets (:1444-1476); closed contours only.
-        let half = stroke_width / 2.0;
-        let mut left_off = half;
-        let mut right_off = half;
-        if is_closed_loop && stroke_align != StrokeAlign::Center {
-            let exterior_is_left = contour_area(&effective) < 0.0;
-            let band_on_left = if stroke_align == StrokeAlign::Outside {
-                exterior_is_left
-            } else {
-                !exterior_is_left
-            };
-            left_off = if band_on_left { stroke_width } else { 0.0 };
-            right_off = if band_on_left { 0.0 } else { stroke_width };
-        }
-
-        let (left, right) =
-            generate_stroke_offsets(&effective, left_off, right_off, is_closed_loop, line_join);
-        if left.len() < 2 || right.len() < 2 {
-            continue;
-        }
-        let mut left = left;
-        let mut right = right;
-        if !is_closed_loop && line_cap == LineCap::Square {
-            apply_square_caps(&mut left, &mut right, &effective, half);
-        }
-
-        let segment_count = left.len();
-        for i in 0..segment_count {
-            let next_i = if i + 1 >= segment_count {
-                if is_closed_loop {
-                    0
-                } else {
-                    break;
-                }
-            } else {
-                i + 1
-            };
-            tris.extend_from_slice(&[
-                left[i][0],
-                left[i][1],
-                right[i][0],
-                right[i][1],
-                left[next_i][0],
-                left[next_i][1],
-            ]);
-            tris.extend_from_slice(&[
-                right[i][0],
-                right[i][1],
-                right[next_i][0],
-                right[next_i][1],
-                left[next_i][0],
-                left[next_i][1],
-            ]);
-        }
-
-        let mut bounds_points: Vec<P> = left.clone();
-        bounds_points.extend(right.iter().cloned());
-
-        // Round caps (:1520-1569) — 10-segment fans at 1×, finer as the zoom band needs (`round_arc_segments`).
-        if !is_closed_loop && line_cap == LineCap::Round {
-            let cap_segments = 10usize;
-            if let Some(start_t) = endpoint_tangent(&effective, true) {
-                let center = effective[0];
-                let outward = [-start_t[0], -start_t[1]];
-                let arc = round_cap_arc(center, left[0], right[0], outward, half, cap_segments);
-                if arc.len() >= 2 {
-                    bounds_points.extend(arc.iter().cloned());
-                    for i in 0..arc.len() - 1 {
-                        tris.extend_from_slice(&[
-                            center[0],
-                            center[1],
-                            arc[i][0],
-                            arc[i][1],
-                            arc[i + 1][0],
-                            arc[i + 1][1],
-                        ]);
-                    }
-                }
-            }
-            if let Some(end_t) = endpoint_tangent(&effective, false) {
-                let center = effective[effective.len() - 1];
-                let last = left.len() - 1;
-                let arc = round_cap_arc(center, left[last], right[last], end_t, half, cap_segments);
-                if arc.len() >= 2 {
-                    bounds_points.extend(arc.iter().cloned());
-                    for i in 0..arc.len() - 1 {
-                        tris.extend_from_slice(&[
-                            center[0],
-                            center[1],
-                            arc[i][0],
-                            arc[i][1],
-                            arc[i + 1][0],
-                            arc[i + 1][1],
-                        ]);
-                    }
-                }
-            }
-        }
-        bounds = union_bounds(bounds, calc_bounds(&bounds_points));
+        stroke_polyline(
+            &mut segments,
+            closed,
+            stroke_width,
+            line_cap,
+            line_join,
+            stroke_align,
+            stroke_uv,
+            &mut tris,
+            &mut bounds,
+            generated_uv.as_deref_mut(),
+            StrokeCoordinates { along: &[], window },
+        )?;
     }
 
     if tris.is_empty() {
-        return (Vec::new(), [0.0; 4]);
+        return Ok((Vec::new(), [0.0; 4]));
     }
-    (tris, bounds)
+    Ok((tris, bounds))
 }
 
-/// `getEndpointTangent` (:1614-1639).
-fn endpoint_tangent(segments: &[P], start: bool) -> Option<P> {
-    if segments.len() < 2 {
+/// Emit one flattened contour straight into its triangle stream.
+#[allow(clippy::too_many_arguments)]
+fn stroke_polyline(
+    segments: &mut Vec<P>,
+    closed: bool,
+    stroke_width: f64,
+    line_cap: LineCap,
+    line_join: LineJoin,
+    stroke_align: StrokeAlign,
+    stroke_uv: bool,
+    tris: &mut Vec<f64>,
+    bounds: &mut [f64; 4],
+    mut generated_uv: Option<&mut Vec<f32>>,
+    coordinates: StrokeCoordinates<'_>,
+) -> Result<(), String> {
+    segments.dedup();
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let center = segments[0];
+    if segments.len() == 1 {
+        // A zero-length segment (including an explicit close) has a cap shape without a tangent.
+        // A lone move was skipped above, and a nonzero segment takes the ordinary route.
+        if line_cap != LineCap::Butt {
+            let first = tris.len();
+            let half = stroke_width / 2.0;
+            let [x, y] = center;
+            let cap_bounds = [x - half, y - half, x + half, y + half];
+            if line_cap == LineCap::Square {
+                let [left, top, right, bottom] = cap_bounds;
+                reserve_stroke(tris, 2)?;
+                tris.extend_from_slice(&[
+                    left, top, right, top, left, bottom, left, bottom, right, top, right, bottom,
+                ]);
+            } else {
+                let sweep = std::f64::consts::TAU;
+                let count = round_arc_segments(half, sweep, 20)?.next_multiple_of(4);
+                reserve_stroke(tris, count)?;
+                let point = |i| {
+                    let (sin, cos) = (sweep * (i % count) as f64 / count as f64).sin_cos();
+                    [x + half * cos, y + half * sin]
+                };
+                for i in 0..count {
+                    tris.extend_from_slice(&center);
+                    tris.extend_from_slice(&point(i));
+                    tris.extend_from_slice(&point(i + 1));
+                }
+            }
+            *bounds = union_bounds(*bounds, cap_bounds);
+            if let Some(uv) = generated_uv {
+                memory::reserve(uv, tris.len() - first)?;
+                for p in tris[first..].chunks_exact(2) {
+                    uv.extend([0.0, ((p[1] - y) / stroke_width + 0.5) as f32]);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut effective = segments.as_slice();
+    let mut is_closed_loop = false;
+    if closed && effective.len() > 2 {
+        let first = effective[0];
+        let last = effective[effective.len() - 1];
+        if first[0] == last[0] && first[1] == last[1] {
+            effective = &effective[..effective.len() - 1];
+            is_closed_loop = true;
+        }
+    }
+
+    // Align as asymmetric side offsets (:1444-1476); closed contours only.
+    let half = stroke_width / 2.0;
+    let mut left_off = half;
+    let mut right_off = half;
+    if is_closed_loop && stroke_align != StrokeAlign::Center {
+        let exterior_is_left = contour_area(&effective) < 0.0;
+        let band_on_left = if stroke_align == StrokeAlign::Outside {
+            exterior_is_left
+        } else {
+            !exterior_is_left
+        };
+        left_off = if band_on_left { stroke_width } else { 0.0 };
+        right_off = if band_on_left { 0.0 } else { stroke_width };
+    }
+
+    let mut sections = Vec::new();
+    let section_map = generated_uv.is_some().then_some(&mut sections);
+    let (left, right) = generate_stroke_offsets(
+        effective, left_off, right_off, is_closed_loop, line_join, section_map,
+    )?;
+    let mut distance = Vec::new();
+    let mut length = 0.0;
+    if generated_uv.is_some() && coordinates.along.is_empty() {
+        memory::reserve(&mut distance, effective.len())?;
+        distance.push(0.0);
+        for pair in effective.windows(2) {
+            length += stroke_direction(pair[0], pair[1]).ok_or("non-finite stroke direction")?.1;
+            distance.push(length);
+        }
+        if is_closed_loop {
+            length += stroke_direction(*effective.last().unwrap(), center)
+                .ok_or("non-finite stroke direction")?.1;
+        }
+    }
+    if left.len() < 2 || right.len() < 2 {
+        return Ok(());
+    }
+    let mut left = left;
+    let mut right = right;
+    if !is_closed_loop && line_cap == LineCap::Square {
+        if stroke_uv {
+            memory::reserve(&mut left, 2)?;
+            memory::reserve(&mut right, 2)?;
+        }
+        apply_square_caps(&mut left, &mut right, effective, half, stroke_uv);
+        if generated_uv.is_some() {
+            memory::reserve(&mut sections, 2)?;
+            sections.insert(0, 0);
+            sections.push(effective.len() - 1);
+        }
+    }
+
+    let along = |i: usize| {
+        if !coordinates.along.is_empty() {
+            return coordinates.along[i] as f32;
+        }
+        let fraction = distance[i] / length;
+        coordinates.window.map_or(fraction, |window| window.along(fraction)) as f32
+    };
+    let segment_count = left.len();
+    reserve_stroke(tris, 2 * (segment_count - usize::from(!is_closed_loop)))?;
+    for i in 0..segment_count {
+        let next_i = if i + 1 >= segment_count {
+            if is_closed_loop {
+                0
+            } else {
+                break;
+            }
+        } else {
+            i + 1
+        };
+        tris.extend_from_slice(&[
+            left[i][0],
+            left[i][1],
+            right[i][0],
+            right[i][1],
+            left[next_i][0],
+            left[next_i][1],
+        ]);
+        tris.extend_from_slice(&[
+            right[i][0],
+            right[i][1],
+            right[next_i][0],
+            right[next_i][1],
+            left[next_i][0],
+            left[next_i][1],
+        ]);
+        if let Some(uv) = generated_uv.as_deref_mut() {
+            let section = |j| {
+                let displacement = if !is_closed_loop && line_cap == LineCap::Square {
+                    if j == 0 { -half } else if j + 1 == segment_count { half } else { 0.0 }
+                } else { 0.0 };
+                coordinates.project_cap(along(sections[j]), displacement)
+            };
+            let start = section(i);
+            let end = if is_closed_loop && next_i == 0 { 1.0 } else { section(next_i) };
+            push_stroke_uv(uv, [start, start, end], [1.0, 0.0, 1.0])?;
+            push_stroke_uv(uv, [start, end, end], [0.0, 0.0, 1.0])?;
+        }
+    }
+
+    *bounds = union_bounds(
+        *bounds,
+        union_bounds(calc_bounds(&left), calc_bounds(&right)),
+    );
+
+    // Round caps (:1520-1569) — 10-segment fans at 1×, finer as the zoom band needs (`round_arc_segments`).
+    if !is_closed_loop && line_cap == LineCap::Round {
+        let cap_segments = 10usize;
+        if let Some(start_t) = endpoint_tangent(effective, true) {
+            let center = effective[0];
+            let outward = [-start_t[0], -start_t[1]];
+            let arc = round_cap_arc(center, left[0], right[0], outward, half, cap_segments)?;
+            if arc.len() >= 2 {
+                *bounds = union_bounds(*bounds, calc_bounds(&arc));
+                reserve_stroke(tris, arc.len() - 1)?;
+                for i in 0..arc.len() - 1 {
+                    tris.extend_from_slice(&[
+                        center[0],
+                        center[1],
+                        arc[i][0],
+                        arc[i][1],
+                        arc[i + 1][0],
+                        arc[i + 1][1],
+                    ]);
+                    if let Some(uv) = generated_uv.as_deref_mut() {
+                        push_cap_uv(uv, along(0), center, start_t, [arc[i], arc[i + 1]], stroke_width, coordinates)?;
+                    }
+                }
+            }
+        }
+        if let Some(end_t) = endpoint_tangent(effective, false) {
+            let center = effective[effective.len() - 1];
+            let last = left.len() - 1;
+            let arc = round_cap_arc(center, left[last], right[last], end_t, half, cap_segments)?;
+            if arc.len() >= 2 {
+                *bounds = union_bounds(*bounds, calc_bounds(&arc));
+                reserve_stroke(tris, arc.len() - 1)?;
+                for i in 0..arc.len() - 1 {
+                    tris.extend_from_slice(&[
+                        center[0],
+                        center[1],
+                        arc[i][0],
+                        arc[i][1],
+                        arc[i + 1][0],
+                        arc[i + 1][1],
+                    ]);
+                    if let Some(uv) = generated_uv.as_deref_mut() {
+                        push_cap_uv(uv, along(effective.len() - 1), center, end_t, [arc[i], arc[i + 1]], stroke_width, coordinates)?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn push_stroke_uv(uv: &mut Vec<f32>, mut along: [f32; 3], across: [f32; 3]) -> Result<(), &'static str> {
+    let lo = along[0].min(along[1]).min(along[2]);
+    let hi = along[0].max(along[1]).max(along[2]);
+    if lo < 0.0 || hi > 1.0 {
+        // Encode the unwrapped range on all three vertices. A positive
+        // integer shift also handles a cap extending across distance zero.
+        let shift = (-lo).ceil().max(0.0);
+        along = along.map(|u| -(u + shift));
+    }
+    memory::reserve(uv, 6)?;
+    for (u, v) in along.into_iter().zip(across) {
+        uv.extend([u, v]);
+    }
+    Ok(())
+}
+
+fn push_cap_uv(
+    uv: &mut Vec<f32>, along: f32, center: P, tangent: P, edge: [P; 2], width: f64,
+    coordinates: StrokeCoordinates<'_>,
+) -> Result<(), &'static str> {
+    let projected = edge.map(|p| {
+        let delta = [p[0] - center[0], p[1] - center[1]];
+        let across = (0.5 + (tangent[0] * delta[1] - tangent[1] * delta[0]) / width).clamp(0.0, 1.0) as f32;
+        let along = coordinates.project_cap(along, tangent[0] * delta[0] + tangent[1] * delta[1]);
+        (along, across)
+    });
+    push_stroke_uv(uv, [along, projected[0].0, projected[1].0], [0.5, projected[0].1, projected[1].1])
+}
+
+/// Unit direction and leg length between distinct stroke vertices.
+fn stroke_direction(from: P, to: P) -> Option<(P, f64)> {
+    let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+    let length = dx.hypot(dy);
+    if length.is_normal() {
+        return Some(([dx / length, dy / length], length));
+    }
+    // Renormalize when the actual length is subnormal or overflows.
+    // Scaling first gives a norm in [1, sqrt(2)].
+    let scale = dx.abs().max(dy.abs());
+    if scale == 0.0 || !dx.is_finite() || !dy.is_finite() {
         return None;
     }
-    if start {
-        let p0 = segments[0];
-        for s in segments.iter().skip(1) {
-            let dx = s[0] - p0[0];
-            let dy = s[1] - p0[1];
-            let len = dx.hypot(dy);
-            if len > EPS {
-                return Some([dx / len, dy / len]);
-            }
-        }
-        None
-    } else {
-        let pn = segments[segments.len() - 1];
-        for s in segments.iter().rev().skip(1) {
-            let dx = pn[0] - s[0];
-            let dy = pn[1] - s[1];
-            let len = dx.hypot(dy);
-            if len > EPS {
-                return Some([dx / len, dy / len]);
-            }
-        }
-        None
-    }
+    let [x, y] = [dx / scale, dy / scale];
+    let norm = x.hypot(y);
+    Some(([x / norm, y / norm], length))
 }
 
-/// `applySquareCaps` (:1641-1669).
-fn apply_square_caps(left: &mut [P], right: &mut [P], segments: &[P], offset: f64) {
-    if left.is_empty() || right.is_empty() {
-        return;
-    }
-    if let Some(t) = endpoint_tangent(segments, true) {
-        let (sx, sy) = (-t[0] * offset, -t[1] * offset);
-        left[0][0] += sx;
-        left[0][1] += sy;
-        right[0][0] += sx;
-        right[0][1] += sy;
-    }
-    if let Some(t) = endpoint_tangent(segments, false) {
-        let (ex, ey) = (t[0] * offset, t[1] * offset);
-        let li = left.len() - 1;
-        left[li][0] += ex;
-        left[li][1] += ey;
-        let ri = right.len() - 1;
-        right[ri][0] += ex;
-        right[ri][1] += ey;
+/// `getEndpointTangent` (:1614-1639). The polyline has no consecutive duplicates.
+fn endpoint_tangent(segments: &[P], start: bool) -> Option<P> {
+    let i = if start { 0 } else { segments.len() - 2 };
+    stroke_direction(segments[i], segments[i + 1]).map(|(direction, _)| direction)
+}
+
+/// Extend the end cross-sections. Stroke UV needs the original cross-sections
+/// too, so the clamped endpoint values interpolate over the caps separately.
+fn apply_square_caps(left: &mut Vec<P>, right: &mut Vec<P>, segments: &[P], offset: f64, stroke_uv: bool) {
+    let extend = |side: &mut Vec<P>, tangent: P, at_start| {
+        let i = if at_start { 0 } else { side.len() - 1 };
+        let direction = if at_start { -offset } else { offset };
+        let p = [side[i][0] + tangent[0] * direction, side[i][1] + tangent[1] * direction];
+        if !stroke_uv {
+            side[i] = p;
+        } else if at_start {
+            side.insert(0, p);
+        } else {
+            side.push(p);
+        }
+    };
+    for at_start in [true, false] {
+        if let Some(tangent) = endpoint_tangent(segments, at_start) {
+            extend(left, tangent, at_start);
+            extend(right, tangent, at_start);
+        }
     }
 }
 
 /// `generateRoundCapArcPoints` (:1671-1701).
-fn round_cap_arc(center: P, a: P, b: P, outward: P, radius: f64, segments: usize) -> Vec<P> {
+fn round_cap_arc(
+    center: P,
+    a: P,
+    b: P,
+    outward: P,
+    radius: f64,
+    segments: usize,
+) -> Result<Vec<P>, &'static str> {
     let start_angle = (a[1] - center[1]).atan2(a[0] - center[0]);
     let end_angle = (b[1] - center[1]).atan2(b[0] - center[0]);
     let mut delta = normalize_angle(end_angle - start_angle);
     if delta.abs() < EPS {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mid_angle = start_angle + delta * 0.5;
     let mid_dot = mid_angle.cos() * outward[0] + mid_angle.sin() * outward[1];
@@ -3586,8 +3678,9 @@ fn round_cap_arc(center: P, a: P, b: P, outward: P, radius: f64, segments: usize
             delta + two_pi
         };
     }
-    let segments = round_arc_segments(radius, delta, segments);
-    let mut pts = Vec::with_capacity(segments + 1);
+    let segments = round_arc_segments(radius, delta, segments)?;
+    let mut pts = Vec::new();
+    memory::reserve(&mut pts, segments + 1)?;
     for i in 0..=segments {
         let t = i as f64 / segments as f64;
         let angle = start_angle + delta * t;
@@ -3596,7 +3689,7 @@ fn round_cap_arc(center: P, a: P, b: P, outward: P, radius: f64, segments: usize
             center[1] + angle.sin() * radius,
         ]);
     }
-    pts
+    Ok(pts)
 }
 
 /// `normalizeAngle` (:1600-1606).
@@ -3619,27 +3712,21 @@ fn round_join_segments(delta: f64) -> usize {
     (ceil.max(4.0).min(16.0)) as usize
 }
 
-/// Most segments one round cap or join takes (a 2048-unit radius at the finest band stays within it).
-const MAX_ARC_SEGMENTS: usize = 4096;
-
 /// Segments for a round cap or join of `radius` turning `sweep` radians: at least `legacy` (the TS
 /// port's fixed count, what 1× thin strokes draw), and enough that each chord sags at most a quarter
 /// of the band's flatness tolerance — a quarter of a device pixel or less anywhere in the zoom band,
 /// so a cap or join stays round at any zoom or export scale.
-fn round_arc_segments(radius: f64, sweep: f64, legacy: usize) -> usize {
-    if LEGACY.with(std::cell::Cell::get) || !(radius > 0.0) || !sweep.is_finite() {
-        return legacy;
-    }
+fn round_arc_segments(radius: f64, sweep: f64, legacy: usize) -> Result<usize, &'static str> {
     let tol = flatness_tolerance() * 0.25;
     if radius <= tol {
-        return legacy;
+        return Ok(legacy);
     }
-    let step = 2.0 * (1.0 - tol / radius).acos();
+    let step = 4.0 * (0.5 * tol / radius).sqrt().asin();
     let n = (sweep.abs() / step).ceil();
-    if !n.is_finite() {
-        return legacy;
+    if !n.is_finite() || n > (INDEXED_VERTICES / 3) as f64 {
+        return Err("round stroke exceeds the 32-bit draw vertex range");
     }
-    (n as usize).clamp(legacy, MAX_ARC_SEGMENTS.max(legacy))
+    Ok((n as usize).max(legacy))
 }
 
 /// `padPoints` (:1703-1709).
@@ -3660,13 +3747,16 @@ fn generate_stroke_offsets(
     right_offset: f64,
     closed: bool,
     line_join: LineJoin,
-) -> (Vec<P>, Vec<P>) {
+    mut sections: Option<&mut Vec<usize>>,
+) -> Result<(Vec<P>, Vec<P>), &'static str> {
     let mut left: Vec<P> = Vec::new();
     let mut right: Vec<P> = Vec::new();
     if segments.is_empty() {
-        return (left, right);
+        return Ok((left, right));
     }
     let n = segments.len();
+    memory::reserve(&mut left, n)?;
+    memory::reserve(&mut right, n)?;
     for i in 0..n {
         let curr = segments[i];
         if !closed && (i == 0 || i == n - 1) {
@@ -3677,56 +3767,19 @@ fn generate_stroke_offsets(
                     right.push([curr[0] - nx * right_offset, curr[1] - ny * right_offset]);
                 }
                 None => {
-                    left.push(curr);
-                    right.push(curr);
+                    return Err("non-finite stroke direction");
                 }
+            }
+            if let Some(sections) = sections.as_deref_mut() {
+                push_point(sections, i)?;
             }
             continue;
         }
 
-        let mut prev = segments[(i + n - 1) % n];
-        let mut next = segments[(i + 1) % n];
-        let mut dx1 = curr[0] - prev[0];
-        let mut dy1 = curr[1] - prev[1];
-        let mut len1 = dx1.hypot(dy1);
-        let mut dx2 = next[0] - curr[0];
-        let mut dy2 = next[1] - curr[1];
-        let mut len2 = dx2.hypot(dy2);
-
-        // A closed contour can search across its seam. An open join with
-        // no usable leg on one side inherits the tangent of its other leg.
-        let back = if closed { n - 1 } else { i };
-        let ahead = if closed { n - 1 } else { n - 1 - i };
-        for j in 2..=back {
-            if len1 > EPS { break; }
-            prev = segments[(i + n - j) % n];
-            dx1 = curr[0] - prev[0];
-            dy1 = curr[1] - prev[1];
-            len1 = dx1.hypot(dy1);
-        }
-        for j in 2..=ahead {
-            if len2 > EPS { break; }
-            next = segments[(i + j) % n];
-            dx2 = next[0] - curr[0];
-            dy2 = next[1] - curr[1];
-            len2 = dx2.hypot(dy2);
-        }
-        if len1 <= EPS && len2 <= EPS {
-            left.push(curr);
-            right.push(curr);
-            continue;
-        }
-
-        let dir1 = if len1 > EPS {
-            [dx1 / len1, dy1 / len1]
-        } else {
-            [dx2 / len2, dy2 / len2]
-        };
-        let dir2 = if len2 > EPS {
-            [dx2 / len2, dy2 / len2]
-        } else {
-            dir1
-        };
+        let (dir1, len1) = stroke_direction(segments[(i + n - 1) % n], curr)
+            .ok_or("non-finite stroke direction")?;
+        let (dir2, len2) = stroke_direction(curr, segments[(i + 1) % n])
+            .ok_or("non-finite stroke direction")?;
         let cross = dir1[0] * dir2[1] - dir1[1] * dir2[0];
 
         // Collapsed-side shortcut (:1795-1807).
@@ -3742,7 +3795,7 @@ fn generate_stroke_offsets(
                 line_join,
                 cross,
                 len1.min(len2),
-            )
+            )?
         };
         let mut right_join = if right_offset <= 0.0 {
             vec![curr]
@@ -3756,15 +3809,25 @@ fn generate_stroke_offsets(
                 line_join,
                 cross,
                 len1.min(len2),
-            )
+            )?
         };
         let target = left_join.len().max(right_join.len());
+        let left_pad = target - left_join.len();
+        let right_pad = target - right_join.len();
+        memory::reserve(&mut left_join, left_pad)?;
+        memory::reserve(&mut right_join, right_pad)?;
+        memory::reserve(&mut left, target)?;
+        memory::reserve(&mut right, target)?;
         pad_points(&mut left_join, target);
         pad_points(&mut right_join, target);
+        if let Some(sections) = sections.as_deref_mut() {
+            memory::reserve(sections, target)?;
+            sections.extend(std::iter::repeat_n(i, target));
+        }
         left.extend(left_join);
         right.extend(right_join);
     }
-    (left, right)
+    Ok((left, right))
 }
 
 /// `computeJoinPoints` (:1820-1910).
@@ -3779,7 +3842,7 @@ fn compute_join_points(
     cross: f64,
     // The shorter adjacent leg: how far along a leg the inner crossing may lie.
     leg_room: f64,
-) -> Vec<P> {
+) -> Result<Vec<P>, &'static str> {
     let m = if left_side { 1.0 } else { -1.0 };
     let n1 = [-dir1[1] * m, dir1[0] * m];
     let n2 = [-dir2[1] * m, dir2[0] * m];
@@ -3792,7 +3855,7 @@ fn compute_join_points(
     let mut my = n1[1] + n2[1];
     let mlen = mx.hypot(my);
     if mlen <= EPS {
-        return vec![p1];
+        return Ok(vec![p1]);
     }
     mx /= mlen;
     my /= mlen;
@@ -3815,18 +3878,18 @@ fn compute_join_points(
     // vertex (the pivot) — the legs' own quads then cover the corner. The old
     // clamp to 4 × offset left a notch at sharp inner corners.
     if !is_convex {
-        let along = (raw_miter * raw_miter - offset * offset).max(0.0).sqrt();
-        if raw_miter.is_finite() && along <= leg_room + EPS {
-            return vec![[curr[0] + mx * raw_miter, curr[1] + my * raw_miter]];
+        let along = raw_miter * ((1.0 - dot) / 2.0).max(0.0).sqrt();
+        if raw_miter.is_finite() && along <= leg_room * (1.0 + EPS) {
+            return Ok(vec![[curr[0] + mx * raw_miter, curr[1] + my * raw_miter]]);
         }
         // Known limit: past a short leg the legs' own quads overlap near the
         // vertex (a 20° apex with 12-unit legs at width 14 double-covers ~60 %
         // of the join area) — as the old clamped inner point did. Opaque
         // strokes are unaffected; a translucent one can darken there.
-        return vec![p1, curr, p2];
+        return Ok(vec![p1, curr, p2]);
     }
 
-    match line_join {
+    Ok(match line_join {
         LineJoin::Miter => {
             if exceeds {
                 vec![p1, p2]
@@ -3840,10 +3903,11 @@ fn compute_join_points(
             let end_angle = n2[1].atan2(n2[0]);
             let delta = normalize_angle(end_angle - start_angle);
             if delta.abs() < EPS {
-                return vec![p1];
+                return Ok(vec![p1]);
             }
-            let segs = round_arc_segments(offset.abs(), delta, round_join_segments(delta));
-            let mut pts = Vec::with_capacity(segs + 1);
+            let segs = round_arc_segments(offset.abs(), delta, round_join_segments(delta))?;
+            let mut pts = Vec::new();
+            memory::reserve(&mut pts, segs + 1)?;
             for i in 0..=segs {
                 let t = i as f64 / segs as f64;
                 let angle = start_angle + delta * t;
@@ -3854,7 +3918,7 @@ fn compute_join_points(
             }
             pts
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -3901,15 +3965,17 @@ mod trim_tests {
             line(99.9999999, 100.),
         ];
         let (_, bounds) = generate_stroke_geometry(
-            PathContours::new(&pts, false).iter(),
+            PathContours::new(&pts, false).iter().map(|c| (c, None)),
             10.,
             LineCap::Butt,
             LineJoin::Miter,
             StrokeAlign::Center,
-        );
-        // The endpoint tangent includes the authored 1e-7 lateral displacement.
-        // At the precision of the emitted positions the butt cap ends at y=100.
-        assert_eq!(bounds[3] as f32, 100., "bounds {bounds:?}");
+            false,
+            None,
+        )
+        .unwrap();
+        // The final lateral leg has a vertical butt cap, even at this length.
+        assert_eq!(bounds[3], 105., "bounds {bounds:?}");
     }
 
     #[test]
@@ -3923,12 +3989,15 @@ mod trim_tests {
                 .find(|c| xy(c.points.last().unwrap()).1 > 0.)
                 .unwrap();
             let (tris, _) = generate_stroke_geometry(
-                std::iter::once(run),
+                std::iter::once((run, None)),
                 width,
                 LineCap::Butt,
                 LineJoin::Miter,
                 StrokeAlign::Center,
-            );
+                false,
+                None,
+            )
+            .unwrap();
             let area: f64 = tris
                 .chunks_exact(6)
                 .map(|v| {
@@ -4010,14 +4079,32 @@ mod trim_tests {
 
     fn apply_trim_to_path(points: &[PathCmd], closed: bool, trim: TrimParams) -> Vec<PathCmd> {
         let [ordinary, _] = trim_contours(PathContours::new(points, closed), trim, false);
-        ordinary
+        ordinary.into_iter().flat_map(|c| c.commands).collect()
     }
 
     fn apply_dash_to_path(
-        points: &[PathCmd], dash: &[f64], width: f64, closed: bool, offset: f64,
+        points: &[PathCmd],
+        dash: &[f64],
+        width: f64,
+        closed: bool,
+        offset: f64,
     ) -> Result<DashedStroke, String> {
-        dash_contours(PathContours::new(points, closed).iter().map(|c| (c, false)), ContourDash::Static(dash), width, offset)
-            .map(|[ordinary, _]| ordinary)
+        let mut result = DashedStroke::default();
+        let mut last = None;
+        let mut begin = 0;
+        dash_contours(PathContours::new(points, closed).iter().map(|c| (c, false, None)), ContourDash::Static(dash), width, offset, LineCap::Butt, false,
+            |id,_,closed,head,points,_| {
+                if last != Some(id) { begin=result.open.len(); last=Some(id); }
+                let target=if closed { &mut result.closed } else { &mut result.open };
+                let mark=target.len();
+                for (i,p) in points[..points.len()-usize::from(closed)].iter().enumerate() {
+                    target.push(if i==0 { mv(p[0],p[1]) } else { line(p[0],p[1]) });
+                }
+                if head { let count=target.len()-mark; target[begin..].rotate_right(count); }
+                Ok(())
+            },
+        )?;
+        Ok(result)
     }
 
     #[test]
@@ -4243,8 +4330,11 @@ mod trim_tests {
         ];
         let curve = path_points_to_segments(&cmds, false);
         for dist in [4., 0.5, 0.01] {
-            let pieces = flatten_path_segments(&curve, Flat { dist, turn: None });
-            let tip = pieces.iter().map(|s| seg_end(&s.seg)[0]).fold(0.0, f64::max);
+            let pieces = flatten_path_segments(&curve, Flat { dist, turn: None }).unwrap();
+            let tip = pieces
+                .iter()
+                .map(|s| seg_end(&s.seg)[0])
+                .fold(0.0, f64::max);
             assert!((tip - 50.).abs() < 1e-10, "tip at {tip}");
             assert!((pieces.iter().map(|s| s.arc_length).sum::<f64>() - curve[0].arc_length).abs() < 1e-10);
         }
@@ -4406,27 +4496,238 @@ mod trim_tests {
 mod stroke_cap_tests {
     use super::*;
 
+    use super::banded_fill_tests::coverage;
+
+    fn stroke_triangles(geometry: OracleGeometry) -> Vec<f64> {
+        geometry
+            .positions
+            .chunks_exact(2)
+            .zip(geometry.vertex_types)
+            .filter(|(_, kind)| *kind == 1.0)
+            .flat_map(|(vertex, _)| vertex.iter().copied().map(f64::from))
+            .collect()
+    }
+
+    fn square() -> Vec<PathCmd> {
+        vec![
+            PathCmd::Move { x: 0.0, y: 0.0 },
+            PathCmd::Line { x: 100.0, y: 0.0 },
+            PathCmd::Line { x: 100.0, y: 100.0 },
+            PathCmd::Line { x: 0.0, y: 100.0 },
+        ]
+    }
+
+    fn dashed_square(pattern: Option<&[f64]>) -> Vec<f64> {
+        stroke_triangles(tessellate_combined_oracle(
+            &square(),
+            2.0,
+            true,
+            None,
+            pattern,
+            0.0,
+            LineCap::Square,
+            LineJoin::Miter,
+            FillRule::NonZero,
+            StrokeAlign::Center,
+        ))
+    }
+
+    fn dash_runs(points: &[PathCmd], pattern: &[f64], closed: bool) -> Vec<(bool, Vec<P>)> {
+        let mut runs = Vec::new();
+        dash_contours(
+            PathContours::new(points, closed).iter().map(|c| (c, false, None)),
+            ContourDash::Static(pattern),
+            2.0,
+            0.0,
+            LineCap::Butt,
+            false,
+            |_, _, looped, _, points, _| {
+                runs.push((looped, points.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        runs
+    }
+
     #[test]
-    fn incomplete_curves_are_refused_at_every_zoom() {
+    fn closed_square_stitches_the_wrapping_dash_through_the_seam() {
+        let pattern = [150.0, 30.0];
+        let mut path = square();
+        let runs = dash_runs(&path, &pattern, true);
+        assert_eq!(runs.len(), 2);
+        assert!(runs.contains(&(false, vec![[0., 40.], [0., 0.], [100., 0.], [100., 50.]])));
+        path.push(PathCmd::Line { x: 0.0, y: 0.0 });
+        let open = dash_runs(&path, &pattern, false);
+        assert_eq!(open.len(), 3);
+        assert_eq!(open[0].1.first(), Some(&[0., 0.]));
+        assert_eq!(open[2].1.last(), Some(&[0., 0.]));
+
+        let tris = dashed_square(Some(&pattern));
+        for p in [[-0.72, -0.79], [0.25, 40.7], [100.2, 50.75]] {
+            // One miter at the seam, and one square cap at each dash end.
+            assert_eq!(coverage(&tris, p), 1, "{p:?}");
+        }
+        for p in [[0.25, 41.25], [100.2, 51.25]] {
+            assert_eq!(coverage(&tris, p), 0, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_dash_longer_than_the_contour_is_one_closed_piece() {
+        let pattern = [1000.0, 10.0];
+        assert_eq!(
+            dash_runs(&square(), &pattern, true),
+            [(
+                true,
+                vec![[0., 0.], [100., 0.], [100., 100.], [0., 100.], [0., 0.]]
+            )]
+        );
+        let dashed = dashed_square(Some(&pattern));
+        assert_eq!(dashed, dashed_square(None));
+        assert_eq!(coverage(&dashed, [-0.72, -0.79]), 1);
+    }
+
+    #[test]
+    fn a_gap_at_the_seam_leaves_the_pieces_open() {
+        assert_eq!(
+            dash_runs(&square(), &[100.0, 100.0], true),
+            [
+                (false, vec![[0., 0.], [100., 0.]]),
+                (false, vec![[100., 100.], [0., 100.]])
+            ]
+        );
+    }
+
+    #[test]
+    fn tiny_projected_strokes_match_pixel_space() {
+        let scale = 1e8;
+        for corners in [
+            &[[0., 0.], [50., 0.]][..],
+            &[[0., 0.], [50., 0.], [50., 2.]][..],
+        ] {
+            for cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
+                let draw = |scale| {
+                    let [x, y] = corners[0];
+                    let mut points = vec![PathCmd::Move {
+                        x: x / scale,
+                        y: y / scale,
+                    }];
+                    for &[x, y] in corners {
+                        let line = PathCmd::Line {
+                            x: x / scale,
+                            y: y / scale,
+                        };
+                        points.extend([line.clone(), line]);
+                    }
+                    let _scale = super::super::curve_quality::enter_plan(scale);
+                    let (mut tris, _) = generate_stroke_geometry(
+                        PathContours::new(&points, false).iter().map(|c| (c, None)),
+                        10.0 / scale,
+                        cap,
+                        LineJoin::Miter,
+                        StrokeAlign::Center,
+                        false,
+                        None,
+                    )
+                    .unwrap();
+                    for value in &mut tris {
+                        *value *= scale;
+                    }
+                    tris
+                };
+                let actual = draw(scale);
+                let reference = draw(1.0);
+                assert_eq!(coverage(&actual, [22.4, 1.2]), 1, "{cap:?}");
+                // Flatness is quantized to a zoom band. The cap fan can vary
+                // in detail, so sample the strip and caps away from their edges.
+                for y in [-6.2, -3.7, 0.23, 2.7, 4.1, 8.2] {
+                    for x in [-5.2, -3.3, -0.37, 19.7, 47.3, 49.7, 51.7, 54.1, 56.2] {
+                        let p = [x, y];
+                        assert_eq!(
+                            coverage(&actual, p) > 0,
+                            coverage(&reference, p) > 0,
+                            "{cap:?} {corners:?} at {p:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stroke_direction_normalizes_subnormal_and_overflowing_lengths() {
+        for size in [f64::from_bits(1), f64::MAX] {
+            let (direction, _) = stroke_direction([0.0; 2], [size; 2]).unwrap();
+            for component in direction {
+                assert!((component - std::f64::consts::FRAC_1_SQRT_2).abs() <= f64::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn long_contours_draw_the_final_curve_at_every_zoom() {
         for band in [0, 3] {
             let _scale = super::super::curve_quality::enter_plan(2.0f64.powi(band));
-            for curve in [
-                PathCmd::Curve { x: 100.0, y: 100.0, cp1: (100.0, 30.0), cp2: (100.0, 70.0) },
-                PathCmd::Quadratic { x: 100.0, y: 100.0, cp: (100.0, 50.0) },
-                PathCmd::Arc { x: 100.0, y: 100.0, rx: 50.0, ry: 50.0, x_axis_rotation: 0.0, large_arc: false, sweep: true },
+            for (curve, middle_x) in [
+                (
+                    PathCmd::Curve {
+                        x: 100.0,
+                        y: 100.0,
+                        cp1: (160.0, 30.0),
+                        cp2: (160.0, 70.0),
+                    },
+                    145.0,
+                ),
+                (
+                    PathCmd::Quadratic {
+                        x: 100.0,
+                        y: 100.0,
+                        cp: (190.0, 50.0),
+                    },
+                    145.0,
+                ),
+                (
+                    PathCmd::Arc {
+                        x: 100.0,
+                        y: 100.0,
+                        rx: 50.0,
+                        ry: 50.0,
+                        x_axis_rotation: 0.0,
+                        large_arc: false,
+                        sweep: true,
+                    },
+                    150.0,
+                ),
             ] {
                 let mut points = vec![PathCmd::Move { x: 0.0, y: 0.0 }];
-                points.extend((1..=MAX_PATH_SEGMENTS).map(|i| PathCmd::Line { x: 100.0 * i as f64 / MAX_PATH_SEGMENTS as f64, y: 0.0 }));
+                points.extend((1..=20_000).map(|i| PathCmd::Line {
+                    x: 100.0 * i as f64 / 20_000.0,
+                    y: 0.0,
+                }));
                 points.push(curve);
                 points.push(PathCmd::Line { x: 0.0, y: 100.0 });
-                CAP_HIT.with(|c| c.set(false));
                 let fill = fill_path(PathContours::new(&points, true), FillRule::NonZero);
-                assert!(fill.dropped.is_some(), "band {band}: partial fill accepted");
-                assert!(fill.tris.is_empty());
-                CAP_HIT.with(|c| c.set(false));
-                let geometry = tessellate_combined(&points, 1.0, true, LineCap::Butt, LineJoin::Miter, FillRule::NonZero, StrokeAlign::Center);
-                assert!(geometry.fill_dropped.is_some());
-                assert!(geometry.stroke_dropped.is_some(), "band {band}: partial stroke accepted");
+                assert_eq!(fill.dropped, None);
+                assert_eq!(coverage(&fill.tris, [125.123, 48.13]), 1, "fill at {band}");
+                let geometry = tessellate_combined_oracle(
+                    &points,
+                    1.0,
+                    true,
+                    None,
+                    None,
+                    0.0,
+                    LineCap::Butt,
+                    LineJoin::Miter,
+                    FillRule::NonZero,
+                    StrokeAlign::Center,
+                );
+                assert_eq!(geometry.stroke_dropped, None);
+                assert_eq!(
+                    coverage(&stroke_triangles(geometry), [middle_x - 0.125, 50.17]),
+                    1,
+                    "stroke at {band}",
+                );
             }
         }
     }
@@ -4434,45 +4735,17 @@ mod stroke_cap_tests {
     #[test]
     fn long_complete_line_contours_are_preserved() {
         let mut points = vec![PathCmd::Move { x: 0.0, y: 0.0 }];
-        points.extend((1..=MAX_PATH_SEGMENTS).map(|i| PathCmd::Line { x: 100.0 * i as f64 / MAX_PATH_SEGMENTS as f64, y: 0.0 }));
-        points.extend([PathCmd::Line { x: 100.0, y: 100.0 }, PathCmd::Line { x: 0.0, y: 100.0 }]);
+        points.extend((1..=20_000).map(|i| PathCmd::Line {
+            x: 100.0 * i as f64 / 20_000.0,
+            y: 0.0,
+        }));
+        points.extend([
+            PathCmd::Line { x: 100.0, y: 100.0 },
+            PathCmd::Line { x: 0.0, y: 100.0 },
+        ]);
         let fill = fill_path(PathContours::new(&points, true), FillRule::NonZero);
         assert!(fill.dropped.is_none());
         assert!(!fill.tris.is_empty());
-    }
-
-    /// A stroke over the stream cap is refused with a reason (reported as a plan warning), not emptied silently;
-    /// one at the cap is kept whole.
-    #[test]
-    fn a_stroke_over_the_stream_cap_is_refused_with_a_reason() {
-        let at_cap = (vec![0.0; MAX_STROKE_STREAM_VERTICES * 2], [0.0; 4]);
-        let mut why = None;
-        assert!(filter_stroke(Ok(at_cap), &mut why).is_some());
-        assert!(why.is_none());
-        let over = (vec![0.0; (MAX_STROKE_STREAM_VERTICES + 3) * 2], [0.0; 4]);
-        assert!(filter_stroke(Ok(over), &mut why).is_none());
-        let why = why.expect("a refused stroke carries its reason");
-        assert!(why.contains("vertices"), "{why}");
-        let o = combine(Vec::new(), [0.0; 4], None, None, Some(why));
-        assert!(o.stroke_dropped.is_some());
-    }
-}
-
-#[cfg(test)]
-mod cap_parity_tests {
-    /// The boolean solver refuses a result longer than this cap. The
-    /// tessellator used to slice a path to its first `MAX_PATH_SEGMENTS`
-    /// commands, silently; it no longer does (the cap bounds one subpath's
-    /// flattening), but the two stay in step so a boolean result never holds a
-    /// subpath the flattening would cut. moda-engine depends on moda-scene, so
-    /// the assertion lives on this side.
-    #[test]
-    fn boolean_result_cap_matches_the_path_segment_cap() {
-        assert_eq!(
-            moda_scene::path_bool::MAX_RESULT_POINTS,
-            super::MAX_PATH_SEGMENTS,
-            "path_bool::MAX_RESULT_POINTS and tess MAX_PATH_SEGMENTS must move together"
-        );
     }
 }
 
@@ -4486,10 +4759,34 @@ mod banded_fill_tests {
             .sum()
     }
 
+    #[test]
+    fn a_crowded_terminal_cell_is_refused_before_the_sweep() {
+        let _scale = super::super::curve_quality::enter_plan(1.0);
+        for scale in [1.0, 1e-50] {
+            let contour: Vec<P> = (0..64)
+                .flat_map(|i| {
+                    [
+                        [0.0, i as f64 / 512.0 * scale],
+                        [0.125 * scale, (63 - i) as f64 / 512.0 * scale],
+                    ]
+                })
+                .collect();
+            let result = with_fill_sweep_budget(1000, || {
+                fill_cells(&[contour], FillRule::EvenOdd, INDEXED_VERTICES)
+            });
+            assert_eq!(
+                result.unwrap_err(),
+                "fill exceeds 1000 sweep complexity budget"
+            );
+            assert_eq!(last_fill_cell_count(), 0);
+            assert_eq!(FILL_VERTEX_PEAK.with(std::cell::Cell::get), 0);
+        }
+    }
+
     /// One sweep, whatever it costs: the reference cells are compared with.
     fn whole(contours: &[Vec<P>], rule: FillRule) -> Vec<f64> {
         let (tris, cells) = with_fill_sweep_budget(usize::MAX, || {
-            fill_cells(contours, rule, MAX_STROKE_VERTICES)
+            fill_cells(contours, rule, INDEXED_VERTICES)
         })
         .unwrap();
         assert_eq!(cells, 1);
@@ -4533,7 +4830,7 @@ mod banded_fill_tests {
     }
 
     /// How many triangles of the stream contain `p`.
-    fn coverage(tris: &[f64], p: P) -> usize {
+    pub(super) fn coverage(tris: &[f64], p: P) -> usize {
         tris.chunks_exact(6)
             .filter(|t| {
                 let s = |ax: f64, ay: f64, bx: f64, by: f64| {
@@ -4627,7 +4924,7 @@ mod banded_fill_tests {
             for rule in [FillRule::NonZero, FillRule::EvenOdd] {
                 let reference = whole(&contours, rule);
                 let (tris, cells) = with_fill_sweep_budget(1_000, || {
-                    fill_cells(&contours, rule, MAX_STROKE_VERTICES)
+                    fill_cells(&contours, rule, INDEXED_VERTICES)
                 })
                 .unwrap();
                 assert!(cells > 1, "case {case}: forced budget must split ({cells})");
@@ -4682,12 +4979,42 @@ mod banded_fill_tests {
         };
         let contours = vec![chevron];
         for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-            let (raw, sound) = lyon_sweep(&contours, rule, MAX_FILL_VERTICES, false, sweep_scale([0.0, -7.0, 12.0, 18.0])).unwrap();
+            let (raw, sound) = lyon_sweep(
+                &contours,
+                rule,
+                INDEXED_VERTICES,
+                false,
+                sweep_scale([0.0, -7.0, 12.0, 18.0]),
+            )
+            .unwrap();
             assert!(!sound, "the check flags lyon's triangulation");
             assert!(area(&raw) > polygon + 1.0, "lyon paints outside the notch");
-            let (tris, _) = fill_cells(&contours, rule, MAX_FILL_VERTICES).unwrap();
+            let (tris, _) = fill_cells(&contours, rule, INDEXED_VERTICES).unwrap();
             let a = area(&tris);
             assert!((a - polygon).abs() < 1e-3, "{rule:?}: {a} vs {polygon}");
+        }
+    }
+
+    #[test]
+    fn a_disjoint_crossing_cannot_hide_a_notch() {
+        let contours = [
+            vec![[0., 28.], [24., 0.], [44., 0.], [5.2, 44.],
+                [48., 100.], [28., 100.], [0., 64.]],
+            vec![[80., 116.], [100., 136.], [80., 136.], [100., 116.]],
+        ];
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let tris = whole(&contours, rule);
+            for y in 0..144 {
+                for x in 0..128 {
+                    let p = [x as f64 + 0.37, y as f64 + 0.61];
+                    if edge_distance(&contours, p) <= 1e-5 {
+                        continue;
+                    }
+                    let w = winding(&contours, p);
+                    let inside = if rule == FillRule::EvenOdd { w % 2 != 0 } else { w != 0 };
+                    assert_eq!(coverage(&tris, p), usize::from(inside), "{rule:?} at {p:?}");
+                }
+            }
         }
     }
 
@@ -4734,53 +5061,13 @@ mod band_cap_tests {
         )
     }
 
-    /// Curved fills refine per band above 1× (art-brush artwork is a fill),
-    /// coarsen per band below it, and are exactly the pre-band flattening at 1×.
-    #[test]
-    fn curved_fills_refine_per_band() {
-        let blob = [
-            PathCmd::Move { x: 0.0, y: 0.0 },
-            PathCmd::Curve {
-                x: 200.0,
-                y: 0.0,
-                cp1: (0.0, 150.0),
-                cp2: (200.0, 150.0),
-            },
-            PathCmd::Curve {
-                x: 0.0,
-                y: 0.0,
-                cp1: (200.0, -150.0),
-                cp2: (0.0, -150.0),
-            },
-        ];
-        let n = |scale: f64| fill_at(&blob, scale).positions.len();
-        assert!(n(4.0) > n(1.0), "{} vs {}", n(4.0), n(1.0));
-        assert!(
-            n(0.25) < n(1.0),
-            "coarser below 1×: {} vs {}",
-            n(0.25),
-            n(1.0)
-        );
-        let legacy = {
-            LEGACY.with(|k| k.set(true));
-            let g = fill_at(&blob, 1.0).positions;
-            LEGACY.with(|k| k.set(false));
-            g
-        };
-        assert_eq!(
-            fill_at(&blob, 1.0).positions,
-            legacy,
-            "1× = the pre-band flattening"
-        );
-    }
-
     /// A fill whose band flattening would exceed the fill caps falls back to a
-    /// coarser band — never dropped or truncated because of the zoom.
+    /// requested band throughout the path.
     #[test]
-    fn huge_curved_fills_fall_back_instead_of_dropping() {
+    fn huge_curved_fills_refine_at_high_zoom() {
         // A tall strip with 1000 shallow waves down its left edge (vertical, so
         // the sweep's active set stays small; no self-overlap): ~4000 segments
-        // at 1× (as on main), over MAX_PATH_SEGMENTS at 64×.
+        // at 1×, past the historical segment ceiling at 64×.
         let mut c = vec![PathCmd::Move { x: 0.0, y: 0.0 }];
         for i in 0..1000 {
             let y0 = i as f64 * 10.0;
@@ -4804,7 +5091,7 @@ mod band_cap_tests {
         );
         let g = fill_at(&c, 64.0);
         assert!(g.fill_dropped.is_none(), "{:?}", g.fill_dropped);
-        assert!(g.positions.len() >= one.positions.len());
+        assert!(g.positions.len() > one.positions.len() * 2);
     }
 
     /// `n` S-curves 10 units apart, 60 tall.
@@ -4832,7 +5119,7 @@ mod band_cap_tests {
         cap: LineCap,
         join: LineJoin,
         align: StrokeAlign,
-    ) -> (usize, f64, u32) {
+    ) -> (usize, f64) {
         let _g = super::super::curve_quality::enter_plan(scale);
         let g = tessellate_combined_oracle(
             cmds,
@@ -4846,8 +5133,7 @@ mod band_cap_tests {
             FillRule::NonZero,
             align,
         );
-        let (n, x) = stroke_extent(&g);
-        (n, x, ATTEMPTS.with(std::cell::Cell::get))
+        stroke_extent(&g)
     }
 
     /// Review repro 1: a wide curved stroke main draws must never be dropped —
@@ -4857,7 +5143,7 @@ mod band_cap_tests {
         let c = s_curves(400);
         let dash = [4.0, 2.0];
         for scale in [1.0, 4.0, 64.0] {
-            let (n, x, _) = run(
+            let (n, x) = run(
                 &c,
                 scale,
                 10.0,
@@ -4871,7 +5157,7 @@ mod band_cap_tests {
                 n > 0 && x > 3990.0,
                 "dashed at {scale}×: {n} vertices to x {x}"
             );
-            let (n, x, _) = run(
+            let (n, x) = run(
                 &c,
                 scale,
                 10.0,
@@ -4894,7 +5180,7 @@ mod band_cap_tests {
     fn sparse_dashes_on_long_curves_reach_the_end() {
         let c = s_curves(3000);
         let dash = [1.0, 200.0];
-        let (n, x, _) = run(
+        let (n, x) = run(
             &c,
             1.0,
             2.0,
@@ -4905,25 +5191,6 @@ mod band_cap_tests {
             StrokeAlign::Center,
         );
         assert!(n > 0 && x > 29_000.0, "{n} vertices, last dash at x {x}");
-    }
-
-    /// Review repro 3: a stroke far over the caps at 64× starts at the band its
-    /// estimated size fits, instead of retrying every band in one frame.
-    #[test]
-    fn capped_strokes_jump_to_a_band_that_fits() {
-        let c = s_curves(400);
-        let (n, x, attempts) = run(
-            &c,
-            64.0,
-            10.0,
-            false,
-            None,
-            LineCap::Butt,
-            LineJoin::Miter,
-            StrokeAlign::Center,
-        );
-        assert!(n > 0 && x > 3995.0);
-        assert!(attempts <= 2, "{attempts} attempts");
     }
 
     /// The largest sag (device px at `scale`) of the chords through the stroke vertices lying on the circle of
@@ -5047,15 +5314,24 @@ mod band_cap_tests {
     }
 
     #[test]
-    fn a_huge_curved_stroke_at_64x_falls_back_coarser_instead_of_truncating() {
+    fn a_huge_curved_stroke_at_64x_has_the_same_detail_as_its_first_wave() {
         let (n1, x1) = stroke_extent(&stroke_at(1.0, None));
         let (n64, x64) = stroke_extent(&stroke_at(64.0, None));
         assert!(n1 > 0 && x1 > 3995.0, "1×: {n1} vertices to x {x1}");
         assert!(n64 > 0, "64× dropped the stroke");
         assert!(x64 > 3995.0, "64× truncated the path at x {x64}");
-        assert!(n64 <= MAX_STROKE_VERTICES);
-        // It still refines as far as the caps allow.
-        assert!(n64 >= n1, "{n64} < {n1}");
+        let wave = s_curves(1);
+        let (one, _) = run(
+            &wave,
+            64.0,
+            10.0,
+            false,
+            None,
+            LineCap::Butt,
+            LineJoin::Miter,
+            StrokeAlign::Center,
+        );
+        assert_eq!(n64, one * 400);
     }
 
     #[test]
@@ -5216,7 +5492,7 @@ mod join_tests {
 /// scale (about √8 more segments per 8× zoom), clamped at the band limits.
 #[cfg(test)]
 mod zoom_adaptive_flattening_tests {
-    use super::super::curve_quality::{enter_plan, MAX_BAND, MIN_BAND};
+    use super::super::curve_quality::enter_plan;
     use super::*;
 
     const KAPPA: f64 = 0.552_284_749_830_793_6;
@@ -5425,65 +5701,4 @@ mod zoom_adaptive_flattening_tests {
         }
     }
 
-    #[test]
-    fn vertex_counts_grow_sensibly_with_zoom() {
-        let circle = &shapes(100.0)[0];
-        let n = |scale: f64| flatten_at(circle, scale, Flat::fill).len();
-        let (n1, n8, n64) = (n(1.0), n(8.0), n(64.0));
-        // The flattening error falls with the square of the piece length, so
-        // 8× the scale needs about √8 ≈ 2.8× the pieces (binary subdivision
-        // lands on 2× or 4×), never the 8× a linear refinement would cost.
-        for (lo, hi, what) in [(n1, n8, "1× → 8×"), (n8, n64, "8× → 64×")] {
-            let ratio = (hi - 1) as f64 / (lo - 1) as f64;
-            assert!(
-                (1.9..=4.1).contains(&ratio),
-                "{what}: {lo} → {hi} points (×{ratio:.2})"
-            );
-        }
-        // Zooming out needs fewer pieces, and the bands are clamped: nothing
-        // changes past 64× or below 1/16×.
-        assert!(n(0.25) < n1, "{} vs {n1}", n(0.25));
-        let top = 2f64.powi(MAX_BAND);
-        let bottom = 2f64.powi(MIN_BAND);
-        assert_eq!(n(top * 4.0), n(top), "clamped above {top}×");
-        assert_eq!(n(bottom / 4.0), n(bottom), "clamped below {bottom}×");
-        // The whole fill (triangles) follows.
-        let tris = |scale: f64| {
-            let _g = enter_plan(scale);
-            tessellate_combined_oracle(
-                circle,
-                0.0,
-                true,
-                None,
-                None,
-                0.0,
-                LineCap::Butt,
-                LineJoin::Miter,
-                FillRule::NonZero,
-                StrokeAlign::Center,
-            )
-            .positions
-            .len()
-        };
-        assert!(
-            tris(0.25) < tris(1.0) && tris(1.0) < tris(8.0) && tris(8.0) < tris(64.0),
-            "{} {} {} {}",
-            tris(0.25),
-            tris(1.0),
-            tris(8.0),
-            tris(64.0)
-        );
-    }
-
-    #[test]
-    fn the_1x_flattening_is_unchanged() {
-        // Band 0 is the studio-golden 0.5-unit flattening (what the oracle
-        // fixtures and goldens pin), and so is every scale that rounds to it.
-        for cmds in shapes(100.0) {
-            let legacy = flatten_at(&cmds, 1.0, Flat::legacy);
-            for scale in [1.0, 1.3, 0.75] {
-                assert_eq!(flatten_at(&cmds, scale, Flat::fill), legacy, "{scale}×");
-            }
-        }
-    }
 }

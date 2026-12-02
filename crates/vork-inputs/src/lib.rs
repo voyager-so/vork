@@ -105,6 +105,24 @@ impl FileSignal {
         let version = FileStat::read(file.metadata().ok()?)?;
         Some(Self { target: path.canonicalize().ok()?, file, version, observed_ns })
     }
+    // Reads use independent file offsets. Once the value has been observed,
+    // its metadata witness only needs to keep the inode alive.
+    fn retain_pin(mut self) -> Self {
+        use std::{collections::HashMap, fs::File, sync::{LazyLock, Weak}};
+        type Pins = HashMap<(u64, u64), Weak<File>>;
+        static PINS: LazyLock<Mutex<Pins>> = LazyLock::new(Mutex::default);
+        let mut pins = PINS.lock().unwrap();
+        let inode = (self.version.device, self.version.inode);
+        if let Some(pin) = pins.get(&inode).and_then(Weak::upgrade) {
+            self.file = pin;
+        } else {
+            if pins.len() == pins.capacity() {
+                pins.retain(|_, file| file.strong_count() > 0);
+            }
+            pins.insert(inode, Arc::downgrade(&self.file));
+        }
+        self
+    }
     pub fn target(&self) -> &Path { &self.target }
     pub fn file(&self) -> &std::fs::File { &self.file }
     pub fn refreshed(&self, path: &Path) -> Option<Self> {
@@ -193,7 +211,7 @@ impl<Q: Query> Observation<Q> {
         let candidate = self.query.signal();
         let result = self.query.read_bound(candidate.as_ref()).map_err(ReadError::from);
         if result == self.result {
-            *signal = candidate.filter(|signal| result.as_ref().is_ok_and(|value| self.query.unchanged(signal, value)));
+            *signal = candidate.filter(|signal| result.as_ref().is_ok_and(|value| self.query.unchanged(signal, value))).map(FileSignal::retain_pin);
         }
         visit(&result)
     }
@@ -321,7 +339,7 @@ pub fn read_with<Q: Query>(
     // outside the lock and give racing consumers the first published answer.
     let signal = query.signal();
     let observed = held(&query, signal.as_ref()).map_err(ReadError::from);
-    let signal = signal.filter(|signal| observed.as_ref().is_ok_and(|value| query.unchanged(signal, value)));
+    let signal = signal.filter(|signal| observed.as_ref().is_ok_and(|value| query.unchanged(signal, value))).map(FileSignal::retain_pin);
     let mut entries = receipt.0.lock().unwrap();
     result(entries.entry(key).or_insert_with(|| {
         Arc::new(Observation {
@@ -750,9 +768,24 @@ mod tests {
         assert!(receipt.valid());
         assert!(receipt.valid());
         assert_eq!(read_count.load(Ordering::Relaxed), 4);
-        let mtime = file.metadata()?.modified()?;
+        let handle = std::fs::File::open(&file)?;
+        let metadata = handle.metadata()?;
+        let mtime = metadata.modified()?;
+        let before_edit = FileStat::read(metadata).unwrap();
+        // Preserve the inode, length and mtime. On filesystems with a coarse
+        // clock, the edit and mtime reset can initially share the previous ctime.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         std::fs::write(&file, b"two")?;
-        std::fs::File::open(&file)?.set_modified(mtime)?;
+        loop {
+            handle.set_modified(mtime)?;
+            let after_edit = FileStat::read(handle.metadata()?).unwrap();
+            if after_edit.changed != before_edit.changed {
+                assert_eq!(after_edit.modified, before_edit.modified);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "file change time did not advance");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(!receipt.valid());
         assert_eq!(read_count.load(Ordering::Relaxed), 5);
         std::fs::remove_file(file)

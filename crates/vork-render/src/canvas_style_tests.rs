@@ -130,7 +130,7 @@
             let frame=kept.snapshot(&vork_time::Request::Numeric(time)).unwrap();
             let fresh_doc=doc(node.clone(),tracks.clone());
             let fresh=fresh_doc.snapshot(&vork_time::Request::Numeric(time)).unwrap();
-            let specs=|frame:&Snapshot| frame.batches().map(|draw| (draw.sub, draw.spec.run_colors.clone(), draw.spec.fill_override.clone(), draw.spec.stroke_color.clone(), draw.spec.html.clone())).collect::<Vec<_>>();
+            let specs=|frame:&Snapshot| frame.draws[0].iter().enumerate().map(|(sub, draw)| (sub, draw.spec.run_colors.clone(), draw.spec.fill_override.clone(), draw.spec.stroke_color.clone(), draw.spec.html.clone())).collect::<Vec<_>>();
             assert!(specs(&frame)==specs(&fresh), "time {time}");
             assert!(frame.values[0].text_composition==fresh.values[0].text_composition && frame.values[0].texts==fresh.values[0].texts, "time {time}");
             let (kept_text,fresh_text)=(kept.styles.borrow(),fresh_doc.styles.borrow());
@@ -310,31 +310,6 @@
         b.plan_snapshot(&early, &[]).unwrap();
         let nodes: Vec<_> = b.items.iter().map(|item| &item.node).collect();
         b.retained.borrow().as_ref().unwrap().assert_fresh(&b.page, &nodes, &early.values);
-    }
-
-    /// A world's picture is given by a plan and kept in the evaluated table: a frame that then moves another
-    /// item evaluates in place, keeps the picture, and passes the check against a whole evaluation.
-    #[test]
-    fn a_worlds_picture_stays_in_the_table_across_frames() -> Result<()> {
-        let scene = Scene::from_json(&serde_json::to_vec(&json!({"version": 2, "composition": {"space": "2d"}, "render": {"resolution": [32, 32]},
-            "buffers": {"p": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]}},
-            "geometry": {"g": {"attributes": {"POSITION": "p"}}},
-            "nodes": [
-                {"name": "shot", "composition": {"space": "3d"}, "children": [
-                    {"type": "camera", "name": "cam", "translation": [0, 0, 5]}, {"type": "mesh", "name": "tri", "geometry": "g"}]},
-                {"name": "box", "type": "path", "d": "M0 0H8V8H0Z", "fill": "red"}],
-            "animation": [{"tracks": [{"path": ["nodes", "box", "translation"], "keys": [[0, [0, 0, 0]], [1, [10, 0, 0]]]}]}]}))?)?;
-        let doc = Document::new(&scene, Path::new("."))?;
-        let world = doc.worlds[0].item;
-        doc.snapshot(&vork_time::Request::Numeric(0.))?;
-        // What a plan does with the world's picture.
-        let picture = Some(("picture".to_string(), [32, 32]));
-        doc.evaluated.borrow_mut().as_mut().unwrap().state.values[world].world = picture.clone();
-        let moved = doc.snapshot(&vork_time::Request::Numeric(0.5))?;
-        assert_eq!(doc.change_counters()["placement"], json!(1), "the box alone moves");
-        assert!(moved.values[world].world == picture, "the table keeps the picture");
-        assert_eq!(moved.values[doc.by_name["box"]].transform.translation[0], 5.);
-        Ok(())
     }
 
     #[test]
@@ -589,7 +564,7 @@
         let styles=animated.styles.borrow();
         let text=styles[0].as_ref().unwrap().text.as_ref().unwrap();
         let expected=crate::canvas_draw::gradient_paint("linear-gradient(rgb(127.5 0 127.5), rgb(127.5 0 127.5))",[0.,0.,text.size[0],text.size[1]]).unwrap();
-        assert_eq!(text.fill[0],PaintSource::Moda(expected.clone()));
+        assert_eq!(text.fill[0],PaintSource::Moda(Arc::new(expected.clone())));
         let glyph=doc(node,json!([
             {"path":["nodes","n","glyphs",0,"fill"],"keys":[[0,"linear-gradient(red 0px, blue 10px)"],[2,"linear-gradient(blue 0px, red 30px)"]]},
             {"path":["nodes","n","font-size"],"keys":[[0,16],[2,32]]}

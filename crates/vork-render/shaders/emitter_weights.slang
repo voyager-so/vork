@@ -23,27 +23,26 @@ uint area_index(uint3 group,uint lane) {return (group.y*area_step.value.w+group.
 void areas(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     let i=area_index(group,lane);if(i>=area_step.value.z) {return;}
     let base=area_step.value.x;let count=source_words[base+1u];var area=0.;
+    var center=float3(0.);var flux=0.;var original=0.;
     if(i<count) {
         let source=emitter_mesh_triangle<AreaGeometry>(AreaGeometry(source_words,source_hit_buffers),base,i);
-        if (objects[source.object].metadata.y!=0u) {area=hit_emitter<AreaGeometry>(AreaGeometry(source_words,source_hit_buffers),source.instance,source.primitive,source.object,(float3x4)object_normal(source.object),float2(0.)).area;}
-    }
-    // Builtin factors come from this frame's animated material records. For
-    // arbitrary programs the current world area remains a complete proposal;
-    // never infer zero support from a point evaluation or initial input values.
-    if(i<count && area>0.) {
-        let source=emitter_mesh_triangle<AreaGeometry>(AreaGeometry(source_words,source_hit_buffers),base,i);
+        let geom=hit_emitter<AreaGeometry>(AreaGeometry(source_words,source_hit_buffers),source.instance,source.primitive,source.object,(float3x4)object_normal(source.object),float2(1./3.));
+        if(objects[source.object].metadata.y!=0u) area=geom.area;
+        center=geom.point;
+        flux=area;
         let record=source_materials[objects[source.object].material_index];
-        if(record.tag.x==0u) {
+        if(record.tag.x==0u || (record.tag.z&REG_FLAG_CONSTANT_PROGRAM_EMISSION)!=0u) {
             let c=area_step.emission.x;let l=area_step.emission.y;
             let color=float3(record.values[c/4u][c%4u],record.values[(c+1u)/4u][(c+1u)%4u],record.values[(c+2u)/4u][(c+2u)%4u]);
-            let power=dot(max(color,float3(0.)),float3(.2126,.7152,.0722))*max(record.values[l/4u][l%4u],0.);
-            let weight=area*power;
-            // Overflowed guides fall back to area; the actual estimator retains
-            // full radiance and divides by the probability actually selected.
-            if(isfinite(weight)) {area=weight;}
+            flux=area*dot(max(color,float3(0.)),float3(.2126,.7152,.0722))*max(record.values[l/4u][l%4u],0.);
         }
+        original=record.tag.x==0u && isfinite(flux) ? flux : area;
     }
-    source_weights[area_step.value.y+i]=area;
+    let stride=2u*emitter_mesh_leaves(count);let node=area_step.value.y+i;
+    for(uint k=0u;k<3u;k++) source_weights[(1u+k)*stride+node]=center[k];
+    source_weights[4u*stride+node]=area;
+    source_weights[5u*stride+node]=isfinite(flux) ? flux : area;
+    source_weights[node]=original;
 }
 [shader("compute")][numthreads(REG_EMITTER_WEIGHT_GROUP,1,1)]
 void reduce(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -51,5 +50,12 @@ void reduce(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     let node=area_step.value.y+i;
     // Every sibling covers the same padded leaf count. Store mean mass to
     // avoid overflowing the sum of individually finite source guides.
+    let stride=2u*emitter_mesh_leaves(source_words[area_step.value.x+1u]);
+    let left=source_weights[5u*stride+2u*node];let right=source_weights[5u*stride+2u*node+1u];
+    source_weights[5u*stride+node]=.5*left+.5*right;
+    let meanFlux=source_weights[5u*stride+node];
+    let mix=meanFlux>0. ? (.5*right)/meanFlux : .5;
+    for(uint k=1u;k<=3u;k++) source_weights[k*stride+node]=lerp(source_weights[k*stride+node*2u],source_weights[k*stride+node*2u+1u],mix);
+    source_weights[stride*4u+node]=source_weights[stride*4u+node*2u]+source_weights[stride*4u+node*2u+1u];
     source_weights[node]=.5*source_weights[2u*node]+.5*source_weights[2u*node+1u];
 }

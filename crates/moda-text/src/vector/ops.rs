@@ -294,6 +294,8 @@ pub fn unit_transforms_cap(len: usize, html: &str) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct VectorAnalyticRecord {
+    /// Canonical source code point for a programmed draw.
+    pub code_point: u32,
     pub pen_x: f32,
     pub baseline_y: f32,
     pub font_size_px: f32,
@@ -339,7 +341,7 @@ impl VectorAnalyticRecord {
 }
 
 // Kept in step with text_draw's packing and the three analytic vertex layouts.
-const _: () = assert!(core::mem::size_of::<VectorAnalyticRecord>() == 68);
+const _: () = assert!(core::mem::size_of::<VectorAnalyticRecord>() == 72);
 
 /// Which extracted pipeline draws an op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +394,7 @@ pub struct VectorOp {
 /// Everything the engine needs to draw one vector text node.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VectorNodeOps {
+    pub program: Option<std::sync::Arc<crate::ops::TextProgram>>,
     /// Font size and render scale when analytic instances carry unpadded outline bounds.
     /// The draw uniform supplies the antialiasing margin at the current model scale.
     pub uniform_padding: Option<(f64, f64)>,
@@ -404,8 +407,7 @@ pub struct VectorNodeOps {
     /// (fontKey, glyphIndex) in first-use (visit) order. `first_curve`
     /// indexes are relative to THIS buffer.
     pub curve_points: std::sync::Arc<Vec<f32>>,
-    /// Gradient uniforms (vector binding 3; same 44-float layout the MSDF
-    /// lane splits over bindings 5-8 — `packTextGradientUniformFloats`).
+    /// Node gradient uniform (vector binding 3).
     pub gradient: Option<TextGradientUniforms>,
     /// Colour emoji clusters, drawn as textured quads (the engine's `text-emoji` image
     /// pipeline) above the glyph passes. Their layout slot is 1 em + letter spacing, like
@@ -417,6 +419,8 @@ pub struct VectorNodeOps {
 /// One emoji cluster placed in node-local px.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorEmoji {
+    pub code_point: u32,
+    pub local_rect: [f32; 4],
     pub shaped: Option<std::sync::Arc<crate::degraded::ShapedEmoji>>,
     pub ppem: u32,
     pub cluster: String,
@@ -1146,6 +1150,14 @@ impl VectorLayout {
         !self.emojis.is_empty()
     }
 
+    /// Code-point ranges whose fill comes from an intrinsic colour glyph.
+    pub fn intrinsic_ranges(&self) -> impl Iterator<Item=std::ops::Range<usize>> + '_ {
+        self.emojis.iter().filter_map(|emoji| {
+            let start = emoji.code_point?;
+            Some(start..start + emoji.cluster.chars().count())
+        })
+    }
+
     /// The lines this layout draws, top to bottom.
     pub fn lines(&self) -> &[LaidLine] {
         &self.lines
@@ -1245,6 +1257,7 @@ impl VectorLayout {
 /// A glyph instance retained for the effect passes (`PlacedGlyphInstance`,
 /// vectorTextEffects.ts:105-112).
 struct PlacedGlyphInstance {
+    code_point: u32,
     pen_x: f64,
     baseline_y: f64,
     font_size_px: f64,
@@ -1675,6 +1688,7 @@ fn place_vector_layout(
                 line,
                 line.line_height_px,
                 para.font_size,
+                para.marker_style.as_ref().filter(|_| spec.line_height_policy == crate::types::LineHeightPolicy::Css),
                 &metrics_provider,
             );
             let baseline_y = if on_path.is_some() {
@@ -2205,7 +2219,7 @@ pub fn draw_ops(
             // KineticText: map glyph → its source code point (shaper
             // cluster, ligature → first code point) → unitTransforms[index].
             // Identity for static text → byte-exact records + shader fast-path.
-            let code_point = if kinetic {
+            let code_point = if kinetic || spec.program.is_some() {
                 let cluster = seg.glyphs.get(glyph_idx).map_or(glyph_idx, |g| g.cluster);
                 seg.source.get(cluster)
             } else { None };
@@ -2448,6 +2462,7 @@ pub fn draw_ops(
                 .and_then(|cp| spec.unit_fill.get(cp))
                 .map_or(1.0, |f| if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 });
             records.push(VectorAnalyticRecord {
+                code_point: code_point.unwrap_or(0) as u32,
                 pen_x: pen_x as f32,
                 baseline_y: glyph_baseline_y as f32,
                 font_size_px: seg.font_size_px as f32,
@@ -2461,6 +2476,7 @@ pub fn draw_ops(
             });
             if collect_effects {
                 effect_glyphs.push(PlacedGlyphInstance {
+                    code_point: code_point.unwrap_or(0) as u32,
                     pen_x,
                     baseline_y: glyph_baseline_y,
                     font_size_px: seg.font_size_px,
@@ -2478,7 +2494,7 @@ pub fn draw_ops(
     let total_instances: usize = buckets.entries.iter().map(|(_, _, r)| r.len()).sum::<usize>()
         + fill_buckets.iter().map(|(_, r)| r.len()).sum::<usize>();
     let has_primitives = !all_primitive_tris.is_empty();
-    let mut out = VectorNodeOps { baked_padding_scale: analytic_pad_scale.is_finite().then_some(analytic_pad_scale.max(1e-3)),
+    let mut out = VectorNodeOps { program: spec.program.clone(), baked_padding_scale: analytic_pad_scale.is_finite().then_some(analytic_pad_scale.max(1e-3)),
         ..Default::default() };
 
     // Emoji cells in node-local px; along a path, the cell turns onto the tangent at its
@@ -2487,6 +2503,7 @@ pub fn draw_ops(
     // cell as a tinted silhouette copy first, back to front, so the emoji carry the
     // text's effects; the emoji themselves come last, over them.
     struct EmojiFrame {
+        code_point: u32,
         shaped: Option<std::sync::Arc<crate::degraded::ShapedEmoji>>,
         ppem: u32,
         effect_ppem: u32,
@@ -2561,6 +2578,7 @@ pub fn draw_ops(
         });
         let effect_rect = if effect_passes.is_empty() || effect_ppem == ppem { rect } else { sample_rect(effect_ppem)? };
         frames.push(EmojiFrame {
+            code_point: code_point.unwrap_or(0) as u32,
             shaped: e.shaped.clone(), ppem, effect_ppem, effect_rect, fill,
             cluster: e.cluster.clone(),
             font_size_px: fs,
@@ -2617,6 +2635,7 @@ pub fn draw_ops(
             let pad_texels = reach.min(EFFECT_PAD_MAX_EM * f64::from(f.effect_ppem)).ceil() as u32;
             let pad_px = pad_texels as f64 / texels_per_px / pass.scale.max(1e-3);
             out.emojis.push(VectorEmoji {
+                code_point: f.code_point, local_rect: [f.effect_rect[0]-pad_px,f.effect_rect[1]-pad_px,f.effect_rect[2]+pad_px,f.effect_rect[3]+pad_px].map(|v| v as f32),
                 cluster: f.cluster.clone(),
                 shaped: f.shaped.clone(), ppem: f.effect_ppem,
                 corners: corners_of(f, f.effect_rect, pad_px, pass.scale, box_centre, (pass.pen_offset_x, pass.pen_offset_y)),
@@ -2634,6 +2653,7 @@ pub fn draw_ops(
     }
     for f in frames.iter().filter(|f| f.fill > 0. && f.xform.opacity > 0.) {
         out.emojis.push(VectorEmoji {
+            code_point: f.code_point, local_rect: f.rect.map(|v| v as f32),
             cluster: f.cluster.clone(),
             shaped: f.shaped.clone(), ppem: f.ppem,
             corners: corners_of(f, f.rect, 0.0, 1.0, box_centre, (0.0, 0.0)),
@@ -2649,7 +2669,7 @@ pub fn draw_ops(
 
     let opacity = spec.opacity as f32;
 
-    // Gradient uniforms (packTextGradientUniformFloats, vectorTextShaders.ts:54-81).
+    // Gradient uniform for the node fill.
     // textBounds = {x:0, y:0, width:boxW, height:boxH}
     // (resolveTextNodeFill, WebGPUTextSystem.ts:573/593).
     if has_gradient {
@@ -2754,6 +2774,7 @@ pub fn draw_ops(
                     let effect_pad = extra_pad_em.min(EFFECT_PAD_MAX_EM - base_pad_em);
                     let (em_box, local_aa_px) = g.xform.quad_padding(g.em_bounds, base_pad_em, effect_pad, font_size_px);
                     VectorAnalyticRecord {
+                        code_point: g.code_point,
                         pen_x: (pen_x + pass.pen_offset_x) as f32,
                         baseline_y: (baseline_y + pass.pen_offset_y) as f32,
                         font_size_px: font_size_px as f32,

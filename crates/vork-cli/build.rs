@@ -1,7 +1,7 @@
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 fn program_input_help() {
-    use std::{fmt::Write, path::Path};
+    use std::fmt::Write;
     use vork_slang::{Abi, Compiler};
     let abi = Abi {
         aov_count: 0,
@@ -10,6 +10,8 @@ fn program_input_help() {
     };
     let compiler = Compiler::discover();
     println!("cargo:rerun-if-env-changed=VORK_SLANGC");
+    // Includes and imported modules also affect reflection.
+    println!("cargo:rerun-if-changed=../../libraries");
     let mut text = String::new();
     for module in vork_scene::libraries::LIBRARIES.iter().flat_map(|library| library.modules).filter(|module| module.material) {
         let program = module.name;
@@ -92,7 +94,6 @@ fn program_input_help() {
             }
         }
     }
-    text.push_str(&vork_std::text_input_help());
     std::fs::write(
         Path::new(&std::env::var("OUT_DIR").unwrap()).join("program-inputs.txt"),
         text,
@@ -101,19 +102,40 @@ fn program_input_help() {
 }
 
 fn main() {
+    // The native cache reads the executable's linker ID from the loaded image.
+    // Apple ld emits a content-based LC_UUID by default.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bin=vork=-Wl,--build-id=sha1");
+    }
     program_input_help();
-    // Resolve the worktree HEAD on every build, including packed refs and detached HEADs.
+    // Version follows this worktree. Ref updates in other worktrees do not change its help.
     println!("cargo:rerun-if-changed=build.rs");
-    for arg in ["HEAD", "refs", "packed-refs"] {
-        if let Ok(output) = Command::new("git")
-            .args(["rev-parse", "--git-path", arg])
-            .output()
+    let git = |args: &[&str]| {
+        let output = Command::new("git").args(args).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    if std::env::var("VORK_BUILD_COMMIT").unwrap_or_default().trim().is_empty() {
+        let git_path = |name: &str| git(&["rev-parse", "--git-path", name]);
+        if let Some(head) = git_path("HEAD") {
+            println!("cargo:rerun-if-changed={head}");
+        }
+        if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+            && let Some(reference) = git_path(&branch)
         {
-            if output.status.success() {
-                println!(
-                    "cargo:rerun-if-changed={}",
-                    String::from_utf8_lossy(&output.stdout).trim()
-                );
+            if Path::new(&reference).is_file() {
+                println!("cargo:rerun-if-changed={reference}");
+            } else if let Some(log) = git_path(&format!("logs/{branch}"))
+                && Path::new(&log).is_file()
+            {
+                // Updates to a packed branch append to its reflog even when they
+                // create a loose ref. Watching the absent ref makes every build dirty.
+                println!("cargo:rerun-if-changed={log}");
+            } else {
+                // Reflogs can be disabled. Still catch the first loose update.
+                println!("cargo:rerun-if-changed={reference}");
+                if let Some(packed) = git_path("packed-refs") {
+                    println!("cargo:rerun-if-changed={packed}");
+                }
             }
         }
     }

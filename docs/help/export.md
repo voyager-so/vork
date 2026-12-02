@@ -24,8 +24,10 @@ renderer evaluator at source frames, retains quaternion sign continuity and
 requires --allow-loss animation_resampling: between-frame motion may differ. No error-bounded key reduction.
 Cameras and punctual lights animate through node TRS. Core glTF cannot animate
 optics, light intensity, visibility, materials or layer policy; keyed properties
-outside TRS/layer weights refuse in clips. No animation pointer extension. Above
-100001 source frames or one million node samples, reduce the range or subtree.
+outside TRS/layer weights refuse in clips. No animation pointer extension.
+<!-- generated-limits:start -->
+Above 100001 source frames or 1000000 node samples, reduce the range or subtree.
+<!-- generated-limits:end -->
 
 Native triangles and standard shapes preserve hierarchy, mesh sharing, material
 ranges, normals, UVs and authored tangents. Static instance TRS columns become

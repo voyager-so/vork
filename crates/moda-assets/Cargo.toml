@@ -23,7 +23,6 @@ base64 = "0.22"
 anyhow = "1"
 
 moda-scene = { path = "../moda-scene" }
-moda-shaders = { path = "../moda-shaders" }
 # The prefetch's decoded-raster cache key (fetch.rs `decoded_raster`).
 blake3 = { version = "1", optional = true }
 

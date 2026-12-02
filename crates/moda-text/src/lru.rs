@@ -107,6 +107,16 @@ impl<K: Eq + Hash + Clone, V: Clone> ByteLruCache<K, V> {
         }
     }
 
+    /// Drop obsolete entries and release their budget immediately.
+    pub fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
+        self.map.retain(|_, entry| {
+            if keep(&entry.value) { true } else {
+                self.current_bytes = self.current_bytes.saturating_sub(entry.byte_size);
+                false
+            }
+        });
+    }
+
     pub fn current_bytes(&self) -> u64 {
         self.current_bytes
     }

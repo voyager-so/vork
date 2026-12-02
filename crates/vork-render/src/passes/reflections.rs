@@ -2,6 +2,8 @@
 use crate::*;
 #[cfg(test)]
 use crate::constants::{VISIBILITY_KEY_WORDS,VISIBILITY_SLOTS,VISIBILITY_REFLECTION_WORDS,VISIBILITY_REFLECTION_GUIDE_WORDS};
+pub(crate) const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+
 /// One binding per packed word: every field retains the original slot index.
 pub(crate) fn record_fields_entry(binding:u32, read_only:bool)->wgpu::BindGroupLayoutEntry {
     let mut entry=pipelines::buffer_entry(binding,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only});
@@ -18,9 +20,10 @@ pub(crate) fn record_fields(buffers:&[wgpu::Buffer], bytes:u64, per_buffer:u32)-
     }).collect()
 }
 /// One retained hit-shading specialization for the complete installed scene.
-pub(crate) fn pipeline(r: &Renderer, cached: &std::sync::Arc<crate::pipelines::CachedPipelines>, features: crate::forward_variant::FeatureMask, probes: bool, mode: &crate::pipelines::VariantCompile) -> Result<crate::pipelines::Drawn<wgpu::ComputePipeline>> {
-    let layout=crate::rt::reflections_hits_layout(&r.device,&cached.mat_layout,probes);
-    cached.install_hit(r, crate::pipelines::ProgramKernel::Reflections { features }, mode, layout, "hardware reflections")
+pub(crate) fn pipeline(r: &Renderer, cached: &std::sync::Arc<crate::pipelines::CachedPipelines>, features: crate::forward_variant::FeatureMask, mode: &crate::pipelines::VariantCompile) -> Result<crate::pipelines::Drawn<wgpu::ComputePipeline>> {
+    let kernel = crate::pipelines::ProgramKernel::Reflections { features };
+    let layout = cached.compute_layout(&r.device, kernel, "hardware reflections");
+    cached.install_hit(r, kernel, mode, layout, "hardware reflections")
 }
 
 pub(crate) struct Resources {
@@ -44,13 +47,14 @@ impl Resources {
         rays: Option<&crate::rt::FrameRays>,
         material: &wgpu::BindGroup,
         enabled: bool,
+        retain_budget: bool,
         recorder: &mut crate::graph::Recorder,
     ) -> Result<Self> {
         let enabled = enabled && s.plan.effects.reflections;
         let (rw,rh)=if enabled {(w,h)} else {(1,1)};
         let output=s.transients.texture(d,&wgpu::TextureDescriptor {
             label:Some("full-resolution reflection estimates"),size:wgpu::Extent3d {width:rw,height:rh,depth_or_array_layers:constants::REFLECTION_CLASSES},
-            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,
+            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:OUTPUT_FORMAT,
             usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::STORAGE_BINDING,view_formats:&[],
         }).create_view(&wgpu::TextureViewDescriptor {dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()});
         if !enabled {
@@ -62,31 +66,49 @@ impl Resources {
         let batch=constants::REFLECTION_BATCH_SAMPLES;
         let samples=v.samples();
         let chunks=samples.div_ceil(batch);
-        let packet_pixels=if v.packets {w*v.band_rows} else {0};
+        let packet_pixels=v.packet_storage_pixels;
         let packet_count=if v.packets {v.bands} else {1};
-        let mut owners=Vec::new();
-        let mut ranges=Vec::<u32>::new();
+        let threads = crate::native::REFLECTIONS_HITS_COMPUTE.threads.0;
+        let classes = constants::REFLECTION_CLASSES;
+        let stride = d.limits().min_uniform_buffer_offset_alignment.max(32);
+        let granule = crate::raster_budget::MIN_GROUPS / classes * threads;
+        let phases = if v.spatial_lighting { 2 } else { chunks };
+        let mut ranges = Vec::<u32>::new();
+        let mut packets = Vec::new();
+        let emitters = s.rays.as_ref().map_or(0, |r| r.emitters);
         for packet in 0..packet_count {
-            let first=if v.packets {packet*packet_pixels} else {0};
-            let end=if v.packets {((packet+1)*packet_pixels).min(w*h)} else {w*h};
-            let spans=(end-first).div_ceil(constants::REFLECTION_DISPATCH_PIXELS);
-            for chunk in 0..chunks {
-                for span in 0..spans {
-                    let at=ranges.len();ranges.resize(at+64,0);
-                    ranges[at]=chunk*batch;
-                    ranges[at+1]=((chunk+1)*batch).min(samples);
-                    ranges[at+2]=s.rays.as_ref().map_or(0,|r|r.emitters);
-                    ranges[at+3]=first+span*constants::REFLECTION_DISPATCH_PIXELS | if crate::passes::decoupled::direct_visibility(samples,s.plan.transparent,s.plan.effects.subsurface) {0} else {constants::REFLECTION_MERGED_SLOTS};
-                    ranges[at+4]=packet_pixels;ranges[at+5]=end;ranges[at+6]=first;
-                    owners.push(packet as usize);
+            let work = if v.packets { v.work_rows(packet) } else { 0..h };
+            let core = if v.packets { v.core_rows(packet) } else { 0..h };
+            let mut dispatch_ranges = Vec::new();
+            for phase in 0..phases {
+                // Trace donors in the halo before resolving only the owned rows.
+                let rows = if v.spatial_lighting && phase == 1 { &core } else { &work };
+                let pixels = rows.start * w..rows.end * w;
+                dispatch_ranges.push((u32::try_from(ranges.len() * 4)?, pixels.clone()));
+                for pixel in pixels.step_by(granule as usize) {
+                    let at = ranges.len();
+                    ranges.resize(at + stride as usize/4, 0);
+                    ranges[at..at+8].copy_from_slice(&[
+                        phase*batch, ((phase+1)*batch).min(samples), emitters,
+                        pixel | if v.direct_keys { 0 } else { constants::REFLECTION_MERGED_SLOTS },
+                        packet_pixels, rows.end*w, work.start*w, if v.spatial_lighting { phase+1 } else { 0 },
+                    ]);
                 }
             }
+            packets.push(dispatch_ranges);
         }
-        let ranges=crate::init(d,"reflection sample ranges",bytemuck::cast_slice(&ranges),wgpu::BufferUsages::UNIFORM);
-        let range=|item|wgpu::BindingResource::Buffer(wgpu::BufferBinding {buffer:&ranges,offset:item as u64*256,size:std::num::NonZeroU64::new(32)});
-        let accumulation=s.transients.buffer(d,"reflection accumulation",u64::from(w)*u64::from(h)*u64::from(constants::REFLECTION_CLASSES)*16,wgpu::BufferUsages::STORAGE);
+        let bytes = u64::try_from(ranges.len())? * 4;
+        ensure!(bytes <= d.limits().max_buffer_size && bytes <= u64::from(u32::MAX),
+            "reflection dispatch parameters exceed the device buffer limit");
+        let ranges = crate::init(d, "reflection sample ranges", bytemuck::cast_slice(&ranges), wgpu::BufferUsages::UNIFORM);
+        let range = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &ranges, offset: 0, size: std::num::NonZeroU64::new(32),
+        });
+        let accumulation_bytes=if v.spatial_lighting {v.reflection_field_bytes*4} else {u64::from(w)*u64::from(h)*u64::from(constants::REFLECTION_CLASSES)*16};
+        gpu_memory::storage_binding(&d.limits(), "reflection accumulation", accumulation_bytes,
+            "reduce resolution or request fewer samples")?;
+        let accumulation=s.transients.buffer(d,"reflection accumulation",accumulation_bytes,wgpu::BufferUsages::STORAGE);
 
-        let mut dispatches=Vec::new();
         let (receivers,normals)=(&v.receivers,&v.normals);
         let frame_rays = rays.context("ray reflections need the scene TLAS")?;
         let tlas = &frame_rays.tlas;
@@ -101,7 +123,6 @@ impl Resources {
         let field_entries=vec![entry(0,wgpu::BindingResource::BufferArray(&geometry)),entry(1,wgpu::BindingResource::BufferArray(&record_fields))];
         let field_bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("reflection fields, geometry and medium"),layout:&pipeline.get_bind_group_layout(3),entries:&field_entries});
         // rt::reflections_hits_entries: the scene globals, then the trace's images and rays.
-        for item in 0..owners.len() {
         let entries = vec![
             entry(10, light_tree.as_entire_binding()),
             entry(0, uniform.as_entire_binding()),
@@ -124,7 +145,7 @@ impl Resources {
             entry(18, s.sampling.buffer.as_entire_binding()),
             entry(19, slots.as_entire_binding()),
             entry(20,reflection_guides.as_entire_binding()),
-            entry(21,range(item)),entry(22,accumulation.as_entire_binding()),
+            entry(21,range),entry(22,accumulation.as_entire_binding()),
             entry(23,frame_rays.emitter_weights.as_ref().map_or(alpha,|w|&w.buffer).as_entire_binding()),
         ];
         let trace = d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -132,26 +153,36 @@ impl Resources {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        let dispatch = crate::graph::Dispatch::new(pipeline, trace, [constants::REFLECTION_DISPATCH_PIXELS.div_ceil(crate::native::REFLECTIONS_HITS_COMPUTE.threads.0), 1, constants::REFLECTION_CLASSES])
-            .with_pipeline(s.reflections.as_ref().unwrap().clone()).with_material(material);
-        // Unseen hits read the irradiance volume instead of the world.
-        let dispatch = dispatch.with_hits(field_bind.clone()).with_read_table(s.probes.as_ref().map(|p| p.read_bind(d)));
-        // The ray-traced trace binds the material table for its alpha tests and hit surfaces.
-        dispatches.push(dispatch);
-        }
+        let probes = s.probes.as_ref().map(|p| p.read_bind(d));
+        let budget = if retain_budget { s.reflection_budget.clone() } else { Default::default() };
+        let max_pixels = constants::REFLECTION_DISPATCH_PIXELS;
+        let works = packets.into_iter().map(|ranges| {
+            let trace = trace.clone();
+            let pipeline = pipeline.clone();
+            let variant = s.reflections.as_ref().unwrap().clone();
+            let material = material.clone();
+            let field_bind = field_bind.clone();
+            let probes = probes.clone();
+            crate::raster_budget::Work::new(max_pixels/threads*classes, budget.clone(), crate::raster_budget::REFLECTION_COLD_MS, !v.packets, move |groups| {
+                let pixels = (groups/classes*threads).min(max_pixels);
+                let mut dispatches = Vec::new();
+                for (offset, range) in &ranges {
+                    for pixel in range.clone().step_by(pixels as usize) {
+                        let at = offset + ((pixel-range.start)/granule)*stride;
+                        let groups = pixels.min(range.end-pixel).div_ceil(threads);
+                        dispatches.push(crate::graph::Dispatch::new(&pipeline, trace.clone(), [groups, 1, classes])
+                            .with_offset(at).with_pipeline(variant.clone())
+                            .with_material(&material).with_hits(field_bind.clone()).with_read_table(probes.clone()));
+                    }
+                }
+                dispatches
+            })
+        }).collect::<Vec<_>>();
         if v.packets {
-            let mut packets=vec![Vec::new();packet_count as usize];
-            for (owner,dispatch) in owners.into_iter().zip(dispatches.drain(..)) {packets[owner].push(dispatch);}
-            ensure!(v.packet_reflections.set(packets).is_ok(),"camera packet reflections installed twice");
+            ensure!(v.packet_reflections.set(works).is_ok(), "camera packet reflections installed twice");
+        } else {
+            recorder.compute_raster(crate::graph::Pass::Reflections, "hardware reflections", "reflections", works.into_iter().next().unwrap());
         }
-        recorder.compute(
-            crate::graph::Pass::Reflections,
-            "full-resolution ray-traced reflections",
-            "reflections",
-            false,
-            dispatches,
-        );
-        recorder.separate_last_every(constants::REFLECTION_SEGMENT_DISPATCHES);
         Ok(Self { output })
     }
 }
@@ -178,6 +209,60 @@ mod tests {
         r.device.poll(wgpu::PollType::Wait{submission_index:Some(submission),timeout:None})?;rx.recv()??;
         let values=bytemuck::cast_slice(&readback.get_mapped_range(..)).to_vec();
         readback.unmap();r.errors.check()?;Ok(values)
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn reflection_reconstruction_preserves_hdr_and_boundary_energy() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let source = r#"
+import reflection_reconstruction;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result : register(u0);
+[shader("compute")][numthreads(1,1,1)]
+void numerical_test(uint3 gid : SV_DispatchThreadID) {
+    let weak = reflection_reconstruction_response(float3(.04));
+    let bright = float3(4000., 4001., 4002.) / weak;
+    let edge_mass = weak * 2.;
+    let inside_mass = float3(.045) * 8.;
+    let dim = float3(100.);
+    // The edge has one donor, while the interior also has a second donor
+    // with the same radiance as itself. Neither end renormalizes its taps.
+    let edge = bright * edge_mass + reflection_exchange(bright, dim, edge_mass, inside_mass, 1, 1.);
+    let inside = dim * inside_mass + reflection_exchange(dim, bright, inside_mass, edge_mass, 1, 1.)
+        + reflection_exchange(dim, dim, inside_mass, inside_mass, 1, 1.);
+    let constant = reflection_exchange(bright, bright, edge_mass, inside_mass, 1, 1.);
+    result[0] = float4(bright, 0.);
+    result[1] = float4((edge+inside) - (bright*edge_mass+dim*inside_mass), 0.);
+    result[2] = float4(constant, 0.);
+    result[3] = float4(edge/2., inside.r/8.);
+}
+"#;
+        let entries = [pipelines::buffer_entry(
+            0,
+            wgpu::ShaderStages::COMPUTE,
+            wgpu::BufferBindingType::Storage { read_only: false },
+        )];
+        let pipeline = crate::medium::test_pipeline(
+            &r, source, &crate::medium::Native::default(), &entries, (1, 1, 1),
+        )?;
+        let output = crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+            label: Some("reflection HDR and boundary energy"),
+            size: 64,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[entry(0, output.as_entire_binding())],
+        });
+        let values = compute_vec4_count(&r, &pipeline, &bind, &output, 1, 4)?;
+        assert!(values[0][..3].iter().all(|v| v.is_finite() && *v > 65_504.));
+        assert!(values[1].iter().all(|v| v.abs() < 0.002), "{values:?}");
+        assert_eq!(values[2], [0.; 4]);
+        assert!((values[3][0] - 3800.2).abs() < 0.002, "{values:?}");
+        assert!((values[3][3] - 54.45).abs() < 0.002, "{values:?}");
+        Ok(())
     }
 
     #[test]
@@ -711,7 +796,7 @@ float response(uint test,Closure c,ReflectionBsdf state,float3 view,float3 direc
         let specialized=installed.render_frame(&r, &mut specialized, 0.)?;
         // No specialized bit: retain every texture, lobe and light capability.
         let full=crate::forward_variant::FeatureMask::from(crate::materials::SHADING_LAYERS | crate::materials::SHADING_METAL);
-        installed.reflections=Some(pipeline(&r,&installed.pipelines,full,installed.plan.effects.probes,&crate::pipelines::VariantCompile::Inline)?);
+        installed.reflections=Some(pipeline(&r,&installed.pipelines,full,&crate::pipelines::VariantCompile::Inline)?);
         let mut generic=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
         let generic=installed.render_frame(&r, &mut generic, 0.)?;
         crate::test_linear::assert_linear_eq(specialized.linear_rgba.as_ref().expect("linear readback"), generic.linear_rgba.as_ref().expect("linear readback"));

@@ -16,6 +16,8 @@ import vork_sampling;
 import vork_visibility;
 import reflection_environment;
 import reflection_receiver;
+import reflection_reconstruction;
+import decoupled_slots;
 import reflection_bsdf;
 import ray_coverage;
 import surface_lighting;
@@ -25,7 +27,7 @@ import subsurface_transport;
 [[vk::binding(12,0)]] Texture2D<float4> receivers : register(t5);
 [[vk::binding(13,0)]] Texture2D<float4> normals : register(t6);
 [[vk::binding(14,0)]] Texture2D<float4> ambient : register(t7);
-[[vk::binding(15,0)]] [[vk::image_format("rgba16f")]] RWTexture2DArray<float4> output : register(u8);
+[[vk::binding(15,0)]] [[vk::image_format("rgba32f")]] RWTexture2DArray<float4> output : register(u8);
 [[vk::binding(16,0)]] RaytracingAccelerationStructure ray_scene : register(t6);
 [[vk::binding(17,0)]] StructuredBuffer<uint> ray_alpha : register(t7);
 [[vk::binding(18,0)]] StructuredBuffer<uint> sampling : register(t8);
@@ -51,7 +53,6 @@ struct ReflectionDispatch {uint4 work;uint4 packet;};
 [[vk::binding(0,3)]] StructuredBuffer<uint> ray_hit_buffers[REG_RAY_HIT_BUFFERS];
 #endif
 
-export float3 ray_eye() {return frame.eye.xyz;}
 typedef RayGeometry ReflectionGeometry;
 #ifdef VORK_PROGRAM_TRACE
 import geometric_trace;
@@ -61,6 +62,17 @@ export TraceHit native_geometric_trace(float3 origin,float3 direction,float mini
 #endif
 
 // Sample the physical emitter and its visibility together at reflection hits.
+struct ReflectionHitWorld<P:IProgram> : IHitWorld {
+    float2 sample;
+    float2 footprint;
+    __init(float2 sample,float2 footprint) {
+        this.sample=sample;
+        this.footprint=footprint;
+    }
+    float3 color(HitSurface hit,Response response,float exposure) {
+        return traced_hit_world_color<P,ReflectionGeometry,true>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,hit,response,exposure,sample,footprint);
+    }
+};
 struct ReflectionShadows<V:IVariant,P:IProgram> : IShadows {
     static const bool probe_rays=true;
     static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return probe_connection_visible<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,position_error,probe);}
@@ -71,6 +83,8 @@ struct ReflectionShadows<V:IVariant,P:IProgram> : IShadows {
     static const bool subsurface=true;
     static float thickness(uint object,float3 world,float3 direction) {return subsurface_exit(ray_scene,object,world,direction);}
 };
+// A negative tag marks a proposal without a single reusable endpoint.
+static uint sampled_endpoint;
 struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
     static float connection_probability() {return ray_alpha[reflection_range.z+1u]>0u ? .5 : 0.;}
     static float emitter_pdf(RayIntersection hit,float3x4 inverse,float3 from) {
@@ -165,6 +179,7 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
         }
 #endif
         closest=merge_field_hits<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),closest,ray_fields(ray_alpha),origin,ray,desc.TMax,REG_RAY_SPECULAR);
+        sampled_endpoint=closest.t<0. ? 0u : closest.object+1u;
         var transmission=float3(1.);var source=float3(0.);
         let world_specular=site.world_specular;
         if (closest.t<0.) {
@@ -186,8 +201,13 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
         // emission also needs no MIS geometry; retain conservative program support.
         let builtin=material_records[objects[h.v.object].material_index].tag.x==0u;
         let light_pdf=(!closest.field && (!builtin || any(h.s.closure.emission_color*h.s.closure.emission_luminance!=float3(0.)))) ? emitter_pdf(hit,inverse,position) : 0.;
+        // The hit's diffuse World arrives only along directions that escape
+        // the scene, exactly as at GI hits; its glossy World only if the
+        // mirror direction escapes.
+        let world=ReflectionHitWorld<P>(
+            sample_2d_installed(sampling,frame.sampling.x,cell,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT),footprint);
         float3 emitted;
-        let radiance=finalized_hit_radiance<V,ReflectionShadows<V,P>,P>(h,cell,index,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,emitted);
+        let radiance=finalized_hit_radiance<V,ReflectionShadows<V,P>,P,ReflectionHitWorld<P>>(h,cell,index,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,emitted,false,false,float2(-1.,1.),world);
         let mis=pdf/(pdf+light_pdf);
         return (source+transmission*(radiance-emitted+emitted*mis))*receiver.reflected*frame.radiance.w;
     }
@@ -218,14 +238,119 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
         return value;
     }
 };
-// Scenes with programs compile their own entry with their Programs (SlangForward::program_kernel).
+// For the short opaque camera budget each slot fits in one trace dispatch.
+// Keep the positive reflected estimate and remove only this receiver's own
+// environment in the later gather. Both passes run before packet slot reuse.
+// Both accumulation modes share a single call through the material tracer.
+void trace_reflection_slots<V:IVariant,P:IProgram>(uint3 gid,uint2 size,bool spatial) {
+    let packet=reflection_dispatch.packet;
+    var source_tag=0.;
+    if(!spatial) {
+        let receiver=reflection_receiver(reflection_guides,size,gid.xy,gid.z);
+        if(!receiver.eligible) {output[gid]=float4(0.);return;}
+        source_tag=receiver.source_tag;
+    }
+    let merged=(reflection_range.w&REG_REFLECTION_MERGED_SLOTS)!=0u;
+    var slots=ReflectionSlots(reflection_slots,size,int2(gid.xy),frame,gid.z,reflection_range.x,reflection_range.y,merged,packet.x,packet.z);
+    ReflectionSite site;uint index;
+    var previous=0xffffffffu;var total=float3(0.);var count=0u;var endpoint=0u;
+    while(slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {
+        if(spatial) {
+            let record=slots.layout.record(slots.at);
+            if(record!=previous) {
+                if(count>0u) {reflection_accumulation[previous]=float4(total/float(count),asfloat(endpoint));}
+                previous=record;total=float3(0.);count=0u;endpoint=0u;
+            }
+            sampled_endpoint=0u;
+        } else {total-=reflection_bsdf_environment(site.bsdf);}
+        let incident=-camera_view(site.position,frame);
+        let u=sample_2d_installed(sampling,frame.sampling.x,gid.xy,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_REFLECTION);
+        let shaded=reflection_sample<SurfaceHits<V,P>>(site,gid.xy,index,incident,u,SurfaceHits<V,P>.connection_probability());
+        if(spatial) {
+            total+=shaded/reflection_reconstruction_response(site.receiver.reflected);
+            if(endpoint==0u) {endpoint=sampled_endpoint;}
+            else if(sampled_endpoint!=0u && sampled_endpoint!=endpoint) {endpoint=0xffffffffu;}
+            count++;
+        } else {total+=shaded;}
+    }
+    if(spatial) {
+        if(count>0u) {reflection_accumulation[previous]=float4(total/float(count),asfloat(endpoint));}
+    } else {
+        let at=(gid.y*size.x+gid.x)*REG_REFLECTION_CLASSES+gid.z;
+        if(reflection_range.x!=0u) {total+=reflection_accumulation[at].rgb;}
+        reflection_accumulation[at]=float4(total,0.);
+        if(reflection_range.y>=frame.sampling.w) {output[gid]=float4(total/float(frame.sampling.w),source_tag);}
+    }
+}
+void gather_reflection_slots(uint3 gid,uint2 size) {
+    let packet=reflection_dispatch.packet;
+    let pixel=gid.y*size.x+gid.x;
+    let layout=SlotLayout(size.x*size.y,frame.sampling.w,packet.x,packet.z);
+    var sum=float3(0.);
+    // Decode each receiver's baseline from the very same BSDF as the trace.
+    var slots=ReflectionSlots(reflection_slots,size,int2(gid.xy),frame,gid.z,0u,frame.sampling.w,true,packet.x,packet.z);
+    ReflectionSite site;uint index;var previous=0xffffffffu;
+    while(slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {
+        let record=layout.record(slots.at);
+        if(record==previous) {continue;}
+        previous=record;
+        let own=reflection_accumulation[record];
+        let endpoint=asuint(own.w);
+        // Spatial tracing fits in one batch, so the first mask contains every
+        // sample that contributed to this slot's mean.
+        let count=float(countbits(reflection_slots[slots.at+REG_VISIBILITY_KEY_WORDS]));
+        let response=reflection_reconstruction_response(site.receiver.reflected);
+        let mass=response*count;
+        var light=own.rgb*mass;
+        if(site.receiver.roughness>.12 && endpoint!=0xffffffffu) {
+            let key=uint2(reflection_slots[slots.at],reflection_slots[slots.at+1u]);
+            for(int stride=1;stride<=int(REG_REFLECTION_GATHER_RADIUS);stride*=2) {
+              for(int y=-1;y<=1;y++) {for(int x=-1;x<=1;x++) {
+                if(x==0 && y==0) {continue;}
+                let q=int2(gid.xy)+stride*int2(x,y);
+                if(any(q<0) || any(q>=int2(size))) {continue;}
+                let other=uint(q.y)*size.x+uint(q.x);
+                // Every in-frame tap of an owned row is resident in the packet halo.
+                // The merge gives each key at most one slot per pixel.
+                for(var at=layout.first(reflection_slots,other);at!=0xffffffffu;at=layout.next(reflection_slots,other,at)) {
+                    if(any(uint2(reflection_slots[at],reflection_slots[at+1u])!=key)) {continue;}
+                    let neighbor=layout.record(at);
+                    let payload=unpackHalf2x16ToFloat(reflection_records[5u][neighbor]);
+                    if(!surface_reflection_traceable(payload) || surface_world_specular(payload.x)!=site.world_specular) {continue;}
+                    let lobe=reflection_response(payload);
+                    let tap_response=reflection_reconstruction_response(lobe.reflected);
+                    if(lobe.roughness<=.12 || abs(lobe.roughness-site.receiver.roughness)>.03
+                        || any(abs(lobe.reflected-site.receiver.reflected)>.15*min(response,tap_response))) {continue;}
+                    let tap_count=float(countbits(reflection_slots[at+REG_VISIBILITY_KEY_WORDS]));
+                    if(tap_count==0.) {continue;}
+                    let tap=reflection_accumulation[neighbor];
+                    let tap_endpoint=asuint(tap.w);
+                    if(tap_endpoint==0xffffffffu || (tap_endpoint!=0u && endpoint!=0u && tap_endpoint!=endpoint)) {continue;}
+                    let normal=decode_octahedron(unpackHalf2x16ToFloat(reflection_records[4u][neighbor]));
+                    let affinity=pow(saturate(dot(normal,site.normal)),32.);
+                    light+=reflection_exchange(own.rgb,tap.rgb,mass,tap_response*tap_count,stride,affinity);
+                }
+              }}
+            }
+        }
+        sum+=light-reflection_bsdf_environment(site.bsdf)*count;
+    }
+    output[gid]=float4(sum/float(frame.sampling.w),1.);
+}
+
+// Scenes with programs compile their own entry with their Programs (SlangForward::compute_program).
 public void reflections_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     let size=vork_dimensions(receivers);
     if(gid.x>=REG_REFLECTION_DISPATCH_PIXELS) {return;}
     let pixel=(reflection_range.w&~REG_REFLECTION_MERGED_SLOTS)+gid.x;
-    if(pixel>=size.x*size.y || (reflection_dispatch.packet.x!=0u && pixel>=reflection_dispatch.packet.y)) {return;}
+    if(pixel>=size.x*size.y || pixel>=reflection_dispatch.packet.y) {return;}
     gid.xy=uint2(pixel%size.x,pixel/size.x);
-    reflection_integrate<SurfaceHits<V,P>>(gid,frame,vork_dimensions(receivers),reflection_slots,reflection_records,reflection_guides,sampling,reflection_range.xy,reflection_accumulation,output,(reflection_range.w&REG_REFLECTION_MERGED_SLOTS)!=0u,reflection_dispatch.packet.x,reflection_dispatch.packet.z);
+#ifdef VORK_NO_SPATIAL_LIGHTING
+    trace_reflection_slots<V,P>(gid,size,false);
+#else
+    if(reflection_dispatch.packet.w==2u) {gather_reflection_slots(gid,size);return;}
+    trace_reflection_slots<V,P>(gid,size,reflection_dispatch.packet.w==1u);
+#endif
 }
 [shader("compute")]
 [numthreads(REG_COMPUTE_TILE*REG_COMPUTE_TILE,1,1)]

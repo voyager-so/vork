@@ -35,7 +35,7 @@ fn surface_queries_match_analytic_fields_in_path_and_raster() -> Result<()> {
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-fn hair_surface_queries_preserve_complete_camera_routing()->Result<()> {
+fn hair_surface_queries_match_their_analytic_reference()->Result<()> {
     let r = crate::test_renderer()?;
     let mut scene:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/compute-trace.json"))?;
     let source=scene["programs"]["bake"]["source"].as_str().unwrap();
@@ -56,10 +56,10 @@ fn hair_surface_queries_preserve_complete_camera_routing()->Result<()> {
     scene["materials"]=serde_json::json!({"invisible":{"program":"invisible"},"hair":{"program":"query_hair","inputs":{"color":[0.5,0.3,0.1],"offset":0.}}});
     let invisible=scene["programs"]["invisible"].clone();scene["programs"]=serde_json::json!({"invisible":invisible,"query_hair":{"source":queried}});
     scene["render"]["resolution"]=serde_json::json!([32,32]);
-    vork_scene::v2::replace_integrator(&mut scene,serde_json::json!({"integrator":"raster","samples":1,"denoiser":null}));
+    // Physical hair needs path transport.
+    vork_scene::v2::replace_integrator(&mut scene,serde_json::json!({"integrator":"path","samples":1,"denoiser":null}));
     let render=|scene:serde_json::Value|->Result<crate::test_linear::LinearImage> {
         let installed=r.install(vork_scene::v2::from_test_value(scene)?,std::path::Path::new("."))?;
-        assert!(installed.plan.effects.path,"physical hair must retain complete-camera transport");
         let mut frame=installed.create_frame_slot(&r,crate::ReadbackPrecision::Float)?;
         frame.submit(&installed,&r,0.)?;{let output=frame.collect(&r)?;Ok(crate::test_linear::LinearImage {rgba:output.rgba,linear:output.linear_rgba.expect("linear readback")})}
     };

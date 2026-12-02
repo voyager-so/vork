@@ -1,10 +1,8 @@
 //! paint/ — gradients, patterns, filters, perspective. OWNED BY M3b.
 //!
 //! Submodules:
-//! - `gradient` — gradient model port + byte-compatible `PathGradientData`
-//!   packing (8 stops, `floor(b·255)+a·0.99999` encoding, offset-10000
-//!   sentinels, bounds-include-stroke, conic CSS parity, gradient strokes;
-//!   conic STROKES unsupported — Q-18, copy the gap),
+//! - `gradient` — gradient model, `PathGradientData`, bounds including stroke,
+//!   and conic CSS parity (conic strokes remain unsupported).
 //! - `pattern` — `PathPatternData` packing (repeat encode, HSV/colorChange/
 //!   overlay chain data, inverse-homography perspective, placeholder
 //!   constants Q-22),
@@ -39,8 +37,27 @@
 /// Link one Slang-generated paint function with the path draw's stage interface.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PathProgramSource {
+    pub image_count: u32,
+    pub time: bool,
+    pub input_words: Vec<u32>,
+    /// Supplied-mask word and bit, then the word holding the image slot.
+    pub image_inputs: Vec<(u32, u32, u32)>,
     pub wgsl: String,
     pub entry: String,
+}
+
+/// Extend a planned texture key with the installed paint values behind its bindings.
+pub(crate) fn revised_key(key: u64, paint_revision: u64) -> u64 {
+    use std::hash::BuildHasher;
+    rustc_hash::FxBuildHasher.hash_one((key, paint_revision))
+}
+
+// WGSL locals shadow module functions. Keep every wrapper binding distinct
+// from the paint entries it calls, including the bitmap's multi-unit dispatch.
+fn paint_argument_prefix(entries: &[&str]) -> String {
+    (0..).map(|i| format!("paintArg{i}_"))
+        .find(|prefix| entries.iter().all(|entry| !entry.starts_with(prefix)))
+        .expect("finite paint entry names")
 }
 
 impl PathProgramSource {
@@ -48,8 +65,38 @@ impl PathProgramSource {
         format!("{}\n{}\n{}", moda_shaders::PATH_CLIP, self.library(), include_str!("program.wgsl"))
     }
 
+    /// The bitmap fallback shades the ordered Swash coverages in one fragment.
+    /// Units share the material input table and evaluate on the bitmap source grid.
+    pub(crate) fn bitmap_source(sources: &[Self], units: &[u32]) -> Self {
+        use std::fmt::Write;
+        let mut wgsl = String::new();
+        for &unit in units { wgsl.push_str(&sources[unit as usize].wgsl); }
+        let entries = units.iter().map(|&unit| sources[unit as usize].entry.as_str()).collect::<Vec<_>>();
+        let arg = paint_argument_prefix(&entries);
+        writeln!(wgsl, "\nvar<private> bitmapPaintUnit: u32;").unwrap();
+        writeln!(wgsl, "fn bitmapPaint({arg}p:vec2f, {arg}uv:vec2f, {arg}stroke:vec2f, {arg}time:f32,
+            {arg}base:u32, {arg}ink:vec4f, {arg}glyph:u32, {arg}count:u32, {arg}line:u32,
+            {arg}ordinal:u32, {arg}run:u32, {arg}glyphUV:vec2f)->vec4f {{ switch bitmapPaintUnit {{").unwrap();
+        for &unit in units {
+            let source = &sources[unit as usize];
+            writeln!(wgsl, "case {unit}u: {{ return {}({arg}p,{arg}uv,{arg}stroke,{arg}time,{arg}base,{arg}ink,
+                {arg}glyph,{arg}count,{arg}line,{arg}ordinal,{arg}run,{arg}glyphUV); }}", source.entry).unwrap();
+        }
+        wgsl.push_str("default: { return vec4f(0); } } }\n");
+        Self { image_count: sources.first().map_or(0, |s| s.image_count), wgsl, entry: "bitmapPaint".into(), time:false, input_words:Vec::new(), image_inputs:Vec::new() }
+    }
+
     pub(crate) fn library(&self) -> String {
-        format!("{}\n{}", self.wgsl, include_str!("program-inputs.wgsl").replace("PAINT_ENTRY", &self.entry))
+        let sampler = if self.image_count == 0 {
+            "fn vork_sample_image(slot:u32,uv:vec2f,dx:vec2f,dy:vec2f)->vec4f{return vec4f(1);}".to_owned()
+        } else {
+            format!("{}\n{}\n", moda_shaders::texture_image_sampler("materialImage", "paintTextures"),
+                include_str!("program-images.wgsl").replace("IMAGE_COUNT", &self.image_count.to_string()))
+        };
+        let prefix = paint_argument_prefix(&[self.entry.as_str()]);
+        let link = |template: &str| template.replace("PAINT_ARG_", &prefix).replace("PAINT_ENTRY", &self.entry);
+        format!("{}\n{}\n{}\n{}\n{}", self.wgsl, sampler, moda_shaders::STROKE_UV,
+            link(include_str!("program-inputs.wgsl")), link(include_str!("text-inputs.wgsl")))
     }
 }
 
@@ -57,8 +104,10 @@ pub mod draw;
 pub mod gradient;
 pub mod homography;
 pub mod image_source;
+pub use moda_assets::{ImageFrame, ImageSlot};
 pub mod layers;
 mod mask_footprint;
+mod bitmap_derivatives;
 pub mod pattern;
 pub mod shape_sdf;
 
@@ -93,16 +142,23 @@ pub struct PatternBody {
     pub texture: PatternTexture,
     /// Private GPU storage for a retained pattern whose texels changed in place.
     pub(crate) texture_slot: Option<u64>,
-    /// `fillPatternRepeat === 'no-repeat'` → clamp sampler, else repeat
-    /// (`WebGPUPathRenderer.createTextureBindGroup`, `:2276-2293`).
-    pub clamp_sampler: bool,
+    pub sampler: moda_scene::paint::ImageSampler,
 }
 
 // The private GPU slot does not enter plan debug fingerprints.
 impl std::fmt::Debug for PatternBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PatternBody").field("instance", &self.instance)
-            .field("texture", &self.texture).field("clamp_sampler", &self.clamp_sampler).finish()
+        let mut body = f.debug_struct("PatternBody");
+        body.field("instance", &self.instance).field("texture", &self.texture);
+        // Keep existing diagnostics stable for the original sampler pair.
+        if self.sampler == draw::placement_sampler(true) {
+            body.field("clamp_sampler", &true);
+        } else if self.sampler == draw::placement_sampler(false) {
+            body.field("clamp_sampler", &false);
+        } else {
+            body.field("sampler", &self.sampler);
+        }
+        body.finish()
     }
 }
 
@@ -151,9 +207,8 @@ pub fn classify_fill(node: &RawNode) -> FillRoute {
     // underlying fill.
 
     for fill in moda_scene::paint::node_fills_shared(node).iter().rev() {
-        // The layers the layer plan draws (`shown`: switched on and not at 0% opacity), so the route is the top
-        // DRAWN layer's: a 0% image over a solid used to route Pattern and draw the white placeholder.
-        if !moda_scene::paint::shown(fill.visible, fill.opacity) {
+        // Use the same eligibility as the layer plan, including programs evaluated before opacity.
+        if !moda_scene::paint::evaluates(&fill.paint, fill.visible, fill.opacity) {
             continue;
         }
         match fill.paint {

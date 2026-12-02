@@ -242,6 +242,7 @@ impl IntoTrace for ArcCommand {
             ArcCommand::PushDebugGroup(label) => Command::PushDebugGroup(label),
             ArcCommand::PopDebugGroup => Command::PopDebugGroup,
             ArcCommand::InsertDebugMarker(label) => Command::InsertDebugMarker(label),
+            ArcCommand::TracePath { .. } => unreachable!("native trace commands cannot be recorded"),
             ArcCommand::SubmissionBoundary => Command::SubmissionBoundary,
             ArcCommand::RunComputePass {
                 pass,

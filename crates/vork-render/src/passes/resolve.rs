@@ -32,7 +32,7 @@ impl Resources {
         planes: u32,
         exposure_samples: u32,
         rays: Option<&crate::rt::FrameRays>,
-        material: &wgpu::BindGroup,
+        path_material: &crate::materials::FrameMaterials,
         shader_errors: Option<&wgpu::Buffer>,
         recorder: &mut crate::graph::Recorder,
         view_desc: &crate::views::ViewDesc,
@@ -89,7 +89,8 @@ impl Resources {
         let pixels = buffer("packed PNG pixels", invalid_bitmap.end,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let catcher_base=planes.saturating_sub(4 + if !capture {4} else {0});
-        if graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,catcher_base,(invalid_bitmap.start / 4) as u32,recorder,view_desc)?;}
+        // Offline preparation compiled the portable stages during install. Only a draw records transport.
+        if !r.release_preparation && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,catcher_base,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies)?;}
         let accumulation = buffer(
             "linear sample accumulation",
             if needs_source && (exposure_samples > 1 || !compositor.is_empty() || s.has_catchers || denoiser.is_some() || reconstruct) {
@@ -117,7 +118,9 @@ impl Resources {
         // active view's detector/throughput can invalidate surface RGB guides;
         // an unrelated camera program must not disable them for this view.
         let camera_program=s.camera_programs.iter().find(|p|p.node==camera);
-        let use_guides = !s.has_media && camera_program
+        // The staged path records camera endpoints even when the medium scatters.
+        let camera_guides = !s.has_media || s.path.is_some();
+        let use_guides = camera_guides && camera_program
             .is_none_or(|p|p.unit_weight && !p.spectral && p.program.sensor_entry.is_none());
         let spectral=s.spectral || camera_program.is_some_and(|p|p.spectral);
         let guides = (denoiser.is_some() || reconstruct).then(|| targets.denoising_guides.as_ref()

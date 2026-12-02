@@ -182,8 +182,9 @@ identical Blender BSDFs. No source datablock is edited.
 
 Constant white Transparent BSDF uses opacity passthrough. Colored or linked
 Transparent inputs are refused in strict mode: the best-effort RGB index-matched
-sheet preserves tint, but crossing it uses transmission visibility and the
-lighting World, whereas Cycles Transparent preserves camera-ray classification.
+sheet preserves tint and uses transmission visibility and the lighting World after
+crossing. Matching Cycles requires an RGB null closure that multiplies throughput
+and preserves the incoming ray classification for visibility and background lookup.
 
 
 
@@ -219,12 +220,17 @@ Native lowering also supports EEVEE Diffuse BSDF, Glossy (below),
 neutral Transparent coverage, instance-bound node groups, reported Generated-coordinate approximation,
 Geometry Position/Normal/True Normal/Tangent/Incoming/Backfacing, Fresnel, Layer
 Weight Fresnel, Blackbody, scalar/vector Mix and the admitted Math operations in
-`blender/nodes`. Cycles rough Diffuse retains a named approximation in best effort mode. Glass BSDF uses native GGX reflection/refraction; Cycles Beckmann and Multiscatter GGX are reported as
-single-scatter GGX approximations in best effort. Active-render-UV tangent Normal
+`blender/nodes`. Noise Texture Color and Fac use the procedural fractal functions
+in `blender/procedurals` in best effort mode, with `--bake-values` taking precedence
+when the source values can be baked. The report records the change in noise
+pattern. Cycles rough Diffuse retains a named approximation in best effort
+mode. Glass BSDF uses native GGX reflection/refraction and reports authored
+Beckmann selections and Cycles Multiscatter GGX selections in best effort.
+Active-render-UV tangent Normal
 Map uses the imported tangent frame; named UV and other spaces remain reported
 fallbacks. Unsupported Principled responses preserve the other translated sockets.
 
-vork's material is OpenPBR only, so three Blender reflection choices become their
+vork's material is OpenPBR only, so some Blender closures become their
 nearest OpenPBR equivalent. Each is a reported substitution in best effort mode and
 raises `UnsupportedMaterial` in strict mode:
 
@@ -241,6 +247,17 @@ raises `UnsupportedMaterial` in strict mode:
   in the path integrator: rough metals keep the energy single scattering loses, so
   they render slightly brighter than Cycles' GGX (about 1% at roughness 0.5), as
   Cycles' Multiscatter GGX does.
+- Refraction BSDF uses dielectric transmission with the source colour, IOR,
+  roughness and normal. The native dielectric also contributes Fresnel reflection.
+  Glossy and neutral coverage lobes can share one constant refracting interface,
+  including through shader groups. Exact Refraction BSDF needs a transmission-only
+  dielectric closure. Light Path `Is Camera Ray` uses the primary-camera value for
+  all hits in best effort mode. A dynamic branch needs the current ray class in
+  `ShadingContext`, with camera classification preserved across null events.
+
+In Cycles best-effort exports, Hosek/Wilkie and Preetham Sky Textures with an
+explicit vector are sampled into scene-linear directional images. The exported
+surface samples the lookup with the translated source vector at each shading point.
 
 `export.py --bake-values RESOLUTION` enables selective CPU value baking during scene
 export. Resolution is explicit; the CLI requires applied render modifiers. Shared
@@ -275,10 +292,11 @@ camera/light transforms and numeric controls; bindings map explicit vork node na
 to source objects. Merge its returned layer and the clip layers into scene animation.
 Source frame/subframe are restored. Frame samples use linear interpolation; camera
 cuts use STEP when every source camera has a binding. Projection/sensor-fit/DOF-enable
-changes are reported as initial-configuration snapshots. Orthographic DOF and
-focus planes at or inside focal length are reported and omitted. Apply
-`sample_controls`’s returned `disabled_dof` names by removing DOF from those
-camera nodes; these clips cannot retain thin-lens DOF for their full range.
+changes are reported as initial-configuration snapshots. Cycles orthographic
+DOF uses an exported camera program and the path profile. EEVEE orthographic
+DOF, nonpositive orthographic focus distances, and perspective focus planes
+at or inside the focal length are reported and omitted. Use the returned
+`disabled_dof` names to disable aperture for those cameras across the clip.
 
 
 
@@ -342,10 +360,11 @@ device. The bake isolates its scene and leaves the source settings intact;
 coordinates and unrepresentable ray contexts are rejected with a named
 substitution, including the replacement lighting/background contract.
 
-Object camera, shadow, diffuse, glossy and transmission visibility is attached
-to exact exported glTF node indices through asset overrides. Volume-scatter
-visibility has no independent vork equivalent: every nondefault source value
-is reported explicitly, while the five supported controls remain independent.
+Evaluated object camera, shadow, diffuse, glossy and transmission visibility is
+attached to exact exported glTF node indices through asset overrides. A collection
+instancer's flags apply to its exported descendants. Independent volume-scatter
+visibility needs an object and asset-node `visible_volume_scatter` field wired to
+the renderer's volume-ray mask. The export report records disabled volume-scatter flags.
 
 View curves and white balance belong to the generated display program together
 with AgX/Filmic/Standard, exposure and gamma. PNG/video use that program; EXR and

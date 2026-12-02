@@ -116,7 +116,15 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
 }
 
 
+@group(1) @binding(1) var<storage, read> gradientWords: array<f32>;
+
+fn gradientWord(word: u32) -> f32 {
+  return gradientWords[word];
+}
+
+// #include "gradient-stops.wgsl"
 // #include "gradient-space.wgsl"
+// #include "stroke-uv.wgsl"
 
 // Main shader code
 
@@ -142,21 +150,21 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
           gradientStart: vec2<f32>, // Linear gradient start point (percentage 0-100) OR radial gradient center
           gradientEnd: vec2<f32>,   // Linear gradient end point (percentage 0-100) OR radial gradient radiusX, radiusY
           bounds: vec4<f32>,       // minX, minY, width, height - 4 floats
-          numStops: u32,
+          freeformCount: u32,
           strokeWidth: f32,
           gradientRotation: f32,   // Rotation angle in radians for elliptical gradients
           gradientFlags: f32,      // Fill interpolation space + 8 × dither (include/gradient-space.wgsl)
-          gradientStops: array<vec4<f32>, 8>, // [offset, r, g, b_alpha_packed] for each stop
+          fillStopRange: vec2<u32>,
+          strokeStopRange: vec2<u32>,
           pageClipBounds: vec4<f32>, // x, y, width, height - 4 floats
           // Stroke gradient paint set (mirrors the fill gradient fields). When
           // strokeGradientMeta.x == 0 the stroke is solid and uses strokeColor.
           strokeGradientStart: vec2<f32>, // Linear stroke gradient start OR radial center
           strokeGradientEnd: vec2<f32>,   // Linear stroke gradient end OR radial radiusX, radiusY
-          strokeGradientMeta: vec4<f32>,  // x=paintType(0=solid,1=linear,2=radial), y=numStops, z=rotation, w=mode (0 within, 1 along, 2 across)
-          strokeGradientStops: array<vec4<f32>, 8>, // [offset, r, g, b_alpha_packed] for each stop
+          strokeGradientMeta: vec4<f32>,  // x=paintType(0=solid,1=linear,2=radial), y=unused, z=rotation, w=mode (0 within, 1 along, 2 across)
           // Freeform gradient fill (fillType 5, E8.18): per point [x%, y%, spread%, link]
           // (link 0 = lone point, 1 = joined to the next point, 2 = a line's last point)
-          // and its straight RGBA. numStops counts the points.
+          // and its straight RGBA. freeformCount counts the points.
           freeformPoints: array<vec4<f32>, 16>,
           freeformColors: array<vec4<f32>, 16>,
           // Each point's colour slope per box px: along x at 2i, along y at 2i + 1.
@@ -168,7 +176,7 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
         @group(1) @binding(0) var<storage, read> paths: array<PathGradientData>;
         
         // Stroke depth offset constant
-        const STROKE_DEPTH_OFFSET: f32 = -0.000001490116119384765625;
+// #include "stroke-depth.wgsl"
         
         struct VertexInput {
           @location(0) position: vec2<f32>,
@@ -185,6 +193,7 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
           @location(3) worldPos: vec2<f32>, // World position for mask sampling
           @location(4) @interpolate(flat) clip: vec4<f32>,
           @location(5) strokeUV: vec2<f32>,
+          @location(6) @interpolate(flat) crossesSeam: u32,
         }
         
         @vertex
@@ -214,333 +223,14 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
           output.localPos = localPos;
           output.clip = projectRectClip(path.pageClipBounds);
           output.strokeUV = vertex.strokeUV;
+          output.crossesSeam = u32(vertex.strokeUV.x < 0.0);
           
           return output;
         }
         
         
-    // SIMPLIFIED GRADIENT TEST - Just 2 colors, no loop
-    fn testLinearGradient(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      width: f32,
-      height: f32,
-      gradientStart: vec2<f32>,
-      gradientEnd: vec2<f32>,
-      numStops: u32,
-      gradientStops: array<vec4<f32>, 8>
-    ) -> vec4<f32> {
-      // Convert gradient points from percentage (0-100) to local coordinates
-      let gradStart = (gradientStart * 0.01) * vec2<f32>(width, height);
-      let gradEnd = (gradientEnd * 0.01) * vec2<f32>(width, height);
-      
-      // Calculate gradient vector
-      let gradDir = gradEnd - gradStart;
-      let gradLengthSq = dot(gradDir, gradDir);
-      
-      var t = 0.0;
-      if (gradLengthSq > 0.0001) {
-        // Project current position onto gradient line
-        let posFromOrigin = localPos + halfSize;
-        t = dot(posFromOrigin - gradStart, gradDir) / gradLengthSq;
-      }
-      
-      // Clamp t to [0, 1] range
-      t = clamp(t, 0.0, 1.0);
-      
-      var color: vec4<f32>;
-      
-      if (numStops >= 2u) {
-        // Use first two stops from the array
-        let stop1 = gradientStops[0];
-        let stop2 = gradientStops[1];
-        
-        // Extract offsets and unpack colors from stops
-        let offset1 = stop1.x;
-        let offset2 = stop2.x;
-        
-        // Unpack blue and alpha from w component for both stops
-        let blueAlpha1 = stop1.w;
-        let blue1 = floor(blueAlpha1) / 255.0;
-        let alpha1 = fract(blueAlpha1) / 0.99999;
-        let color1 = vec4<f32>(stop1.y, stop1.z, blue1, alpha1);
-        
-        let blueAlpha2 = stop2.w;
-        let blue2 = floor(blueAlpha2) / 255.0;
-        let alpha2 = fract(blueAlpha2) / 0.99999;
-        let color2 = vec4<f32>(stop2.y, stop2.z, blue2, alpha2);
-        
-        // Map t to the range between stop offsets
-        var localT = 0.0;
-        let offsetDiff = offset2 - offset1;
-        if (abs(offsetDiff) > 0.0001) {
-          localT = (t - offset1) / offsetDiff;
-        }
-        localT = clamp(localT, 0.0, 1.0);
-        
-        // Interpolate between the two stops
-        color = mix(color1, color2, localT);
-      } else if (numStops == 1u) {
-        // Single color gradient
-        let stop1 = gradientStops[0];
-        let blueAlpha = stop1.w;
-        let blue = floor(blueAlpha) / 255.0;
-        let alpha = fract(blueAlpha) / 0.99999;
-        color = vec4<f32>(stop1.y, stop1.z, blue, alpha);
-      } else {
-        // No stops - use white
-        color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-      }
-      
-      return color;
-    }
-  
-        
-    // Interpolate gradient color at position t
-    fn interpolateGradient(t: f32, numStops: u32, gradientStops: array<vec4<f32>, 8>, flags: f32) -> vec4<f32> {
-      let t_clamped = gsRepeat(t, gradientStops[0].x, gradientStops[max(1u, min(numStops, 8u)) - 1u].x, flags);
-      
-      // Safety: ensure numStops is valid
-      let safeNumStops = min(numStops, 8u);
-      
-      // Handle edge cases
-      if (safeNumStops == 0u) {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-      }
-      if (safeNumStops == 1u) {
-        // Single stop: unpack blue and alpha from w component
-        let stop = gradientStops[0];
-        let blueAlphaPacked = stop.w;
-        let blue = clamp(floor(blueAlphaPacked) / 255.0, 0.0, 1.0);
-        let alpha = clamp(fract(blueAlphaPacked) / 0.99999, 0.0, 1.0);
-        // Clamp color components to valid range
-        return vec4<f32>(
-          clamp(stop.y, 0.0, 1.0),
-          clamp(stop.z, 0.0, 1.0),
-          blue,
-          alpha
-        );
-      }
-      
-      // Get first and last stop colors for extension
-      let firstStop = gradientStops[0];
-      let firstBlueAlpha = firstStop.w;
-      let firstBlue = clamp(floor(firstBlueAlpha) / 255.0, 0.0, 1.0);
-      let firstAlpha = clamp(fract(firstBlueAlpha) / 0.99999, 0.0, 1.0);
-      let firstColor = vec4<f32>(
-        clamp(firstStop.y, 0.0, 1.0),
-        clamp(firstStop.z, 0.0, 1.0),
-        firstBlue,
-        firstAlpha
-      );
-      
-      let lastStop = gradientStops[safeNumStops - 1u];
-      let lastBlueAlpha = lastStop.w;
-      let lastBlue = clamp(floor(lastBlueAlpha) / 255.0, 0.0, 1.0);
-      let lastAlpha = clamp(fract(lastBlueAlpha) / 0.99999, 0.0, 1.0);
-      let lastColor = vec4<f32>(
-        clamp(lastStop.y, 0.0, 1.0),
-        clamp(lastStop.z, 0.0, 1.0),
-        lastBlue,
-        lastAlpha
-      );
-      
-      // If t is before the first stop, use the first stop's color
-      if (t_clamped <= firstStop.x) {
-        return firstColor;
-      }
-      
-      // If t is after the last stop, use the last stop's color
-      if (t_clamped >= lastStop.x) {
-        return lastColor;
-      }
-      
-      // Find the two stops to interpolate between
-      for (var i = 1u; i < safeNumStops; i++) {
-        let currStop = gradientStops[i];
-        let prevStop = gradientStops[i - 1u];
-        
-        if (t_clamped <= currStop.x) {
-          // Interpolate between prevStop and currStop
-          let stopDiff = currStop.x - prevStop.x;
-          var localT = 0.0;
-          
-          // Use a larger threshold to avoid extreme interpolation values
-          if (stopDiff > select(0.001, 0.0, (u32(flags + 0.5) & 16u) != 0u)) {
-            localT = (t_clamped - prevStop.x) / stopDiff;
-          } else {
-            // If stops are too close, just use the color at t position
-            localT = select(0.0, 1.0, t_clamped > (prevStop.x + currStop.x) * 0.5);
-          }
-          
-          // Unpack blue and alpha from both stops
-          let prevBlueAlpha = prevStop.w;
-          let prevBlue = clamp(floor(prevBlueAlpha) / 255.0, 0.0, 1.0);
-          let prevAlpha = clamp(fract(prevBlueAlpha) / 0.99999, 0.0, 1.0);
-          
-          let currBlueAlpha = currStop.w;
-          let currBlue = clamp(floor(currBlueAlpha) / 255.0, 0.0, 1.0);
-          let currAlpha = clamp(fract(currBlueAlpha) / 0.99999, 0.0, 1.0);
-          
-          // Interpolate all components, in the paint's space
-          return gsMix(
-            vec4<f32>(
-              clamp(prevStop.y, 0.0, 1.0),
-              clamp(prevStop.z, 0.0, 1.0),
-              prevBlue,
-              prevAlpha
-            ),
-            vec4<f32>(
-              clamp(currStop.y, 0.0, 1.0),
-              clamp(currStop.z, 0.0, 1.0),
-              currBlue,
-              currAlpha
-            ),
-            localT,
-            flags
-          );
-        }
-      }
-      
-      // Should never reach here, but return last color as fallback
-      return lastColor;
-    }
-    
-    // Calculate linear gradient t value
-    fn calculateLinearGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradStart: vec2<f32>,
-      gradEnd: vec2<f32>,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      
-      // Convert gradient points from percentage (0-100) to local coordinates
-      // Use 0,0 as origin (top-left)
-      let gradStartLocal = (gradStart * 0.01) * vec2<f32>(width, height);
-      let gradEndLocal = (gradEnd * 0.01) * vec2<f32>(width, height);
-      
-      // Calculate gradient vector
-      let gradDir = gradEndLocal - gradStartLocal;
-      let gradLengthSq = dot(gradDir, gradDir);
-      
-      var t = 0.0;
-      // Use a larger epsilon to be extra safe
-      if (gradLengthSq > 0.01) {
-        // Project current position onto gradient line
-        // Convert localPos from centered coordinates to 0,0 origin
-        let posFromOrigin = localPos + halfSize;
-        let projDot = dot(posFromOrigin - gradStartLocal, gradDir);
-        t = projDot / gradLengthSq;
-      }
-      
-      return t;
-    }
-    
-
-    // Diamond gradient t value (E3.1 P6; Figma's GRADIENT_DIAMOND): placed like the
-    // elliptical radial (center, radii, rotation), with the L1 distance in the
-    // radii-normalised frame, so the stop ramp runs out in diamond-shaped rings.
-    fn calculateDiamondGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradCenter: vec2<f32>,
-      gradRadiusX: f32,
-      gradRadiusY: f32,
-      gradRotation: f32,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      let gradCenterLocal = (gradCenter * 0.01) * vec2<f32>(width, height);
-      let relPos = localPos + halfSize - gradCenterLocal;
-      let cosR = cos(-gradRotation);
-      let sinR = sin(-gradRotation);
-      let rotatedPos = vec2<f32>(
-        relPos.x * cosR - relPos.y * sinR,
-        relPos.x * sinR + relPos.y * cosR
-      );
-      let radiusXPixels = max(1.0, (gradRadiusX * 0.01) * width);
-      let radiusYPixels = max(1.0, (gradRadiusY * 0.01) * height);
-      return abs(rotatedPos.x / radiusXPixels) + abs(rotatedPos.y / radiusYPixels);
-    }
-
-    // Calculate elliptical radial gradient t value
-    fn calculateEllipticalRadialGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradCenter: vec2<f32>,
-      gradRadiusX: f32,
-      gradRadiusY: f32,
-      gradRotation: f32,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      
-      // Convert gradient center from percentage to local coordinates
-      let gradCenterLocal = (gradCenter * 0.01) * vec2<f32>(width, height);
-      
-      // Convert localPos from centered coordinates to 0,0 origin
-      let posFromOrigin = localPos + halfSize;
-      
-      // Calculate position relative to gradient center
-      let relPos = posFromOrigin - gradCenterLocal;
-      
-      // Apply rotation (negative to match standard rotation direction)
-      let cosR = cos(-gradRotation);
-      let sinR = sin(-gradRotation);
-      let rotatedPos = vec2<f32>(
-        relPos.x * cosR - relPos.y * sinR,
-        relPos.x * sinR + relPos.y * cosR
-      );
-      
-      // Convert radii from percentage to pixels
-      let radiusXPixels = max(1.0, (gradRadiusX * 0.01) * width);
-      let radiusYPixels = max(1.0, (gradRadiusY * 0.01) * height);
-      
-      // Calculate normalized distance in ellipse space
-      let normalizedPos = vec2<f32>(
-        rotatedPos.x / radiusXPixels,
-        rotatedPos.y / radiusYPixels
-      );
-      
-      // Distance from center in ellipse space
-      let t = length(normalizedPos);
-
-      return t;
-    }
-
-    // Calculate conic (angular) gradient t value.
-    // Sweeps the stop ramp around the center: angle 0 points up (12 o'clock) and
-    // increases clockwise, matching CSS conic-gradient(from <angle>). The result is
-    // wrapped to [0,1) via fract() so the 0deg/360deg seam is continuous in t — any
-    // hard color line there is inherent to the user's first/last stops (as in CSS),
-    // not the math.
-    fn calculateConicGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradCenter: vec2<f32>,
-      startAngle: f32,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      // Convert gradient center from percentage to local coordinates
-      let gradCenterLocal = (gradCenter * 0.01) * vec2<f32>(width, height);
-
-      // Convert localPos from centered coordinates to 0,0 origin
-      let posFromOrigin = localPos + halfSize;
-
-      // Position relative to gradient center
-      let rel = posFromOrigin - gradCenterLocal;
-
-      // atan2(rel.x, -rel.y): 0 at straight up, increasing clockwise in screen
-      // space (y points down). Subtract the start angle so the ramp begins there.
-      let TWO_PI = 6.28318530717958647692;
-      let angle = atan2(rel.x, -rel.y) - startAngle;
-
-      // Wrap to [0,1). fract handles negative angles, so the seam stays seamless.
-      return fract(angle / TWO_PI);
-    }
+// #include "gradient-geometry.wgsl"
+// #include "gradient-fill.wgsl"
 
     // Freeform gradient colour (E8.18, Illustrator's Freeform). The TS twin, and the model's
     // description, is core/scene/freeformGradient.ts `freeformColorAt`: a weighted mean of the
@@ -556,7 +246,7 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
     }
 
     fn calculateFreeformColor(instanceId: u32, pos: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-      let count = min(paths[instanceId].numStops, 16u);
+      let count = min(paths[instanceId].freeformCount, 16u);
       if (count == 0u) {
         return vec4<f32>(1.0, 1.0, 1.0, 1.0);
       }
@@ -611,58 +301,6 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
       }
       return clamp(sum / total, lo, hi);
     }
-
-    // Apply gradient based on fill type
-    fn applyGradient(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      width: f32,
-      height: f32,
-      fillType: f32,
-      gradientStart: vec2<f32>,
-      gradientEnd: vec2<f32>,
-      gradientRotation: f32,
-      numStops: u32,
-      gradientStops: array<vec4<f32>, 8>,
-      flags: f32
-    ) -> vec4<f32> {
-      // Safety: ensure width and height are positive
-      let safeWidth = max(1.0, width);
-      let safeHeight = max(1.0, height);
-      
-      // Safety: clamp gradient points to ±100,000 % of the box (gradient.rs MAX_POINT_PERCENTAGE): they may sit
-      // far outside the shape (one gradient spread over several layers)
-      let safeGradientStart = clamp(gradientStart, vec2<f32>(-100000.0, -100000.0), vec2<f32>(100000.0, 100000.0));
-      let safeGradientEnd = clamp(gradientEnd, vec2<f32>(-100000.0, -100000.0), vec2<f32>(100000.0, 100000.0));
-      
-      var t = 0.0;
-      
-      if (fillType == 1.0) {
-        // Linear gradient
-        t = calculateLinearGradientT(localPos, halfSize, safeGradientStart, safeGradientEnd, safeWidth, safeHeight);
-      } else if (fillType == 2.0) {
-        // Radial gradient
-        // For radial gradients, gradientStart is the center point
-        // gradientEnd contains radiusX and radiusY as percentages
-        let gradCenter = safeGradientStart;
-        let gradRadiusX = max(1.0, min(100000.0, gradientEnd.x)); // A positive radius up to 100,000 %
-        let gradRadiusY = max(1.0, min(100000.0, gradientEnd.y)); // A positive radius up to 100,000 %
-        t = calculateEllipticalRadialGradientT(localPos, halfSize, gradCenter, gradRadiusX, gradRadiusY, gradientRotation, safeWidth, safeHeight);
-      } else if (fillType == 4.0) {
-        // Diamond gradient (placed like the radial).
-        let dRadiusX = max(1.0, min(100000.0, gradientEnd.x));
-        let dRadiusY = max(1.0, min(100000.0, gradientEnd.y));
-        t = calculateDiamondGradientT(localPos, halfSize, safeGradientStart, dRadiusX, dRadiusY, gradientRotation, safeWidth, safeHeight);
-      } else if (fillType == 3.0) {
-        // Conic (angular) gradient.
-        // gradientStart is the center point; gradientRotation carries the start angle in radians.
-        t = calculateConicGradientT(localPos, halfSize, safeGradientStart, gradientRotation, safeWidth, safeHeight);
-      }
-
-      return interpolateGradient(t, numStops, gradientStops, flags);
-    }
-  
-        
         @fragment
         fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
           let path = paths[input.instanceId];
@@ -695,16 +333,12 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
             let strokeMode = f32(u32(path.strokeGradientMeta.w + 0.5) % 4u);
             let strokeFlags = f32(u32(path.strokeGradientMeta.w + 0.5) / 4u);
             if ((strokePaintType == 1.0 || strokePaintType == 2.0 || strokePaintType == 4.0) && strokeMode > 0.5) {
-              // Along (1): the stops run from the path's start to its end; a closed path's seam
-              // triangles carry along > 1, wrapped here. Across (2): left edge to right edge.
+              // Along (1): start to end. Across (2): left edge to right edge.
               var t = input.strokeUV.y;
               if (strokeMode < 1.5) {
-                t = input.strokeUV.x;
-                if (t > 1.0) {
-                  t = t - 1.0;
-                }
+                t = decodeStrokeAlong(input.strokeUV.x, input.crossesSeam != 0u);
               }
-              scolor = gsDither(interpolateGradient(t, u32(path.strokeGradientMeta.y), path.strokeGradientStops, strokeFlags), input.position.xy, strokeFlags);
+              scolor = gsDither(interpolateGradient(t, path.strokeStopRange, strokeFlags), input.position.xy, strokeFlags);
               scolor.a *= path.strokeColor.a;
             } else if (strokePaintType == 1.0 || strokePaintType == 2.0 || strokePaintType == 4.0) {
               scolor = applyGradient(
@@ -716,8 +350,7 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
                 path.strokeGradientStart,
                 path.strokeGradientEnd,
                 path.strokeGradientMeta.z,
-                u32(path.strokeGradientMeta.y),
-                path.strokeGradientStops,
+                path.strokeStopRange,
                 strokeFlags
               );
               scolor = gsDither(scolor, input.position.xy, strokeFlags);
@@ -749,8 +382,7 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
               path.gradientStart,
               path.gradientEnd,
               path.gradientRotation,
-              path.numStops,
-              path.gradientStops,
+              path.fillStopRange,
               path.gradientFlags
             );
             color = gsDither(color, input.position.xy, path.gradientFlags);

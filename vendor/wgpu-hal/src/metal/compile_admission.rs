@@ -26,7 +26,10 @@ use alloc::{
     collections::BTreeMap,
     string::{String, ToString as _},
 };
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::{
+    io::{self, Write as _},
+    sync::{Condvar, Mutex, OnceLock},
+};
 
 use objc2_foundation::{NSError, NSProcessInfo};
 
@@ -65,6 +68,25 @@ impl Failure {
     pub(super) fn new(error: &NSError, message: String) -> Self {
         let interrupted = is_interruption(&error.localizedDescription().to_string());
         Self { message, interrupted }
+    }
+
+    pub(super) fn is_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    pub(super) fn warn_archive_refusal(&self, label: Option<&str>) {
+        warn_archive_refusal(label, &self.message);
+    }
+}
+
+fn warn_archive_refusal(label: Option<&str>, error: &str) {
+    let label = label.unwrap_or("unnamed");
+    let message = format!("the Metal binary archive refused the compiled pipeline {label:?}: {error}");
+    if log::log_enabled!(log::Level::Warn) {
+        log::warn!("{message}");
+    } else {
+        // Vork's CLI reports warnings on stderr and does not install a log handler.
+        let _ = writeln!(io::stderr().lock(), "warning: {message}");
     }
 }
 
@@ -232,6 +254,17 @@ impl Admission {
             Err(failure) if failure.interrupted => failure.message,
             other => return other.map_err(|failure| failure.message),
         };
+        self.retry(label, source_bytes, interruption, attempt)
+    }
+
+    fn retry<T>(
+        &self,
+        label: Option<&str>,
+        source_bytes: u64,
+        interruption: String,
+        attempt: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, String> {
+        let estimate = estimate(source_bytes);
         let label = label.unwrap_or("unnamed");
         log::warn!(
             "Metal compiler service interrupted while compiling {label:?} ({source_bytes} source bytes, \
@@ -259,16 +292,24 @@ impl Admission {
 pub(super) struct Deferred {
     label: Option<String>,
     source_bytes: u64,
+    interruption: Option<String>,
     work: alloc::boxed::Box<dyn Fn() -> Result<(), Failure>>,
 }
 
 impl Deferred {
     pub(super) fn new(label: Option<&str>, source_bytes: u64, work: impl Fn() -> Result<(), Failure> + 'static) -> Self {
-        Self { label: label.map(String::from), source_bytes, work: alloc::boxed::Box::new(work) }
+        Self { label: label.map(String::from), source_bytes, interruption: None, work: alloc::boxed::Box::new(work) }
     }
+    pub(super) fn after_interruption(mut self, failure: Failure) -> Self {
+        debug_assert!(failure.interrupted);
+        self.interruption = Some(failure.message);
+        self
+    }
+    #[cfg(test)]
     pub(super) fn label(&self) -> Option<&str> {
         self.label.as_deref()
     }
+    #[cfg(test)]
     pub(super) fn source_bytes(&self) -> u64 {
         self.source_bytes
     }
@@ -282,9 +323,14 @@ impl Admission {
     /// for the work in flight to finish, which would include the caller's own.
     /// Work that fails is only missing from its archive; its pipeline exists.
     pub(super) fn record(&self, deferred: impl IntoIterator<Item = Deferred>) {
-        for deferred in deferred {
-            if let Err(error) = self.compile(deferred.label(), deferred.source_bytes, || (deferred.work)()) {
-                log::warn!("the Metal binary archive refused a compiled pipeline: {error}");
+        for Deferred { label, source_bytes, interruption, work } in deferred {
+            let label = label.as_deref();
+            let result = match interruption {
+                Some(message) => self.retry(label, source_bytes, message, work),
+                None => self.compile(label, source_bytes, work),
+            };
+            if let Err(error) = result {
+                warn_archive_refusal(label, &error);
             }
         }
     }
@@ -597,6 +643,22 @@ mod tests {
         let state = admission.state.lock().unwrap();
         assert_eq!((state.estimated, state.running, state.recovering), (0, 0, 0));
         assert!(state.waiting.is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_immediate_recording_gets_only_one_retry_alone() {
+        let admission = admission(2);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        admission.record([Deferred::new(Some("archive"), HEAVY_SOURCE, {
+            let (attempts, admission) = (attempts.clone(), admission.clone());
+            move || {
+                let state = admission.state.lock().unwrap();
+                assert_eq!((state.running, state.recovering), (1, 1));
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(interruption())
+            }
+        }).after_interruption(interruption())]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

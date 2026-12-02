@@ -58,11 +58,6 @@ pub const FEATURE_IMPLICIT_GEOMETRY: FeatureMask = 1 << 71;
 /// covered point (materials.rs `null_connection`); path-only scene union,
 /// never a per-material key.
 pub const FEATURE_NULL_CONNECTION: FeatureMask = 1 << 75;
-/// Installed proof that no camera sample starts inside a solid
-/// (passes::path::camera_exterior). Unlike the capability bits, absence is the
-/// safe value: only the path key of an install that holds the proof sets it,
-/// and a union of keys must not carry it unless every member does.
-pub const FEATURE_CAMERA_EXTERIOR: FeatureMask = 1 << 78;
 /// Some installed closure can have a subsurface lobe (a nonzero, bound or tracked
 /// `subsurface_weight`, or a program whose proofs leave it possible), and some
 /// installed material is a fibre program. Path-only scene unions like the field
@@ -73,21 +68,14 @@ pub const FEATURE_HAIR: FeatureMask = 1 << 77;
 /// `installed_features`), so a capability it lacks is absent from the whole scene.
 /// Such a key may state the scene-wide proofs (surface.slang
 /// `installed_surface`). Ordinary raster/hit keys never carry these unions;
-/// reading their missing bits as proofs would drop a lobe. Covering keys retain
-/// the three scene unions and state them through their explicit tag below.
+/// reading their missing bits as proofs would drop a lobe.
 pub const FEATURE_INSTALLED: FeatureMask = 1 << 79;
-/// A covering key retains the material unions but not the scene's source-level
-/// IOR/tint proofs. All combinations of these unions are prepared, so retaining
-/// their arithmetic does not turn a changed union into a bundle miss.
-pub const FEATURE_COVERING: FeatureMask = 1 << 80;
-/// Some final installed closure scatters. Only exact installed keys consume
-/// its absence; covering kernels retain scattering independently of pre-lit work.
+/// Some final installed closure scatters.
 pub const FEATURE_SCATTERING: FeatureMask = 1 << 81;
 /// Some installed material evaluates scalar surface coverage. Absence is a
-/// proof only in a scene-union key; covering kernels retain the reader.
+/// proof only in a scene-union key.
 /// Transmission alone does not imply partial coverage.
 pub const FEATURE_SURFACE_COVERAGE: FeatureMask = 1 << 82;
-pub const FEATURE_SCENE_UNIONS: FeatureMask = FEATURE_NULL_CONNECTION | FEATURE_SUBSURFACE | FEATURE_HAIR;
 /// Hashed (dithered) camera coverage: the entry declares SV_PrimitiveID.
 /// Declaring that input costs every draw of the pipeline, measured +8% of a
 /// motion-blurred car's controls pass on L4, so table entries declare it only
@@ -98,15 +86,6 @@ pub const FEATURE_DITHERED: FeatureMask = 1 << 69;
 /// Four emitter kinds, matching Light.position.w (sun, point, spot, area).
 pub const FEATURE_LIGHT_SHIFT: u32 = 51;
 pub const FEATURE_LIGHT_TYPES: FeatureMask = 15 << FEATURE_LIGHT_SHIFT;
-/// The light kinds a scene-union key carries. Transport folds on the kind only
-/// when a scene installs exactly one (vork_prelude.slang `specialized_light`):
-/// no lights, or several kinds, compile the same kernel as every kind. Those
-/// masks are therefore written as every kind, so equal kernels have one key
-/// and one cache identity.
-pub const fn folded_light_kinds(installed: FeatureMask) -> FeatureMask {
-    let kinds = installed & FEATURE_LIGHT_TYPES;
-    if kinds.count_ones() == 1 { kinds } else { FEATURE_LIGHT_TYPES }
-}
 /// Texture-presence bits from bit 2: every OpenPBR input plus glTF occlusion.
 pub const TEXTURE_FEATURES: usize = 40;
 const _: () = assert!(TEXTURE_FEATURES + 2 <= 44);
@@ -197,27 +176,6 @@ impl Capability {
     fn literal(self) -> String { match self { Self::Bool(value)=>value.to_string(), Self::Uint(value)=>format!("{value}u") } }
 }
 
-/// A scene's path key at the value of every refinement fact that is correct for
-/// any scene with the same materials and retained unions: its covering kernel.
-///
-/// A path key states two kinds of fact. Which closures, textures and geometry
-/// the materials install decides most of the kernel's code. The refinement facts
-/// each remove a little: the light kinds installed, the proof that no camera
-/// starts inside a solid, scalar coverage, weighted IOR, glTF tint, coat anisotropy,
-/// and the scene proofs passed as compile definitions (unit IOR, unit boundary
-/// IOR, no glTF tint; slang_forward.rs withholds them from this key). They vary
-/// independently. Hair, subsurface and null connections retain their scene-union
-/// facts: weakening those proofs changes sampler arithmetic and GPU cost. Every
-/// prepared family supplies all eight combinations. The covering tag permits
-/// these unions in the shader while withholding the source-level IOR/tint proofs.
-/// Final scattering presence is an exact-key refinement: covers retain scattering
-/// and erase its bit, so it adds no prepared combination.
-pub fn covering_features(f: FeatureMask) -> FeatureMask {
-    f & !(FEATURE_INSTALLED | FEATURE_CAMERA_EXTERIOR | FEATURE_SCATTERING)
-        | FEATURE_COVERING
-        | FEATURE_LIGHT_TYPES | FEATURE_WEIGHTED_IOR | FEATURE_GLTF_TINT | FEATURE_COAT_ANISOTROPY | FEATURE_SURFACE_COVERAGE
-}
-
 // Field order is the internal SPIR-V SpecId ABI. Both the shipped declarations
 // and per-scene values come from this list, including texture masks and light kinds.
 pub fn variant_capabilities(f: FeatureMask, ray_shadows: bool, subsurface: bool, emitter_profiles: bool) -> Vec<(&'static str, Capability)> {
@@ -226,7 +184,7 @@ pub fn variant_capabilities(f: FeatureMask, ray_shadows: bool, subsurface: bool,
     let record = |b: FeatureMask| if f & FEATURE_EXACT_RECORD != 0 {f & b != 0} else {bit(b)};
     // A scene union is a proof only in a key that is one. Every other key, the
     // specialized raster and hit keys included, keeps the capability.
-    let installed = f & (FEATURE_INSTALLED | FEATURE_COVERING) != 0;
+    let installed = f & FEATURE_INSTALLED != 0;
     let scene = |b: FeatureMask| !installed || f & b != 0;
     let textures = (f >> 2) & ((1 << TEXTURE_FEATURES) - 1);
     let (lo, hi, light_types) = if specialized {
@@ -272,7 +230,6 @@ pub fn variant_capabilities(f: FeatureMask, ray_shadows: bool, subsurface: bool,
         ("has_gltf_tint", Capability::Bool(bit(FEATURE_GLTF_TINT))),
         ("has_null_connection", Capability::Bool(scene(FEATURE_NULL_CONNECTION))),
         // Every key keeps camera containment except one carrying the proof.
-        ("has_camera_interior", Capability::Bool(!specialized || f & FEATURE_CAMERA_EXTERIOR == 0)),
         ("has_subsurface", Capability::Bool(scene(FEATURE_SUBSURFACE))),
         ("has_hair", Capability::Bool(scene(FEATURE_HAIR))),
         ("has_scattering", Capability::Bool(f & FEATURE_INSTALLED == 0 || f & FEATURE_SCATTERING != 0)),
@@ -345,12 +302,12 @@ pub fn probe_registers(first: u32) -> [String; 3] {
 /// Compute hit-kernel tables start after that kernel's group-0 buffers.
 /// Shared by embedded compilation and scene specializations; native layout tests
 /// verify every index against the renderer's actual bind-group entries.
-pub fn hit_kernel_registers(module: &str, adaptive: bool, probes: bool) -> Vec<String> {
+pub fn hit_kernel_registers(module: &str, probes: bool) -> Vec<String> {
     let material = match module {
         "gi_ray" => 11,
         "reflections_hits" => 14,
         "probe_update" => 14,
-        "path" => 18 + u32::from(adaptive),
+        "path" => 19,
         _ => return Vec::new(),
     };
     let mut defines = material_registers(material);
@@ -370,7 +327,6 @@ pub fn hit_kernel_registers(module: &str, adaptive: bool, probes: bool) -> Vec<S
         defines.push("-DVORK_CATCHER_REGISTER=u14".to_owned());
         defines.push("-DVORK_CATCHER_PIXELS_REGISTER=u15".to_owned());
     }
-    if module == "path" && adaptive {defines.push("-DVORK_PATH_ADAPTIVE_NATIVE".to_owned());}
     if probes {
         defines.extend(probe_registers(material + 5));
     }
@@ -425,19 +381,6 @@ mod capability_tests {
         }
     }
 
-    /// Raster refraction, shipped surfaces and every other key that never
-    /// receives the installed proof must keep camera containment.
-    #[test]
-    fn camera_containment_stays_unless_a_key_carries_the_proof() {
-        let interior=|features| variant_capabilities(features,false,false,false).into_iter().find(|(name,_)|*name=="has_camera_interior").unwrap().1;
-        assert_eq!(interior(0),Capability::Bool(true));
-        assert_eq!(interior(FEATURE_CAMERA_EXTERIOR),Capability::Bool(true));
-        assert_eq!(interior(FEATURE_SPECIALIZED),Capability::Bool(true));
-        assert_eq!(interior(FEATURE_SPECIALIZED|FEATURE_TRANSMISSION|FEATURE_SOLID_TRANSMISSION),Capability::Bool(true));
-        assert_eq!(interior(FEATURE_SPECIALIZED|FEATURE_CAMERA_EXTERIOR),Capability::Bool(false));
-        assert!(variant_module(FEATURE_SPECIALIZED,false,false,false,None,"").contains("static const bool has_camera_interior = true;"));
-    }
-
     #[test]
     fn full_coverage_requires_an_installed_scene_proof() {
         let coverage=|features| variant_capabilities(features,false,false,false).into_iter()
@@ -448,8 +391,6 @@ mod capability_tests {
         let scene=FEATURE_SPECIALIZED|FEATURE_INSTALLED|FEATURE_TRANSMISSION|FEATURE_SOLID_TRANSMISSION;
         assert_eq!(coverage(scene),Capability::Bool(false),"glass may have full scalar coverage");
         assert_eq!(coverage(scene|FEATURE_SURFACE_COVERAGE),Capability::Bool(true));
-        assert_eq!(coverage(covering_features(scene)),Capability::Bool(true));
-        assert_eq!(covering_features(scene),covering_features(scene|FEATURE_SURFACE_COVERAGE));
         assert_ne!(variant_module(scene,false,false,false,None,""),
             variant_module(scene|FEATURE_SURFACE_COVERAGE,false,false,false,None,""));
     }
@@ -468,12 +409,10 @@ mod capability_tests {
         assert!(module(0).contains("static const bool installed = true;"));
     }
 
-    /// A scene union is absent from a raster or hit key because that key is not the
-    /// scene's, not because the scene lacks it. Only a key that says it is the
-    /// union turns the absence into a proof. Covering keys retain those unions;
-    /// ordinary raster/hit keys keep every capability.
+    /// An installed scene key can prove an absent feature. Raster and hit
+    /// keys without the scene union keep every capability.
     #[test]
-    fn scene_proofs_require_a_scene_or_covering_key() {
+    fn scene_proofs_require_an_installed_scene_key() {
         let value=|features,field:&str| variant_capabilities(features,false,false,false).into_iter().find(|(name,_)|*name==field).unwrap().1;
         for (field,bit) in [("has_null_connection",FEATURE_NULL_CONNECTION),("has_subsurface",FEATURE_SUBSURFACE),("has_hair",FEATURE_HAIR),("has_scattering",FEATURE_SCATTERING)] {
             for other in [0,FEATURE_SPECIALIZED,FEATURE_SPECIALIZED|FEATURE_COAT|FEATURE_TRANSMISSION,(SHADING_LAYERS|SHADING_METAL) as FeatureMask] {
@@ -482,46 +421,10 @@ mod capability_tests {
             assert_eq!(value(FEATURE_SPECIALIZED|FEATURE_INSTALLED,field),Capability::Bool(false),"{field}");
             assert_eq!(value(FEATURE_SPECIALIZED|FEATURE_INSTALLED|bit,field),Capability::Bool(true),"{field}");
         }
-        for (features,installed) in [(0,false),(FEATURE_SPECIALIZED,false),(u128::MAX & !(FEATURE_INSTALLED|FEATURE_COVERING),false),
-            (FEATURE_SPECIALIZED|FEATURE_INSTALLED,true),(FEATURE_SPECIALIZED|FEATURE_COVERING,true)] {
+        for (features, installed) in [(0, false), (FEATURE_SPECIALIZED, false),
+            (FEATURE_SPECIALIZED | FEATURE_INSTALLED, true)] {
             assert_eq!(value(features,"installed"),Capability::Bool(installed),"{features:#x}");
         }
-        for tag in [FEATURE_INSTALLED,FEATURE_COVERING] {
-            for (field,bit) in [("has_null_connection",FEATURE_NULL_CONNECTION),("has_subsurface",FEATURE_SUBSURFACE),("has_hair",FEATURE_HAIR)] {
-                assert_eq!(value(FEATURE_SPECIALIZED|tag,field),Capability::Bool(false));
-                assert_eq!(value(FEATURE_SPECIALIZED|tag|bit,field),Capability::Bool(true));
-            }
-        }
-    }
-
-    /// One installed light kind is the only light fact a transport kernel folds
-    /// on. Every other mix is the all-kinds key, as the unspecialized key has it.
-    #[test]
-    fn a_key_names_a_light_kind_only_when_it_is_the_only_one() {
-        let kind=|index:u32| (1 as FeatureMask) << (FEATURE_LIGHT_SHIFT+index);
-        let light_types=|features| variant_capabilities(FEATURE_SPECIALIZED|FEATURE_INSTALLED|features,false,false,false)
-            .into_iter().find(|(name,_)|*name=="light_types").unwrap().1;
-        for index in 0..4 {
-            assert_eq!(folded_light_kinds(kind(index)),kind(index));
-            assert_eq!(light_types(folded_light_kinds(kind(index))),Capability::Uint(1<<index));
-            // Other installed light facts never change which kinds the key names.
-            assert_eq!(folded_light_kinds(kind(index)|FEATURE_SHADOW_RAYS|FEATURE_FINITE|FEATURE_ELLIPSE),kind(index));
-        }
-        // No analytic light and every mix of kinds are one key.
-        let mut mixes=vec![0];
-        for mask in 0..16u32 {
-            if mask.count_ones()>1 {mixes.push((mask as FeatureMask)<<FEATURE_LIGHT_SHIFT);}
-        }
-        assert_eq!(mixes.len(),12);
-        for mix in mixes {
-            assert_eq!(folded_light_kinds(mix),FEATURE_LIGHT_TYPES,"{mix:#x}");
-            assert_eq!(light_types(folded_light_kinds(mix)),Capability::Uint(15),"{mix:#x}");
-        }
-        let module=|features| variant_module(FEATURE_SPECIALIZED|FEATURE_INSTALLED|folded_light_kinds(features),false,false,false,None,"");
-        assert_eq!(module(0),module(kind(0)|kind(3)),"equal kernels have one key text");
-        assert_eq!(module(kind(1)|kind(2)),module(FEATURE_LIGHT_TYPES));
-        assert_ne!(module(kind(0)),module(kind(3)),"a single kind stays its own kernel");
-        assert_ne!(module(kind(0)),module(0));
     }
 
     #[test]

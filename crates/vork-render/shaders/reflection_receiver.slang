@@ -141,27 +141,3 @@ float3 reflection_sample<T:IReflectionTrace>(ReflectionSite site,uint2 cell,uint
     site.receiver.reflected=weight/(1.-connection_probability);
     return T.trace(site,cell,index,incident,ray,pdf);
 }
-void reflection_integrate<T:IReflectionTrace>(uint3 gid,Frame frame,uint2 size,
-    StructuredBuffer<uint> reflection_slots,StructuredBuffer<uint> reflection_records[REG_VISIBILITY_REFLECTION_WORDS],StructuredBuffer<uint> reflection_guides,StructuredBuffer<uint> sampling,uint2 range,RWStructuredBuffer<float4> accumulation,RWTexture2DArray<float4> output,bool merged=true,uint packet_pixels=0u,uint first_pixel=0u) {
-    if (any(gid.xy>=size) || gid.z>=REG_REFLECTION_CLASSES) {return;}
-    let receiver=reflection_receiver(reflection_guides,size,gid.xy,gid.z);
-    if (!receiver.eligible) {output[gid]=float4(0.);return;}
-    let connection_probability=T.connection_probability();
-    var sum=float3(0.);
-    var slots=ReflectionSlots(reflection_slots,size,receiver.pixel,frame,gid.z,range.x,range.y,merged,packet_pixels,first_pixel);
-    ReflectionSite site;uint index;
-    let count=sampling[frame.sampling.x];
-    while (slots.next(reflection_slots,reflection_records,sampling,frame,site,index)) {
-        // Remove exactly what this covered sample received from camera shading,
-        // even when the sampled direction is below the geometric hemisphere.
-        sum-=reflection_bsdf_environment(site.bsdf);
-        let incident=-camera_view(site.position,frame);
-        let u=sample_2d_installed(sampling,frame.sampling.x,gid.xy,index,count,REG_SAMPLING_STREAM_REFLECTION);
-        sum+=reflection_sample<T>(site,gid.xy,index,incident,u,connection_probability);
-    }
-    let at=(gid.y*size.x+gid.x)*REG_REFLECTION_CLASSES+gid.z;
-    let previous=range.x==0u ? float3(0.) : accumulation[at].rgb;
-    let total=previous+sum;
-    accumulation[at]=float4(total,0.);
-    if(range.y>=frame.sampling.w) {output[gid]=float4(total/float(frame.sampling.w),receiver.source_tag);}
-}

@@ -730,6 +730,7 @@ pub fn line_metrics<P: FontMetricsProvider>(
         line,
         line.line_height_px,
         fallback_font_size,
+        None,
         provider,
     );
     let (mut cap, mut xh, mut fs) = (0.0f64, 0.0f64, 0.0f64);

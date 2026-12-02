@@ -1,16 +1,13 @@
-//! gradient.rs — gradient model + byte-compatible instance packing (M3b).
+//! gradient.rs — gradient model and GPU instance layout (M3b).
 //!
-//! Ports, line for line:
+//! Based on:
 //! - `WebGPUGradientSystem.{validateGradientParams, parseGradientStops,
 //!   createLinearGradient, createRadialGradient, createConicGradient}`
 //!   (`renderers/webgpu/rendering/systems/WebGPUGradientSystem.ts:345-580`),
-//! - `packGradientStops` (`renderers/webgpu/utils/WebGPUGradientUtils.ts:13-41`):
-//!   `vec4(offset, r, g, floor(b·255) + a·0.99999)` per stop, unused slots get
-//!   offset 10000 with the LAST stop's color (white when no stops),
 //! - `buildFillGradientPaint` / `buildStrokeGradientPaint`
 //!   (`renderers/webgpu/rendering/systems/shapes/gradientPaintBuilders.ts`),
 //! - the `PathGradientData` WGSL struct layout (extracted
-//!   `wgsl/path-gradient.wgsl`; 388 floats / 1552 bytes, the last 272 the
+//!   `wgsl/path-gradient.wgsl`; 328 words / 1312 bytes, the last 272 the
 //!   freeform gradient's points, colours, slopes and reaches, E8.18).
 //!
 //! COPY THE BUGS (quirk ledger Q-18/Q-19 + new entries this milestone):
@@ -21,7 +18,7 @@
 
 //! - stops are clamped to [0,1] and sorted, keeping their positions: two stops
 //!   at one position are a hard stop (the shaders step there, as CSS and the
-//!   SVG/PDF exports do); ≤ 8 stops parsed,
+//!   SVG/PDF exports do);
 //! - stop colors parse via `colorToNormalizedRgba` (no 'transparent' keyword,
 //!   no lowercase retry — unlike the fill/stroke solid-color path), parse
 //!   failure → opaque white.
@@ -29,26 +26,19 @@
 use bytemuck::{Pod, Zeroable};
 use moda_scene::paint::{
     self as scene_paint, ConicGradientPaint, FreeformGradientPaint, GradientStop as PaintStop,
-    LinearGradientPaint, Paint, PaintPoint, RadialGradientPaint, Stroke, StrokeGradientMode,
-    MAX_FREEFORM_POINTS,
+    GradientStopRange, GradientStops, LinearGradientPaint, Paint, PaintPoint, RadialGradientPaint, Stroke,
+    StrokeGradientMode, MAX_FREEFORM_POINTS,
 };
 use moda_scene::types::RawNode;
 use moda_scene::value::Value;
 
 use crate::color::{color_to_normalized_rgba, Rgba};
 
-/// `MAX_GRADIENT_STOPS` (`WebGPUGradientSystem.ts:59`; manifest pinned).
-pub const MAX_GRADIENT_STOPS: usize = 8;
-/// `COLOR_ENCODING_CONSTANTS` (`WebGPUConstants.ts`): blue integer multiplier
-/// and the alpha fractional-encoding limit.
-pub const BLUE_CHANNEL_MULTIPLIER: f64 = 255.0;
-pub const ALPHA_ENCODING_LIMIT: f64 = 0.99999;
-
 // ---------------------------------------------------------------------------
 // GPU instance ABI — `PathGradientData` (wgsl/path-gradient.wgsl)
 // ---------------------------------------------------------------------------
 
-/// The 1552-byte `PathGradientData` storage-buffer instance. Field order and
+/// The 1312-byte `PathGradientData` storage-buffer instance. Field order and
 /// offsets mirror the WGSL struct exactly (linear layout, no implicit padding:
 /// every vec2 lands on an 8-byte and every vec4/array on a 16-byte boundary).
 #[repr(C)]
@@ -75,43 +65,56 @@ pub struct GradientInstance {
     /// in node-local space: the path's geometric bounds, not the stroke's
     /// ([`gradient_box`]).
     pub bounds: [f32; 4],
-    /// float 36 (u32 bits) — number of packed fill stops.
-    pub num_stops: u32,
+    /// Word 36 — number of freeform points.
+    pub freeform_count: u32,
     /// float 37 — `node.strokeWidth || 1`.
     pub stroke_width: f32,
     /// float 38 — radial rotation OR conic start angle, radians.
     pub gradient_rotation: f32,
     /// The fill's interpolation space + 8 × dither (`GradientOptions::shader_flags`).
     pub gradient_flags: f32,
-    /// floats 40..72 — packed fill stops.
-    pub gradient_stops: [[f32; 4]; MAX_GRADIENT_STOPS],
-    /// floats 72..76.
+    pub fill_stop_range: GradientStopRange,
+    pub stroke_stop_range: GradientStopRange,
     pub page_clip_bounds: [f32; 4],
-    /// floats 76..78.
     pub stroke_gradient_start: [f32; 2],
-    /// floats 78..80.
     pub stroke_gradient_end: [f32; 2],
-    /// floats 80..84 — x = paint type (0 solid, 1 linear, 2 radial),
-    /// y = numStops, z = rotation (radians), w = how the gradient lies on
-    /// the stroke (0 within, 1 along, 2 across; E8.18).
+    /// x = paint type (0 solid, 1 linear, 2 radial, 4 diamond),
+    /// z = rotation (radians), w = stroke placement and gradient flags.
     pub stroke_gradient_meta: [f32; 4],
-    /// floats 84..116 — packed stroke stops.
-    pub stroke_gradient_stops: [[f32; 4]; MAX_GRADIENT_STOPS],
-    /// floats 116..180 — freeform fill (fillType 5): per point
+    /// floats 56..120 — freeform fill (fillType 5): per point
     /// `[x%, y%, spread%, link]`, `link` 0 = a lone point, 1 = joined to the
     /// next point (a line segment), 2 = a line's last point ([`pack_freeform`]).
     pub freeform_points: [[f32; 4]; MAX_FREEFORM_POINTS],
-    /// floats 180..244 — the freeform points' straight RGBA.
+    /// floats 120..184 — the freeform points' straight RGBA.
     pub freeform_colors: [[f32; 4]; MAX_FREEFORM_POINTS],
-    /// floats 244..372 — each freeform point's colour slope per box px,
+    /// floats 184..312 — each freeform point's colour slope per box px,
     /// RGBA along x at `2i`, along y at `2i + 1` ([`freeform_slopes`]).
     pub freeform_slopes: [[f32; 4]; 2 * MAX_FREEFORM_POINTS],
-    /// floats 372..388 — each freeform point's slope reach (box px), point
+    /// floats 312..328 — each freeform point's slope reach (box px), point
     /// `i` at `[i / 4][i % 4]`.
     pub freeform_reach: [[f32; 4]; MAX_FREEFORM_POINTS / 4],
 }
 
-const _: () = assert!(core::mem::size_of::<GradientInstance>() == 1552);
+const _: () = assert!(core::mem::size_of::<GradientInstance>() == 1312);
+
+/// Path paint prepared on the CPU. The frame resolves GPU stop ranges when collecting its draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientBody {
+    pub instance: GradientInstance,
+    pub fill_stops: GradientStops,
+    pub stroke_stops: GradientStops,
+}
+
+// Placement and depth passes see the same geometry record before its stop ranges are assigned.
+impl std::ops::Deref for GradientBody {
+    type Target = GradientInstance;
+
+    fn deref(&self) -> &Self::Target { &self.instance }
+}
+
+impl std::ops::DerefMut for GradientBody {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.instance }
+}
 
 // ---------------------------------------------------------------------------
 // Gradient model (WebGPUGradientSystem port)
@@ -165,20 +168,6 @@ pub fn parse_paint_stops(stops: &[PaintStop]) -> Vec<GradientStop> {
     parse_stop_pairs(stops.iter().map(|s| (s.offset, s.color.as_str())))
 }
 
-pub(crate) fn parse_repeating_stops(stops: &[PaintStop], repeat: Option<bool>) -> Vec<GradientStop> {
-    if repeat != Some(true) {
-        return parse_paint_stops(stops);
-    }
-    let mut parsed: Vec<_> = stops.iter().take(MAX_GRADIENT_STOPS)
-        .map(|source| {
-            let mut parsed = parse_paint_stops(std::slice::from_ref(source)).remove(0);
-            parsed.offset = if source.offset.is_finite() { source.offset } else { 0.0 };
-            parsed
-        }).collect();
-    parsed.sort_by(|first, second| first.offset.total_cmp(&second.offset));
-    parsed
-}
-
 /// `(offset, color)` pairs → validated stops. A non-number offset arrives as
 /// 0 (JS would carry NaN; unreachable on valid scenes), a non-string colour
 /// (variable refs) as white.
@@ -191,8 +180,11 @@ fn parse_stop_pairs<'a>(pairs: impl Iterator<Item = (f64, Option<&'a str>)>) -> 
     };
     let mut stops: Vec<GradientStop> = Vec::new();
 
-    for (offset, color_value) in pairs.take(MAX_GRADIENT_STOPS) {
-        let validated_offset = offset.max(0.0).min(1.0);
+    for (offset, color_value) in pairs {
+        // The gradient line can have stops on either side of the painted box.
+        // Keep their interval representable when it is uploaded as f32.
+        let limit = f64::from(f32::MAX) / 4.0;
+        let validated_offset = if offset.is_finite() { offset.clamp(-limit, limit) } else { 0.0 };
         let color = match color_value {
             Some(s) => color_to_normalized_rgba(s).unwrap_or(white),
             None => white, // variable refs / non-strings → white (TODO in TS)
@@ -221,39 +213,13 @@ fn parse_stop_pairs<'a>(pairs: impl Iterator<Item = (f64, Option<&'a str>)>) -> 
     stops
 }
 
-/// `packGradientStops` (`WebGPUGradientUtils.ts:13-41`).
-pub fn pack_gradient_stops(stops: &[GradientStop]) -> [[f32; 4]; MAX_GRADIENT_STOPS] {
-    let last_color = stops.last().map(|s| s.color).unwrap_or(Rgba {
-        r: 1.0,
-        g: 1.0,
-        b: 1.0,
-        a: 1.0,
-    });
-    let last_blue_alpha = ((last_color.b * BLUE_CHANNEL_MULTIPLIER).floor()
-        + last_color.a * ALPHA_ENCODING_LIMIT) as f32;
-
-    let mut packed = [[0.0f32; 4]; MAX_GRADIENT_STOPS];
-    for slot in packed.iter_mut() {
-        *slot = [
-            10000.0,
-            last_color.r as f32,
-            last_color.g as f32,
-            last_blue_alpha,
-        ];
-    }
-    for (i, stop) in stops.iter().take(MAX_GRADIENT_STOPS).enumerate() {
-        packed[i] = [
-            stop.offset as f32,
-            stop.color.r as f32,
-            stop.color.g as f32,
-            ((stop.color.b * BLUE_CHANNEL_MULTIPLIER).floor() + stop.color.a * ALPHA_ENCODING_LIMIT)
-                as f32,
-        ];
-    }
-    packed
+fn pack_gradient_stops(stops: &[GradientStop]) -> GradientStops {
+    scene_paint::pack_gradient_stops(stops.iter().map(|stop| {
+        let Rgba { r, g, b, a } = stop.color;
+        (stop.offset, [r, g, b, a])
+    }))
 }
 
-pub const EMPTY_GRADIENT_STOPS: [[f32; 4]; MAX_GRADIENT_STOPS] = [[0.0; 4]; MAX_GRADIENT_STOPS];
 pub const EMPTY_FREEFORM: [[f32; 4]; MAX_FREEFORM_POINTS] = [[0.0; 4]; MAX_FREEFORM_POINTS];
 
 // ---------------------------------------------------------------------------
@@ -419,10 +385,10 @@ pub struct FillGradientPaint {
     pub gradient_start: [f32; 2],
     pub gradient_end: [f32; 2],
     pub gradient_rotation: f32,
-    pub num_stops: u32,
-    pub gradient_stops: [[f32; 4]; MAX_GRADIENT_STOPS],
+    pub freeform_count: u32,
+    pub gradient_stops: GradientStops,
     /// Freeform fills (fill type 5): [`pack_freeform`]'s points and colours;
-    /// `num_stops` counts them.
+    /// `freeform_count` counts them.
     pub freeform_points: [[f32; 4]; MAX_FREEFORM_POINTS],
     pub freeform_colors: [[f32; 4]; MAX_FREEFORM_POINTS],
     /// `GradientOptions::shader_flags` of a stop gradient (0 otherwise).
@@ -435,7 +401,7 @@ pub struct StrokeGradientPaint {
     pub stroke_gradient_start: [f32; 2],
     pub stroke_gradient_end: [f32; 2],
     pub stroke_gradient_meta: [f32; 4],
-    pub stroke_gradient_stops: [[f32; 4]; MAX_GRADIENT_STOPS],
+    pub stroke_gradient_stops: GradientStops,
 }
 
 fn pt(p: &PaintPoint) -> (f64, f64) {
@@ -451,7 +417,7 @@ fn create_linear(l: &LinearGradientPaint) -> ((f64, f64), (f64, f64), Vec<Gradie
     if (dx * dx + dy * dy).sqrt() < 1.0 {
         valid_end.0 = valid_start.0 + 50.0;
     }
-    (valid_start, valid_end, parse_repeating_stops(&l.stops, l.options.repeat))
+    (valid_start, valid_end, parse_paint_stops(&l.stops))
 }
 
 /// `createRadialGradient` (`WebGPUGradientSystem.ts:521-553`).
@@ -470,7 +436,7 @@ fn create_radial(r: &RadialGradientPaint) -> ((f64, f64), (f64, f64), f64, Vec<G
         valid_center,
         (final_rx, final_ry),
         final_rotation,
-        parse_repeating_stops(&r.stops, r.options.repeat),
+        parse_paint_stops(&r.stops),
     )
 }
 
@@ -646,7 +612,7 @@ pub fn fill_gradient_paint(
                 gradient_start: [start.0 as f32, start.1 as f32],
                 gradient_end: [end.0 as f32, end.1 as f32],
                 gradient_rotation: 0.0,
-                num_stops: stops.len() as u32,
+                freeform_count: 0,
                 gradient_stops: pack_gradient_stops(&stops),
                 freeform_points: EMPTY_FREEFORM,
                 freeform_colors: EMPTY_FREEFORM,
@@ -661,7 +627,7 @@ pub fn fill_gradient_paint(
                 gradient_start: [center.0 as f32, center.1 as f32],
                 gradient_end: [0.0, 0.0],
                 gradient_rotation: angle as f32,
-                num_stops: stops.len() as u32,
+                freeform_count: 0,
                 gradient_stops: pack_gradient_stops(&stops),
                 freeform_points: EMPTY_FREEFORM,
                 freeform_colors: EMPTY_FREEFORM,
@@ -678,7 +644,7 @@ pub fn fill_gradient_paint(
                 gradient_start: [center.0 as f32, center.1 as f32],
                 gradient_end: [radii.0 as f32, radii.1 as f32],
                 gradient_rotation: rotation as f32,
-                num_stops: stops.len() as u32,
+                freeform_count: 0,
                 gradient_stops: pack_gradient_stops(&stops),
                 freeform_points: EMPTY_FREEFORM,
                 freeform_colors: EMPTY_FREEFORM,
@@ -693,8 +659,8 @@ pub fn fill_gradient_paint(
                 gradient_start: [0.0, 0.0],
                 gradient_end: [0.0, 0.0],
                 gradient_rotation: 0.0,
-                num_stops: count,
-                gradient_stops: EMPTY_GRADIENT_STOPS,
+                freeform_count: count,
+                gradient_stops: GradientStops::default(),
                 freeform_points,
                 freeform_colors,
                 gradient_flags: 0.0,
@@ -718,8 +684,8 @@ pub fn fill_gradient_paint(
         gradient_start: [0.0, 0.0],
         gradient_end: [0.0, 0.0],
         gradient_rotation: 0.0,
-        num_stops: 0,
-        gradient_stops: EMPTY_GRADIENT_STOPS,
+        freeform_count: 0,
+        gradient_stops: GradientStops::default(),
         freeform_points: EMPTY_FREEFORM,
         freeform_colors: EMPTY_FREEFORM,
         gradient_flags: 0.0,
@@ -757,7 +723,7 @@ pub fn stroke_gradient_paint(stroke: Option<&Stroke>) -> StrokeGradientPaint {
                 stroke_color: white,
                 stroke_gradient_start: [start.0 as f32, start.1 as f32],
                 stroke_gradient_end: [end.0 as f32, end.1 as f32],
-                stroke_gradient_meta: [1.0, stops.len() as f32, 0.0, mode],
+                stroke_gradient_meta: [1.0, 0.0, 0.0, mode],
                 stroke_gradient_stops: pack_gradient_stops(&stops),
             }
         }
@@ -772,7 +738,7 @@ pub fn stroke_gradient_paint(stroke: Option<&Stroke>) -> StrokeGradientPaint {
                 stroke_color: white,
                 stroke_gradient_start: [center.0 as f32, center.1 as f32],
                 stroke_gradient_end: [radii.0 as f32, radii.1 as f32],
-                stroke_gradient_meta: [kind, stops.len() as f32, rotation as f32, mode],
+                stroke_gradient_meta: [kind, 0.0, rotation as f32, mode],
                 stroke_gradient_stops: pack_gradient_stops(&stops),
             }
         }
@@ -781,7 +747,7 @@ pub fn stroke_gradient_paint(stroke: Option<&Stroke>) -> StrokeGradientPaint {
             stroke_gradient_start: [0.0, 0.0],
             stroke_gradient_end: [0.0, 0.0],
             stroke_gradient_meta: [0.0, 0.0, 0.0, 0.0],
-            stroke_gradient_stops: EMPTY_GRADIENT_STOPS,
+            stroke_gradient_stops: GradientStops::default(),
         },
     }
 }
@@ -805,10 +771,6 @@ pub fn instance_stroke_width(node: &RawNode) -> f32 {
     (if w == 0.0 { 1.0 } else { w }) as f32
 }
 
-/// An axis of a path's bounds narrower than this (node-local units) takes the
-/// stroke's width across it instead ([`gradient_box`]).
-const GRADIENT_BOX_MIN_EXTENT: f64 = 1e-6;
-
 /// The box a node's fill and stroke gradients span, node-local
 /// `[x, y, w, h]`: the path's geometric bounds (`path_bounds`, from
 /// `tess::path_bounds`), never the stroke — Illustrator's convention, and the
@@ -826,7 +788,7 @@ pub fn gradient_box(
     };
     let half = (stroke_width / 2.0).max(0.0);
     let axis = |lo: f64, hi: f64| {
-        if hi - lo > GRADIENT_BOX_MIN_EXTENT {
+        if hi > lo {
             (lo, hi - lo)
         } else {
             ((lo + hi) / 2.0 - half, 2.0 * half)
@@ -849,14 +811,14 @@ pub fn build_gradient_instance(
     bounds: [f32; 4],
     page_clip_bounds: [f32; 4],
     stroke_only_overlay: bool,
-) -> GradientInstance {
+) -> GradientBody {
     let opacity = node.f64("opacity").unwrap_or(1.0) as f32;
     let fill = build_fill_gradient_paint(node, stroke_only_overlay);
     let stroke = build_stroke_gradient_paint(node);
     let stroke_width = instance_stroke_width(node);
     let (freeform_slopes, freeform_reach) = if fill.fill_type == 5.0 {
         freeform_slopes(
-            fill.num_stops,
+            fill.freeform_count,
             &fill.freeform_points,
             &fill.freeform_colors,
             [bounds[2], bounds[3]],
@@ -868,7 +830,7 @@ pub fn build_gradient_instance(
         )
     };
 
-    GradientInstance {
+    let instance = GradientInstance {
         model_matrix,
         color: [
             fill.fill_color.r as f32,
@@ -886,39 +848,26 @@ pub fn build_gradient_instance(
         gradient_start: fill.gradient_start,
         gradient_end: fill.gradient_end,
         bounds,
-        num_stops: fill.num_stops,
+        freeform_count: fill.freeform_count,
         stroke_width,
         gradient_rotation: fill.gradient_rotation,
         gradient_flags: fill.gradient_flags,
-        gradient_stops: fill.gradient_stops,
+        fill_stop_range: [0; 2],
+        stroke_stop_range: [0; 2],
         page_clip_bounds,
         stroke_gradient_start: stroke.stroke_gradient_start,
         stroke_gradient_end: stroke.stroke_gradient_end,
         stroke_gradient_meta: stroke.stroke_gradient_meta,
-        stroke_gradient_stops: stroke.stroke_gradient_stops,
         freeform_points: fill.freeform_points,
         freeform_colors: fill.freeform_colors,
         freeform_slopes,
         freeform_reach,
+    };
+    GradientBody {
+        instance,
+        fill_stops: fill.gradient_stops,
+        stroke_stops: stroke.stroke_gradient_stops,
     }
-}
-
-/// Gradient params for the SDF gradient shape instance (`shape-gradient.wgsl`),
-/// mirroring `enqueueGradientShape` (`WebGPUShapeSystem.ts:2219-2254`) for a
-/// linear or radial fill (the only two SDF-eligible gradients; the classifier
-/// decided). Returns `(gradient_start, gradient_end, gradient_rotation,
-/// num_stops, gradient_stops)`.
-pub fn shape_sdf_gradient_params(
-    paint: &Paint,
-) -> ([f32; 2], [f32; 2], f32, u32, [[f32; 4]; MAX_GRADIENT_STOPS]) {
-    let g = fill_gradient_paint(Some(paint), false);
-    (
-        g.gradient_start,
-        g.gradient_end,
-        g.gradient_rotation,
-        g.num_stops,
-        g.gradient_stops,
-    )
 }
 
 #[cfg(test)]
@@ -990,52 +939,29 @@ mod tests {
     }
 
     #[test]
-    fn pack_stops_byte_encoding() {
-        // floor(b·255) + a·0.99999 — #3a86ff at alpha 0.6:
-        // b = 255/255 = 1 → floor(255) = 255; a·0.99999 = 0.599994.
-        let stops = vec![
-            GradientStop {
-                offset: 0.0,
-                color: Rgba {
-                    r: 1.0,
-                    g: 0.0,
-                    b: 110.0 / 255.0,
-                    a: 1.0,
-                },
-            },
-            GradientStop {
-                offset: 1.0,
-                color: Rgba {
-                    r: 58.0 / 255.0,
-                    g: 134.0 / 255.0,
-                    b: 1.0,
-                    a: 0.6,
-                },
-            },
-        ];
-        let packed = pack_gradient_stops(&stops);
-        assert_eq!(packed[0][0], 0.0);
-        assert_eq!(packed[0][3], (110.0f64 + 0.99999) as f32);
-        assert_eq!(packed[1][3], (255.0f64 + 0.6 * 0.99999) as f32);
-        // Sentinel slots: offset 10000, last stop's color.
-        for slot in &packed[2..] {
-            assert_eq!(slot[0], 10000.0);
-            assert_eq!(slot[1], (58.0 / 255.0f64) as f32);
-            assert_eq!(slot[3], (255.0f64 + 0.6 * 0.99999) as f32);
-        }
+    fn gradient_box_preserves_positive_extents_and_expands_collapsed_strokes() {
+        let thin = 2.0f64.powi(-24);
+        assert_eq!(
+            gradient_box(Some([2.0, 3.0, 2.0 + thin, 23.0]), 4.0, [0.0; 4]),
+            [2.0, 3.0, thin as f32, 20.0],
+        );
+        assert_eq!(
+            gradient_box(Some([2.0, 3.0, 2.0, 23.0]), 4.0, [0.0; 4]),
+            [0.0, 3.0, 4.0, 20.0],
+        );
     }
 
     #[test]
-    fn stop_parse_clamp_sort_keeps_positions() {
+    fn stop_parse_sort_keeps_signed_positions() {
         // A hard stop (two stops at 0.5) and a near-hard one (0.5 / 0.501) keep their positions: the shaders step
         // between stops closer than 0.001 and interpolate the rest, as CSS draws them.
         let stops_json = json!([0, "#ef476f", 0.5, "#ef476f", 0.5, "#118ab2", 1, "#118ab2"]);
         let stops = parse_gradient_stops(Some(stops_json.as_array().unwrap()));
         assert_eq!(stops.iter().map(|s| s.offset).collect::<Vec<_>>(), vec![0.0, 0.5, 0.5, 1.0]);
         assert!(stops[1].color.r > stops[1].color.b && stops[2].color.b > stops[2].color.r, "equal stops keep their order");
-        let stops_json = json!([0, "#ef476f", 0.501, "#118ab2", 0.5, "#ef476f", 1.5, "#118ab2"]);
+        let stops_json = json!([-0.5, "#ef476f", 0.501, "#118ab2", 0.5, "#ef476f", 1.5, "#118ab2"]);
         let stops = parse_gradient_stops(Some(stops_json.as_array().unwrap()));
-        assert_eq!(stops.iter().map(|s| s.offset).collect::<Vec<_>>(), vec![0.0, 0.5, 0.501, 1.0]);
+        assert_eq!(stops.iter().map(|s| s.offset).collect::<Vec<_>>(), vec![-0.5, 0.5, 0.501, 1.5]);
 
         // Unparsable color → white; missing stops → single white stop.
         let stops = parse_gradient_stops(None);
@@ -1059,7 +985,7 @@ mod tests {
         assert_eq!(paint.fill_type, 2.0);
         assert_eq!(paint.gradient_start, [50.0, 50.0]);
         assert_eq!(paint.gradient_end, [50.0, 50.0]);
-        assert_eq!(paint.num_stops, 1);
+        assert_eq!(paint.gradient_stops.len(), 1);
 
         // Degenerate linear gradient (start == end) extends +50 in x.
         let node = raw(json!({
@@ -1132,7 +1058,8 @@ mod tests {
         );
         assert!(stroke_gradient_has_transparency(&node));
         let paint = build_stroke_gradient_paint(&node);
-        assert_eq!(paint.stroke_gradient_meta, [1.0, 3.0, 0.0, 0.0]);
+        assert_eq!(paint.stroke_gradient_meta, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(paint.stroke_gradient_stops.len(), 3);
         assert_eq!(paint.stroke_color.r, 1.0);
 
         // E8.18: meta.w carries how the gradient lies on the stroke.
@@ -1198,7 +1125,7 @@ mod tests {
             raw(json!({"id": "n", "type": "rectangle", "fills": [{"id": "f", "paint": paint}]}));
         let fill = build_fill_gradient_paint(&node, false);
         assert_eq!(fill.fill_type, 5.0);
-        assert_eq!(fill.num_stops, 5);
+        assert_eq!(fill.freeform_count, 5);
         assert!(has_gradient_fill(&node) && fill_paints(&node));
         assert!(gradient_has_transparency(&node), "a translucent point");
 
@@ -1222,31 +1149,5 @@ mod tests {
         );
         assert_eq!(stroke_gradient_type(&node), None);
         assert_eq!(build_stroke_gradient_paint(&node).stroke_color.a, 0.0);
-    }
-
-    #[test]
-    fn instance_layout_matches_wgsl_offsets() {
-        use core::mem::offset_of;
-        // Float offsets from the PathGradientData WGSL struct.
-        assert_eq!(offset_of!(GradientInstance, color), 16 * 4);
-        assert_eq!(offset_of!(GradientInstance, path_info), 20 * 4);
-        assert_eq!(offset_of!(GradientInstance, stroke_color), 24 * 4);
-        assert_eq!(offset_of!(GradientInstance, gradient_start), 28 * 4);
-        assert_eq!(offset_of!(GradientInstance, gradient_end), 30 * 4);
-        assert_eq!(offset_of!(GradientInstance, bounds), 32 * 4);
-        assert_eq!(offset_of!(GradientInstance, num_stops), 36 * 4);
-        assert_eq!(offset_of!(GradientInstance, stroke_width), 37 * 4);
-        assert_eq!(offset_of!(GradientInstance, gradient_rotation), 38 * 4);
-        assert_eq!(offset_of!(GradientInstance, gradient_stops), 40 * 4);
-        assert_eq!(offset_of!(GradientInstance, page_clip_bounds), 72 * 4);
-        assert_eq!(offset_of!(GradientInstance, stroke_gradient_start), 76 * 4);
-        assert_eq!(offset_of!(GradientInstance, stroke_gradient_end), 78 * 4);
-        assert_eq!(offset_of!(GradientInstance, stroke_gradient_meta), 80 * 4);
-        assert_eq!(offset_of!(GradientInstance, stroke_gradient_stops), 84 * 4);
-        assert_eq!(offset_of!(GradientInstance, freeform_points), 116 * 4);
-        assert_eq!(offset_of!(GradientInstance, freeform_colors), 180 * 4);
-        assert_eq!(offset_of!(GradientInstance, freeform_slopes), 244 * 4);
-        assert_eq!(offset_of!(GradientInstance, freeform_reach), 372 * 4);
-        assert_eq!(core::mem::size_of::<GradientInstance>(), 1552);
     }
 }

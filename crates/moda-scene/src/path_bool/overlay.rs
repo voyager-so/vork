@@ -177,7 +177,7 @@ fn flatten_subpath(
 // Polygon ops
 // ---------------------------------------------------------------------------
 
-fn overlay_fill(rule: FillRule) -> OverlayFill {
+pub(super) fn overlay_fill(rule: FillRule) -> OverlayFill {
     match rule {
         FillRule::NonZero => OverlayFill::NonZero,
         FillRule::EvenOdd => OverlayFill::EvenOdd,

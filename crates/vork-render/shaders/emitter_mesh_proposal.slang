@@ -91,3 +91,62 @@ public float emitter_mesh_pdf<G:IHitGeometry>(G g,uint base, uint instance, floa
     return area>0. && cosine>0. ? squared/(area*cosine) : 0.;
 }
 
+
+float mesh_node_score(StructuredBuffer<float> distribution,uint leaves,uint node,float3 world) {
+    let stride=2u*leaves;
+    let center=float3(distribution[stride+node],distribution[2u*stride+node],distribution[3u*stride+node]);
+    let area=distribution[4u*stride+node];
+    let r=center-world;
+    return distribution[5u*stride+node]/max(max(dot(r,r),area/(2.*REG_PI)),1e-12);
+}
+float mesh_split(StructuredBuffer<float> distribution,uint leaves,uint parent,float3 world) {
+    let left=mesh_node_score(distribution,leaves,2u*parent,world);
+    let right=mesh_node_score(distribution,leaves,2u*parent+1u,world);
+    // A distant receiver can underflow both scores. Split by positive flux
+    // in that case so the walk never enters a padded subtree.
+    if(max(left,right)<=0. || !isfinite(left) || !isfinite(right)) {
+        let flux=10u*leaves;
+        return emitter_mesh_left_probability(distribution[flux+2u*parent],distribution[flux+2u*parent+1u]);
+    }
+    return emitter_mesh_left_probability(left,right);
+}
+float flux_probability<G:IHitGeometry>(G g,uint base,uint instance,uint primitive,StructuredBuffer<float> distribution,float3 world) {
+    if (g.word(base)==0u || g.word(base+3u+instance)==0xffffffffu || distribution[1]<=0.) {return 0.;}
+    let source=g.word(base+3u+instance);
+    let triangle=primitive+(source==0u ? 0u : g.word(emitter_mesh_source<G>(g,base,source-1u)+2u));
+    var node=emitter_mesh_leaves(g.word(base+1u))+triangle;var probability=1.;
+    while(node>1u) {
+        let parent=node/2u;
+        let p=mesh_split(distribution,emitter_mesh_leaves(g.word(base+1u)),parent,world);probability*=select((node&1u)!=0u,1.-p,p);node=parent;
+    }
+    return probability;
+}
+public EmitterTriangle flux_mesh_sample<G:IHitGeometry>(G g,uint base,float3 u,StructuredBuffer<float> distribution,float3 world) {
+    let leaves=emitter_mesh_leaves(g.word(base+1u));var node=1u;
+    var choice=min(u.x,asfloat(0x3f7fffffu));
+    if(distribution[1]<=0.) {return emitter_mesh_triangle<G>(g,base,0u);}
+    // Keep every bit of the triangle coordinate. Splitting choice itself
+    // would halve its cardinality and drop alternating leaves of a balanced
+    // tree at the sampler's resolution. Split an area coordinate instead;
+    // its conditional residual is still uniform and independent of choice.
+    let uniform_mass=distribution[5u*(2u*leaves)+1u]>0. ? .01 : 1.;
+    let uniform=u.z<uniform_mass;
+    let point=(u.z-(uniform ? 0. : uniform_mass))
+        /(uniform ? uniform_mass : 1.-uniform_mass);
+    if(uniform) {
+        // Uniform selection never recovers a tiny weighted mass by
+        // subtracting it from one.
+        node=leaves+min(uint(choice*float(g.word(base+1u))),g.word(base+1u)-1u);
+    } else {
+        while(node<leaves) {
+            let p=mesh_split(distribution,leaves,node,world);
+            if(choice<p) {choice/=p;node*=2u;}
+            else {choice=(choice-p)/(1.-p);node=2u*node+1u;}
+            choice=min(choice,asfloat(0x3f7fffffu));
+        }
+    }
+    var result=emitter_mesh_triangle<G>(g,base,node-leaves);
+    result.probability=uniform_mass/float(g.word(base+1u))+(1.-uniform_mass)*flux_probability<G>(g,base,result.instance,result.primitive,distribution,world);
+    let radius=sqrt(u.y);result.barycentrics=float2(radius*(1.-point),0.);result.barycentrics.y=radius-result.barycentrics.x;
+    return result;
+}

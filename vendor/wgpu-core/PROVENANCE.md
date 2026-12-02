@@ -69,3 +69,5 @@ validation batch. The pass still merges its usage into the command-buffer
 tracker and drains pending transitions, including on Metal. A populated
 pre-pass retains its position immediately before the pass body. Remove when
 upstream elides empty pre-pass buffers.
+
+Native Metal command-buffer codes and fence-wait OOM reach the loss callback and the polling caller with a typed cause.

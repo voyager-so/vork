@@ -292,6 +292,7 @@ pub fn extract_vector_text_runs(
                 line,
                 line.line_height_px,
                 para.font_size,
+                para.marker_style.as_ref().filter(|_| spec.line_height_policy == crate::types::LineHeightPolicy::Css),
                 &metrics,
             );
             let baseline_y = slot.map(|s| s.top()).unwrap_or(pen_y) + baseline.baseline_from_top_px;

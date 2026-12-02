@@ -24,6 +24,18 @@ pub fn assert_linear_eq<const N: usize>(a: &[[f32; N]], b: &[[f32; N]]) {
     }
 }
 
+/// Compare converged scene-linear images with a budget for sampling and readback.
+#[allow(dead_code)]
+pub fn assert_linear_within<const N: usize>(
+    a: &[[f32; N]], b: &[[f32; N]], rmse_limit: f64, max_abs_limit: f64, case: &str,
+) {
+    for (channel, (rmse, maximum)) in linear_errors(a, b).into_iter().enumerate() {
+        assert!(rmse <= rmse_limit && maximum <= max_abs_limit,
+            "{case}, linear channel {channel}: RMSE {rmse} (limit {rmse_limit}), \
+             max-abs {maximum} (limit {max_abs_limit})");
+    }
+}
+
 /// A test render whose equality compares scene-linear samples with the tolerances
 /// above. Dereferencing exposes display bytes for existing encoding/colour checks.
 #[derive(Clone)]

@@ -57,8 +57,8 @@ const GS_ACHROMATIC: f32 = 0.0001;
 // Straight RGBA `a` → `b` at `t` in the space `flags` names.
 fn gsMix(a: vec4<f32>, b: vec4<f32>, t: f32, flags: f32) -> vec4<f32> {
   let space = u32(flags + 0.5) % 8u;
+  let alpha = gradientMixAlpha(a.a, b.a, t);
   if (space == 0u) {
-    let alpha = mix(a.a, b.a, t);
     var color = mix(a.rgb * a.a, b.rgb * b.a, t);
     if (alpha > 0.0) { color = color / alpha; }
     return vec4<f32>(color, alpha);
@@ -69,7 +69,6 @@ fn gsMix(a: vec4<f32>, b: vec4<f32>, t: f32, flags: f32) -> vec4<f32> {
     pa = gsLinearToOklab(pa);
     pb = gsLinearToOklab(pb);
   }
-  let alpha = mix(a.a, b.a, t);
   var m: vec3<f32>;
   if (space == 3u) {
     // OKLCh: L and C premultiplied, the hue along the shorter arc.
@@ -121,4 +120,23 @@ fn gsRepeat(t: f32, first: f32, last: f32, flags: f32) -> f32 {
   let period = last - first;
   if (period <= 0.0) { return last; }
   return first + fract((t - first) / period) * period;
+}
+
+// Extend endpoint colors and interpolate every interval of positive width.
+fn interpolateGradient(t: f32, range: vec2<u32>, flags: f32) -> vec4<f32> {
+  let base = range.x;
+  let n = range.y;
+  if (n == 0u) { return vec4<f32>(1.0); }
+  if (n == 1u) { return gradientColorAt(base, 0u); }
+
+  let first = gradientOffset(base, 0u);
+  let last = gradientOffset(base, n - 1u);
+  let position = gsRepeat(t, first, last, flags);
+  if (position <= first) { return gradientColorAt(base, 0u); }
+  if (!(position < last)) { return gradientColorAt(base, n - 1u); }
+
+  let interval = gradientInterval(base, n, position, first, last);
+  let a = gradientColorAt(base, interval.upper - 1u);
+  let b = gradientColorAt(base, interval.upper);
+  return gsMix(a, b, interval.fraction, flags);
 }

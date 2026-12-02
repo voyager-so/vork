@@ -61,7 +61,16 @@ pub fn material_registers(first: u32) -> Vec<String> {
         .map(|(i, b)| format!("-D{}={}", b.define, b.register(first + i as u32)))
         .collect()
 }
+// Vulkan can allocate a shorter descriptor array only at the highest binding.
+pub const fn staged_material_binding(binding: u32) -> u32 {
+    match binding { 1 => 4, 4 => 1, _ => binding }
+}
+
 pub fn material_source() -> String {
+    material_source_for(false)
+}
+
+pub fn material_source_for(variable_texture_table: bool) -> String {
     let mut source = String::from("import vork_constants;\nimport material_layout;\n");
     for (binding, b) in MATERIAL.iter().enumerate() {
         writeln!(
@@ -72,6 +81,7 @@ pub fn material_source() -> String {
             b.register(6 + binding as u32)
         )
         .unwrap();
+        let binding = if variable_texture_table { staged_material_binding(binding as u32) } else { binding as u32 };
         let ty = match b.resource {
             Resource::ReadBuffer(t) => format!("StructuredBuffer<{t}>"),
             Resource::WriteBuffer(t) => format!("RWStructuredBuffer<{t}>"),

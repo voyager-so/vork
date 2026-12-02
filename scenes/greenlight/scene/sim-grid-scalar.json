@@ -1,0 +1,196 @@
+{
+  "version": 2,
+  "buffers": {
+    "field": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ],
+      "data": [
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1
+      ]
+    },
+    "other": {
+      "type": "f32",
+      "dims": [
+        2,
+        2,
+        2
+      ],
+      "data": [
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1
+      ]
+    }
+  },
+  "programs": {
+    "surface": {
+      "source": "import vork;import std.grid;struct Inputs {FloatGrid field;};Closure surface(ShadingContext c,Inputs i) {return unlit(float3(sample_grid(i.field,float3(0))));}"
+    },
+    "write": {
+      "source": "struct Inputs {};void compute(ComputeContext c,Inputs i) {float q=c.dt==0?.75:2.;field_store(c.id.x,q);q*=.25;other_store(c.id.x,q);}",
+      "bindings": {
+        "field": "field",
+        "other": "other"
+      },
+      "dispatch": 8,
+      "schedule": "simulation"
+    }
+  },
+  "materials": {
+    "field": {
+      "program": "surface",
+      "inputs": {
+        "field": {
+          "grid": "field"
+        }
+      }
+    },
+    "other": {
+      "program": "surface",
+      "inputs": {
+        "field": {
+          "grid": "other"
+        }
+      }
+    }
+  },
+  "geometry": {
+    "quad": {
+      "attributes": {
+        "POSITION": {
+          "type": "vec3",
+          "data": [
+            [
+              -1,
+              -1,
+              0
+            ],
+            [
+              1,
+              -1,
+              0
+            ],
+            [
+              1,
+              1,
+              0
+            ],
+            [
+              -1,
+              1,
+              0
+            ]
+          ]
+        }
+      },
+      "indices": {
+        "type": "u32",
+        "data": [
+          0,
+          1,
+          2,
+          0,
+          2,
+          3
+        ]
+      }
+    }
+  },
+  "nodes": [
+    {
+      "type": "mesh",
+      "name": "field",
+      "geometry": "quad",
+      "materials": [
+        "field"
+      ],
+      "translation": [
+        -0.5,
+        0,
+        0
+      ],
+      "scale": [
+        0.45,
+        0.9,
+        1
+      ]
+    },
+    {
+      "type": "mesh",
+      "name": "other",
+      "geometry": "quad",
+      "materials": [
+        "other"
+      ],
+      "translation": [
+        0.5,
+        0,
+        0
+      ],
+      "scale": [
+        0.45,
+        0.9,
+        1
+      ]
+    },
+    {
+      "type": "camera",
+      "name": "camera",
+      "translation": [
+        0,
+        0,
+        3
+      ],
+      "material": {
+        "program": "std/camera",
+        "inputs": {
+          "projection": "ortho",
+          "ortho_scale": 2.2
+        }
+      }
+    }
+  ],
+  "composition": {"space": "3d", "view": {
+      "program": "std/standard"
+    }},
+  "render": {
+    "camera": "camera",
+    "resolution": [
+      64,
+      64
+    ],
+    "duration": 1,
+    "fps": 8
+  },
+  "simulation": {
+    "t0": 0,
+    "seed": 155,
+    "dt": 0.125,
+    "state": [
+      "field",
+      "other"
+    ],
+    "init": [
+      "write"
+    ],
+    "steps": [
+      "write"
+    ]
+  }
+}

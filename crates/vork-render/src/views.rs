@@ -23,6 +23,7 @@ pub(crate) struct ViewId(pub usize);
 pub(crate) struct ViewDesc {
     pub kind: ViewKind,
     pub extent: [u32; 2],
+    pub path_budget: crate::raster_budget::Budget,
     pub passes: PassSet,
     /// Producer views, always earlier in the table. Only image outputs cross views.
     pub reads: Vec<ViewId>,
@@ -71,6 +72,7 @@ impl ViewTable {
             let reads = dependencies(settings.root.as_deref(), graph, crate::compositor::dependencies(&s.compositor,graph).0, &producers)?;
             let id = ViewId(entries.len());
             entries.push(ViewDesc {
+                path_budget: Default::default(),
                 kind: ViewKind::Image {
                     name: name.clone(),
                     render: Box::new(render),
@@ -84,6 +86,7 @@ impl ViewTable {
         let images = 0..entries.len();
         let camera = entries.len();
         entries.push(ViewDesc {
+                path_budget: Default::default(),
             kind: ViewKind::Camera(s.camera),
             extent: s.render.resolution,
             passes: PassSet::Camera,

@@ -20,17 +20,8 @@ import emitter_mesh;
 import light_connection;
 import emitter;
 import vork_prelude;
+import vork_visibility;
 
-// One shadow ray toward the light's centre, respecting shadowed_by selection.
-// Retained volumes use
-// spatial coverage, independent of the camera exposure that triggers an update.
-float3 hit_shadow<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint i,float3 world,float3 normal,float3 position_error,uint index,uint count,bool retained=false) {
-    let ray_flags=lights[i].shadow_offsets[REG_LIGHT_RAY_WORD];
-
-    if ((ray_flags&REG_LIGHT_RAY_SHADOWED)==0u) {return 1.;}
-    let source=emitter_center_li<Unspecialized>(specialized_light<Unspecialized>(lights[i]),i,world,index);
-    return hit_shadow_direction<P,G,V>(g,scene,words,i,world,normal,position_error,source.direction,source.distance,index,count,retained);
-}
 float3 hit_shadow_direction<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint i,float3 world,float3 normal,float3 position_error,float3 direction,float distance,uint index,uint count,bool retained=false) {
     let ray_flags=lights[i].shadow_offsets[REG_LIGHT_RAY_WORD];
     if ((ray_flags&REG_LIGHT_RAY_SHADOWED)==0u) {return 1.;}
@@ -72,6 +63,54 @@ float3 world_radiance(float3 direction) {
     }
     return radiance;
 }
+// The prefiltered World assumes an open hemisphere. At an unseen hit, one
+// cosine direction from the shading closure tests whether the World is
+// actually reached. Its radiance replaces the open-hemisphere diffuse baseline.
+// Probe kernels keep their captured irradiance, which is already occluded.
+float4 hit_visible_world<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface h,float2 u,float2 footprint) {
+#ifndef VORK_PROBES
+    if((frame.environment_links.x&REG_RAY_DIFFUSE)!=0u &&
+       light_receives(frame.environment_links.x,frame.environment_links.y,objects[h.v.object].metadata.x) &&
+       (frame.environment.x>0. || any(frame.radiance.xyz!=float3(0.))) && !h.s.is_hair) {
+        let disk=ray_concentric_disk(u);
+        let direction=mul(float3(disk,sqrt(max(0.,1.-dot(disk,disk)))),ray_basis(h.s.closure.geometry_normal));
+        RayDesc ray;
+        ray.Origin=ray_origin(h.v.world,h.face,direction,surface_position_error(h.v.object,h.v.world));
+        ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
+        if(dot(h.face,direction)<=0. || diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_GI_OCCLUDER,footprint))
+            return float4(0.,0.,0.,1.);
+        return float4(world_radiance(direction),1.);
+    }
+#endif
+    return float4(0.);
+}
+// The prefiltered glossy World likewise assumes nothing blocks the mirror
+// direction. Return zero when that direction ends on the scene.
+float hit_glossy_world<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface h,float2 footprint) {
+#ifndef VORK_PROBES
+    if(!h.s.is_hair && (h.s.closure.specular_weight>0. || h.s.closure.coat_weight>0.)) {
+        let mirror=reflect(-h.s.view,h.s.closure.geometry_normal);
+        RayDesc ray;
+        ray.Origin=ray_origin(h.v.world,h.face,mirror,surface_position_error(h.v.object,h.v.world));
+        ray.Direction=mirror;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
+        if(dot(h.face,mirror)<=0. || diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_SPECULAR,footprint)) {return 0.;}
+    }
+#endif
+    return 1.;
+}
+interface IHitWorld {
+    float3 color(HitSurface hit,Response response,float exposure);
+}
+struct BaselineHitWorld : IHitWorld {
+    float3 color(HitSurface hit,Response response,float exposure) {return response.color;}
+};
+float3 traced_hit_world_color<P:IProgram,G:IHitGeometry,let glossy:bool>(G geometry,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface hit,Response response,float exposure,float2 sample,float2 footprint) {
+    let visible=hit_visible_world<P,G>(geometry,scene,words,hit,sample,footprint);
+    var result=response.color;
+    if(visible.w>0.) result+=response.diffuse*visible.xyz*exposure-response.baseline.diffuse;
+    if(glossy) result-=response.baseline.glossy*(1.-hit_glossy_world<P,G>(geometry,scene,words,hit,footprint));
+    return result;
+}
 // Final material semantics shared by GI, reflection and probe hits. Consumers
 // supply the shadow policy and apply exposure after this scene-linear result.
 #if defined(VORK_SURFACE_SLANG_OUTLINE)
@@ -81,10 +120,13 @@ float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram>(HitSurface h,uin
     float3 emission;
     return finalized_hit_radiance<V,S,P>(h,pixel,index,lobes,emission);
 }
+float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram>(HitSurface h,uint2 pixel,uint index,uint lobes,out float3 emission,bool indirect_only=false,bool capture_endpoint=false,float2 analytic_source=float2(-1.,1.)) {
+    return finalized_hit_radiance<V,S,P,BaselineHitWorld>(h,pixel,index,lobes,emission,indirect_only,capture_endpoint,analytic_source,BaselineHitWorld());
+}
 #if defined(VORK_SURFACE_SLANG_OUTLINE)
 [noinline]
 #endif
-float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram>(HitSurface h,uint2 pixel,uint index,uint lobes,out float3 emission,bool indirect_only=false,bool capture_endpoint=false,float2 analytic_source=float2(-1.,1.)) {
+float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurface h,uint2 pixel,uint index,uint lobes,out float3 emission,bool indirect_only,bool capture_endpoint,float2 analytic_source,W world) {
     emission=float3(0.);
     if(!indirect_only && !h.s.discarded) {emission=emitter_mesh_radiance<V,P>(h);}
     // Lit may encode reflected response; keep physical source radiance separate.
@@ -115,10 +157,13 @@ float3 finalized_hit_radiance<V:IVariant,S:IShadows,P:IProgram>(HitSurface h,uin
         policy.exact_sources=lit && !final;
         policy.selected_source=int(analytic_source.x);policy.source_probability=analytic_source.y;
         let response=analytic_radiance_at<V,S>(h.v,surface,site,policy,scattering,indirect_scattering);
-        if(final) {return response.color*(P.lobes ? surface.weight : 1.)+emission;}
-        let color=response.color*surface.weight;let source=response.direct*surface.weight;
-        if(i==0u) {lighting=color;direct=source;}
-        else {lighting+=color;direct+=source;}
+        var shading_hit=h;
+        shading_hit.s=surface;
+        let color=world.color(shading_hit,response,select(policy.exposed,frame.radiance.w,1.));
+        if(final) return color*(P.lobes ? surface.weight : 1.)+emission;
+        let weighted=color*surface.weight;let source=response.direct*surface.weight;
+        if(i==0u) {lighting=weighted;direct=source;}
+        else {lighting+=weighted;direct+=source;}
     }
     return emission;
 

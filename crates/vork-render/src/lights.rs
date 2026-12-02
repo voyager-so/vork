@@ -10,6 +10,14 @@ pub(crate) fn needs_receiver_masks(lights: &[Light]) -> bool {
         light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] & unrestricted != unrestricted
     })
 }
+
+pub(crate) fn has_camera_emitters(lights: &[Light]) -> u32 {
+    u32::from(lights.iter().any(|light| {
+        (light.position[3] == 1. || light.position[3] == 2.) && light.params[1] > 0.
+            && light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] & constants::RAY_CAMERA != 0
+            && light.radiance[..3].iter().any(|&value| value > 0.)
+    }))
+}
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Light {
@@ -17,7 +25,7 @@ pub(super) struct Light {
     pub position: [f32; 4],   // xyz, kind (sun=0, point=1, spot=2, area=3)
     pub direction: [f32; 4],  // xyz, outer cosine
     pub radiance: [f32; 4],   // rgb, inner cosine
-    pub params: [f32; 4],     // reserved, emitter size, reserved, reserved
+    pub params: [f32; 4],     // score run end, emitter size, inclusive power prefix, run power
     pub emitter_u: [f32; 4],  // area edge + ellipse flag
     pub emitter_v: [f32; 4],  // area edge
     pub emission: [f32; 4], // source rotation quaternion xyz (positive w), profile table address
@@ -26,10 +34,12 @@ pub(super) struct Light {
 #[derive(Clone)]
 pub(super) struct LightPlan {
     pub nodes: Vec<usize>,
+    pub camera_spheres: bool,
     pub blackbody: Option<crate::light_temperature::Table>,
 }
 impl LightPlan {
     pub fn logical(nodes: &[EvalNode], limits: &wgpu::Limits, volume: bool) -> Result<Self> {
+        let mut camera_spheres = false;
         let nodes: Vec<_> = nodes.iter().enumerate().filter_map(|(id, node)| {
             if !matches!(&node.node.kind, NodeKind::Light { shape, .. }
                 if !matches!(shape, vork_scene::LightShape::Environment)) {
@@ -42,13 +52,21 @@ impl LightPlan {
                 ancestor = nodes[i].parent;
             }
             let mask = buffers::node_visibility_mask(nodes, id);
+            let sphere = matches!(&node.node.kind,
+                NodeKind::Light { shape: vork_scene::LightShape::Point | vork_scene::LightShape::Spot, radius, .. } if *radius > 0. || node.dynamic
+            );
+            camera_spheres |= sphere && (dynamic || mask & constants::RAY_CAMERA != 0);
+            let camera_body = sphere || matches!(&node.node.kind,
+                NodeKind::Light { shape: vork_scene::LightShape::Sun, angle, .. } if *angle > 0.
+            );
             let consumers = constants::RAY_DIFFUSE | constants::RAY_SPECULAR
+                | if camera_body { constants::RAY_CAMERA } else { 0 }
                 | if volume { constants::RAY_VOLUME } else { 0 };
             (dynamic || mask & consumers != 0).then_some(id)
         }).collect();
         ensure!(nodes.len() <= limits.max_storage_buffer_binding_size as usize / std::mem::size_of::<Light>(),
             crate::gpu_memory::device_limit("light buffer", format_args!("{} bytes",nodes.len()*std::mem::size_of::<Light>()), format_args!("max_storage_buffer_binding_size={} bytes",limits.max_storage_buffer_binding_size), "reduce light count"));
-        Ok(Self { nodes, blackbody: None })
+        Ok(Self { nodes, camera_spheres, blackbody: None })
     }
     pub fn evaluate(
         &self,
@@ -509,21 +527,34 @@ pub(crate) fn object_visibility_mask(v: &::vork_scene::v2::Visibility) -> u32 {
     })
 }
 
+pub(crate) fn visibility_warnings(nodes: &[::vork_scene::v2::Node]) -> Vec<crate::warnings::RenderWarning> {
+    fn visit(nodes: &[::vork_scene::v2::Node], inherited: bool, warnings: &mut Vec<crate::warnings::RenderWarning>) {
+        for node in nodes {
+            let transmission = inherited && node.visibility.transmission;
+            if matches!(node.kind, ::vork_scene::v2::NodeKind::Light { .. }) && (!transmission || !node.visibility.shadow) {
+                warnings.push(crate::warnings::RenderWarning {
+                    code: "light_visibility",
+                    requested: serde_json::json!({"node":node,"inherited_transmission":inherited}),
+                    dropped: format!("warning: light {:?}: ignored visible_shadow/visible_transmission contribution masks; use shadowed_by or supported light visibility fields", node.name),
+                });
+            }
+            visit(&node.children, transmission, warnings);
+        }
+    }
+    let mut warnings = Vec::new();
+    visit(nodes, true, &mut warnings);
+    warnings
+}
+
 /// Admit object transmission masks where transport consumes them: path transport
 /// or raster ray-refraction objects. Light transmission masks remain reserved.
 pub(crate) fn validate_visibility(scene: &::vork_scene::v2::Scene) -> Result<()> {
     use ::vork_scene::v2::{NodeKind, Visibility};
     if scene.delivery {
-        fn ignored(nodes:&[::vork_scene::v2::Node], inherited:bool) {
-            for node in nodes {
-                let transmission=inherited && node.visibility.transmission;
-                if matches!(node.kind,NodeKind::Light {..}) && (!transmission || !node.visibility.shadow) {
-                    crate::warnings::dropped("light_visibility", serde_json::json!({"node":node,"inherited_transmission":inherited}), format!("warning: light {:?}: ignored visible_shadow/visible_transmission contribution masks; use shadowed_by or supported light visibility fields",node.name));
-                }
-                ignored(&node.children,transmission);
-            }
+        let warnings = visibility_warnings(&scene.nodes);
+        if !warnings.is_empty() {
+            crate::warnings::refreshable(crate::warnings::WarningSource::LightVisibility, warnings);
         }
-        ignored(&scene.nodes,true);
         for target in scene.track_targets()?.into_iter().flatten() {
             if let ::vork_scene::TrackTarget::Node {node,property: ::vork_scene::NodeProperty::Visibility(::vork_scene::Ray::Shadow|::vork_scene::Ray::Transmission)}=target {
                 fn light(nodes:&[::vork_scene::v2::Node],name:&str)->bool {nodes.iter().any(|n|n.name==name && matches!(n.kind,NodeKind::Light {..}) || light(&n.children,name))}

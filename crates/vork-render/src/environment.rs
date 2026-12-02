@@ -373,7 +373,7 @@ impl Environment {
                         view_formats: &[],
                     },
                 );
-                r.queue.write_texture(
+                r.uploads.write_texture(
                     texture.as_image_copy(),
                     bytemuck::cast_slice(&values),
                     wgpu::TexelCopyBufferLayout {

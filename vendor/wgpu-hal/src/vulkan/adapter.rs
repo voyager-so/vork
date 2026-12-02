@@ -99,6 +99,7 @@ pub struct PhysicalDeviceFeatures {
     ///
     /// [`Instance::expose_adapter`]: super::Instance::expose_adapter
     ray_query: Option<vk::PhysicalDeviceRayQueryFeaturesKHR<'static>>,
+    ray_pipeline: Option<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR<'static>>,
 
     /// Features provided by `VK_KHR_zero_initialize_workgroup_memory`, promoted
     /// to Vulkan 1.3.
@@ -146,6 +147,22 @@ pub struct PhysicalDeviceFeatures {
 }
 
 impl PhysicalDeviceFeatures {
+    /// Additional requirements beyond ray queries for independently compiled material units.
+    pub fn missing_path_requirement(&self, caps: &PhysicalDeviceProperties) -> Option<&'static str> {
+        if caps.device_api_version < vk::API_VERSION_1_2 { return Some("Vulkan 1.2"); }
+        let Some(features) = self.ray_pipeline else {
+            return Some("ray-tracing pipelines (VK_KHR_ray_tracing_pipeline)");
+        };
+        if !caps.supports_extension(khr::pipeline_library::NAME) {
+            return Some("pipeline libraries (VK_KHR_pipeline_library)");
+        }
+        if features.ray_tracing_pipeline == 0 { return Some("ray-tracing pipelines (rayTracingPipeline)"); }
+        if features.ray_tracing_pipeline_trace_rays_indirect == 0 {
+            return Some("indirect ray dispatch (rayTracingPipelineTraceRaysIndirect)");
+        }
+        None
+    }
+
     pub fn get_core(&self) -> vk::PhysicalDeviceFeatures {
         self.core
     }
@@ -187,6 +204,9 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.buffer_device_address {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.ray_pipeline {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.ray_query {
@@ -368,7 +388,8 @@ impl PhysicalDeviceFeatures {
                         .descriptor_binding_sampled_image_update_after_bind(needs_bindless)
                         .descriptor_binding_storage_image_update_after_bind(needs_bindless)
                         .descriptor_binding_storage_buffer_update_after_bind(needs_bindless)
-                        .descriptor_binding_partially_bound(needs_partially_bound),
+                        .descriptor_binding_partially_bound(needs_partially_bound)
+                        .descriptor_binding_variable_descriptor_count(needs_partially_bound && private_caps.variable_descriptor_count),
                 )
             } else {
                 None
@@ -470,6 +491,9 @@ impl PhysicalDeviceFeatures {
             } else {
                 None
             },
+            ray_pipeline: enabled_extensions.contains(&khr::ray_tracing_pipeline::NAME).then(||
+                vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true).ray_tracing_pipeline_trace_rays_indirect(true)
+            ),
             ray_query: if enabled_extensions.contains(&khr::ray_query::NAME) {
                 Some(vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true))
             } else {
@@ -941,6 +965,11 @@ impl PhysicalDeviceFeatures {
 
         let supports_ray_query =
             supports_acceleration_structures && caps.supports_extension(khr::ray_query::NAME);
+        features.set(
+            F::EXPERIMENTAL_PATH_CALLABLES,
+            supports_ray_query
+                && self.missing_path_requirement(caps).is_none(),
+        );
         let supports_acceleration_structure_binding_array = supports_ray_query
             && self
                 .acceleration_structure
@@ -1335,11 +1364,15 @@ impl PhysicalDeviceProperties {
         }
 
         // Require `VK_KHR_deferred_host_operations`, `VK_KHR_acceleration_structure` `VK_KHR_buffer_device_address` (for acceleration structures) and`VK_KHR_ray_query` if `EXPERIMENTAL_RAY_QUERY` was requested
-        if requested_features.contains(wgt::Features::EXPERIMENTAL_RAY_QUERY) {
+        if requested_features.intersects(wgt::Features::EXPERIMENTAL_RAY_QUERY | wgt::Features::EXPERIMENTAL_PATH_CALLABLES) {
             extensions.push(khr::deferred_host_operations::NAME);
             extensions.push(khr::acceleration_structure::NAME);
             extensions.push(khr::buffer_device_address::NAME);
             extensions.push(khr::ray_query::NAME);
+        }
+
+        if requested_features.contains(wgt::Features::EXPERIMENTAL_PATH_CALLABLES) {
+            extensions.extend([khr::ray_tracing_pipeline::NAME, khr::pipeline_library::NAME]);
         }
 
         if requested_features.contains(wgt::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) {
@@ -2010,6 +2043,10 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
+            if capabilities.supports_extension(khr::ray_tracing_pipeline::NAME) {
+                let next = features.ray_pipeline.insert(Default::default());
+                features2 = features2.push_next(next);
+            }
             if capabilities.supports_extension(khr::ray_tracing_position_fetch::NAME) {
                 let next = features
                     .position_fetch
@@ -2278,6 +2315,8 @@ impl super::Instance {
         let alignments = phd_capabilities.to_hal_alignments(has_robust_buffer_access2);
 
         let private_caps = super::PrivateCapabilities {
+            variable_descriptor_count: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
+                && phd_features.descriptor_indexing.is_some_and(|f| f.descriptor_binding_variable_descriptor_count != 0),
             image_view_usage: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
                 || phd_capabilities.supports_extension(khr::maintenance2::NAME),
             timeline_semaphores: match phd_features.timeline_semaphore {
@@ -2762,6 +2801,16 @@ impl super::Adapter {
                 .map_err(super::map_host_device_oom_err)?
         };
 
+        let limits = &self.phd_capabilities.properties.limits;
+        let indexed = self.phd_capabilities.descriptor_indexing.as_ref();
+        // VUID-VkPipelineLayoutCreateInfo-descriptorType-03025 and pSetLayouts-03041.
+        // Sampled descriptors across ordinary and update-after-bind sets.
+        let sampled = limits.max_per_stage_descriptor_sampled_images
+            .max(indexed.map_or(0, |i| i.max_per_stage_descriptor_update_after_bind_sampled_images))
+            .min(limits.max_descriptor_set_sampled_images
+                .max(indexed.map_or(0, |i| i.max_descriptor_set_update_after_bind_sampled_images)));
+        let resources = indexed.map_or(limits.max_per_stage_resources, |i| i.max_per_stage_update_after_bind_resources);
+
         let shared = Arc::new(super::DeviceShared {
             raw: raw_device,
             family_index,
@@ -2780,6 +2829,7 @@ impl super::Adapter {
             },
             pipeline_cache_validation_key,
             vendor_id: self.phd_capabilities.properties.vendor_id,
+            indexed_fragment_limits: (sampled, resources),
             timestamp_period: self.phd_capabilities.properties.limits.timestamp_period,
             private_caps: self.private_caps.clone(),
             features,
@@ -2817,7 +2867,10 @@ impl super::Adapter {
             thread_signals: Default::default(),
         };
 
-        let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints).into();
+        let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints);
+        let max_shared_memory_block_size = allocation_sizes
+            .max_device_memblock_size
+            .max(allocation_sizes.max_host_memblock_size);
 
         let buffer_device_address = enabled_extensions.contains(&khr::buffer_device_address::NAME);
 
@@ -2828,7 +2881,7 @@ impl super::Adapter {
                 physical_device: self.raw,
                 debug_settings: Default::default(),
                 buffer_device_address,
-                allocation_sizes,
+                allocation_sizes: allocation_sizes.into(),
             })?;
 
         let desc_allocator = gpu_descriptor::DescriptorAllocator::new(
@@ -2844,6 +2897,7 @@ impl super::Adapter {
             mem_allocator: Mutex::new(mem_allocator),
             desc_allocator: Mutex::new(desc_allocator),
             valid_ash_memory_types,
+            max_shared_memory_block_size,
             naga_options,
             #[cfg(feature = "renderdoc")]
             render_doc: Default::default(),
@@ -2912,19 +2966,21 @@ impl super::Adapter {
                 self.instance
                     .raw
                     .create_device(self.raw, &info, None)
-                    .map_err(map_err)?
+                    .map_err(|err| {
+                        match err {
+                            vk::Result::ERROR_EXTENSION_NOT_PRESENT | vk::Result::ERROR_FEATURE_NOT_PRESENT
+                                if features.contains(wgt::Features::EXPERIMENTAL_PATH_CALLABLES) =>
+                            {
+                                crate::DeviceError::MissingPathSupport(format!("vkCreateDevice returned {err:?}"))
+                            }
+                            vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                            | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                            | vk::Result::ERROR_DEVICE_LOST => super::map_host_device_oom_and_lost_err(err),
+                            _ => crate::DeviceError::CreationFailed(format!("vkCreateDevice returned {err:?}")),
+                        }
+                    })?
             }
         };
-        fn map_err(err: vk::Result) -> crate::DeviceError {
-            match err {
-                vk::Result::ERROR_TOO_MANY_OBJECTS => crate::DeviceError::OutOfMemory,
-                vk::Result::ERROR_INITIALIZATION_FAILED => crate::DeviceError::Lost,
-                vk::Result::ERROR_EXTENSION_NOT_PRESENT | vk::Result::ERROR_FEATURE_NOT_PRESENT => {
-                    crate::hal_usage_error(err)
-                }
-                other => super::map_host_device_oom_and_lost_err(other),
-            }
-        }
 
         unsafe {
             self.device_from_raw(

@@ -10,10 +10,18 @@ use std::{
 };
 use vork_scene::v2;
 
+
+
 #[derive(Default)]
 pub(crate) struct Paints {
+    pub program_at_inputs: BTreeMap<u32, String>,
     pub bindings: HashMap<String, PathProgram>,
     pub sources: Arc<[moda_engine::paint::PathProgramSource]>,
+    pub image_names: Vec<String>,
+    pub separate_glyphs: BTreeSet<String>,
+    pub line_units: Arc<BTreeSet<u32>>,
+    pub spatial_units: Arc<BTreeSet<u32>>,
+    pub individual_units: Arc<BTreeSet<u32>>,
     defaults: Arc<[u32]>,
     animated: bool,
     clock: bool,
@@ -37,6 +45,8 @@ impl Paints {
         let mut sources = Vec::new();
         let mut defaults = vec![0]; // slot zero supplies time to an untimed program
         let keyed = plan.material_inputs();
+        let mut images = Vec::new();
+        let mut slots = HashMap::new();
         for name in names {
             let material = scene
                 .materials
@@ -44,7 +54,10 @@ impl Paints {
                 .with_context(|| format!("unknown path material {name:?}"))?;
             if !units.contains_key(&material.program) {
                 let (source, origin) = programs::material_source(scene, base, &material.program)?;
-                let key = blake3::hash(b"canvas-path-paint-v1");
+                // Text can call several paints in one bitmap fragment. Give each compiled
+                // Slang unit its own namespace, stable across draw order and input edits.
+                let tag = format!("paint{}", blake3::hash(material.program.as_bytes()).to_hex());
+                let key = blake3::hash(tag.as_bytes());
                 let program = programs::cached_proof(
                     &store,
                     key,
@@ -56,7 +69,7 @@ impl Paints {
                         if std::env::var_os("MODA_PIPELINE_STATS").is_some() {
                             eprintln!("canvas path Slang compile {:?}", material.program);
                         }
-                        compiler.compile_paint(&abi, &source, &origin, "path")
+                        compiler.compile_paint(&abi, &source, &origin, &tag)
                     },
                 )
                 .with_context(|| {
@@ -76,8 +89,14 @@ impl Paints {
                 .collect::<Result<_>>()?;
             let mut words = program
                 .inputs
-                .pack(&inputs, |field, _| {
-                    anyhow::bail!("path paint input {field}: expected a numeric value")
+                .pack(&inputs, |field, value| {
+                    let image = value.get("image").and_then(|v| v.as_str())
+                        .with_context(|| format!("paint input {field}: expected an image binding"))?;
+                    if let Some(slot) = slots.get(image) { return Ok(*slot); }
+                    let slot = u32::try_from(images.len())?;
+                    slots.insert(image.to_owned(), slot);
+                    images.push(image.to_owned());
+                    Ok(slot)
                 })
                 .with_context(|| format!("materials.{name}.inputs"))?;
             let offset = defaults.len();
@@ -93,8 +112,17 @@ impl Paints {
                 )?;
                 result.animated = true;
             }
+            // The input offset also identifies the material for a shader diagnostic.
+            if words.is_empty() { words.push(0); }
+            result.program_at_inputs.insert(u32::try_from(offset)?, material.program.clone());
             defaults.extend(words);
             result.clock |= program.time;
+            if program.line { Arc::make_mut(&mut result.line_units).insert(*unit); }
+            if program.spatial { Arc::make_mut(&mut result.spatial_units).insert(*unit); }
+            if program.separate_glyphs {
+                result.separate_glyphs.insert(name.clone());
+                Arc::make_mut(&mut result.individual_units).insert(*unit);
+            }
             result.bindings.insert(
                 name,
                 PathProgram {
@@ -106,6 +134,8 @@ impl Paints {
                 },
             );
         }
+        for source in &mut sources { source.image_count = u32::try_from(images.len())?; }
+        result.image_names = images;
         result.defaults = defaults.into();
         result.sources = sources.into();
         Ok(result)
@@ -156,7 +186,13 @@ impl Paints {
 }
 
 fn fragment_module(program: &vork_slang::PaintProgram) -> Result<moda_engine::paint::PathProgramSource> {
+    let input_words = program.input_words.clone().unwrap_or_else(|| (0..program.inputs.words as u32).collect());
+    let image_inputs = program.inputs.fields.iter().enumerate()
+        .filter(|(_, f)| f.ty == vork_slang::Type::Image && input_words.contains(&(f.offset as u32)))
+        .map(|(i, f)| ((i/32) as u32, 1u32 << (i%32), f.offset as u32)).collect();
     let source = moda_engine::paint::PathProgramSource {
+        image_count: 1,
+        time: program.time, input_words, image_inputs,
         entry: program.entry.clone(), wgsl: program.wgsl.clone(),
     };
     let module = source.body_module();
@@ -164,7 +200,9 @@ fn fragment_module(program: &vork_slang::PaintProgram) -> Result<moda_engine::pa
         .map_err(|e| anyhow::anyhow!(e.emit_to_string(&module)))?;
     wgpu::naga::valid::Validator::new(
         wgpu::naga::valid::ValidationFlags::all(),
-        wgpu::naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        wgpu::naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | wgpu::naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            | wgpu::naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
     )
     .validate(&ir)
     .with_context(|| "invalid path fragment")?;

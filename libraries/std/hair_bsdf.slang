@@ -91,26 +91,44 @@ HairDistribution hair_distribution(Hair m,float3 tangent,float3 normal,float3 wo
     d.variance[0]=vr;d.variance[1]=v*.25;d.variance[2]=v*4.;d.variance[3]=v*4.;
     d.t=t;d.vo=vo;d.theta_o=theta_o;d.gamma_o=gamma_o;d.gamma_t=gamma_t;d.scale=scale;return d;
 }
-float3 hair_response(HairDistribution d,float3 wi,out float pdf) {
+// Conditional TT shape. Its attenuation is constant over one lamp-point pair.
+public float hair_tt_density(Hair m,float3 t,float3 n,float3 wo,float3 wi) {
+    let d=hair_distribution(m,t,n,wo);
+    let si=clamp(dot(wi,d.t),-1.,1.);
+    let phi=atan2(dot(cross(d.t,d.vo),wi),dot(d.vo,wi));
+    let theta=d.theta_o+d.shift[1];
+    return hair_m(si,sqrt(max(1.-si*si,1e-8)),sin(theta),abs(cos(theta)),d.variance[1])
+        *hair_n(phi,2.*(d.gamma_t-d.gamma_o)+HAIR_PI,d.scale);
+}
+float3 hair_response(HairDistribution d,float3 wi,out float pdf,out float reflection_pdf) {
     let si=clamp(dot(wi,d.t),-1.,1.);let ci=sqrt(max(1.-si*si,1e-8));
     let vi=(wi-d.t*si)/ci;
     let phi=atan2(dot(d.t,cross(d.vo,vi)),dot(d.vo,vi));
     var total=0.;float weights[4];
     for (int p=0;p<4;p++) {weights[p]=dot(d.attenuation[p],float3(.2126,.7152,.0722));total+=weights[p];}
-    var result=float3(0.);pdf=0.;
+    var result=float3(0.);pdf=0.;reflection_pdf=0.;
     for (int p=0;p<4;p++) {
         let theta=d.theta_o+d.shift[p];
         let longitudinal=hair_m(si,ci,sin(theta),abs(cos(theta)),d.variance[p]);
         let azimuth=p==3 ? 1./(2.*HAIR_PI) : hair_n(phi,2.*float(p)*d.gamma_t-2.*d.gamma_o+float(p)*HAIR_PI,d.scale);
         let density=longitudinal*azimuth;
-        result+=d.attenuation[p]*density;pdf+=weights[p]*density/max(total,1e-20);
+        result+=d.attenuation[p]*density;
+        let order_pdf=weights[p]*density/max(total,1e-20);
+        pdf+=order_pdf;
+        if(p==0) {reflection_pdf=order_pdf;}
     }
     return result;
 }
 // Cylindrical response includes the incident longitudinal cosine.
 // pdf: hair_sample's solid-angle density of wi, for MIS.
 public float3 hair_evaluate(Hair m,float3 tangent,float3 normal,float3 wo,float3 wi,out float pdf) {
-    return hair_response(hair_distribution(m,tangent,normal,wo),wi,pdf);
+    float reflection_pdf;
+    return hair_response(hair_distribution(m,tangent,normal,wo),wi,pdf,reflection_pdf);
+}
+// Renderer bridge for choosing the same ray event as the order sampler.
+public float3 hair_evaluate_with_order_pdf(Hair m,float3 tangent,float3 normal,float3 wo,float3 wi,
+                                         out float pdf,out float reflection_pdf) {
+    return hair_response(hair_distribution(m,tangent,normal,wo),wi,pdf,reflection_pdf);
 }
 public float3 hair_evaluate(Hair m,float3 tangent,float3 normal,float3 wo,float3 wi) {float pdf;return hair_evaluate(m,tangent,normal,wo,wi,pdf);}
 // order: sampled scattering order p (0 = R reflection; >0 crosses the fibre).
@@ -139,7 +157,8 @@ public HairScatter hair_sample(Hair h,float3 tangent,float3 normal,float3 wo,flo
     }
     HairScatter sample;
     sample.direction=si*d.t+ci*(cos(phi)*d.vo+sin(phi)*cross(d.t,d.vo));
-    sample.response=hair_response(d,sample.direction,sample.pdf);sample.order=uint(p);return sample;
+    float reflection_pdf;
+    sample.response=hair_response(d,sample.direction,sample.pdf,reflection_pdf);sample.order=uint(p);return sample;
 }
 // Finite emitters: deterministic area quadrature, same evaluator as punctual light.
 public float3 hair_emitter(Hair h, float3 t, float3 n, float3 wo,

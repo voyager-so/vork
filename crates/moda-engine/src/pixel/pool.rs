@@ -168,11 +168,15 @@ impl TexturePool {
 
     /// The budget from `MODA_PIXEL_BUDGET_MB`, or [`DEFAULT_BUDGET_BYTES`].
     pub fn budget_from_env() -> u64 {
+        Self::configured_budget().unwrap_or(DEFAULT_BUDGET_BYTES)
+    }
+
+    pub(crate) fn configured_budget() -> Option<u64> {
         std::env::var("MODA_PIXEL_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|mb| *mb > 0)
-            .map_or(DEFAULT_BUDGET_BYTES, |mb| mb << 20)
+            .map(|mb| mb.saturating_mul(1 << 20))
     }
 
     pub fn device(&self) -> &wgpu::Device {

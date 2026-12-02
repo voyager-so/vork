@@ -338,6 +338,20 @@ float4 shadow_0(array<float3, int(3)> p_0, const Hit_0 thread* hit_0, texture2d<
         assert_eq!(finalise(&["-target", "spirv", "-fp-mode", "precise"]), SOURCE);
         assert_eq!(finalize(&["-target", "spirv"], vec![0xff, 0x00]).unwrap(), [0xff, 0x00]);
     }
+    /// Published 0.6.2 lost this strip in a revert (#2708) and nothing failed: its path
+    /// kernels never finished on M5 Max, macOS's GPU watchdog fired, and a retry wedged the
+    /// GPU and restarted the laptop (Dec 1). The smoke Macs are M2s, where the same
+    /// kernels only ran slowly, so this test is the guard.
+    #[test]
+    fn no_noinline_function_reaches_apples_compiler() {
+        const SOURCE: &str = "__attribute__((noinline))\nuint f(uint x)\n{\n    return x;\n}\n\
+            __attribute__((noinline)) uint g(uint x) { return f(x); }\n";
+        let metal = String::from_utf8(finalize(&["-target", "metal", "-fp-mode", "precise"], SOURCE.into()).unwrap()).unwrap();
+        assert!(!metal.contains("noinline"), "{metal}");
+        assert!(metal.contains("uint f(uint x)") && metal.contains("uint g(uint x) { return f(x); }"), "{metal}");
+        let spirv = String::from_utf8(finalize(&["-target", "spirv"], SOURCE.into()).unwrap()).unwrap();
+        assert_eq!(spirv, SOURCE);
+    }
     const AS: &str = "metal::raytracing::acceleration_structure<metal::raytracing::instancing>";
 
     #[test]

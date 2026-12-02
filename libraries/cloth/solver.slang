@@ -38,29 +38,61 @@ float3 cloth_closest(float3 p,float3 a,float3 b,float3 c,out float3 bary) {
  if(abs(denom)<=1e-6*dot(ab,ab)*dot(ac,ac)){bary=float3(1,0,0);return a;}
  float v=vb/denom,w=vc/denom;bary=float3(1-v-w,v,w);return a+v*ab+w*ac;
 }
-void cloth_stretch(uint k,float h) {
- uint a=edges_load(2*k),b=edges_load(2*k+1);float3 d=cloth_x[b]-cloth_x[a];float l=length(d);
- float wa=mass_load(a),wb=mass_load(b),alpha=stretch_compliance_load(k)/(h*h);
- if(l<=1e-6*rest_load(k)||wa+wb==0)return;
- float old=lambda_load(k),dl=(-(l-rest_load(k))-alpha*old)/(wa+wb+alpha);
- lambda_store(k,old+dl);float3 q=d*(dl/l);cloth_x[a]-=wa*q;cloth_x[b]+=wb*q;
+struct StretchConstraint {
+ uint a,b;
+ float wa,wb,alpha,rest,lambda;
+};
+StretchConstraint cloth_load_stretch(uint k,float h) {
+ StretchConstraint c;
+ c.a=edges_load(2*k);c.b=edges_load(2*k+1);
+ c.wa=mass_load(c.a);c.wb=mass_load(c.b);
+ c.alpha=stretch_compliance_load(k)/(h*h);c.rest=rest_load(k);c.lambda=lambda_load(k);
+ return c;
 }
-void cloth_bend(uint k,float h) {
- uint a=hinges_load(4*k),b=hinges_load(4*k+1),c=hinges_load(4*k+2),d=hinges_load(4*k+3);
+void cloth_project_stretch(inout StretchConstraint c) {
+ uint a=c.a,b=c.b;float3 d=cloth_x[b]-cloth_x[a];float l=length(d);
+ if(l<=1e-6*c.rest||c.wa+c.wb==0)return;
+ float dl=(-(l-c.rest)-c.alpha*c.lambda)/(c.wa+c.wb+c.alpha);
+ c.lambda+=dl;float3 q=d*(dl/l);cloth_x[a]-=c.wa*q;cloth_x[b]+=c.wb*q;
+}
+void cloth_stretch(uint k,float h) {
+ var constraint=cloth_load_stretch(k,h);
+ cloth_project_stretch(constraint);
+ lambda_store(k,constraint.lambda);
+}
+struct BendConstraint {
+ uint4 ids;
+ float4 mass;
+ float alpha,rest,lambda;
+};
+BendConstraint cloth_load_bend(uint k,float h) {
+ BendConstraint c;
+ c.ids=uint4(hinges_load(4*k),hinges_load(4*k+1),hinges_load(4*k+2),hinges_load(4*k+3));
+ c.mass=float4(mass_load(c.ids.x),mass_load(c.ids.y),mass_load(c.ids.z),mass_load(c.ids.w));
+ c.alpha=bend_compliance_load(k)/(h*h);c.rest=bend_rest_load(k);c.lambda=bend_lambda_load(k);
+ return c;
+}
+void cloth_project_bend(inout BendConstraint constraint) {
+ uint a=constraint.ids.x,b=constraint.ids.y,c=constraint.ids.z,d=constraint.ids.w;
  float3 e=cloth_x[b]-cloth_x[a],u=cloth_x[c]-cloth_x[a],v=cloth_x[d]-cloth_x[a];
  float3 n1=cross(e,u),n2=cross(v,e);float e2=dot(e,e),n12=dot(n1,n1),n22=dot(n2,n2);
  if(e2<=1e-12*max(dot(u,u),dot(v,v))||n12<=1e-12*e2*dot(u,u)||n22<=1e-12*e2*dot(v,v))return;
  float el=sqrt(e2),normal_product=n12*n22;
  float cosine=normal_product>0&&isfinite(normal_product)?dot(n1,n2)/sqrt(normal_product):dot(n1/sqrt(n12),n2/sqrt(n22));
  float angle=atan2(dot(cross(n1/sqrt(n12),n2/sqrt(n22)),e/el),cosine);
- float error=angle-bend_rest_load(k);error-=6.28318530718*floor((error+3.14159265359)/6.28318530718);
+ float error=angle-constraint.rest;error-=6.28318530718*floor((error+3.14159265359)/6.28318530718);
  float3 gc=-el*n1/n12,gd=-el*n2/n22;float tc=dot(u,e)/e2,td=dot(v,e)/e2;
  float3 ga=-(1-tc)*gc-(1-td)*gd,gb=-tc*gc-td*gd;
- float wa=mass_load(a),wb=mass_load(b),wc=mass_load(c),wd=mass_load(d),alpha=bend_compliance_load(k)/(h*h);
+ float wa=constraint.mass.x,wb=constraint.mass.y,wc=constraint.mass.z,wd=constraint.mass.w,alpha=constraint.alpha;
  float den=wa*dot(ga,ga)+wb*dot(gb,gb)+wc*dot(gc,gc)+wd*dot(gd,gd)+alpha;
  if(den<=0)return;
- float old=bend_lambda_load(k),dl=(-error-alpha*old)/den;bend_lambda_store(k,old+dl);
+ float dl=(-error-alpha*constraint.lambda)/den;constraint.lambda+=dl;
  cloth_x[a]+=wa*dl*ga;cloth_x[b]+=wb*dl*gb;cloth_x[c]+=wc*dl*gc;cloth_x[d]+=wd*dl*gd;
+}
+void cloth_bend(uint k,float h) {
+ var constraint=cloth_load_bend(k,h);
+ cloth_project_bend(constraint);
+ bend_lambda_store(k,constraint.lambda);
 }
 // Structural colours stay inside one workgroup; contacts use the whole GPU.
 void cloth_integrate(ComputeContext ctx,Inputs inputs) {
@@ -74,23 +106,50 @@ void cloth_integrate(ComputeContext ctx,Inputs inputs) {
  for(uint k=i;k<CLOTH_EDGES;k+=CLOTH_VERTICES)lambda_store(k,0);
  for(uint k=i;k<CLOTH_HINGES;k+=CLOTH_VERTICES)bend_lambda_store(k,0);
 }
+static const bool cloth_cache_constraints=CLOTH_VERTICES<=256 && CLOTH_EDGES<=512 && CLOTH_HINGES<=512;
+groupshared uint cloth_edge_offsets[cloth_cache_constraints?CLOTH_EDGE_COLORS+1:1];
+groupshared uint cloth_bend_offsets[cloth_cache_constraints?CLOTH_BEND_COLORS+1:1];
 void cloth_solve(ComputeContext ctx,Inputs inputs) {
  if(contact_status_load(0)>0)return;
  uint lane=ctx.id.x;bool has_contacts=false;
  if(lane==0)for(uint i=0;i<CLOTH_VERTICES;i++)if(contact_count_load(i)>0){has_contacts=true;break;}
+ // Each lane owns the same constraints throughout this round. Bound private
+ // storage for large meshes, which stream their constraints as before.
+ StretchConstraint edges[cloth_cache_constraints && CLOTH_EDGES>0 ? (CLOTH_EDGES+63)/64 : 1];
+ BendConstraint bends[cloth_cache_constraints && CLOTH_HINGES>0 ? (CLOTH_HINGES+63)/64 : 1];
+ if(cloth_cache_constraints) {
+  for(uint i=lane;i<=CLOTH_EDGE_COLORS;i+=64)cloth_edge_offsets[i]=edge_colors_load(i);
+  for(uint i=lane;i<=CLOTH_BEND_COLORS;i+=64)cloth_bend_offsets[i]=bend_colors_load(i);
+  for(uint k=lane;k<CLOTH_EDGES;k+=64)edges[k/64]=cloth_load_stretch(k,ctx.dt);
+  for(uint k=lane;k<CLOTH_HINGES;k+=64)bends[k/64]=cloth_load_bend(k,ctx.dt);
+ }
  for(uint i=lane;i<CLOTH_VERTICES;i+=64)cloth_x[i]=p_load(i);
  GroupMemoryBarrierWithGroupSync();
  for(uint iteration=0;iteration<CLOTH_ITERATIONS/CLOTH_ROUNDS;iteration++) {
   for(uint color=0;color<CLOTH_EDGE_COLORS;color++) {
-   for(uint k=edge_colors_load(color)+lane;k<edge_colors_load(color+1);k+=64)cloth_stretch(k,ctx.dt);
+   uint begin=cloth_cache_constraints?cloth_edge_offsets[color]:edge_colors_load(color);
+   uint end=cloth_cache_constraints?cloth_edge_offsets[color+1]:edge_colors_load(color+1);
+   for(uint k=begin+((lane-begin)&63u);k<end;k+=64) {
+    if(cloth_cache_constraints)cloth_project_stretch(edges[k/64]);
+    else cloth_stretch(k,ctx.dt);
+   }
    GroupMemoryBarrierWithGroupSync();
   }
   for(uint color=0;color<CLOTH_BEND_COLORS;color++) {
-   for(uint k=bend_colors_load(color)+lane;k<bend_colors_load(color+1);k+=64)cloth_bend(k,ctx.dt);
+   uint begin=cloth_cache_constraints?cloth_bend_offsets[color]:bend_colors_load(color);
+   uint end=cloth_cache_constraints?cloth_bend_offsets[color+1]:bend_colors_load(color+1);
+   for(uint k=begin+((lane-begin)&63u);k<end;k+=64) {
+    if(cloth_cache_constraints)cloth_project_bend(bends[k/64]);
+    else cloth_bend(k,ctx.dt);
+   }
    GroupMemoryBarrierWithGroupSync();
   }
   if(lane==0&&has_contacts)cloth_contacts_gauss_seidel();
   GroupMemoryBarrierWithGroupSync();
+ }
+ if(cloth_cache_constraints) {
+  for(uint k=lane;k<CLOTH_EDGES;k+=64)lambda_store(k,edges[k/64].lambda);
+  for(uint k=lane;k<CLOTH_HINGES;k+=64)bend_lambda_store(k,bends[k/64].lambda);
  }
  for(uint i=lane;i<CLOTH_VERTICES;i+=64)p_store(i,cloth_x[i]);
 }

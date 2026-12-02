@@ -1,13 +1,34 @@
 # Benchmark results
 
-Linux NVIDIA L4, four CPUs, 32 GiB per worker; seed 11.
+Linux NVIDIA L4, four CPUs and 32 GiB per worker, seed 11.
+Draft and final vork build `81ae2b075`.
 Binary SHA-256: `e4d4e5fb585de30ea7f9e69e874ddee1951e046a6dc9441ee1563c90bfe5e115`.
 
 Raw logs, measurements and contact sheets are not in this repository.
-Ranges are observed minima/maxima, not confidence intervals. See the README
-for timing boundaries, quality differences, limitations and rerun recipes.
-The measured final profile used eight samples + OIDN; draft four + OIDN. Preview and path
-results are carried forward and were not remeasured on this build.
+Ranges give the smallest and largest observed times. The measured final profile
+used eight samples with OIDN, and draft used four with OIDN. Preview and path
+results come from earlier builds. See the [benchmark inputs and rerun recipes](README.md).
+
+## Timing and picture scope
+
+vork times cover the complete command, including startup, scene loading, output
+writes and encoding. The warm measurements exclude setup, shader warmup,
+provisioning and transfers. Stills use five warm repetitions and movies three.
+Driver caches and clocks were uncontrolled. The retained Blender 5.2.1 movie
+times include encoding and start after a still prime, excluding startup and
+scene loading. The car scene uses a proxy model.
+
+The ratios describe these settings and timing boundaries. Picture review at
+the draft and final budgets found softer edges, grainier defocus, wall mottling
+and changed sparse or spectral highlights. All 152 planned benchmark jobs were
+accounted for. The broader sweep delivered 583 of 585 images, with the
+million-stars stress scene exhausting GPU memory at both budgets. An earlier
+quality comparison missed its stated FLIP criterion in 19 cases and was outside
+this run.
+
+For current feature and device guidance, see [rendering limits](../docs/help/limits.md).
+[Fog and volumes](../docs/help/fog.md) covers authored world fog and bounded
+media on closed meshes and volume grids.
 
 ## std/final vs EEVEE — seven full movies
 
@@ -59,6 +80,15 @@ results are carried forward and were not remeasured on this build.
 
 All ten retained matched EEVEE still comparisons favor final8 in this run (1.15–1.90×); no slower EEVEE case was dropped. Nineteen rows, including C-Sponza, lack a retained matched EEVEE result and cannot support a ratio. Some new still medians are slower than the prior 32-sample run (for example D-empty, B-street and MorphStressTest); lower samples do not guarantee lower full-command wall time. C-Sponza retains its upstream licence hold; no new render or ratio. Final uses 8 + OIDN; retained EEVEE stills use 64 and no denoising. These are different workflows, not quality parity.
 
+## Setup and first use
+
+For B-blocking, setup took 250.792 s, the first vork still after setup 2.298 s
+and the warm median 2.094 s. The retained EEVEE cold still was 20.633 s and the
+warm median 2.405 s. B-rack-focus took 82.057 s on its first final still after
+setup and 1.787 s warm. Current setup warms the final starter and shared path
+engine within a default ten-minute budget. Other scene layouts can compile on
+first use. [Setup and hardware details](../docs/help/limits.md).
+
 ## Birds — std/draft 4 + OIDN, defaults unmodified
 
 | Shot | Full movie warm s (measured) | First full movie s | 320×180 warmup s | Setup s | EEVEE 16-sample s (projected, both retained runs) |
@@ -67,9 +97,25 @@ All ten retained matched EEVEE still comparisons favor final8 in this run (1.15�
 | dive | 124.718 [120.437–126.827], n=3 | 120.437 | 112.994 | 167.376 | 2517.891 / 2417.831 |
 | reveal | 153.411 [148.839–154.513], n=3 | 148.839 | 113.910 | 163.218 | 2916.237 / 2889.758 |
 
-Three complete movies per shot. Skim 192 frames, dive 240, reveal 288, at 24 fps and 1080p. The bird protocol warms a separate low-resolution still after setup; first full movies are shown separately but are included in the three-movie median. Both retained Blender projection runs are shown; no denominator is selected for advantage. The EEVEE projections use 16 samples against vork's four, so they are not like for like. The four-sample EEVEE projection exists only for skim: 773.7–1,082.5 s across the retained runs, with ray tracing on or off, about 8–11× the 96.9 s movie. Dive and reveal have none.
+Each shot has three complete movies at 1080p24. Skim has 192 frames, dive 240
+and reveal 288. Each first movie follows setup and a separate 320×180 still
+warmup, and counts toward the median. For skim, setup, warmup and the movie
+median total 506.781 s, with asset preparation and transfers additional.
+
+The EEVEE projections extrapolate eight warm frames and exclude simulation,
+startup and video encoding. Blender receives the finished flock as geometry.
+The table shows both 16-sample EEVEE projections against vork's four-sample
+movies. The retained four-sample EEVEE projection is available for skim only.
+It projects 773.7–1,082.5 s with ray tracing on or off, about 8–11× the 96.9 s
+vork movie. Quality, material translation and motion differ. [Bird inputs and
+method](birds/README.md).
 
 ## Carried-forward std/previs
+
+Across the seven earlier preview clips, measured time ratios were
+14.63–36.40× for EEVEE/vork and 3.99–11.24× for Workbench/vork. These use
+retained Blender baselines and different lighting, shadows and timing
+boundaries from vork, and describe the preview profile only.
 
 | Cell | Warm s (earlier build) | EEVEE comparison where available |
 |---|---|---|
@@ -103,6 +149,10 @@ Three complete movies per shot. Skim 192 frames, dive 240, reveal 288, at 24 fps
 | repo-B-walking-previs-video | 2.190 [2.190–2.238], n=3 | unmeasured |
 
 ## Carried-forward std/path
+
+These 1080p stills used adaptive sampling up to 4,096 samples, a 0.01 threshold
+and a minimum of 64 samples. The two renderers implement the stopping
+criterion differently.
 
 | Scene | Path s (prior freeze measured) | Cycles s (reused measured) | Comparison |
 |---|---|---|---|

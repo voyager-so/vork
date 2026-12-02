@@ -1,4 +1,4 @@
-// Both writers consume the same graph, derived from the Rust input schema.
+// Both writers consume the same traversal graph and selector patterns.
 import { readFileSync, writeFileSync } from 'node:fs';
 const schemaRoot = JSON.parse(readFileSync(new URL('scene.schema.json', import.meta.url)));
 function graph(schema, filename = false) {
@@ -20,11 +20,26 @@ function graph(schema, filename = false) {
   return node;
 }
 const defs = Object.fromEntries(Object.entries(schemaRoot.$defs).map(([key, value]) => [key, graph(value)]));
+// Inline keys take the type of their target. Use the same schemas as the
+// corresponding static text/run properties, including all nested resources.
+const run = schemaRoot.$defs.Run.properties;
+const textPieces = ['glyphs', 'words', 'lines'];
+// A null matches one selector segment (a node name or an index).
+defs.Track.keyPrefixes = [
+  {path: ['nodes', null], repeat: false},
+  {path: ['children', null], repeat: true},
+];
+defs.Track.keyValues = ['fill', 'stroke', 'font', 'content'].map(field => ({
+  paths: [[field], ...(['fill', 'stroke'].includes(field)
+    ? textPieces.map(unit => [unit, null, field])
+    : [])],
+  value: field === 'content' ? {ref: 'Content'} : graph(run[field], field === 'font'),
+}));
 const root = graph(schemaRoot);
 // Remove branches that cannot lead to a file, including dead reference cycles.
 const live = new Set();
 function useful(node) {
-  return node.file || (node.ref && live.has(node.ref)) || (node.branches ?? []).some(useful)
+  return (node.keyValues ?? []).some(({value}) => useful(value)) || node.file || (node.ref && live.has(node.ref)) || (node.branches ?? []).some(useful)
     || Object.values(node.properties ?? {}).some(useful) || (node.items && useful(node.items)) || (node.values && useful(node.values));
 }
 let count;
@@ -33,6 +48,7 @@ function prune(node) {
   if (!useful(node)) return undefined;
   return Object.fromEntries(Object.entries(node).flatMap(([key, value]) => {
     if (key === 'properties') return [[key, Object.fromEntries(Object.entries(value).filter(([, v]) => useful(v)).map(([k,v]) => [k, prune(v)]))]];
+    if (key === 'keyValues') return [[key, value.filter(entry => useful(entry.value)).map(entry => ({...entry, value: prune(entry.value)}))]];
     if (key === 'branches') return [[key, value.filter(useful).map(prune)]];
     if (key === 'items' || key === 'values') return useful(value) ? [[key, prune(value)]] : [];
     return [[key, value]];

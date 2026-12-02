@@ -12,15 +12,21 @@ public float3 spectral_response(float nm) {
     // Analytic CIE 1931 fit, linear Rec.709. Never clamp negative matching lobes.
     return float3(dot(xyz,float3(3.2406,-1.5372,-.4986)),dot(xyz,float3(-.9689,1.8758,.0415)),dot(xyz,float3(.0557,-.204,1.057)))*REG_SPECTRAL_SPAN_NM/106.85/float3(1.03996270,.98474418,1.03404348);
 }
-public float3 spectral_value(float3 rgb,float nm,bool emission) {
+public float3 spectral_basis(float nm) {
     // Extrapolate the RGB basis outside visible wavelengths for authored wavelength mappings.
     // This is an explicit synthetic spectrum, not inferred UV/IR material data.
     if(nm<=0.) return float3(0.);
     // RGB primary partition, white is flat. Positive and bounded for reflectance.
     // Smooth transitions, not an emission-only RGB colour filter.
     let r=smoothstep(550.,620.,nm);let b=1.-smoothstep(450.,510.,nm);let g=1.-r-b;
-    let illuminant=emission ? 2.82020563/(pow(nm*.001,5.)*(exp(14387.76877/(nm*.001*6504.))-1.)) : 1.;
-    return float3(dot(max(rgb,float3(0.)),float3(r,g,b))*illuminant);
+    return float3(r,g,b);
+}
+public float spectral_illuminant(float nm) {
+    if(nm<=0.) return 0.;
+    return 2.82020563/(pow(nm*.001,5.)*(exp(14387.76877/(nm*.001*6504.))-1.));
+}
+public float3 spectral_value(float3 rgb,float nm,bool emission) {
+    return float3(dot(max(rgb,float3(0.)),spectral_basis(nm))*(emission ? spectral_illuminant(nm) : 1.));
 }
 // OpenPBR 1.1: Cauchy dispersion at the Fraunhofer d/F/C lines, nm.
 public float spectral_ior(float n,float nm,float scale,float abbe) {

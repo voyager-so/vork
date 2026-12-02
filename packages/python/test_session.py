@@ -3,6 +3,8 @@ from pathlib import Path
 import json
 import os
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
 from vork import Session, SessionError
@@ -26,6 +28,10 @@ for line in sys.stdin:
             reply = {'id': r['id'], 'ok': True, 'revision': revision, 'reuse': 'reinstalled' if revision == 1 else 'updated',
                      'changed': [] if revision == 1 else [['nodes', 'key', 'energy']]}
     elif r['op'] == 'render':
+        if r['out'][0] == 'lost.png':
+            print(json.dumps({'id': r['id'], 'ok': False, 'kind': 'device', 'error': 'injected frame timeout',
+                              'terminal_error': 'the GPU was lost; restart the session'}), flush=True)
+            sys.exit(4)
         if r['out'][0].endswith('.jpg'):
             reply = {'id': r['id'], 'ok': False, 'kind': 'usage', 'error': 'unrecognized extension'}
         else:
@@ -136,6 +142,44 @@ class SessionProtocol(unittest.TestCase):
                     self.assertIsNotNone(session._process.returncode)
                     self.assertTrue(session._process.stdin.closed)
                     self.assertTrue(session._process.stdout.closed)
+
+    def test_loss_survives_worker_exit_and_context_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = os.path.join(directory, 'vork')
+            write_executable(executable, WORKER)
+            with patch.dict(os.environ, {'VORK_BIN': executable}):
+                with self.assertRaisesRegex(SessionError, 'injected frame timeout'):
+                    with Session() as session:
+                        session.render('lost.png')
+                self.assertEqual(session._process.returncode, 4)
+                with self.assertRaisesRegex(SessionError, 'the GPU was lost; restart the session'):
+                    session.render('again.png')
+
+    def test_call_waiting_for_a_terminal_reply_gets_the_restart_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = os.path.join(directory, 'vork')
+            write_executable(executable, WORKER)
+            with patch.dict(os.environ, {'VORK_BIN': executable}), Session() as session:
+                first_read, second_call = threading.Event(), threading.Event()
+                readline = session._process.stdout.readline
+
+                def pause_before_read():
+                    first_read.set()
+                    self.assertTrue(second_call.wait(5))
+                    return readline()
+
+                def second():
+                    self.assertTrue(first_read.wait(5))
+                    second_call.set()
+                    return session.render('again.png')
+
+                with patch.object(session._process.stdout, 'readline', pause_before_read), ThreadPoolExecutor(2) as pool:
+                    first = pool.submit(session.render, 'lost.png')
+                    queued = pool.submit(second)
+                    with self.assertRaisesRegex(SessionError, 'injected frame timeout'):
+                        first.result(timeout=10)
+                    with self.assertRaisesRegex(SessionError, 'restart the session'):
+                        queued.result(timeout=10)
 
     def test_dead_worker_is_an_error_not_a_hang(self):
         with tempfile.TemporaryDirectory() as directory:

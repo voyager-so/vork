@@ -17,7 +17,7 @@ pub struct RenderSettings {
     #[schemars(extend("x-source" = "vork", "x-help-path" = "settings.seed", "x-help" = "u32; deterministic sampling seed"))]
     pub seed: u32,
     /// Override the profile sample budget; more samples means cleaner and slower.
-    #[schemars(range(min = 1, max = 4096), extend("x-source" = "vork", "x-help-path" = "settings.samples", "x-help" = "u32; 1..4096; more samples means cleaner and slower"))]
+    #[schemars(range(min = MIN_RENDER_SAMPLES, max = MAX_RENDER_SAMPLES), extend("x-source" = "vork", "x-help-path" = "settings.samples", "x-help" = format!("u32; {MIN_RENDER_SAMPLES}..{MAX_RENDER_SAMPLES}; more samples means cleaner and slower")))]
     #[serde(deserialize_with = "deserialize_samples", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u32")]
     pub samples: Option<std::num::NonZeroU32>,
@@ -28,8 +28,8 @@ pub struct RenderSettings {
 
 fn deserialize_samples<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<std::num::NonZeroU32>, D::Error> {
     let samples = std::num::NonZeroU32::deserialize(d)?;
-    if samples.get() > constants::MAX_RENDER_SAMPLES {
-        return Err(serde::de::Error::custom("samples must be an integer in 1..=4096"));
+    if !(MIN_RENDER_SAMPLES..=MAX_RENDER_SAMPLES).contains(&samples.get()) {
+        return Err(serde::de::Error::custom(format_args!("samples must be an integer in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}")));
     }
     Ok(Some(samples))
 }
@@ -90,11 +90,11 @@ impl Profile {
     pub fn resolve(&self, explicit: &serde_json::Map<String, serde_json::Value>) -> Result<Settings> {
         let mut merged = self.settings.clone();
         merged.extend(explicit.clone());
-        let promotion_denoise = merged.get("denoise").and_then(serde_json::Value::as_bool);
+        let explicit_denoise = merged.get("denoise").and_then(serde_json::Value::as_bool);
         let intent = RenderSettings::deserialize(serde_json::Value::Object(merged))
             .map_err(|error| anyhow::anyhow!("profile {}: {error}; choose std/previs, std/draft, std/final or std/path for quality", self.name))?;
         let mut settings = Settings::for_level(self.level, intent);
-        settings.promotion_denoise = promotion_denoise;
+        settings.explicit_denoise = explicit_denoise;
         Ok(settings)
     }
 }
@@ -124,8 +124,9 @@ impl CallOverrides {
             match key.as_str() {
                 "seed"=> {let _:u32=serde_json::from_value(value.clone()).context("--set seed: expected u32")?;result.settings.insert(key,value);}
                 "samples"=> {
-                    let samples:u32=serde_json::from_value(value.clone()).context("--set samples: expected integer in 1..=4096")?;
-                    ensure!((1..=constants::MAX_RENDER_SAMPLES).contains(&samples), "--set samples: expected integer in 1..=4096");
+                    let expected = || format!("--set samples: expected integer in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}");
+                    let samples: u32 = serde_json::from_value(value.clone()).with_context(expected)?;
+                    ensure!((MIN_RENDER_SAMPLES..=MAX_RENDER_SAMPLES).contains(&samples), "{}", expected());
                     result.settings.insert(key,value);
                 }
                 "denoise"=> {let _:bool=serde_json::from_value(value.clone()).context("--set denoise: expected bool")?;result.settings.insert(key,value);}
@@ -163,7 +164,7 @@ pub fn test_settings(base: &Settings, overrides: &serde_json::Map<String, serde_
     } else { serde_json::to_value(base)? };
     value.as_object_mut().unwrap().extend(overrides.clone());
     let mut settings: Settings = serde_json::from_value(value)?;
-    if !overrides.contains_key("denoiser") {settings.promotion_denoise=base.promotion_denoise;}
+    if !overrides.contains_key("denoiser") {settings.explicit_denoise=base.explicit_denoise;}
     Ok(settings)
 }
 
@@ -217,6 +218,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_sample_limits_match_schema_help_and_admission() {
+        let schema = super::super::schema().to_value();
+        let samples = &schema["$defs"]["Settings"]["properties"]["samples"];
+        assert_eq!(samples["minimum"], MIN_RENDER_SAMPLES);
+        assert_eq!(samples["maximum"], MAX_RENDER_SAMPLES);
+        let help_range = format!("{MIN_RENDER_SAMPLES}..{MAX_RENDER_SAMPLES}");
+        assert!(samples["x-help"].as_str().unwrap().contains(&help_range));
+        assert!(include_str!("../../../../docs/help/profiles.md").contains(&help_range));
+        assert_eq!(schema["x-max-json-depth"], MAX_JSON_DEPTH);
+        assert_eq!(schema["x-supported-node-depth"], MAX_NODE_DEPTH);
+
+        for (budget, accepted) in [
+            (MIN_RENDER_SAMPLES - 1, false),
+            (MIN_RENDER_SAMPLES, true),
+            (MAX_RENDER_SAMPLES, true),
+            (MAX_RENDER_SAMPLES + 1, false),
+        ] {
+            let value = serde_json::json!(budget);
+            let profile = serde_json::json!({"version": 1, "level": 2, "settings": {"samples": value}});
+            assert_eq!(Profile::parse("boundary", &serde_json::to_vec(&profile).unwrap()).is_ok(), accepted);
+            assert_eq!(CallOverrides::parse(&format!("samples={budget}")).is_ok(), accepted);
+            let mut scene = Scene::from_json(br#"{"version":2,"nodes":[{"type":"camera"}]}"#).unwrap();
+            let mut settings = scene.render.settings.clone();
+            settings.samples = budget;
+            assert_eq!(scene.apply_settings(settings, "boundary").is_ok(), accepted);
+        }
+    }
+
+    #[test]
     fn profile_strategies_are_level_based_and_inherited() {
         for level in 0..=3 {
             let profile=Profile::parse("renamed.json",format!(r#"{{"version":1,"level":{level},"settings":{{}}}}"#).as_bytes()).unwrap();
@@ -243,18 +273,18 @@ mod tests {
     }
 
     #[test]
-    fn promotion_retains_explicit_denoise_intent() {
+    fn profiles_record_explicit_denoise_intent() {
         for profile in ["std/previs", "std/draft", "std/final", "std/path"] {
             let profile=Profile::load(profile).unwrap();
             let default=profile.resolve(&Default::default()).unwrap();
-            assert!(default.promotion_denoise.unwrap_or(true));
+            assert!(default.explicit_denoise.unwrap_or(true));
             for intent in [false,true] {
                 let settings=profile.resolve(&serde_json::from_value(serde_json::json!({"denoise":intent})).unwrap()).unwrap();
-                assert_eq!(settings.promotion_denoise,Some(intent));
+                assert_eq!(settings.explicit_denoise,Some(intent));
             }
         }
         let profile=Profile::parse("custom.json",br#"{"version":1,"level":1,"settings":{"denoise":false}}"#).unwrap();
-        assert_eq!(profile.resolve(&Default::default()).unwrap().promotion_denoise,Some(false));
+        assert_eq!(profile.resolve(&Default::default()).unwrap().explicit_denoise,Some(false));
     }
 
     #[test]

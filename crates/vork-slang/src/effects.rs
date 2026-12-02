@@ -16,7 +16,10 @@ enum Value {
     Integer(i64),
     Bool(bool),
     IntegerRange(i64, i64),
+    RangedWord(MediumInputRange),
+    UnitAlphaImage,
     NumberRange(f64, f64),
+    PossiblyNaN(Box<Value>),
     Parts(Vec<Value>),
 }
 impl Value {
@@ -89,6 +92,8 @@ impl Value {
             (Self::Integer(a),Self::Integer(b)) => Self::IntegerRange((*a).min(*b),(*a).max(*b)),
             (Self::IntegerRange(a,b),Self::Integer(c)) | (Self::Integer(c),Self::IntegerRange(a,b)) => Self::IntegerRange((*a).min(*c),(*b).max(*c)),
             (Self::IntegerRange(a,b),Self::IntegerRange(c,d)) => Self::IntegerRange((*a).min(*c),(*b).max(*d)),
+            (Self::PossiblyNaN(a), Self::PossiblyNaN(b)) => interval::possibly_nan(a.merge(b)),
+            (Self::PossiblyNaN(a), b) | (b, Self::PossiblyNaN(a)) => interval::possibly_nan(a.merge(b)),
             (Self::Number(a),Self::Number(b)) if a.is_finite() && b.is_finite() => Self::NumberRange(a.min(*b),a.max(*b)),
             (Self::NumberRange(a,b),Self::Number(c)) | (Self::Number(c),Self::NumberRange(a,b)) if c.is_finite() => Self::NumberRange(a.min(*c),b.max(*c)),
             (Self::NumberRange(a,b),Self::NumberRange(c,d)) => Self::NumberRange(a.min(*c),b.max(*d)),
@@ -107,8 +112,8 @@ enum LoopFlow { Break, Continue, Mixed }
 
 /// The sources that can change between frames for an object that does not
 /// move, or the wavelength alone for spectral output dependency proofs.
-#[derive(Clone, Copy, Debug)]
-struct Live { texels: bool, wavelength: bool, query_bounds: bool }
+#[derive(Clone, Debug)]
+struct Live { unit_alpha_words: Option<std::sync::Arc<[usize]>>, texels: bool, wavelength: bool, query_bounds: bool }
 /// Bridge calls reading the camera.
 const CAMERA_CALLS: [&str; 2] = ["vork_world_to_camera", "vork_world_to_window"];
 /// Shading context fields that change between frames at a fixed point.
@@ -137,9 +142,10 @@ struct State {
     // Shared across explored branches and nested calls: summing both branches
     // is conservative, and a global analysis ceiling bounds proof construction.
     work: Option<std::sync::Arc<std::sync::Mutex<WorkProof>>>,
-    image_reads: Option<std::sync::Arc<std::sync::Mutex<Option<BTreeSet<u32>>>>>,
+    image_reads: Option<std::sync::Arc<std::sync::Mutex<ResourceReads>>>,
     numeric: bool,
     certified: bool,
+    proof_emit: std::ops::Range<u32>,
     proof_failures: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     dependency: bool,
     /// Follow output dependence through unrelated conditional computations.
@@ -148,6 +154,7 @@ struct State {
     /// to the words (outside the dependency domain too) and bitcasts of known
     /// words keep their value.
     words: Option<std::sync::Arc<[Option<u32>]>>,
+    input_ranges: Option<std::sync::Arc<BTreeMap<usize, MediumInputRange>>>,
     simulate_loop: bool,
     loop_flow: Option<LoopFlow>,
     loop_breaks: Vec<std::sync::Arc<State>>,
@@ -227,6 +234,27 @@ fn expression(
     }
     let get = |h| expression(module, function, args, state, h);
     if state.numeric {
+        if let E::Math {fun:naga::MathFunction::Sqrt,arg,..} = function.expressions[handle] {
+            fn sqrt(v: Value) -> Value {
+                match v {
+                    Value::Number(n) if n >= 0. => Value::Number((n as f32).sqrt().into()),
+                    Value::Parts(v) => Value::Parts(v.into_iter().map(sqrt).collect()),
+                    _ => Value::Unknown,
+                }
+            }
+            return sqrt(get(arg));
+        }
+        if let E::Math {fun:naga::MathFunction::Max,arg,arg1:Some(b),..} = function.expressions[handle] {
+            fn maximum(a: Value, b: Value) -> Value {
+                match (a,b) {
+                    (Value::Number(a),Value::Number(b)) => Value::Number(a.max(b)),
+                    (Value::Parts(a),Value::Parts(b)) if a.len()==b.len() =>
+                        Value::Parts(a.into_iter().zip(b).map(|(a,b)| maximum(a,b)).collect()),
+                    _ => Value::Unknown,
+                }
+            }
+            return maximum(get(arg), get(b));
+        }
         if let E::Binary {op,left,right}=&function.expressions[handle] {
             if let (Value::Number(a),Value::Number(b))=(get(*left),get(*right)) {
                 let (a,b)=(a as f32,b as f32);
@@ -239,7 +267,7 @@ fn expression(
         }
     }
     if state.certified {
-        if let Some(value)=interval::operator(&function.expressions[handle], &get) {
+        if let Some(value)=interval::operator(&function.expressions,handle,&state.proof_emit,&get) {
             if let Some(reason)=interval::failure(&function.expressions[handle],&value) {
                 state.proof_failures.lock().unwrap().insert(reason);
             }
@@ -257,7 +285,7 @@ fn expression(
         E::Literal(naga::Literal::U32(v)) => Value::Integer(i64::from(*v)),
         E::ZeroValue(ty) => zero(module, *ty),
         E::GlobalVariable(g) if state.live.is_some() && module.global_variables[*g].name.as_deref().is_some_and(|n| n.starts_with("vork_context")) => {
-            live_context(module, module.global_variables[*g].ty,state.live.unwrap().wavelength)
+            live_context(module, module.global_variables[*g].ty,state.live.as_ref().unwrap().wavelength)
         }
         E::FunctionArgument(i) => state
             .arguments
@@ -334,6 +362,10 @@ fn expression(
                 naga::ScalarKind::Uint => Value::Integer(i64::from(n as u32)),
                 _ => Value::Unknown,
             },
+            (Value::RangedWord(MediumInputRange::Float([lo, hi])), naga::ScalarKind::Float) =>
+                Value::NumberRange(f64::from(lo), f64::from(hi)),
+            (Value::RangedWord(MediumInputRange::Int([lo, hi])), naga::ScalarKind::Sint) =>
+                Value::IntegerRange(i64::from(lo), i64::from(hi)),
             (value, _) => Value::dependent([value]),
         },
         E::AccessIndex { base, index } => get(*base).part(*index as usize),
@@ -385,7 +417,7 @@ fn expression(
             // that a backend may flush a subnormal operand to zero first.
             // Bounds must remain valid even for undefined floating inputs;
             // material-effect simplifications do not prove execution limits.
-            (Value::Number(a), Value::Number(b)) if state.live.is_some_and(|l|l.query_bounds) =>
+            (Value::Number(a), Value::Number(b)) if state.live.as_ref().is_some_and(|l|l.query_bounds) =>
                 [a,b].into_iter().all(normal_f32).then(||compare(*op,a,b)).flatten().unwrap_or(Value::Unknown),
             (Value::Number(a), Value::Number(b)) => [a, b].into_iter().all(normal_f32)
                 .then(|| compare(*op, a, b)).flatten().unwrap_or_else(|| exact_f32(*op, a, b)),
@@ -400,7 +432,7 @@ fn expression(
             // position-, time- or texel-driven factor can be. A scalar zero
             // scales a known vector to a zero vector; otherwise it stays the
             // scalar it was.
-            (a, b) if !state.live.is_some_and(|l|l.query_bounds) && *op == naga::BinaryOperator::Multiply && (a.is_zero() || b.is_zero()) => {
+            (a, b) if !state.live.as_ref().is_some_and(|l|l.query_bounds) && *op == naga::BinaryOperator::Multiply && (a.is_zero() || b.is_zero()) => {
                 let (zero, other) = if a.is_zero() { (a, b) } else { (b, a) };
                 match other {
                     Value::Parts(parts) if matches!(zero, Value::Number(_)) => Value::Parts(vec![Value::Number(0.); parts.len()]),
@@ -434,7 +466,7 @@ fn expression(
             Value::Number(n) => Value::Number(-n),
             v => Value::dependent([v]),
         },
-        E::Swizzle { size, vector, pattern } if state.numeric || state.live.is_some_and(|l|l.query_bounds) => {
+        E::Swizzle { size, vector, pattern } if state.numeric || state.live.as_ref().is_some_and(|l|l.query_bounds) => {
             let v=get(*vector);
             Value::Parts(pattern[..*size as usize].iter().map(|c|v.part(*c as usize)).collect())
         },
@@ -452,7 +484,7 @@ fn expression(
             arg2: factor,
             ..
         } => {
-            if state.live.is_some_and(|l|l.query_bounds) {return Value::Unknown;}
+            if state.live.as_ref().is_some_and(|l|l.query_bounds) {return Value::Unknown;}
             let a = get(*arg);
             let b = get(*other);
             if factor.is_some_and(|h| get(h).time()) {
@@ -754,7 +786,7 @@ fn merge_observed(state: &mut State, other: &State) {
 fn unknown(state: &mut State) -> Option<Value> {
     if let Some(reads)=&state.query_reads {reads.lock().unwrap().incomplete=true;}
     if let Some(work)=&state.work {work.lock().unwrap().failure.get_or_insert_with(||"unsupported control flow in medium work proof".into());}
-    if let Some(reads)=&state.image_reads {*reads.lock().unwrap()=None;}
+    if let Some(reads)=&state.image_reads {reads.lock().unwrap().slots=None;}
     // A live probe abandons code that may read a live source.
     let value = if state.live.is_some() { Value::Time } else { Value::dependent(state.arguments.iter().chain(state.locals.values()).cloned()) };
     state.arguments.fill(value.clone());
@@ -848,11 +880,13 @@ fn block(
             S::Break if state.simulate_loop => {state.loop_flow=Some(LoopFlow::Break);return None;}
             S::Continue if state.simulate_loop => {state.loop_flow=Some(LoopFlow::Continue);return None;}
             S::Emit(range) => {
+                if state.certified { state.proof_emit = range.index_range(); }
                 for h in range.clone() {
                     state.expressions.remove(&h.index());
                     let value = get(state, h);
                     state.expressions.insert(h.index(), value);
                 }
+                state.proof_emit = 0..0;
             }
             S::Store { pointer, value } => {
                 let value = if state.time_control {
@@ -916,7 +950,7 @@ fn block(
                     })
                     .collect();
                 let (value, mut after) =
-                    evaluate_mode(module, &module.functions[*callee], &values, depth + 1,state.dependency,state.words.clone(),state.live,state.certified,state.numeric,state.image_reads.clone(),state.query_reads.clone(),state.work.clone(),state.output_slice);
+                    evaluate_mode(module, &module.functions[*callee], &values, depth + 1,state.dependency,state.words.clone(),state.live.clone(),state.certified,state.numeric,state.image_reads.clone(),state.query_reads.clone(),state.work.clone(),state.output_slice,state.input_ranges.clone());
                 if state.certified {
                     state.proof_failures.lock().unwrap().extend(after.proof_failures.lock().unwrap().iter().cloned());
                 }
@@ -1260,7 +1294,7 @@ fn evaluate(
     live: Option<Live>,
     certified: bool,
 ) -> (Value, State) {
-    evaluate_mode(module,function,args,depth,dependency,words,live,certified,false,None,None,None,false)
+    evaluate_mode(module,function,args,depth,dependency,words,live,certified,false,None,None,None,false,None)
 }
 fn evaluate_mode(
     module: &naga::Module,
@@ -1272,10 +1306,11 @@ fn evaluate_mode(
     live: Option<Live>,
     certified: bool,
     numeric: bool,
-    image_reads: Option<std::sync::Arc<std::sync::Mutex<Option<BTreeSet<u32>>>>>,
+    image_reads: Option<std::sync::Arc<std::sync::Mutex<ResourceReads>>>,
     query_reads: Option<std::sync::Arc<std::sync::Mutex<QueryReads>>>,
     work: Option<std::sync::Arc<std::sync::Mutex<WorkProof>>>,
     output_slice: bool,
+    input_ranges: Option<std::sync::Arc<BTreeMap<usize, MediumInputRange>>>,
 ) -> (Value, State) {
     if function.name.as_deref() == Some("vork_trace_field") {
         if let Some(reads)=&query_reads {
@@ -1283,34 +1318,50 @@ fn evaluate_mode(
             let object=match args.get(5) {Some(Value::Integer(object))=>u32::try_from(*object).ok().filter(|&object|object!=u32::MAX),_=>None};
             reads.lock().unwrap().filters.insert(QueryFilter {mask,object});
         }
-        let value=if live.is_some_and(|live|!live.wavelength) {Value::Time} else {Value::dependent(args.iter().cloned())};
+        let value=if live.as_ref().is_some_and(|live|!live.wavelength) {Value::Time} else {Value::dependent(args.iter().cloned())};
         return (value, State { arguments: args.to_vec(), ..Default::default() });
     }
     if let Some(reads)=&image_reads {
         let name=function.name.as_deref().unwrap_or("");
         if matches!(name,SAMPLE_IMAGE|"vork_compositor_load"|"vork_compositor_size"|"vork_compositor_context"|MATERIAL_WORD) {
-            if matches!(name,SAMPLE_IMAGE|"vork_compositor_load"|"vork_compositor_size") {
-                let mut reads=reads.lock().unwrap();
+            let mut reads=reads.lock().unwrap();
+            if let ResourceProbe::WordInfluence(word) = reads.probe {
+                let value = if name == MATERIAL_WORD {
+                    match args.first() {
+                        Some(Value::Integer(index)) if *index != i64::from(word) => Value::Independent,
+                        _ => Value::Time,
+                    }
+                } else {
+                    Value::dependent(args.iter().cloned())
+                };
+                return (value, State { arguments: args.to_vec(), ..Default::default() });
+            }
+            if (matches!(reads.probe, ResourceProbe::WordAddresses) && name==MATERIAL_WORD)
+                || (matches!(reads.probe, ResourceProbe::ImageSlots) && matches!(name,SAMPLE_IMAGE|"vork_compositor_load"|"vork_compositor_size")) {
                 match args.first() {
                     Some(Value::Integer(0)) if name=="vork_compositor_size"=>(),
-                    Some(Value::Integer(slot)) if u32::try_from(*slot).is_ok()=>{if let Some(reads)=reads.as_mut() {reads.insert(*slot as u32);}},
-                    _=>*reads=None,
+                    Some(Value::Integer(slot)) if u32::try_from(*slot).is_ok()=>{if let Some(slots)=reads.slots.as_mut() {slots.insert(*slot as u32);}},
+                    _=>reads.slots=None,
                 }
             }
+            drop(reads);
             return (Value::Unknown,State {image_reads,arguments:args.to_vec(),..Default::default()});
         }
     }
-    if let Some(live) = live {
+    if let Some(live) = &live {
         let name = function.name.as_deref().unwrap_or("");
         let value = match name {
             _ if CAMERA_CALLS.contains(&name) => Some(if live.wavelength {Value::dependent(args.iter().cloned())} else {Value::Time}),
             // A texel varies with live texels or with its coordinates, slot and gradients.
+            SAMPLE_IMAGE if matches!(args.first(), Some(Value::UnitAlphaImage)) => Some(Value::Parts(vec![
+                Value::Unknown, Value::Unknown, Value::Unknown, Value::NumberRange(0., 1.),
+            ])),
             SAMPLE_IMAGE if live.texels => Some(Value::Time),
             SAMPLE_IMAGE => Some(Value::dependent(args.iter().cloned())),
             _ => None,
         };
         if let Some(value) = value {
-            return (value, State {arguments: args.to_vec(), live: Some(live), ..Default::default()});
+            return (value, State {arguments: args.to_vec(), live: Some(live.clone()), ..Default::default()});
         }
     }
     if (dependency || words.is_some()) && function.name.as_deref() == Some(MATERIAL_WORD) {
@@ -1319,7 +1370,14 @@ fn evaluate_mode(
                 Some(Some(value)) => Value::Integer(i64::from(*value)),
                 // An animated input has an unknown value, but its fixed word
                 // address is independent of position during this invocation.
+                Some(None) if live.as_ref().and_then(|l| l.unit_alpha_words.as_deref())
+                    .is_some_and(|words| words.contains(&(*index as usize))) => Value::UnitAlphaImage,
                 Some(None) if dependency => Value::Independent,
+                Some(None) => match input_ranges.as_ref().and_then(|ranges| ranges.get(&(*index as usize))) {
+                    Some(MediumInputRange::Uint([lo, hi])) => Value::IntegerRange(i64::from(*lo), i64::from(*hi)),
+                    Some(range) => Value::RangedWord(*range),
+                    None => Value::Unknown,
+                },
                 _ => Value::Unknown,
             },
             (None,_) if args.iter().all(Value::independent) => Value::Independent,
@@ -1387,6 +1445,7 @@ fn evaluate_mode(
         certified,
         dependency,
         output_slice,
+        input_ranges,
         words,
         live,
         arguments: args.to_vec(),
@@ -1394,7 +1453,7 @@ fn evaluate_mode(
     };
     // Validated Naga functions form an acyclic call graph. Its size bounds
     // every finite call chain; the smaller budget belongs to other analyses.
-    if depth > if live.is_some_and(|l|l.query_bounds) {module.functions.len()}else{32} {
+    if depth > if state.live.as_ref().is_some_and(|l|l.query_bounds) {module.functions.len()}else{32} {
         if certified {state.proof_failures.lock().unwrap().insert(format!("{}: call depth is not provably finite; remove recursive calls",function.name.as_deref().unwrap_or("entry")));}
         unknown(&mut state);
         return (
@@ -1440,7 +1499,7 @@ pub(super) fn environment_constant_camera(wgsl: &str, entry: &str, uniform_image
         .context("environment entry missing")?.1;
     let spatial=Value::Parts(vec![Value::Position;3]);
     let (_,state)=evaluate_mode(&module,function,&[spatial.clone(),spatial,Value::Position,Value::Independent,
-        Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);2])],0,true,None,None,false,false,None,None,None,true);
+        Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);2])],0,true,None,None,false,false,None,None,None,true,None);
     Ok(state.arguments[4].part(1).independent())
 }
 fn environment_depends_on(wgsl: &str, entry: &str, origin: bool) -> Result<bool> {
@@ -1453,8 +1512,14 @@ fn environment_depends_on(wgsl: &str, entry: &str, origin: bool) -> Result<bool>
 }
 /// Inspect reads after Slang's inlining and dead-code elimination. An argument can
 /// occur in the entry signature even when the authored paint never observes it.
-pub(super) fn paint_reads(wgsl: &str, entry: &str) -> Result<(bool, bool)> {
-    let source = format!("fn {MATERIAL_WORD}(i:u32)->u32{{return i;}}\n{wgsl}");
+pub(super) struct PaintReads {
+    pub stroke: bool, pub time: bool, pub individual: bool, pub spatial: bool, pub line: bool,
+    pub words: Option<Vec<u32>>,
+}
+pub(super) fn paint_reads(wgsl: &str, entry: &str) -> Result<PaintReads> {
+    // Every sampled channel, including alpha, can depend on the coordinates,
+    // footprint and image handle. Preserve that dependency through swizzles.
+    let source = format!("fn {MATERIAL_WORD}(i:u32)->u32{{return i;}}\nfn {SAMPLE_IMAGE}(slot:u32,uv:vec2f,dx:vec2f,dy:vec2f)->vec4f{{return vec4f(f32(slot)+dot(uv+dx+dy,vec2f(1.)));}}\n{wgsl}");
     let module = naga::front::wgsl::parse_str(&source)
         .map_err(|e| anyhow::anyhow!(e.emit_to_string(&source)))?;
     let (_, function) = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(entry))
@@ -1462,11 +1527,14 @@ pub(super) fn paint_reads(wgsl: &str, entry: &str) -> Result<(bool, bool)> {
     // Slang can retain a constructor that takes the whole context. Follow its
     // fields through callees, including dependencies that select control flow.
     let reads = |index: usize| {
-        let mut args = vec![Value::Independent; 5];
+        let mut args = vec![Value::Independent; function.arguments.len()];
         args[index] = Value::Time;
         evaluate(&module, function, &args, 0, false, None, None, false).0.time()
     };
-    Ok((reads(2), reads(3)))
+    let mut args = vec![Value::Unknown; function.arguments.len()];
+    args[4] = Value::Integer(0); // relative to the installed material base
+    Ok(PaintReads { stroke: reads(2), time: reads(3), individual: reads(5) || reads(6) || reads(9) || reads(11),
+        spatial: reads(0) || reads(1) || reads(11), line: reads(8), words: paint_word_reads(&module, function, &args) })
 }
 fn output_uses_time(wgsl: &str, entry: &str, args:&[Value], output:usize) -> Result<bool> {
     let source = format!("fn {MATERIAL_WORD}(i:u32)->u32{{return i;}}\nfn {SAMPLE_IMAGE}(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>{{return vec4<f32>(f32(slot)+dot(uv+dx+dy,vec2<f32>(1.)));}}\n{wgsl}");
@@ -1694,11 +1762,40 @@ pub(super) fn composite_reads(wgsl: &str, entry: &str, abi: &Abi) -> Result<Opti
         calls(&callee.body,&mut pending);
     }
     if !image_call {return Ok(Some(Vec::new()));}
-    let reads=std::sync::Arc::new(std::sync::Mutex::new(Some(BTreeSet::new())));
-    let args=vec![Value::Unknown;function.arguments.len()];
-    evaluate_mode(&module,function,&args,0,false,None,None,false,false,Some(reads.clone()),None,None,false);
-    let result=reads.lock().unwrap().clone().map(|reads|reads.into_iter().collect());
-    Ok(result)
+    Ok(resource_reads(&module,function,&vec![Value::Unknown;function.arguments.len()],ResourceProbe::ImageSlots))
+}
+
+#[derive(Debug)]
+enum ResourceProbe {
+    ImageSlots,
+    WordAddresses,
+    WordInfluence(u32),
+}
+
+#[derive(Debug)]
+struct ResourceReads {
+    probe: ResourceProbe,
+    slots: Option<BTreeSet<u32>>,
+}
+
+fn resource_reads(module: &naga::Module, function: &naga::Function, args: &[Value], probe: ResourceProbe) -> Option<Vec<u32>> {
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(ResourceReads { probe, slots: Some(BTreeSet::new()) }));
+    evaluate_mode(module,function,args,0,false,None,None,false,false,Some(reads.clone()),None,None,false,None);
+    reads.lock().unwrap().slots.take().map(|slots| slots.into_iter().collect())
+}
+
+/// Slang may leave an unused input's decode in the entry. Follow each
+/// observed word through the authored paint to its returned color.
+fn paint_word_reads(module: &naga::Module, function: &naga::Function, args: &[Value]) -> Option<Vec<u32>> {
+    let mut offsets = resource_reads(module, function, args, ResourceProbe::WordAddresses)?;
+    offsets.retain(|&offset| {
+        let probe = std::sync::Arc::new(std::sync::Mutex::new(ResourceReads {
+            probe: ResourceProbe::WordInfluence(offset), slots: Some(BTreeSet::new()),
+        }));
+        let result = evaluate_mode(module,function,args,0,false,None,None,false,false,Some(probe.clone()),None,None,false,None).0;
+        result.time() || probe.lock().unwrap().slots.is_none()
+    });
+    Some(offsets)
 }
 
 pub(super) fn displacement_reads(wgsl: &str, count: usize) -> Result<Vec<bool>> {
@@ -1744,7 +1841,7 @@ pub(super) fn compute_query_filters(wgsl:&str,abi:&Abi)->Result<Vec<QueryFilter>
     let function=&module.entry_points.iter().find(|entry|entry.name=="vork_entry").context("compute query entry missing")?.function;
     let reads=std::sync::Arc::new(std::sync::Mutex::new(QueryReads::default()));
     let args=vec![Value::Unknown;function.arguments.len()];
-    let (_,state)=evaluate_mode(&module,function,&args,0,false,Some(Vec::<Option<u32>>::new().into()),Some(Live {texels:false,wavelength:true,query_bounds:true}),true,false,None,Some(reads.clone()),None,false);
+    let (_,state)=evaluate_mode(&module,function,&args,0,false,Some(Vec::<Option<u32>>::new().into()),Some(Live {unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true,false,None,Some(reads.clone()),None,false,None);
     let failures=state.proof_failures.lock().unwrap();
     if let Some(reason)=query_bound_failure(&failures) {anyhow::bail!("trace: {reason}");}
     ensure!(!reads.lock().unwrap().incomplete,"trace: compute entry query filters are not provably finite; use fixed query filters");
@@ -1759,20 +1856,85 @@ pub(super) fn require_bounded_query_caller(wgsl: &str, entry: &str, abi: &Abi) -
     let args = vec![Value::Unknown; function.arguments.len()];
     // Signature stubs are not runtime values: inputs and image samples must
     // remain unknown. The non-time live domain keeps fixed loop counters exact.
-    let (_, state) = evaluate(&module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live {texels:false,wavelength:true,query_bounds:true}), true);
+    let (_, state) = evaluate(&module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live {unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}), true);
     let failures = state.proof_failures.lock().unwrap();
     if let Some(reason)=query_bound_failure(&failures) {anyhow::bail!("trace: {reason}");}
     Ok(())
 }
 
+// Find actual reads of the geometric footprint. The context unpacker stores
+// every field, and Blend can select its output lobe through a dynamic index,
+// so neither a scan of declarations nor a constant return-value proof suffices.
+fn reads_surface_differentials(module: &naga::Module, function: &naga::Function) -> Result<bool> {
+    let ctx = naga::proc::ResolveContext::with_locals(
+        module,
+        &function.local_variables,
+        &function.arguments,
+    );
+    let mut types = naga::front::Typifier::new();
+    let mut pointers = BTreeSet::new();
+    for (h, expression) in function.expressions.iter() {
+        match *expression {
+            E::AccessIndex { base, index } => {
+                if pointers.contains(&base) {
+                    pointers.insert(h);
+                    continue;
+                }
+                types.grow(base, &function.expressions, &ctx)?;
+                let (ty, pointer) = match &types[base] {
+                    naga::proc::TypeResolution::Handle(ty) => match module.types[*ty].inner {
+                        naga::TypeInner::Pointer { base, .. } => (base, true),
+                        _ => (*ty, false),
+                    },
+                    naga::proc::TypeResolution::Value(naga::TypeInner::Pointer {
+                        base, ..
+                    }) => (*base, true),
+                    _ => continue,
+                };
+                let ty = &module.types[ty];
+                if !ty
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("ShadingContext_"))
+                {
+                    continue;
+                }
+                let naga::TypeInner::Struct { members, .. } = &ty.inner else {
+                    continue;
+                };
+                if members[index as usize].name.as_deref().is_some_and(|name| {
+                    name.starts_with("position_dx_") || name.starts_with("position_dy_")
+                }) {
+                    if !pointer {
+                        return Ok(true);
+                    }
+                    pointers.insert(h);
+                }
+            }
+            E::Access { base, .. } if pointers.contains(&base) => {
+                pointers.insert(h);
+            }
+            E::Load { pointer } if pointers.contains(&pointer) => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// Follow compiler-resolved calls, including imported helpers and nested control
 /// flow. Retained calls count even when their result is unused: conservative.
 pub(super) fn program_dependencies(wgsl: &str, entry: &str, abi: &Abi) -> Result<ProgramDependencies> {
+    Ok(program_input_facts(wgsl, entry, abi, None)?.0)
+}
+
+pub(super) fn program_input_facts(wgsl: &str, entry: &str, abi: &Abi, lit: Option<&str>) -> Result<(ProgramDependencies, bool)> {
     let source = super::coordinates::validation_stubs().to_owned() + &format!(
         "fn vork_blend_overflow(count:u32,capacity:u32) {{}} fn {WAVELENGTH_EFFECT}(v:f32)->f32{{return v;}} fn {MATERIAL_WORD}(i:u32)->u32{{return i;}} fn {SAMPLE_IMAGE}(s:u32,u:vec2<f32>,x:vec2<f32>,y:vec2<f32>)->vec4<f32>{{return vec4(f32(s)+dot(u+x+y,vec2<f32>(1.)));}} fn vork_attribute(s:u32,d:u32)->vec4<f32>{{return vec4(0.);}}\n{wgsl}");
     let module = naga::front::wgsl::parse_str(&source).map_err(|e| anyhow::anyhow!(e.emit_to_string(&source)))?;
     let function = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(entry)).context("surface entry missing")?.1;
     let mut dependencies = ProgramDependencies::default();
+    let mut reads_footprint = reads_surface_differentials(&module, function)?;
+    let mut solves_surface_gradient = false;
     let mut pending = Vec::new();
     calls(&function.body, &mut pending);
     let mut visited = BTreeSet::new();
@@ -1786,11 +1948,18 @@ pub(super) fn program_dependencies(wgsl: &str, entry: &str, abi: &Abi) -> Result
                 | "vork_object_normal_to_world" => dependencies.object_transforms = true,
             "vork_attribute" => dependencies.attributes = true,
             "vork_trace_field" => dependencies.trace = true,
+            name if name.starts_with("vork_surface_gradient_numerator_") => solves_surface_gradient = true,
             name if name == SAMPLE_IMAGE => dependencies.images = true,
             _ => (),
         }
+        if !reads_footprint {
+            reads_footprint = reads_surface_differentials(&module, callee)?;
+        }
         calls(&callee.body, &mut pending);
     }
+    // A texture filter can use both position differentials without solving for
+    // a slope. Its projected screen footprint may legitimately be a line.
+    dependencies.surface_differentials = reads_footprint && solves_surface_gradient;
     let mut context = vec![Value::Parts(vec![Value::Unknown; 4]); abi.context_vec4s()];
     for (i, field, _) in slots(&abi.context) {
         if field.name == "time" {
@@ -1816,7 +1985,22 @@ pub(super) fn program_dependencies(wgsl: &str, entry: &str, abi: &Abi) -> Result
     // addresses propagate Time through opaque calls; consumers track camera,
     // object/geometry and image changes through the separate dependency facts.
     dependencies.time = state.arguments.iter().skip(2).any(Value::time);
-    Ok(dependencies)
+    // The generated bridge constructs Lighting before calling the authored hook.
+    // Inspect that resolved callee. An unread argument cannot influence even
+    // opaque helper calls, image coordinates, or a data-dependent branch.
+    let ignores_rgb = lit.is_some_and(|name| {
+        let mut callees = Vec::new();
+        calls(&function.body, &mut callees);
+        let Some(handle) = callees.into_iter().find(|&h| module.functions[h].name.as_deref() == Some(name)) else { return false };
+        let hook = &module.functions[handle];
+        // Slang can remove an empty Inputs struct from the argument list.
+        // Identify Lighting by the resolved type of the last argument.
+        let Some((index, argument)) = hook.arguments.iter().enumerate().next_back() else { return false };
+        if !module.types[argument.ty].name.as_deref().is_some_and(|s| s.starts_with("Lighting_")) { return false; }
+        let Ok(info) = naga::valid::Validator::new(naga::valid::ValidationFlags::empty(), naga::valid::Capabilities::all()).validate(&module) else { return false };
+        hook.expressions.iter().all(|(h, e)| !matches!(e, E::FunctionArgument(i) if *i as usize == index) || info[handle][h].ref_count == 0)
+    });
+    Ok((dependencies, ignores_rgb))
 }
 
 /// A program's closure-effect probe (`Program::effects`), parsed once. Its
@@ -1838,6 +2022,20 @@ impl EffectProbe {
             .map_err(|e| anyhow::anyhow!(e.emit_to_string(&source)))?;
         let entry = module.entry_points.iter().position(|entry| entry.name == "vork_entry").context("closure effect probe entry missing")?;
         Ok(Self { module, entry, lit })
+    }
+    /// Upper bound on saturated simple-closure coverage. Only image handles
+    /// read directly from the identified binding words carry a unit-alpha range.
+    pub fn coverage_upper_bound(&self, words: &[Option<u32>], unit_alpha_words: &[usize]) -> f32 {
+        let live = Live { unit_alpha_words: (!unit_alpha_words.is_empty()).then(|| unit_alpha_words.into()), texels: false, wavelength: true, query_bounds: true };
+        let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function,
+            &[], 0, false, Some(words.into()), Some(live), true);
+        if state.effects.contains_key(&usize::MAX) || query_bound_failure(&state.proof_failures.lock().unwrap()).is_some() {
+            return 1.;
+        }
+        match state.effects.get(&(registry::EFFECT_SURFACE_OPACITY as usize)) {
+            Some(Value::Number(hi) | Value::NumberRange(_, hi)) if hi.is_finite() => hi.clamp(0., 1.) as f32,
+            _ => 1.,
+        }
     }
     /// The closure effects with material words `words` (`InputLayout::
     /// effect_words`; None, or past the end: unknown). The words are the
@@ -1873,15 +2071,24 @@ impl EffectProbe {
             },
             lit,
             emission: active(registry::EFFECT_SURFACE_EMISSION as usize),
+            constant_emission: if lit || [1, 3, 5, 11, 12].into_iter().any(active) {None} else {
+                let channel = |i: usize| match state.effects.get(&(registry::EFFECT_EMISSION_RGB as usize+i)) {
+                    Some(Value::Number(n)) if n.is_finite() && *n>=0. => Some(*n as f32),
+                    _ => None,
+                };
+                (|| { let strength=channel(3)?; Some([channel(0)?*strength,channel(1)?*strength,channel(2)?*strength]) })()
+                    .filter(|rgb| rgb.iter().all(|v| v.is_finite()))
+            },
             displacement: false,
             lit_reflects: lit && active(4),
+            lit_ignores_rgb: false,
         }
     }
     /// Preserve output dependencies without interpreting selected-lobe arrays.
     /// Every closure contributes dispersion and wavelength summaries; weights
     /// contribute wavelength dependencies too.
-    pub(super) fn needs_spectral(&self, words:&[Option<u32>]) -> bool {
-        let live=Some(Live {texels:false,wavelength:true,query_bounds:false});
+    pub fn needs_spectral(&self, words:&[Option<u32>]) -> bool {
+        let live=Some(Live {unit_alpha_words:None,texels:false,wavelength:true,query_bounds:false});
         let (_,state)=evaluate(&self.module,&self.module.entry_points[self.entry].function,&[],0,false,Some(words.into()),live,false);
         [registry::EFFECT_SURFACE_DISPERSION,registry::EFFECT_LIT_DISPERSION].into_iter()
             .any(|index|state.effects.get(&(index as usize))!=Some(&Value::Number(0.)))
@@ -1894,7 +2101,7 @@ impl EffectProbe {
     /// `capabilities`: it reads the clock, the camera or,
     /// when `live_texels` (an image that can change), a texel. Unproven is true.
     pub fn coverage_varies(&self, words: &[Option<u32>], live_texels: bool) -> bool {
-        let live = Some(Live { texels: live_texels, wavelength:false, query_bounds:false });
+        let live = Some(Live { unit_alpha_words:None, texels: live_texels, wavelength:false, query_bounds:false });
         let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function, &[], 0, false, Some(words.into()), live, false);
         state.effects.contains_key(&usize::MAX) || state.effects.get(&1).is_none_or(Value::time)
     }
@@ -1903,6 +2110,51 @@ impl EffectProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn coverage_bound_tracks_the_sampled_binding_and_dynamic_words() -> Result<()> {
+        let abi = Abi { context: Abi::spec_context(), closure: openpbr_fields(), aov_count: 0 };
+        let padding = (0..16).map(|i| format!("float4 pad{i};")).collect::<Vec<_>>().join(" ");
+        let source = "import std.texture;
+            struct Inputs { PADDING Image mask; float gain; };
+            Closure surface(ShadingContext ctx, Inputs i) {
+                let f=texture_footprint(ctx.TEXCOORD_0,ctx.duv_dx[0],ctx.duv_dy[0],ctx);
+                Closure c={}; c.geometry_opacity=i.gain*texture_sample(i.mask,f,ctx).a; return c;
+            }".replace("PADDING", &padding);
+        let origin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/coverage.slang");
+        let program = Compiler::discover().compile_surface(&abi, &source, &origin, "coverage")?;
+        let probe = program.effect_probe()?;
+        let mask = program.inputs.fields.iter().find(|f| f.name == "mask").unwrap();
+        assert!(mask.offset >= 64);
+        for (gain, unit, animated, expected) in [
+            (0.06, true, false, 0.06f32), (1., true, false, 1.),
+            (0.06, false, false, 1.), (0.06, true, true, 1.),
+        ] {
+            let inputs = BTreeMap::from([("gain".into(), serde_json::json!(gain)), ("mask".into(), serde_json::json!({"image":"mask"}))]);
+            let dynamic = if animated { BTreeSet::from(["gain".into()]) } else { BTreeSet::new() };
+            let words = program.inputs.effect_words(&inputs, &dynamic)?;
+            let unit_alpha_words = [mask.offset];
+            let bound = probe.coverage_upper_bound(&words, if unit { &unit_alpha_words } else { &[] });
+            assert!(bound >= expected && (bound < 1.) == (expected < 1.), "{gain} {unit} {animated}: {bound}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn camera_calibration_evaluator_reports_unresolved_outputs() {
+        use Value::{Integer, Number, Parts, Unknown};
+        for (certificate, status, invalid_value, message) in [
+            (Unknown, Unknown, Unknown, "status = Unknown, expected a known CameraCalibrationStatus"),
+            (Unknown, Integer(1), Unknown, "invalid_value = Unknown for status Lens, expected a numeric value"),
+            (Unknown, Integer(0), Unknown, "screen.x = Unknown, expected a finite numeric value"),
+            (Parts(vec![Parts(vec![Number(f64::INFINITY)])]), Integer(0), Unknown,
+                "screen.x = inf, expected a finite value"),
+        ] {
+            let err = decode_camera_calibration(&certificate, &status, &invalid_value).unwrap_err();
+            assert_eq!(err.to_string(), format!("invalid projective camera calibration: {message}"));
+        }
+    }
+
     /// One instance's capabilities: `values` packed into material words.
     fn instance_capabilities(program: &Program, values: serde_json::Value, dynamic: &[&str]) -> Result<ProgramCapabilities> {
         let values: BTreeMap<String, serde_json::Value> = serde_json::from_value(values)?;
@@ -2270,6 +2522,26 @@ mod tests {
                 expected,
                 "{body}"
             );
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn constant_source_rgb_requires_unit_coverage_and_unlayered_radiance() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let compiler = Compiler::discover();
+        for (body, expected) in [
+            ("", Some([0.5, 1., 2.])),
+            ("c.emission_color.x = ctx.POSITION.x;", None),
+            ("c.geometry_opacity = i.alpha;", None),
+            ("c.fuzz_weight = .5;", None),
+            ("c.coat_weight = .5;", None),
+        ] {
+            let source = format!("struct Inputs {{float alpha;}}; Closure surface(ShadingContext ctx, Inputs i) {{
+                Closure c={{}}; c.emission_color=float3(.25,.5,1.); c.emission_luminance=2.; {body} return c;
+            }}");
+            let program = compiler.compile_surface(&abi, &source, Path::new("emission.slang"), "emission")?;
+            assert_eq!(program.capabilities.constant_emission, expected, "{body}");
         }
         Ok(())
     }
@@ -2643,8 +2915,8 @@ mod tail_interval_tests {
     }
 }
 
-pub(super) fn medium_majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],position:[[f32;2];3],times:[f32;2])->Result<f32> {
-    interval::majorant(module,entry,words,position,times)
+pub(super) fn medium_majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2])->Result<f32> {
+    interval::majorant(module,entry,words,ranges,position,world,times)
 }
 
 /// Trace the clock through all camera outputs, including calibration and sensor.
@@ -2658,7 +2930,7 @@ pub(super) fn camera_uses_time(module: &naga::Module, camera: Option<&str>, sens
         }
         args[output]=Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);count]);
         let (_,state)=evaluate(module,function,&args,0,false,None,None,false);
-        if state.arguments[output].time() {return Ok(true);}
+        if state.arguments[output..].iter().any(Value::time) {return Ok(true);}
     }
     Ok(false)
 }
@@ -2692,6 +2964,98 @@ pub(super) fn scalar_argument_spectral(module: &naga::Module, entry: &str, wavel
     Ok(value.time())
 }
 
+/// What the unit alone proves about a solid crossing, for every input value.
+#[derive(PartialEq, Eq)]
+pub enum BoundaryFacts {
+    NoSolid,
+    Optical([u32; 8]),
+}
+
+impl Program {
+    /// The same packed result a surface would return for every hit, if all
+    /// output words can be evaluated from this instance's numeric inputs.
+    pub fn constant_surface(&self, abi: &Abi, words: &[u32]) -> Option<Vec<u32>> {
+        let c = &self.capabilities;
+        let d = c.dependencies;
+        if c.hair || c.lobes || c.lit || self.aov.is_some() ||
+            d.time || d.camera || d.object_transforms || d.attributes || d.images || d.trace ||
+            self.inputs.fields.iter().any(|f| !matches!(f.ty, Type::Float | Type::Vector(_) | Type::Int | Type::Uint | Type::Bool)) {
+            return None;
+        }
+        let words = words.iter().copied().map(Some).collect::<Vec<_>>();
+        let output = self.packed_surface_answer(abi, &words)?;
+        let count = abi.closure_vec4s();
+        let components: usize = abi.closure.iter().map(|f| f.ty.words() * f.array.unwrap_or(1) as usize).sum();
+        let mut packed = Vec::with_capacity(count * 4);
+        for i in 0..count * 4 {
+            let value = output.part(i / 4).part(i % 4);
+            if i >= components {
+                packed.push(0);
+            } else if let Value::Number(n) = value {
+                let n = n as f32;
+                if !n.is_finite() { return None; }
+                packed.push(n.to_bits());
+            } else {
+                return None;
+            }
+        }
+        Some(packed)
+    }
+
+    /// Optical fields proven invariant with all material inputs and the
+    /// shading context unknown. Other fields may vary at every hit.
+    pub fn constant_boundary(&self, abi: &Abi) -> Option<BoundaryFacts> {
+        let c = &self.capabilities;
+        if !c.transmission || c.hair || c.lobes || c.lit || self.aov.is_some() {return None;}
+        let output = self.packed_surface_answer(abi, &[])?;
+        let slots = super::slots(&abi.closure);
+        let number = |i: usize| match output.part(i / 4).part(i % 4) {
+            Value::Number(n) if (n as f32).is_finite() => Some(n as f32),
+            _ => None,
+        };
+        let field = |name: &str| number(slots.iter().find(|(_, f, _)| f.name == name)?.0);
+        let thin = field("geometry_thin_walled");
+        let transmission = field("transmission_weight");
+        if thin.is_some_and(|v| v != 0.) || transmission.is_some_and(|v| v <= 0.) {
+            return Some(BoundaryFacts::NoSolid);
+        }
+        if thin? != 0. || transmission? <= 0. { return None; }
+        let mut packed = Vec::with_capacity(8);
+        for name in ["specular_ior", "specular_weight", "transmission_dispersion_scale",
+            "transmission_dispersion_abbe_number", "transmission_color", "transmission_depth"] {
+            for &(i, _, _) in slots.iter().filter(|(_, field, _)| field.name == name) {
+                packed.push(number(i)?.to_bits());
+            }
+        }
+        Some(BoundaryFacts::Optical(packed.try_into().ok()?))
+    }
+
+    fn packed_surface_answer(&self, abi: &Abi, words: &[Option<u32>]) -> Option<Value> {
+        let (module, source_start) = super::validated_program_source(&self.wgsl, abi).ok()?;
+        let (_, entry) = module.functions.iter().find(|(_,f)| f.name.as_deref() == Some(&self.surface))?;
+        if entry.arguments.len() != 3 { return None; }
+        // External shader services are signatures in the validation module.
+        // Only material word reads have concrete values at installation.
+        let mut pending = Vec::new();
+        calls(&entry.body, &mut pending);
+        let mut visited = BTreeSet::new();
+        while let Some(handle) = pending.pop() {
+            if !visited.insert(handle.index()) { continue; }
+            let f = &module.functions[handle];
+            let name = f.name.as_deref()?;
+            if name == MATERIAL_WORD { continue; }
+            if module.functions.get_span(handle).to_range()?.start < source_start { return None; }
+            calls(&f.body, &mut pending);
+        }
+        let count = abi.closure_vec4s();
+        let args = [Value::Unknown, Value::Integer(0),
+            Value::Parts(vec![Value::Parts(vec![Value::Unknown; 4]); count])];
+        let (_, state) = evaluate_mode(&module, entry, &args, 0, false, Some(words.into()),
+            None, false, true, None, None, None, false, None);
+        Some(state.arguments[2].clone())
+    }
+}
+
 /// Numeric initializer accessors share camera calibration's exact CPU evaluator.
 pub(super) fn input_value(module: &naga::Module, entry: &str, words: &[u32]) -> Option<serde_json::Value> {
     fn json(value: Value) -> Option<serde_json::Value> {
@@ -2705,8 +3069,17 @@ pub(super) fn input_value(module: &naga::Module, entry: &str, words: &[u32]) -> 
     }
     let function=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry))?.1;
     let words=words.iter().copied().map(Some).collect::<Vec<_>>();
-    let (value,_)=evaluate_mode(module,function,&[Value::Integer(0)],0,false,Some(words.into()),None,false,true,None,None,None,false);
+    let (value,_)=evaluate_mode(module,function,&[Value::Integer(0)],0,false,Some(words.into()),None,false,true,None,None,None,false,None);
     json(value)
+}
+
+fn calibration_args(aspect: f32, focus: Value, time: Value) -> [Value; 7] {
+    [Value::Number(aspect.into()), focus, time, Value::Integer(0),
+        Value::Parts(vec![Value::Parts(vec![Value::Number(0.); 4]); 4]), Value::Unknown, Value::Unknown]
+}
+
+fn aperture_radius(certificate: &Value) -> Value {
+    certificate.part(2).part(0)
 }
 
 /// Evaluate an acceleration certificate from packed, sampled material inputs.
@@ -2714,18 +3087,33 @@ pub(super) fn input_value(module: &naga::Module, entry: &str, words: &[u32]) -> 
 pub(super) fn camera_calibration(module: &naga::Module, entry: &str, words: &[u32], aspect: f32, focus: f32, time: f32) -> Result<[[f32;4];4]> {
     let function=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry))
         .context("camera calibration entry missing")?.1;
-    let args=[Value::Number(aspect.into()),Value::Number(focus.into()),Value::Number(time.into()),Value::Integer(0),
-        Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);4])];
+    let args=calibration_args(aspect,Value::Number(focus.into()),Value::Number(time.into()));
     let words=words.iter().copied().map(Some).collect::<Vec<_>>();
-    let (_,state)=evaluate_mode(module,function,&args,0,false,Some(words.into()),None,false,true,None,None,None,false);
-    let mut result=[[0.;4];4];
-    for row in 0..4 {for col in 0..4 {
-        let Value::Number(v)=state.arguments[4].part(row).part(col) else {
-            anyhow::bail!("camera calibration must evaluate to finite numeric projective facts: row {row}, column {col}: {:?}",state.arguments[4]);
+    let (_,state)=evaluate_mode(module,function,&args,0,false,Some(words.into()),None,false,true,None,None,None,false,None);
+    decode_camera_calibration(&state.arguments[4], &state.arguments[5], &state.arguments[6])
+}
+
+fn decode_camera_calibration(certificate: &Value, status: &Value, invalid_value: &Value) -> Result<[[f32; 4]; 4]> {
+    let Value::Integer(status) = status else {
+        anyhow::bail!("invalid projective camera calibration: status = {status:?}, expected a known CameraCalibrationStatus");
+    };
+    if let Some(refusal) = crate::camera::CalibrationRefusal::decode(*status)? {
+        let Value::Number(value) = invalid_value else {
+            anyhow::bail!("invalid projective camera calibration: invalid_value = {invalid_value:?} for status {refusal:?}, expected a numeric value");
         };
-        ensure!(v.is_finite(),"non-finite camera calibration");
-        result[row][col]=v as f32;
-    }}
+        return Err(refusal.error(*value as f32));
+    }
+    let mut result=[[0.;4];4];
+    for (row, fields) in crate::camera::CAMERA_CALIBRATION_FIELDS.iter().enumerate() {
+        for (col, field) in fields.iter().enumerate() {
+            let value = certificate.part(row).part(col);
+            let Value::Number(v) = value else {
+                anyhow::bail!("invalid projective camera calibration: {field} = {value:?}, expected a finite numeric value");
+            };
+            ensure!(v.is_finite(), "invalid projective camera calibration: {field} = {v}, expected a finite value");
+            result[row][col] = v as f32;
+        }
+    }
     Ok(result)
 }
 
@@ -2734,10 +3122,9 @@ pub(super) fn camera_calibration(module: &naga::Module, entry: &str, words: &[u3
 pub(super) fn camera_aperture_possible(module: &naga::Module, entry: &str, words: &[Option<u32>], aspect: f32, focus: Option<f32>) -> Result<bool> {
     let function=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry))
         .context("camera calibration entry missing")?.1;
-    let args=[Value::Number(aspect.into()),focus.map_or(Value::Unknown,|f|Value::Number(f.into())),Value::Unknown,Value::Integer(0),
-        Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);4])];
+    let args=calibration_args(aspect,focus.map_or(Value::Unknown,|f|Value::Number(f.into())),Value::Unknown);
     let (_,state)=evaluate(module,function,&args,0,false,Some(words.into()),None,false);
-    Ok(state.arguments[4].part(2).part(0)!=Value::Number(0.))
+    Ok(aperture_radius(&state.arguments[4])!=Value::Number(0.))
 }
 
 pub(super) fn camera_unit_weight(module: &naga::Module, entry: &str, words: &[Option<u32>]) -> Result<bool> {
@@ -2756,7 +3143,7 @@ mod query_loop_tests {
         for i in 1..48 {source+=&format!("fn chain{i}(x:f32)->f32{{return chain{}(x);}}",i-1);}
         let module=naga::front::wgsl::parse_str(&source)?;
         let function=module.functions.iter().last().unwrap().1;
-        let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live {texels:false,wavelength:true,query_bounds:true}),true);
+        let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live {unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
         assert!(query_bound_failure(&state.proof_failures.lock().unwrap()).is_none());
         // Recursive call graphs cannot enter the validated Naga interpreter.
         let error=naga::front::wgsl::parse_str("fn recursiveHelper(x:f32)->f32{return recursiveHelper(x);}").unwrap_err();
@@ -2778,7 +3165,7 @@ mod query_loop_tests {
             let source=format!("fn helper(x:f32)->f32 {{{body}}}");
             let module=naga::front::wgsl::parse_str(&source)?;
             let function=&module.functions.iter().next().unwrap().1;
-            let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live {texels:false,wavelength:true,query_bounds:true}),true);
+            let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live {unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
             let failures=state.proof_failures.lock().unwrap();
             assert_eq!(query_bound_failure(&failures).is_none(),finite,"{body}: {failures:?}");
             if !finite {assert!(query_bound_failure(&failures).unwrap().starts_with("helper: loop"));}
@@ -2805,7 +3192,7 @@ mod volume_tests {
 pub(super) fn medium_work(module:&naga::Module,entry:&str,words:&[Option<u32>])->Result<u32> {
     let (_,function)=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry)).context("medium coefficient bridge missing")?;
     let proof=std::sync::Arc::new(std::sync::Mutex::new(WorkProof::default()));
-    evaluate_mode(module,function,&[Value::Position,Value::Time,Value::Integer(0),Value::Position,Value::Independent],0,false,Some(words.iter().copied().collect()),None,false,false,None,None,Some(proof.clone()),false);
+    evaluate_mode(module,function,&[Value::Position,Value::Time,Value::Integer(0),Value::Position,Value::Independent],0,false,Some(words.iter().copied().collect()),None,false,false,None,None,Some(proof.clone()),false,None);
     let proof=proof.lock().unwrap();
     ensure!(proof.failure.is_none(),"{}",proof.failure.as_deref().unwrap_or("medium work proof failed"));
     Ok(proof.operations.max(1))

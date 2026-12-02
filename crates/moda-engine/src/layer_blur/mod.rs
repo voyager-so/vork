@@ -47,6 +47,7 @@ pub mod exec;
 pub mod plan;
 pub mod shadow;
 pub(crate) mod translation;
+pub(crate) mod tiles;
 
 pub use exec::LayerBlurRenderer;
 pub use plan::{

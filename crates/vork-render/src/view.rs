@@ -1,7 +1,15 @@
 //! Per-camera resources over one shared installed and evaluated scene.
 use crate::*;
 /// Immutable resources and recorded bindings for one installed view/ring variant.
+struct PathRecording {
+    view_index: usize,
+    targets: Targets,
+    catcher_base: u32,
+    outputs: crate::compositor::Dependencies,
+}
+
 pub struct View {
+    path_recording: Option<PathRecording>,
     pub(crate) diagnostic_name: String,
     pub(crate) decoupled: Option<passes::decoupled::View>,
     pub(crate) aov_resolve: Option<crate::aov::Resolve>,
@@ -36,8 +44,6 @@ pub struct View {
 /// Values and upload handles for one ring entry over its immutable recorded work.
 pub struct ViewState {
     recorded: std::sync::Arc<View>,
-    /// Optional graph choice, captured once per exposure independently of classic variants.
-    pub(crate) fused_shading: bool,
     pub(crate) queries: wgpu::QuerySet,
     pub(crate) output_bind: wgpu::BindGroup,
     /// Tonemapped GPU output for downstream encoding.
@@ -73,8 +79,9 @@ pub(crate) struct ViewLighting {
 }
 
 impl ViewLighting {
-    pub(crate) fn upload_lights(&self, changes: &mut crate::values::ChangeTracker, lights: &[Light]) -> Result<()> {
+    pub(crate) fn upload_lights(&self, changes: &mut crate::values::ChangeTracker, lights: &mut [Light]) -> Result<()> {
         if !self.active || lights.is_empty() { return Ok(()); }
+        lights::distribution::prepare_score_runs(lights);
         let bytes = bytemuck::cast_slice(lights);
         changes.upload(&self.lights, 0, bytes);
         let tree = &self.analytic_light_tree;
@@ -96,10 +103,32 @@ pub(crate) struct SharedBindings<'a> {
     pub rays: Option<&'a crate::rt::FrameRays>,
 }
 impl ViewState {
-    pub(crate) fn refresh_variants(&mut self,s:&InstalledScene,r:&Renderer)->Result<()> {
-        self.recorded.refresh_variants(s,r)?;
-        self.fused_shading=self.decoupled.as_ref().is_some_and(passes::decoupled::fused_ready);
+    pub(crate) fn refresh_path_budget(&mut self, s: &InstalledScene, r: &Renderer,
+        objects: &wgpu::Buffer, rays: Option<&crate::rt::FrameRays>, materials: &materials::FrameMaterials,
+    ) -> Result<()> {
+        let Some(index) = self.steps.iter().position(|step| step.pass == crate::graph::Pass::Path) else { return Ok(()) };
+        if !self.steps[index].path_needs_resize() { return Ok(()); }
+        let view = std::sync::Arc::get_mut(&mut self.recorded).context("path recording still in use before exposure")?;
+        let plan = view.path_recording.as_ref().context("missing path recording inputs")?;
+        let desc = &s.graph.views.entries[plan.view_index];
+        // Release the old tile state before allocating its replacement: the
+        // slot's previous frame has retired, so both need never be resident.
+        let count = view.steps[index..].iter().take_while(|step| step.pass == crate::graph::Pass::Path).count();
+        drop(view.steps.drain(index..index + count));
+        r.device.poll(wgpu::PollType::Poll).ok();
+        let targets = &plan.targets;
+        let lights = &view.lighting;
+        let mut work = crate::graph::Recorder::default();
+        passes::path::record(s, r, &lights.uniform, &lights.lights, &lights.analytic_light_tree,
+            &lights.cluster_config, &lights.cluster_lights, objects, rays, materials,
+            &targets.resolved, &targets.aov_values, targets, &targets.catcher, &view.post.pixels,
+            plan.catcher_base, (view.post.invalid_bitmap.start / 4) as u32, &mut work, desc, plan.outputs)?;
+        let steps = view.graph.record(false, work)?;
+        view.steps.splice(index..index, steps.into_iter().filter(|step| step.pass == crate::graph::Pass::Path));
         Ok(())
+    }
+    pub(crate) fn refresh_variants(&mut self,s:&InstalledScene,r:&Renderer)->Result<()> {
+        self.recorded.refresh_variants(s,r)
     }
     /// Keep the installed recording borrowed independently while frame passes
     /// update ring state (ray acceleration structures, for example).
@@ -256,7 +285,6 @@ impl ViewState {
         // Compute work the pass modules record for this view's graph steps.
         let mut work = crate::graph::Recorder::default();
         let capture_owner = capture.then_some(label.as_str());
-        let targets = Targets::new(s, r, internal, aov_bytes, &uniform, &view_graph, &mut work, capture_owner)?;
         // Float-only capture resolve never writes the display output. Reuse
         // the existing binding rather than allocating a throwaway texture.
         let output = shared.output.cloned().unwrap_or_else(|| {
@@ -390,8 +418,32 @@ impl ViewState {
                 clusters,
             };
         }
-        let decoupled = visibility_passes.zip(fragments).map(|(passes, fragments)| passes::decoupled::View::new(s, r, [iw, ih], visibility.as_ref().unwrap(), &targets, passes, fragments, deforms,
-            [forward_global.clone(), recorder.material_bind.clone(), shadow_bind.clone()],frame_materials.as_ref().map(|m|&m.shader_errors),shared.rays.and_then(|r|r.emitter_weights.as_ref().map(|w|&w.buffer)))).transpose()?;
+        let control_materials = frame_materials.as_ref().map_or_else(|| s.material_table.records(), |m| &m.records);
+        let mut targets = Targets::new(s, r, internal, aov_bytes, &uniform, &lighting.lights,
+            control_materials, &view_graph, &mut work, capture_owner)?;
+        // Cuts may change the primary camera while this recording is retained.
+        // Check every reachable primary camera, or just the capture's fixed one.
+        let mut spatial_lighting=decoupled_enabled && !settings.settings.previs && exposure_samples==1 && visibility_samples>1
+            && visibility_samples<=constants::REFLECTION_BATCH_SAMPLES
+            && settings.settings.integrator.denoiser().is_some()
+            && settings.motion_blur.as_ref().is_none_or(|m|m.shutter==0.)
+            && (!view_graph.runs(Pass::Ao) || s.plan.effects.ray_indirect) && !view_graph.runs(Pass::Path)
+            && !s.has_catchers && !s.plan.effects.implicit && !s.plan.effects.fibre;
+        if spatial_lighting {
+            let animated=materials::animated_inputs(&s.scene)?;
+            for camera in &s.camera_programs {
+                if let crate::views::ViewKind::Image {render,..}=&desc.kind {
+                    if render.camera!=camera.node {continue;}
+                }
+                let optics=s.nodes[camera.node].camera.as_ref().context("installed camera optics")?;
+                spatial_lighting &= camera.standard_camera && camera.unit_weight && !camera.spectral
+                    && camera.program.sensor_entry.is_none() && !animated.contains_key(&camera.material)
+                    && optics.calibration(iw as f32/ih as f32)?.is_some_and(|c|c[2][0]==0.);
+            }
+        }
+        let decoupled = visibility_passes.zip(fragments).map(|(passes, fragments)| passes::decoupled::View::new(s, r, spatial_lighting, view_graph.runs(Pass::Ao), [iw, ih], visibility.as_ref().unwrap(), &mut targets, passes, fragments, deforms,
+            [forward_global.clone(), recorder.material_bind.clone(), shadow_bind.clone()],frame_materials.as_ref().map(|m|&m.shader_errors),shared.rays.and_then(|r|r.emitter_weights.as_ref().map(|w|&w.buffer)), !capture)).transpose()?;
+        let lighting_resolved=decoupled.as_ref().is_some_and(|v|v.lighting_resolved);
         let subsurface = if view_graph.runs(Pass::SubsurfaceDiffuse) {
             let visibility=decoupled.as_ref().context("subsurface visibility")?;
             Some(passes::subsurface::Resources::new(s, r, internal, settings.settings.samples, &uniform, &targets.resolved, &targets.post_ambient, &visibility.slots, &visibility.subsurface_records, visibility.refraction_source.as_ref(), &mut work)?)
@@ -419,6 +471,7 @@ impl ViewState {
                 .as_ref()
                 .map_or_else(|| s.material_table.bind(), |m| &m.bind),
             view_graph.runs(Pass::Reflections),
+            !capture,
             &mut work,
         )?;
         let transparent_bundles = transparent_bundles(&recorder, &forward_global, transparent_indirect.as_ref())?;
@@ -440,7 +493,7 @@ impl ViewState {
             s, d, &lighting.uniform,
             ao_guides, [targets.resolved.texture().width(), targets.resolved.texture().height()], &targets.post_ambient, &targets.diffuse_response,
             shared.rays, &lighting.lights, Some(&lighting.analytic_light_tree), objects, &lighting.cluster_config, &lighting.cluster_lights,
-            frame_materials.as_ref().map_or_else(|| s.material_table.bind(), |m| &m.bind), visibility_samples, view_graph.runs(Pass::Ao), &mut work,
+            frame_materials.as_ref().map_or_else(|| s.material_table.bind(), |m| &m.bind), visibility_samples, view_graph.runs(Pass::Ao), !capture, &mut work,
         )?;
         let (mut post, output_bind) = passes::resolve::Resources::new(
             s,
@@ -462,15 +515,13 @@ impl ViewState {
             output_planes,
             exposure_samples,
             shared.rays,
-            frame_materials
-                .as_ref()
-                .map_or_else(|| s.material_table.bind(), |m| &m.bind),
+            frame_materials.as_ref().unwrap_or_else(||s.material_table.shared_frame()),
             frame_materials.as_ref().map(|m| &m.shader_errors),
             &mut work,
             desc,
             &settings.compositor,
-            settings.settings.integrator.denoiser(),
-            settings.settings.reconstruct,
+            settings.settings.integrator.denoiser().filter(|_|!lighting_resolved),
+            settings.settings.reconstruct || lighting_resolved,
             &view_graph,
             dependencies,
         )?;
@@ -506,6 +557,12 @@ impl ViewState {
         } else {
             None
         };
+        let path_recording = (!r.release_preparation && view_graph.runs(Pass::Path)).then(|| PathRecording {
+            view_index: s.graph.views.entries.iter().position(|entry| std::ptr::eq(entry, desc)).expect("installed path view"),
+            targets: targets.clone(),
+            catcher_base: output_planes.saturating_sub(4 + if capture { 0 } else { 4 }),
+            outputs: dependencies,
+        });
         let Targets {
             depth,
             ids,
@@ -524,6 +581,7 @@ impl ViewState {
             None => (std::sync::OnceLock::from(bundles), None),
         };
         let result = View {
+            path_recording,
             diagnostic_name: match &desc.kind {
                 crate::views::ViewKind::Camera(_) => "camera".into(),
                 crate::views::ViewKind::Image { name, .. } => format!("image:{name}"),
@@ -560,7 +618,6 @@ impl ViewState {
         Ok(Self {
             queries: queries.clone(),
             recorded,
-            fused_shading: false,
             output_bind,
             output,
             write_color: !capture,
@@ -635,6 +692,12 @@ impl std::ops::Deref for BundleRef<'_> {
     }
 }
 impl View {
+    pub(crate) fn indirect_mode(&self, enabled: bool) -> f32 {
+        if enabled && self.graph.runs(crate::graph::Pass::Ao) && self.decoupled.as_ref().is_some_and(|v|v.spatial_lighting) {
+            vork_slang::registry::CAMERA_INDIRECT_PER_SLOT as f32
+        } else {f32::from(enabled)}
+    }
+
     pub(crate) fn bundles(&self) -> BundleRef<'_> {
         if let Some(ready) = self.variants.get() {
             return BundleRef::Ready(ready);
@@ -730,6 +793,7 @@ pub(crate) fn global(
 
 /// Raster attachments and resolved controls of one view, backed by the installed
 /// scene's shared transients.
+#[derive(Clone)]
 pub(crate) struct Targets {
     pub depth: wgpu::TextureView,
     pub resolved: wgpu::TextureView,
@@ -756,6 +820,8 @@ impl Targets {
         resolution: [u32; 2],
         aov_bytes: u64,
         uniform: &wgpu::Buffer,
+        lights: &wgpu::Buffer,
+        material_words: &wgpu::Buffer,
         graph: &crate::graph::Graph,
         recorder: &mut crate::graph::Recorder,
         capture_owner: Option<&str>,
@@ -857,10 +923,12 @@ impl Targets {
                 entry(8, wgpu::BindingResource::TextureView(&post_ambient)),
                 entry(9, wgpu::BindingResource::TextureView(&post_motion)),
                 entry(10, uniform.as_entire_binding()),
+                entry(11, lights.as_entire_binding()),
+                entry(12, material_words.as_entire_binding()),
             ];
         if let (Some(albedo), Some(guides)) = (&denoising_albedo, &denoising_guides) {
-            control_entries.push(entry(11, wgpu::BindingResource::TextureView(albedo)));
-            control_entries.push(entry(12, guides.as_entire_binding()));
+            control_entries.push(entry(13, wgpu::BindingResource::TextureView(albedo)));
+            control_entries.push(entry(14, guides.as_entire_binding()));
         }
         let control_resolve_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("control resolve"),

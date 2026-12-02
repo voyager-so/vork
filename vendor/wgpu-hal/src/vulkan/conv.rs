@@ -266,12 +266,20 @@ pub fn map_texture_usage(usage: wgt::TextureUses) -> vk::ImageUsageFlags {
     flags
 }
 
+fn path_trace_stage(features: wgt::Features) -> vk::PipelineStageFlags {
+    if features.contains(wgt::Features::EXPERIMENTAL_PATH_CALLABLES) {
+        vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR
+    } else {
+        vk::PipelineStageFlags::empty()
+    }
+}
+
 pub fn map_texture_usage_to_barrier(
-    usage: wgt::TextureUses,
+    usage: wgt::TextureUses, features: wgt::Features,
 ) -> (vk::PipelineStageFlags, vk::AccessFlags) {
     let mut stages = vk::PipelineStageFlags::empty();
     let mut access = vk::AccessFlags::empty();
-    let shader_stages = vk::PipelineStageFlags::VERTEX_SHADER
+    let shader_stages = path_trace_stage(features) | vk::PipelineStageFlags::VERTEX_SHADER
         | vk::PipelineStageFlags::FRAGMENT_SHADER
         | vk::PipelineStageFlags::COMPUTE_SHADER;
 
@@ -571,11 +579,11 @@ pub fn map_buffer_usage(usage: wgt::BufferUses) -> vk::BufferUsageFlags {
 }
 
 pub fn map_buffer_usage_to_barrier(
-    usage: wgt::BufferUses,
+    usage: wgt::BufferUses, features: wgt::Features,
 ) -> (vk::PipelineStageFlags, vk::AccessFlags) {
     let mut stages = vk::PipelineStageFlags::empty();
     let mut access = vk::AccessFlags::empty();
-    let shader_stages = vk::PipelineStageFlags::VERTEX_SHADER
+    let shader_stages = path_trace_stage(features) | vk::PipelineStageFlags::VERTEX_SHADER
         | vk::PipelineStageFlags::FRAGMENT_SHADER
         | vk::PipelineStageFlags::COMPUTE_SHADER;
 
@@ -760,6 +768,12 @@ pub fn map_shader_stage(stage: wgt::ShaderStages) -> vk::ShaderStageFlags {
     }
     if stage.contains(wgt::ShaderStages::COMPUTE) {
         flags |= vk::ShaderStageFlags::COMPUTE;
+    }
+    if stage.contains(wgt::ShaderStages::RAY_GENERATION) {
+        flags |= vk::ShaderStageFlags::RAYGEN_KHR;
+    }
+    if stage.contains(wgt::ShaderStages::CALLABLE) {
+        flags |= vk::ShaderStageFlags::CALLABLE_KHR;
     }
     if stage.contains(wgt::ShaderStages::TASK) {
         flags |= vk::ShaderStageFlags::TASK_EXT;
@@ -1019,7 +1033,7 @@ pub fn map_acceleration_structure_usage_to_barrier(
     if usage.contains(crate::AccelerationStructureUses::SHADER_INPUT)
         && features.contains(wgt::Features::EXPERIMENTAL_RAY_QUERY)
     {
-        stages |= vk::PipelineStageFlags::VERTEX_SHADER
+        stages |= path_trace_stage(features) | vk::PipelineStageFlags::VERTEX_SHADER
             | vk::PipelineStageFlags::FRAGMENT_SHADER
             | vk::PipelineStageFlags::COMPUTE_SHADER;
         access |= vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR;

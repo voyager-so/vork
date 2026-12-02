@@ -17,12 +17,10 @@ pub(crate) fn prepare(r:&Renderer,scene:&vork_scene::v2::Scene,base:&Path)->Resu
         &abi, &source, &origin,
         |compiler|compiler.compile_propagation(&abi,&source,&origin,&tag[..12]))?;
     if !program.warnings.trim().is_empty() {crate::warnings::diagnostic(&program.warnings);}
-    let words=program.inputs.pack(&std::collections::BTreeMap::new(),|_,_|unreachable!())?;
+    let mut words: Vec<u32> = p.bounds.iter().flatten().map(|v| v.to_bits()).collect();
+    words.extend(program.inputs.pack(&std::collections::BTreeMap::new(),|_,_|unreachable!())?);
     let mut text=program.native.clone();
     for dependency in &program.dependencies {text.push_str(&format!("\n// dependency {}\n",blake3::hash(&vork_slang::RevisionFiles::read(dependency)?)));}
-    for (name,v) in [("propagation_lower",p.bounds[0]),("propagation_upper",p.bounds[1])] {
-        text.push_str(&format!("\npublic float3 {name}() {{return float3({:.9e},{:.9e},{:.9e});}}\n",v[0],v[1],v[2]));
-    }
     let mut modules=abi.native_modules();modules.push(("propagation_program".into(),text));
     Ok(Some(Native {modules,include:program.include,words}))
 }
@@ -129,7 +127,7 @@ import vork;
     #[ignore="real GPU and pinned Slang"]
     fn segments_reject_invalid_steps_with_their_diagnostic()->Result<()> {
         let r=crate::test_renderer()?;
-        let error=render(&r,scene(Some("s.distance=0.;"),false)).unwrap_err().to_string();
+        let error=render(&r,scene(Some("s.distance=-1.;"),false)).unwrap_err().to_string();
         assert!(error.contains("authored propagation failed"),"invalid steps need their own diagnostic: {error}");
         Ok(())
     }

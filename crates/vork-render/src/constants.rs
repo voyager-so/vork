@@ -1,5 +1,5 @@
 //! Renderer implementation constants. Scene defaults live in vork_scene::v2 (constants.rs).
-pub use vork_slang::registry::{FLAG_DOUBLE_SIDED,FLAG_VERTEX_ALPHA,FLAG_UV_SECOND,FLAG_UV_BASIS,DEFORM_GROUP,MORPH_FLOATS,CLUSTER_GROUP,REFLECTIONS_OFF,REFLECTIONS_RAY,LTC_SIZE,OUTPUT_GPU_COLOR,OUTPUT_COLOR_PLANE,OUTPUT_DEPTH_IDS,OUTPUT_NORMALS,OUTPUT_MOTION,CLUSTER_LIST_HEADER,LIGHT_SHADOW_OFFSET_WORDS,OUTPUT_FLOAT_COLOR,OUTPUT_FLOAT_DEPTH,OUTPUT_FLOAT_NORMALS,OUTPUT_FLOAT_MOTION,FLOAT_COLOR_PLANE,FLOAT_DEPTH_PLANE,FLOAT_NORMAL_PLANE,FLOAT_MOTION_PLANE,MATERIAL_ATTRIBUTE_FLAG,RAY_CAMERA,RAY_SHADOW,RAY_DIFFUSE,RAY_SPECULAR,RAY_TRANSMISSION,RAY_VOLUME,RAY_GI_OCCLUDER,RAY_SHADOW_SOLID,RAY_SLOT_WORDS,RAY_SHADOW_TABLE_WORD,RAY_OPAQUE_SOLID_OWNER,RAY_SHADOW_TABLE_HEADER_WORDS,SHADOW_BOUND_NODE_WORDS,RAY_HIT_RECORD_WORDS,RAY_HIT_BUFFERS,VISIBILITY_SLOTS,VISIBILITY_KEY_WORDS,VISIBILITY_REFLECTION_WORDS,REFLECTION_BSDF_VECTORS,VISIBILITY_DIFFUSION_WORDS,VISIBILITY_REFLECTION_GUIDE_WORDS,REFLECTION_CLASSES,REFLECTION_BATCH_SAMPLES,REFLECTION_MERGED_SLOTS,REFLECTION_DISPATCH_PIXELS,PATH_BOUNDARY_OVERFLOW,PATH_BOUNDARY_AMBIGUOUS,MATERIAL_TAP_WORDS,LIGHT_CONTRIBUTION_WORD,LIGHT_RAY_WORD,LIGHT_RAY_LINK_WORD,LIGHT_RAY_SHADOWED,LIGHT_RAY_SHADOWED_BY_ALL,SAMPLE_LATTICE_RATIO,LIGHT_LINK_WORD,LIGHT_LINK_ALL,MEDIUM_BOUND_WORDS,MEDIUM_BVH_WORDS,PATH_SOLID_WORDS,FLAG_VERTEX_COLOR,PROBE_VEC4S,PROBE_VISIBILITY_SIDE,PROBE_RADIANCE_SIDE,PROBE_RADIANCE_TEXELS,PROBE_RADIANCE_PAIRS,PROBE_RADIANCE_SH_PAIRS,PROBE_DISPATCH_WIDTH,PROBE_GROUP};
+pub use vork_slang::registry::{FLAG_DOUBLE_SIDED,FLAG_VERTEX_ALPHA,FLAG_UV_SECOND,FLAG_UV_BASIS,DEFORM_GROUP,MORPH_FLOATS,CLUSTER_GROUP,REFLECTIONS_OFF,REFLECTIONS_RAY,LTC_SIZE,OUTPUT_GPU_COLOR,OUTPUT_COLOR_PLANE,OUTPUT_DEPTH_IDS,OUTPUT_NORMALS,OUTPUT_MOTION,CLUSTER_LIST_HEADER,LIGHT_SHADOW_OFFSET_WORDS,OUTPUT_FLOAT_COLOR,OUTPUT_FLOAT_DEPTH,OUTPUT_FLOAT_NORMALS,OUTPUT_FLOAT_MOTION,FLOAT_COLOR_PLANE,FLOAT_DEPTH_PLANE,FLOAT_NORMAL_PLANE,FLOAT_MOTION_PLANE,MATERIAL_ATTRIBUTE_FLAG,RAY_CAMERA,RAY_SHADOW,RAY_DIFFUSE,RAY_SPECULAR,RAY_TRANSMISSION,RAY_VOLUME,RAY_GI_OCCLUDER,RAY_SHADOW_SOLID,RAY_SLOT_WORDS,RAY_SHADOW_TABLE_WORD,RAY_OPAQUE_SOLID_OWNER,SHADOW_BOUND_NODE_WORDS,RAY_HIT_RECORD_WORDS,RAY_HIT_BUFFERS,VISIBILITY_SLOTS,VISIBILITY_KEY_WORDS,VISIBILITY_REFLECTION_WORDS,VISIBILITY_DIFFUSION_WORDS,VISIBILITY_REFLECTION_GUIDE_WORDS,REFLECTION_CLASSES,REFLECTION_BATCH_SAMPLES,REFLECTION_MERGED_SLOTS,REFLECTION_DISPATCH_PIXELS,PATH_BOUNDARY_OVERFLOW,PATH_BOUNDARY_AMBIGUOUS,MATERIAL_TAP_WORDS,LIGHT_CONTRIBUTION_WORD,LIGHT_RAY_WORD,LIGHT_RAY_LINK_WORD,LIGHT_RAY_SHADOWED,LIGHT_RAY_SHADOWED_BY_ALL,SAMPLE_LATTICE_RATIO,LIGHT_LINK_WORD,LIGHT_LINK_ALL,MEDIUM_BOUND_WORDS,PATH_SOLID_WORDS,FLAG_VERTEX_COLOR,PROBE_VEC4S,PROBE_VISIBILITY_SIDE,PROBE_RADIANCE_SIDE,PROBE_RADIANCE_TEXELS,PROBE_RADIANCE_PAIRS,PROBE_RADIANCE_SH_PAIRS,PROBE_DISPATCH_WIDTH,PROBE_GROUP};
 /// quality/performance setting: frame slots in flight.
 pub const FRAMES_IN_FLIGHT: usize = 3;
 
@@ -16,12 +16,8 @@ pub(crate) const VULKAN_RECORDING_PASSES: u32 = 8;
 pub(crate) const SAMPLE_GROUP_GPU_MS: f64 = 250.;
 /// Retire replay encoder host state at a bounded recording latency, independent of tick rate.
 pub(crate) const SIMULATION_RECORD_MS: f64 = 16.;
-/// Pixels per path dispatch: a quarter of measured 8K work (~250 ms on L4).
-pub(crate) const PATH_DISPATCH_PIXELS: u64 = 3840 * 2160;
 /// Bound retained Metal command buffers even when measured samples are cheap.
 pub(crate) const METAL_BATCH_SAMPLES: usize = 64;
-/// One bounded pixel/sample block per native compute pass and submission.
-pub(crate) const REFLECTION_SEGMENT_DISPATCHES: usize = 1;
 /// numerical safety epsilon: positive f64 radiance denominators and nonzero light moments.
 pub(crate) const POSITIVE_EPSILON_F64: f64 = 1e-20;
 /// physical/derived: Rec.709 linear RGB luminance coefficients for its primaries and D65 white.
@@ -113,11 +109,98 @@ pub(crate) const GPU_SPANS: &[&str] = &[
     "probes",
     "exposure",
     "reconstruction",
+    "queue round 0",
+    "queue round 1",
+    "queue round 2",
+    "queue round 3",
+    "queue round 4",
+    "queue round 5",
+    "queue round 6",
+    "queue round 7",
+    "queue round 8",
+    "queue round 9",
+    "queue round 10",
+    "queue round 11",
+    "queue round 12",
+    "queue round 13",
+    "queue round 14",
+    "queue round 15",
+    "queue round 16",
+    "queue round 17",
+    "queue round 18",
+    "queue round 19",
+    "queue round 20",
+    "queue round 21",
+    "pack round 1",
+    "pack round 2",
+    "pack round 3",
+    "pack round 4",
+    "pack round 5",
+    "pack round 6",
+    "pack round 7",
+    "pack round 8",
+    "pack round 9",
+    "pack round 10",
+    "pack round 11",
+    "pack round 12",
+    "pack round 13",
+    "pack round 14",
+    "pack round 15",
+    "pack round 16",
+    "pack round 17",
+    "pack round 18",
+    "pack round 19",
+    "pack round 20",
+    "pack round 21",
+    "check terminations",
+    "profile stage 0",
+    "profile stage 1",
+    "profile stage 2",
+    "profile stage 3",
+    "profile stage 4",
+    "profile stage 5",
+    "profile stage 6",
+    "profile stage 7",
+    "profile stage 8",
+    "profile stage 9",
+    "profile stage 10",
+    "profile stage 11",
+    "profile stage 12",
+    "profile stage 13",
+    "profile stage 14",
+    "profile stage 15",
+    "profile stage 16",
+    "profile stage 17",
+    "profile stage 18",
+    "profile stage 19",
+    "profile stage 20",
+    "profile stage 21",
+    "after stage 0",
+    "after stage 1",
+    "after stage 2",
+    "after stage 3",
+    "after stage 4",
+    "after stage 5",
+    "after stage 6",
+    "after stage 7",
+    "after stage 8",
+    "after stage 9",
+    "after stage 10",
+    "after stage 11",
+    "after stage 12",
+    "after stage 13",
+    "after stage 14",
+    "after stage 15",
+    "after stage 16",
+    "after stage 17",
+    "after stage 18",
+    "after stage 19",
+    "after stage 20",
+    "after stage 21",
+    "queue tail",
 ];
 /// Packed vertex UV slot sentinel: this channel uses the shared zero value.
 pub(crate) const VERTEX_DEFAULT_UV: u8 = u8::MAX;
-/// Output bound: zero is background; exact grayscale16 segmentation IDs.
-pub(crate) const MAX_OBJECT_ID: usize = u16::MAX as usize;
 
 /// Allocation/performance bound: importance proposal <= 2K per axis (32 MiB CDF), independent of HDR size.
 pub(crate) const ENVIRONMENT_PROPOSAL_MAX: u32 = 2048;
@@ -208,7 +291,7 @@ pub(crate) const SCENE_SHADING_VARIANTS: usize = 16;
 /// Environment lighting quadrature: 2K lat-long resolves Blender's default solar disc before the existing HDR convolution. Larger bound images raise it.
 pub(crate) const ENVIRONMENT_PROGRAM_SIZE: [u32; 2] = [2048, 1024];
 /// GPU ABI: per-pixel adaptive path moment (mean, variance, two settled slots,
-/// stopped flag, padding), matching PathMoment in path.slang.
+/// stopped flag, subsurface block end), matching PathMoment in path_moment.slang.
 pub(crate) const PATH_MOMENT_BYTES: u64 = 48;
 
 /// IES angular-image sampling resolution: half-degree horizontal and vertical bins.
@@ -225,10 +308,6 @@ pub(crate) const EXIT_LEAF_TRIANGLES: usize = 4;
 
 /// Blender camera object focus clamps the absolute view-axis depth above zero (metres).
 pub(crate) const MIN_FOCUS_DISTANCE: f32 = 1e-5;
-
-// Shared geometry can fit while its expanded draw work is effectively unbounded.
-// This conservative admission ceiling is separate from runtime submission slicing.
-pub(crate) const MAX_INSTALL_TRIANGLE_INSTANCES: u64 = u32::MAX as u64;
 
 /// performance setting: retained camera evaluations per decoupled shading band, the same on
 /// every device. Each band adds a classify/evaluate/compose round with its pass barriers, so
@@ -263,7 +342,6 @@ pub const PATH_SAMPLE_CLAMP_INDIRECT: f32 = 10.;
 pub const PATH_LIGHT_SAMPLING_THRESHOLD: f32 = 0.01;
 pub const PATH_USE_ADAPTIVE_SAMPLING: bool = true;
 pub const PATH_ADAPTIVE_THRESHOLD: f32 = 0.01;
-pub const PATH_ADAPTIVE_MIN_SAMPLES: u32 = 0;
 pub const PATH_USE_ANIMATED_SEED: bool = false;
 
 // Raster transport policy.

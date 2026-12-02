@@ -202,9 +202,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         vk_barriers.clear();
 
         for bar in barriers {
-            let (src_stage, src_access) = conv::map_buffer_usage_to_barrier(bar.usage.from);
+            let (src_stage, src_access) = conv::map_buffer_usage_to_barrier(bar.usage.from, self.device.features);
             src_stages |= src_stage;
-            let (dst_stage, dst_access) = conv::map_buffer_usage_to_barrier(bar.usage.to);
+            let (dst_stage, dst_access) = conv::map_buffer_usage_to_barrier(bar.usage.to, self.device.features);
             dst_stages |= dst_stage;
 
             vk_barriers.push(
@@ -246,10 +246,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 bar.texture.format,
                 &self.device.private_caps,
             );
-            let (src_stage, src_access) = conv::map_texture_usage_to_barrier(bar.usage.from);
+            let (src_stage, src_access) = conv::map_texture_usage_to_barrier(bar.usage.from, self.device.features);
             let src_layout = conv::derive_image_layout(bar.usage.from, bar.texture.format);
             src_stages |= src_stage;
-            let (dst_stage, dst_access) = conv::map_texture_usage_to_barrier(bar.usage.to);
+            let (dst_stage, dst_access) = conv::map_texture_usage_to_barrier(bar.usage.to, self.device.features);
             let dst_layout = conv::derive_image_layout(bar.usage.to, bar.texture.format);
             dst_stages |= dst_stage;
 
@@ -613,7 +613,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                                         + (triangles.first_vertex as u64 * triangles.vertex_stride),
                                 })
                                 .vertex_format(conv::map_vertex_format(triangles.vertex_format))
-                                .max_vertex(triangles.vertex_count)
+                                .max_vertex(triangles.vertex_count.saturating_sub(1))
                                 .vertex_stride(triangles.vertex_stride);
 
                         let mut range = vk::AccelerationStructureBuildRangeInfoKHR::default();
@@ -1316,7 +1316,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
             if let Some(index) = timestamp_writes.beginning_of_pass_write_index {
                 unsafe {
-                    self.write_timestamp(timestamp_writes.query_set, index);
+                    // A bottom-of-pipe start can retire after the following
+                    // dispatch has already run. Sample the front of the pass.
+                    self.device.raw.cmd_write_timestamp(
+                        self.active,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        timestamp_writes.query_set.raw,
+                        index,
+                    );
                 }
             }
             self.end_of_pass_timer_query = timestamp_writes

@@ -501,10 +501,33 @@ fn pixels_match_the_exact_offset_region() {
     assert_eq!(wrong, 0, "{wrong} pixels off the exact offset region");
 }
 
+#[test]
+fn offset_bounds_include_extrema_between_uniform_samples() {
+    let (points, _, bounds) = run(&OffsetRequest::new(vec![
+        mv(0.0, 0.0),
+        BlendPathPoint::Curve { x: 3800.0, y: 250.0, cp1: (200.0, 5000.0), cp2: (3300.0, 790.0) },
+        ln(0.0, 0.0),
+    ], true, 50.0));
+    assert_eq!(bounds, crate::path_geom::bounds::path_bounds(&points).unwrap());
+    assert!(bounds.max_y > 2470.0, "{bounds:?}");
+}
+
+#[test]
+fn offset_rejects_an_over_budget_contour_before_visiting_its_tail() {
+    let mut points = vec![mv(0.0, 0.0)];
+    points.extend(std::iter::repeat_n(BlendPathPoint::Curve {
+        x: 0.0, y: 0.0, cp1: (0.0, 100_000.0), cp2: (100_000.0, 100_000.0),
+    }, 1_000));
+    // The old path expanded everything and failed on this invalid tail.
+    points.push(ln(f64::NAN, 0.0));
+    let error = offset_path(&OffsetRequest::new(points, true, 1.0)).unwrap_err();
+    assert_eq!(error.code, "too_complex");
+}
+
 /// Large offsets on the shapes people offset: smooth blobs, stars, rounded
 /// letters-like outlines. Never a panic; the offset contains the shape.
 #[test]
-fn large_offsets_on_realistic_shapes_never_panic() {
+fn large_offsets_on_realistic_shapes_contain_the_input() {
     let mut seed = 0x51f1_5eed_0bad_cafeu64;
     let mut rnd = || {
         seed ^= seed << 13;
@@ -547,20 +570,23 @@ fn large_offsets_on_realistic_shapes_never_panic() {
                 });
             }
         }
+        let grid = Grid::around(-90.0, -90.0, 90.0, 90.0, 1.0, 0.0);
+        let input = grid.fill_nonzero(&polygons(&pts));
+        assert!(input.iter().any(|&covered| covered));
         for d in [2.0, 15.0, 40.0, -5.0, -15.0] {
             for join in [OffsetJoin::Miter, OffsetJoin::Round, OffsetJoin::Bevel] {
-                match offset_path(&req(pts.clone(), true, d, join)) {
-                    Ok(BooleanOutcome::Shape { bounds, .. }) => {
-                        if d > 0.0 {
-                            assert!(bounds.max_x - bounds.min_x > 2.0 * d, "case {case} d {d}");
-                        }
+                let result = offset_path(&req(pts.clone(), true, d, join))
+                    .unwrap_or_else(|e| panic!("case {case} d {d} {join:?}: {}", e.message));
+                if let BooleanOutcome::Shape { points, .. } = result {
+                    if d > 0.0 {
+                        // The smallest expansion (2px) leaves room for the
+                        // offset tolerance and the test raster's curve chords.
+                        let output = grid.fill_nonzero(&polygons(&points));
+                        assert!(input.iter().zip(output).all(|(&a, b)| !a || b),
+                            "case {case} d {d} {join:?}: offset lost interior coverage");
                     }
-                    Ok(BooleanOutcome::Empty) => assert!(d < 0.0, "case {case} d {d}: empty"),
-                    Err(e) => assert_ne!(
-                        e.code, "solver_failed",
-                        "case {case} d {d} {join:?}: {}",
-                        e.message
-                    ),
+                } else {
+                    assert!(d < 0.0, "case {case} d {d} {join:?}: empty");
                 }
             }
         }

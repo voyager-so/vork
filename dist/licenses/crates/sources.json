@@ -119,6 +119,11 @@
     "repository": "https://github.com/madsmtm/objc2",
     "version": "0.3.2"
   },
+  "objc2-io-kit": {
+    "note": "Upstream repository licence; review on each locked version update. r-efi uses published AUTHORS.",
+    "repository": "https://github.com/madsmtm/objc2",
+    "version": "0.3.2"
+  },
   "objc2-metal": {
     "note": "Upstream repository licence; review on each locked version update. r-efi uses published AUTHORS.",
     "repository": "https://github.com/madsmtm/objc2",
@@ -163,6 +168,16 @@
     "note": "Upstream repository licence; review on each locked version update. r-efi uses published AUTHORS.",
     "repository": "https://github.com/gfx-rs/rspirv",
     "version": "0.4.0+sdk-1.4.341.0"
+  },
+  "winapi-i686-pc-windows-gnu": {
+    "note": "The import-library package omits the winapi-rs repository licences. Copied from winapi 0.3.9 in the same locked graph.",
+    "repository": "https://github.com/retep998/winapi-rs",
+    "version": "0.4.0"
+  },
+  "winapi-x86_64-pc-windows-gnu": {
+    "note": "The import-library package omits the winapi-rs repository licences. Copied from winapi 0.3.9 in the same locked graph.",
+    "repository": "https://github.com/retep998/winapi-rs",
+    "version": "0.4.0"
   },
   "zune-inflate": {
     "note": "Zlib alternative from repository LICENSE-ZLIB at published crate VCS commit 69502ce83fdfecdd0beefd677e2abb3781b29d98. Review on locked version update.",

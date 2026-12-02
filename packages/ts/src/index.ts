@@ -6,6 +6,35 @@ import type { Scene } from './schema.js';
 import { externalBuffers, bufferObjects } from './lib/buffers.js';
 export type * from './schema.js';
 
+type SelectorPattern = readonly (string | null)[];
+type Graph = {
+  file?: boolean;
+  ref?: string;
+  branches?: readonly Graph[];
+  keyPrefixes?: readonly { path: SelectorPattern; repeat: boolean }[];
+  keyValues?: readonly { paths: readonly SelectorPattern[]; value: Graph }[];
+  properties?: Record<string, Graph>;
+  items?: Graph;
+  values?: Graph;
+};
+
+function matchesPath(path: readonly unknown[], offset: number, pattern: SelectorPattern): boolean {
+  return path.length >= offset + pattern.length &&
+    pattern.every((segment, index) => segment === null || path[offset + index] === segment);
+}
+
+function keyedValue(node: Graph, path: readonly unknown[]): Graph | undefined {
+  let offset = 0;
+  for (const {path: pattern, repeat} of node.keyPrefixes ?? []) {
+    while (matchesPath(path, offset, pattern)) {
+      offset += pattern.length;
+      if (!repeat) break;
+    }
+  }
+  return node.keyValues?.find(({paths}) => paths.some(pattern =>
+    path.length === offset + pattern.length && matchesPath(path, offset, pattern)))?.value;
+}
+
 async function fileIdentity(path: string): Promise<string> {
   try { return await realpath(path); }
   catch (error) {
@@ -24,17 +53,23 @@ async function withAssetPaths(value: Scene, baseDir: string, sceneDir: string, r
   };
   const result = structuredClone(value);
   const files = new Map<object, Set<string>>();
-  type Graph = {file?: boolean; ref?: string; branches?: readonly Graph[];
-    properties?: Record<string, Graph>; items?: Graph; values?: Graph};
   const defs: Record<string, Graph> = resourceSlots.defs;
   const walk = (value: any, node: Graph, parent?: any, key?: string): void => {
     if (node.file && parent && key !== undefined && typeof value === 'string') {
       if (!files.has(parent)) files.set(parent, new Set());
       files.get(parent)!.add(key);
     }
-    if (node.ref) walk(value, defs[node.ref]!);
+    if (node.ref) walk(value, defs[node.ref]!, parent, key);
     for (const branch of node.branches ?? []) walk(value, branch, parent, key);
     if (!value || typeof value !== 'object') return;
+    if (node.keyValues && Array.isArray(value.path) && Array.isArray(value.keys)) {
+      const target = keyedValue(node, value.path);
+      if (target) {
+        for (const key of value.keys) {
+          if (Array.isArray(key) && key.length >= 2) walk(key[1], target, key, '1');
+        }
+      }
+    }
     for (const [key, child] of Object.entries(node.properties ?? {})) {
       if (Object.hasOwn(value, key)) walk(value[key], child, value, key);
     }

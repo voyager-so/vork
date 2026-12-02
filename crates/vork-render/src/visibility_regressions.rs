@@ -12,7 +12,7 @@ fn hidden_world_medium_has_no_absorption_or_emission() -> Result<()> {
     for (falloff,capture,bounded) in [(0.,false,false),(0.2,false,false),(0.,true,false),(0.,false,true),(0.2,false,true)] {
         eprintln!("world visibility: falloff={falloff}, capture={capture}, bounded={bounded}");
         let mut input = serde_json::json!({"version":2,
-            "render":{"resolution":[8,8],"background":[0.4,0.4,0.4],"settings":{"samples":1}},
+            "render":{"resolution":[8,8],"background":[0.4,0.4,0.4],"settings":{"integrator":"path","samples":1}},
             "materials":{"fog":{"program":{"source":include_str!("../../vork-scene/tests/fixtures/medium.slang")},"inputs":{"density":0.5,"scattering":[0,0,0],"absorption":[1,1,1],"emission":[0.3,0,0],"height_falloff":falloff}},"camera_settings":{"program":"std/camera","inputs":{"clip_end":10}}},
             "nodes":[{"type":"camera","name":"cam","target":[0,-0.6,-0.8],"material":"camera_settings"},
                 {"type":"node","name":"parent","children":[{"type":"light","shape":"environment","medium":"fog","color":[0,0,0]}]}],

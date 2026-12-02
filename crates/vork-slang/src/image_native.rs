@@ -1,4 +1,4 @@
-//! Finish a complete image shader through the pinned native optimizer.
+//! Lower a complete image shader to Vulkan SPIR-V.
 use super::*;
 impl Compiler {
     /// `slots` maps authored group/binding pairs to backend binding numbers.
@@ -13,16 +13,69 @@ impl Compiler {
             ensure!(info.get_entry_point(entry)[handle].is_empty() || slots.iter().any(|&(g,b,_)|g==binding.group && b==binding.binding),
                 "image shader uses unbound resource {}:{}",binding.group,binding.binding);
         }}
+        let mut bindings = BTreeMap::new();
+        let mut extra = BTreeMap::<u32, u32>::new();
+        for &(group, binding, physical) in slots {
+            bindings.insert(naga::ResourceBinding { group, binding }, physical);
+            let next = extra.entry(group).or_default();
+            *next = (*next).max(physical + 1);
+        }
+        for (_, global) in module.global_variables.iter() {
+            if let Some(binding) = global.binding {
+                // The HLSL writer also declares resources unused by main.
+                bindings.entry(binding).or_insert_with(|| {
+                    let next = extra.entry(binding.group).or_default();
+                    let physical = *next;
+                    *next += 1;
+                    physical
+                });
+            }
+        }
+
+        // Naga implements these global initializers with HLSL helper calls,
+        // which Slang rejects as constant expressions. Positional braces also
+        // fail for structs with HLSL padding or split matrix fields. Emit those
+        // shaders directly from the typed IR, preserving SPIR-V composites.
+        if module.global_expressions.iter().any(|(_, expr)| match *expr {
+            naga::Expression::ZeroValue(_) => true,
+            naga::Expression::Compose { ty, .. } => matches!(
+                module.types[ty].inner,
+                naga::TypeInner::Array { .. } | naga::TypeInner::Struct { .. }
+            ),
+            _ => false,
+        }) {
+            let options = naga::back::spv::Options {
+                binding_map: bindings.into_iter().map(|(resource, binding)| {
+                    let info = naga::back::spv::BindingInfo {
+                        descriptor_set: resource.group,
+                        binding,
+                        binding_array_size: None,
+                    };
+                    (resource, info)
+                }).collect(),
+                fake_missing_bindings: false,
+                force_loop_bounding: false,
+                bounds_check_policies: naga::proc::BoundsCheckPolicies {
+                    index: naga::proc::BoundsCheckPolicy::Restrict,
+                    buffer: naga::proc::BoundsCheckPolicy::Restrict,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let pipeline = naga::back::spv::PipelineOptions {
+                shader_stage: naga::ShaderStage::Compute,
+                entry_point: "main".into(),
+            };
+            let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline))
+                .context("lower image shader with composite constants to SPIR-V")?;
+            return Ok(words.into_iter().flat_map(u32::to_le_bytes).collect());
+        }
+
         let mut options=naga::back::hlsl::Options {fake_missing_bindings:false,force_loop_bounding:false,..Default::default()};
-        let mut extra=BTreeMap::<u32,u32>::new();
-        for &(group,_,physical) in slots {let next=extra.entry(group).or_default();*next=(*next).max(physical+1);}
-        for (_,global) in module.global_variables.iter() {if let Some(binding)=global.binding {
-            let physical=slots.iter().find(|&&(g,b,_)|g==binding.group && b==binding.binding).map(|&(_,_,p)|p).unwrap_or_else(|| {
-                let next=extra.entry(binding.group).or_default();let physical=*next;*next+=1;physical
-            });
+        for (binding, physical) in bindings {
             options.binding_map.insert(binding,naga::back::hlsl::BindTarget {space:binding.group.try_into()?,register:physical,
                 binding_array_size:None,dynamic_storage_buffer_offsets_index:None,restrict_indexing:true});
-        }}
+        }
         let pipeline=naga::back::hlsl::PipelineOptions {entry_point:Some((naga::ShaderStage::Compute,"main".into()))};
         let mut hlsl=String::new();
         naga::back::hlsl::Writer::new(&mut hlsl,&options,&pipeline).write(&module,&info,None).context("lower image shader to HLSL")?;
@@ -63,6 +116,27 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_native_compiles_aggregate_constant_initializers() -> Result<()> {
+        let source = r#"
+struct Row { tag: f32, value: vec4<f32>, transform: mat2x2<f32>, samples: array<vec2<f32>, 2> }
+const rows = array(
+    Row(1., vec4<f32>(0.25), mat2x2<f32>(1., 2., 3., 4.), array(vec2<f32>(0., 0.25), vec2<f32>())),
+    Row()
+);
+@group(0) @binding(0) var<storage, read_write> output: array<vec2<f32>>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = rows[id.x % 2u];
+    output[id.x] = row.tag * row.value.xy + row.transform * row.samples[id.x / 2u];
+}
+"#;
+        // Composite initializers should compile without invoking Slang.
+        let compiler = Compiler::new(PathBuf::from("/missing/slangc"));
+        compiler.compile_image_spirv(source, &[(0, 0, 0)])?;
+        Ok(())
+    }
+
     #[test]
     #[ignore="requires pinned Slang toolchain"]
     fn image_native_retains_bindings_and_storage_formats()->Result<()> {

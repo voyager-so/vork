@@ -16,6 +16,13 @@ static_assertions::assert_impl_all!(PipelineLayout: Send, Sync);
 crate::cmp::impl_eq_ord_hash_proxy!(PipelineLayout => .inner);
 
 impl PipelineLayout {
+    /// Borrow the native layout for a Vulkan path pipeline.
+    #[cfg(wgpu_core)]
+    pub fn with_path_layout<A: hal::Api, T>(&self, use_layout: impl FnOnce(&A::PipelineLayout) -> T) -> Option<T> {
+        let layout = self.inner.as_core_opt()?;
+        layout.context.0.with_path_layout::<A, T>(layout.id, use_layout)
+    }
+
     #[cfg(custom)]
     /// Returns custom implementation of PipelineLayout (if custom backend and is internally T)
     pub fn as_custom<T: custom::PipelineLayoutInterface>(&self) -> Option<&T> {

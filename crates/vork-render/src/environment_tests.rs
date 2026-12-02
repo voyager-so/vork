@@ -257,6 +257,25 @@
         let prelude=include_str!("../shaders/vork_prelude.slang");
         let mapping=prelude.split("float2 equirect_uv(").nth(1).unwrap().split("float2 environment_uv(").next().unwrap();
         let mapping=format!("float2 checked_equirect_uv({mapping}").replace("atan2(","checked_atan2(");
+        let (width, height) = (256, 128);
+        let spots = [(32, 40), (96, 80), (160, 40), (224, 80), (29, 0), (211, 127)];
+        let mut lookups = String::new();
+        for (index, (x, y)) in spots.into_iter().enumerate() {
+            let mut image = image::Rgb32FImage::from_pixel(width, height, image::Rgb([1.; 3]));
+            image.put_pixel(x, y, image::Rgb([100.; 3]));
+            if index == 2 {
+                image.put_pixel(x - 1, y, image::Rgb([100.; 3]));
+                image.put_pixel(x + 1, y, image::Rgb([100.; 3]));
+                image.put_pixel(15, 60, image::Rgb([200.; 3]));
+            }
+            let (_, sun) = vork_std::environment::split(&image, 10.);
+            // The local -Z light axis gives photon travel. +Z points to the disk.
+            let direction = glam::Quat::from_array(sun.context("synthetic sun")?.rotation) * glam::Vec3::Z;
+            use std::fmt::Write;
+            writeln!(lookups, "result[{}]=float4(equirect_uv(float3({:.9},{:.9},{:.9})),0.,0.);",
+                12 + index, direction.x, direction.y, direction.z)?;
+        }
+        let size = ((12 + spots.len()) * std::mem::size_of::<[f32; 4]>()) as u64;
         let shader=format!(r#"
 import vork_prelude;
 import vork_constants;
@@ -274,21 +293,37 @@ float checked_atan2(float y,float x) {{
         result[1u+i]=float4(checked_equirect_uv(direction),equirect_uv(direction));
     }}
     result[9]=float4(checked_equirect_uv(float3(1.,0.,0.)),checked_equirect_uv(float3(0.,0.,1.)));
+    // Replay the equator and meridian with negative zero in the denominator.
+    let neg_zero=result[10].x;
+    result[10]=float4(equirect_uv(float3(-1.,neg_zero,0.)),equirect_uv(float3(neg_zero,neg_zero,-1.)));
+    result[11]=float4(equirect_uv(float3(neg_zero,neg_zero,1.)),equirect_uv(float3(1.,neg_zero,0.)));
+    {lookups}
 }}
 "#);
         let entries=[crate::pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})];
         let pipeline=crate::medium::test_pipeline(&r,&shader,&crate::medium::Native::default(),&entries,(1,1,1))?;
-        let output=d.create_buffer(&wgpu::BufferDescriptor {label:None,size:160,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
-        let read=d.create_buffer(&wgpu::BufferDescriptor {label:None,size:160,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        let output=d.create_buffer(&wgpu::BufferDescriptor {label:None,size,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        r.queue.write_buffer(&output,10*16,&(-0.0f32).to_ne_bytes());
+        let read=d.create_buffer(&wgpu::BufferDescriptor {label:None,size,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,output.as_entire_binding())]});
         let mut encoder=d.create_command_encoder(&Default::default());
         {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(1,1,1);}
-        encoder.copy_buffer_to_buffer(&output,0,&read,0,160);r.queue.submit([encoder.finish()]);
+        encoder.copy_buffer_to_buffer(&output,0,&read,0,size);r.queue.submit([encoder.finish()]);
         let(tx,rx)=std::sync::mpsc::channel();read.map_async(wgpu::MapMode::Read,..,move |v|{let _=tx.send(v);});r.wait(None)?;rx.recv()??;
         let mapped=read.get_mapped_range(..);let results:&[[f32;4]]=bytemuck::cast_slice(&mapped);
         assert_eq!(results[0],[1.;4],"equirectangular mapping evaluated atan2(0,0)");
         for i in 0..8 {let v=if i<4 {0.} else {1.};assert_eq!(results[i+1],[0.5,v,0.5,v]);}
         assert_eq!(results[9],[0.5,0.5,0.75,0.5]);
+        // Both ends of the wrapped longitude denote the same meridian.
+        assert!(results[10][0]==0. || results[10][0]==1.);
+        assert_eq!(&results[10][1..], &[0.5,0.25,0.5]);
+        assert_eq!(results[11],[0.75,0.5,0.5,0.5]);
+        for ((x, y), uv) in spots.into_iter().zip(&results[12..]) {
+            let sampled_x = uv[0] * width as f32 - 0.5;
+            let sampled_y = uv[1] * height as f32 - 0.5;
+            assert!((sampled_x - x as f32).abs() < 0.05 && (sampled_y - y as f32).abs() < 0.05,
+                "declared sun samples ({sampled_x}, {sampled_y}); expected ({x}, {y})");
+        }
         Ok(())
     }
 

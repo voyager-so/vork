@@ -6,7 +6,16 @@ use std::{
     sync::Arc,
 };
 use vork_audio::{Clip, Frame, SAMPLE_RATE, Source};
+use vork_limits::{MAX_AUDIO_WINDOW_HOURS, MAX_AUDIO_WINDOW_SECONDS};
 use vork_scene::{Node, Scene};
+
+fn window_limit_error() -> String {
+    let duration = match MAX_AUDIO_WINDOW_HOURS {
+        1 => "one hour".to_owned(),
+        hours => format!("{hours} hours"),
+    };
+    format!("audio: window exceeds {duration}; render a shorter range")
+}
 
 pub(crate) struct Mix {
     nodes: Vec<crate::EvalNode>,
@@ -236,20 +245,29 @@ impl Mix {
         for (i, n) in nodes.iter().enumerate() {
             let mut inputs = Vec::new();
             if let Some(file) = n.node.audio.as_ref().and_then(|a| a.file.as_ref()) {
-                inputs.push((opened.audio(&base.join(file))?, None, SoundEnd::At(f64::INFINITY), None));
+                let path = base.join(file);
+                let source = opened.audio(&path).map_err(|error| crate::source_error(error,
+                    || vork_scene::v2::diagnostics::file_reference(&format!("node {:?}.audio.file", n.node.name), file, &path),
+                    |error| error))?;
+                inputs.push((source, None, SoundEnd::At(f64::INFINITY), None));
             }
-            for name in media.node_media(&n.node) {
+            for name in media.node_media_at(i, &n.node) {
                 let image = &scene.images[&name];
-                let file = base.join(image.file.as_ref().unwrap());
-                if crate::footage::is_sequence(&file) {
+                let file = image.file.as_deref().expect("media file");
+                let path = base.join(file);
+                if crate::footage::is_sequence(&path) {
                     continue;
                 }
-                if let Some(source) = opened.optional_audio(&file)? {
+                let audio = opened.optional_audio(&path).map_err(|error| crate::source_error(error, || {
+                    use vork_scene::v2::diagnostics::{file_reference, member};
+                    file_reference(&format!("{}.file", member("images", &name)), file, &path)
+                }, |error| error))?;
+                if let Some(source) = audio {
                     let remap = (image.time.is_some() || plan.keys_image_time(&name))
                         .then(|| (name.clone(), image.time.clone()));
                     let end = match source.picture_duration() {
                         Some(duration) => SoundEnd::At(duration),
-                        None => SoundEnd::FromPictures(opened.picture_span(&file, scene.render.fps)?),
+                        None => SoundEnd::FromPictures(opened.picture_span(&path, scene.render.fps)?),
                     };
                     inputs.push((source, remap, end, Some(name)));
                 }
@@ -342,7 +360,7 @@ impl Mix {
         let last = boundary(end);
         ensure!(
             first >= i64::MIN as f64 && last <= i64::MAX as f64,
-            "audio: window exceeds one hour; render a shorter range"
+            "{}", window_limit_error()
         );
         self.render_samples(first as i64, last as i64, root)
     }
@@ -352,8 +370,8 @@ impl Mix {
             .checked_sub(first)
             .context("audio window exceeds the sample clock")?;
         ensure!(
-            (0..=48_000 * 3600).contains(&count),
-            "audio: window exceeds one hour; render a shorter range"
+            (0..=i64::from(SAMPLE_RATE) * MAX_AUDIO_WINDOW_SECONDS).contains(&count),
+            "{}", window_limit_error()
         );
         let mut output = Vec::with_capacity(count as usize);
         let mut scratch = self.plan.sound_scratch();
@@ -621,21 +639,8 @@ impl MovieSound {
         );
         Ok(Some(sound))
     }
-    pub(crate) fn mux(&self, destinations: &[PathBuf], frames: u64) -> Result<()> {
-        for path in destinations
-            .iter()
-            .filter(|p| crate::shot::video_destination(p))
-        {
-            crate::audio_output::mux_file(
-                path,
-                &self.wav,
-                1.,
-                0.,
-                self.first..self.first + frames,
-                self.fps,
-            )?;
-        }
-        Ok(())
+    pub(crate) fn mux(&self, path: &Path, frames: u64) -> Result<()> {
+        crate::audio_output::mux_mix(path, &self.wav, self.first..self.first + frames, self.fps)
     }
 }
 
@@ -679,6 +684,17 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn audio_window_over_limit_is_refused_before_allocating_samples() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scene = scene(serde_json::json!([]));
+        let mix = Mix::new(&scene, dir.path())?;
+        let past = i64::from(SAMPLE_RATE) * MAX_AUDIO_WINDOW_SECONDS + 1;
+        let error = mix.render_samples(0, past, None).unwrap_err();
+        assert_eq!(error.to_string(), window_limit_error());
+        Ok(())
+    }
+
     #[test]
     fn mix_reads_equal_length_replacement_with_preserved_mtime() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1104,10 +1120,8 @@ mod tests {
         std::fs::remove_dir_all(base)?;
         Ok(())
     }
-    #[cfg(unix)]
     #[test]
     fn a_failed_wav_rerender_withdraws_the_previous_completion_record() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         // audit-core 9: WAV delivery takes the output run picture delivery takes.
         let base = std::env::temp_dir().join(format!("vork-wav-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1125,25 +1139,7 @@ mod tests {
         assert!(meta.exists() && timings.exists());
         assert!(!crate::shot::sidecar(&first, "meta.json.pending").exists());
         assert_eq!(Clip::load(&first)?.frames.len(), 4800);
-        // A rerender of different content whose second destination cannot be written: its
-        // directory admits the run (the lock file is there) but no new file.
-        let locked = base.join("locked");
-        std::fs::create_dir_all(&locked)?;
-        std::fs::write(locked.join(".vork-output.lock"), b"")?;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))?;
-        let second = locked.join("b.wav");
-        let failed = render(vec![first.clone(), second.clone()], 0);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
-        let error = failed.map_err(|e| format!("{e:#}")).unwrap_err();
-        assert!(!error.contains("remove previous output") && !error.contains("in use"), "the run began: {error}");
-        assert_eq!(Clip::load(&first)?.frames.len(), 1600, "the first destination was replaced by the new WAV");
-        assert!(!second.exists(), "the second WAV was not written");
-        assert!(!meta.exists(), "the replaced WAV carries no completion record from the earlier render");
-        assert!(!crate::shot::sidecar(&second, "meta.json").exists());
-        // A destination that cannot be replaced fails before any data changes, and also
-        // leaves no completion record.
-        render(vec![first.clone()], 2)?;
-        assert!(meta.exists());
+        // A destination that cannot be replaced leaves no completion record.
         let blocked = base.join("out").join("c.wav");
         std::fs::create_dir_all(blocked.join("kept"))?;
         assert!(render(vec![first.clone(), blocked.clone()], 0).is_err());

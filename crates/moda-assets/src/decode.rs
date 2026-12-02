@@ -532,14 +532,30 @@ fn prepare(bytes: &[u8], sized: bool) -> Result<PreparedImage> {
 }
 
 /// Apply the pattern's sizing and association to straight sRGB RGBA8.
-pub fn prepare_rgba(mut rgba: Vec<u8>, nw: u32, nh: u32, sized: bool, icc_applied: bool) -> Result<PreparedImage> {
+pub fn prepare_rgba(rgba: Vec<u8>, nw: u32, nh: u32, sized: bool, icc_applied: bool) -> Result<PreparedImage> {
+    let target = if sized { crate::sizing::resolve_target_size(nw, nh, false, None) } else { (nw, nh) };
+    prepare_pixels(rgba, nw, nh, target, !sized, icc_applied)
+}
+
+/// Canvas stills and numbered frames keep the source grid. Only associated
+/// sRGB pixels may be resized here. Float canvases convert before filtering.
+pub fn prepare_canvas_rgba(image: image::RgbaImage, straight: bool, limit: u32) -> Result<PreparedImage> {
+    let (width, height) = image.dimensions();
+    let side = width.max(height);
+    let target = if !straight && side > limit {
+        let scaled = |axis| ((u64::from(axis) * u64::from(limit) / u64::from(side)) as u32).max(1);
+        (scaled(width), scaled(height))
+    } else { (width, height) };
+    prepare_pixels(image.into_raw(), width, height, target, straight, false)
+}
+
+fn prepare_pixels(mut rgba: Vec<u8>, nw: u32, nh: u32, (tw, th): (u32,u32), straight: bool, icc_applied: bool) -> Result<PreparedImage> {
     // Alpha tally rides the premultiply walk (zero extra pass). Counted at
     // NATURAL size, BEFORE the sizing-policy resize, which is correct for the
     // blank verdict: Mitchell convolution of an all-zero alpha channel is
     // all-zero, so "0 at natural size" ⟺ "0 after resize".
-    let non_transparent = if sized { premultiply_in_place(&mut rgba) } else { rgba.chunks_exact(4).filter(|px| px[3] != 0).count() as u64 };
+    let non_transparent = if !straight { premultiply_in_place(&mut rgba) } else { rgba.chunks_exact(4).filter(|px| px[3] != 0).count() as u64 };
     let coverage = coverage_permille(non_transparent, (nw as u64) * (nh as u64));
-    let (tw, th) = if sized { crate::sizing::resolve_target_size(nw, nh, false, None) } else { (nw, nh) };
     let rgba = resize_premultiplied(rgba, nw, nh, tw, th)?;
     Ok(PreparedImage {
         width: tw,
@@ -548,7 +564,7 @@ pub fn prepare_rgba(mut rgba: Vec<u8>, nw: u32, nh: u32, sized: bool, icc_applie
         natural_height: nh,
         scale_factor: (tw as f64 / nw.max(1) as f64, th as f64 / nh.max(1) as f64),
         rgba_premul: Arc::new(rgba),
-        straight: !sized,
+        straight,
         is_svg: false,
         icc_applied,
         coverage_permille: coverage,

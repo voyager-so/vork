@@ -123,12 +123,12 @@ pub(crate) fn prepare(r: &Renderer, scene: &mut Scene, base: &Path) -> Result<()
         Ok(())
     }
     let mut seen=BTreeMap::new();
-    visit(&mut scene.nodes,&mut scene.materials,base,&mut seen)?;
+    let fields = scene.fields_mut();
+    visit(&mut fields.nodes,&mut fields.materials,base,&mut seen)?;
     if !seen.is_empty() {
         ensure!(r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),"Gaussian splats require native ray queries; use a ray-tracing-capable device");
         // Device admission precedes payload decompression and shader compilation.
         admit(r,seen.into_values())?;
-        if !scene.render.settings.integrator.is_path() {rt::promote_to_path(scene);}
     }
     Ok(())
 }
@@ -190,8 +190,8 @@ pub(crate) fn upload(import: &mut import::GeometryUpload<'_>, cloud: &Cloud) -> 
             splats:Some(Arc::new(Geometry {blas,stride,capture_count:cloud.metadata.count,attribute_offsets:offsets.clone()})),
             implicit:None,sort_order:0,vertices:vertices.clone(),attributes:vertices,
             layout:geometry::VertexLayout {points:false,deform:false,tangent:false,uv:[constants::VERTEX_DEFAULT_UV;2],color:false,custom:import.attribute_names.len() as u8,stored_custom:import.attribute_names.len() as u8},
-            uv_sets:0,exit_geometry:None,exit_bvh:None,open_edges:None,indices:import.placeholder.clone(),refit_indices:None,geometry_page:None,
-            vertex_offset:0,index_offset:0,count:0,vertex_count:(end-first) as u32,ray_corners:None,
+            uv_sets:0,exit_geometry:None,exit_bvh:None,indices:import.placeholder.clone(),refit_indices:None,geometry_page:None,
+            vertex_offset:0,index_offset:0,count:0,vertex_count:(end-first) as u32,ray_nonopaque:false,ray_corners:None,
             material:import.default,material_slot:Some(0),object:import.object,instances:import.object..import.object+1,sort_stride:1,
             local:Mat4::IDENTITY,gltf_node:(0,String::new()),gltf_path:Vec::new(),primitive_start:first as u32,center:(lo+hi)*0.5,bounds:(lo,hi),generated_bounds:(lo,hi),
             computed:false,deform:None,displacement:None,displacement_leader:None,

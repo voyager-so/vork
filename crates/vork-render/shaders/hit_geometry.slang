@@ -1,6 +1,6 @@
 // High-bit primitive keys name field crossings only in field-capable kernels.
 public bool field_primitive(uint primitive) {
-#if defined(VORK_NO_IMPLICIT) || defined(VORK_CAMERA_FUSED)
+#if defined(VORK_NO_IMPLICIT)
     return false;
 #else
     return (primitive&0x80000000u)!=0u;
@@ -13,6 +13,9 @@ import stream;
 
 // Metal binds a pass's hit buffer array through an argument buffer of this type.
 public struct RayHitBuffersTable { public StructuredBuffer<uint> buffers[REG_RAY_HIT_BUFFERS]; };
+#if defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)
+[[vk::binding(0,3)]] public ParameterBlock<RayHitBuffersTable> staged_hit_buffers : register(VORK_HIT_REGISTER);
+#endif
 // The consuming pass's ray table and hit buffer array (rt::hit_buffers_entry).
 public interface IHitGeometry {
     uint word(uint index);
@@ -50,7 +53,15 @@ public struct HitCorner {
 };
 // Object-space corners, the instancing object and its normal transform (the
 // ray query's world-to-object rows).
-public struct HitTriangle { public HitCorner c[3]; public float3 face; public uint object; public uint primitive_offset; public float3x3 normal_matrix; };
+public struct HitTriangle {
+#ifdef VORK_HIT_ATTRIBUTE_TABLE
+    public uint attribute_buffer, attribute_count;
+    public uint3 attribute_corner;
+#endif
+#ifdef VORK_MESH_SURFACE_CALLS
+    public uint instance;
+#endif
+    public HitCorner c[3]; public float3 face; public uint object; public uint primitive_offset; public float3x3 normal_matrix; };
 float hit_float<G:IHitGeometry>(G g,uint buffer, uint i) {return asfloat(g.load(buffer,i));}
 public float3 hit_vec3<G:IHitGeometry>(G g,uint buffer, uint i) {return float3(hit_float<G>(g,buffer,i),hit_float<G>(g,buffer,i+1u),hit_float<G>(g,buffer,i+2u));}
 public float4 hit_vec4<G:IHitGeometry>(G g,uint buffer, uint i) {return float4(hit_vec3<G>(g,buffer,i),hit_float<G>(g,buffer,i+3u));}
@@ -61,7 +72,11 @@ float2 hit_attribute2<G:IHitGeometry>(G g,uint buffer, uint vertex, uint offset)
 float4 hit_attribute4<G:IHitGeometry>(G g,uint buffer, uint vertex, uint offset, float4 fallback) {
     return offset==0xffu ? fallback : hit_vec4<G>(g,buffer,vertex+offset);
 }
-public HitTriangle hit_triangle<G:IHitGeometry>(G g,uint instance, uint primitive, uint object, float3x4 world_to_object) {
+// Let Metal callers discard unused triangle fields before returning the record.
+#if defined(VORK_METAL) && defined(VORK_QUEUED_PATH)
+[ForceInline]
+#endif
+HitTriangle decode_triangle<G:IHitGeometry, let points:bool>(G g,uint instance, uint primitive, uint object, float3x4 world_to_object) {
     let r=g.word(instance*REG_RAY_SLOT_WORDS+2u);
     let positions=g.word(r);let base=g.word(r+1u);let stride=g.word(r+2u);
     let indices=g.word(r+3u);let first=g.word(r+4u)+primitive*3u;
@@ -71,24 +86,40 @@ public HitTriangle hit_triangle<G:IHitGeometry>(G g,uint instance, uint primitiv
     let deformed=(fields&(1u<<24u))!=0u;
     let surface=deformed ? positions : attributes;
     HitTriangle t;t.object=object;
-#ifdef VORK_NO_POINTS
-    t.primitive_offset=0u;t.normal_matrix=(float3x3)world_to_object;
-#else
-    t.primitive_offset=g.word(r+10u);t.normal_matrix=(fields&(1u<<25u))!=0u ? (float3x3)object_normal(object) : (float3x3)world_to_object;
+#ifdef VORK_MESH_SURFACE_CALLS
+    t.instance=instance;
+#ifdef VORK_HIT_ATTRIBUTE_TABLE
+    uint custom=channels>>24u;
+    t.attribute_buffer=attributes;
+    t.attribute_count=custom==0xffu || attribute_stride<custom ? 0u : (attribute_stride-custom)/4u;
 #endif
-    [unroll] for (uint corner=0u;corner<3u;corner++) {
+#endif
+    t.primitive_offset=points ? g.word(r+10u) : 0u;
+    // A point placement adds translation and a positive uniform radius to
+    // the object transform. Its inverse has the same normal directions.
+    // All consumers normalize the result, including the callable decoder.
+    t.normal_matrix=(float3x3)world_to_object;
+    let compact=points && (fields&(1u<<26u))!=0u;
+    [ForceUnroll] for (uint corner=0u;corner<3u;corner++) {
         let index=g.load(indices,first+corner);
-        #ifdef VORK_NO_POINTS
-        let compact=false;
-#else
-        let compact=(fields&(1u<<26u))!=0u;
-#endif
         var p=base+index*stride;var a=attribute_base+index*attribute_stride;
         var c:HitCorner;
         if(compact) {
-            let count=g.load(positions,base);let shape_count=g.load(positions,base+1u);
-            let row=index/shape_count;let shape=base+2u+count*10u+(index%shape_count)*5u;
-            p=base+2u+row*10u;a=attribute_base+row*attribute_stride;
+            // The ray hit table already selects the point instance. Only a whole
+            // raster draw has to recover the row from the repeated vertex index.
+            var shape=stride+index*5u;
+            p=base;
+            a=attribute_base;
+#ifndef VORK_QUEUED_PATH
+            if ((fields&(1u<<25u))==0u) {
+                let count=g.load(positions,base);
+                let vertices=g.load(positions,base+1u);
+                let row=index/vertices;
+                shape=base+2u+count*10u+(index%vertices)*5u;
+                p=base+2u+row*10u;
+                a=attribute_base+row*attribute_stride;
+            }
+#endif
             c.NORMAL=hit_vec3<G>(g,positions,shape);c.TANGENT=float4(0.);
             c.POSITION=hit_vec3<G>(g,positions,p)+c.NORMAL*hit_float<G>(g,positions,p+3u)*0.5;
             c.rest=hit_vec3<G>(g,attributes,a)+c.NORMAL*hit_float<G>(g,attributes,a+3u)*0.5;
@@ -106,9 +137,12 @@ public HitTriangle hit_triangle<G:IHitGeometry>(G g,uint instance, uint primitiv
 #if VORK_ATTRIBUTES > 0
         // Named attributes follow colour, one float4 each (VertexLayout::pack).
         let custom=channels>>24u;
-        [unroll] for (uint k=0u;k<VORK_ATTRIBUTES;k++) {
+        [ForceUnroll] for (uint k=0u;k<VORK_ATTRIBUTES;k++) {
             c.attributes[k]=custom==0xffu || custom+4u*k+4u>attribute_stride ? float4(0.) : hit_vec4<G>(g,attributes,a+custom+4u*k);
         }
+#endif
+#ifdef VORK_HIT_ATTRIBUTE_TABLE
+        t.attribute_corner[corner]=a+custom;
 #endif
         t.c[corner]=c;
     }
@@ -116,6 +150,37 @@ public HitTriangle hit_triangle<G:IHitGeometry>(G g,uint instance, uint primitiv
     let face=cross(t.c[1].POSITION-t.c[0].POSITION,t.c[2].POSITION-t.c[0].POSITION);
     t.face=finite_unit_normal(face,t.c[0].NORMAL);
     return t;
+}
+// A compact point has a different vertex address calculation. Keep it out of
+// the ordinary triangle loop in the fixed engine, including on mixed scenes.
+#if defined(VORK_QUEUED_PATH) && !defined(VORK_NO_POINTS)
+[noinline]
+HitTriangle decode_point_triangle<G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 inverse) {
+    return decode_triangle<G,true>(g,instance,primitive,object,inverse);
+}
+#endif
+#if defined(VORK_METAL) && defined(VORK_QUEUED_PATH)
+[ForceInline]
+#endif
+public HitTriangle hit_triangle<G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 inverse) {
+#if defined(VORK_QUEUED_PATH) && !defined(VORK_NO_POINTS)
+    let record=g.word(instance*REG_RAY_SLOT_WORDS+2u);
+    if ((g.word(record+8u)&((1u<<25u)|(1u<<26u)))!=0u)
+        return decode_point_triangle<G>(g,instance,primitive,object,inverse);
+    return decode_triangle<G,false>(g,instance,primitive,object,inverse);
+#elif defined(VORK_NO_POINTS)
+    return decode_triangle<G,false>(g,instance,primitive,object,inverse);
+#else
+    return decode_triangle<G,true>(g,instance,primitive,object,inverse);
+#endif
+}
+public float3x3 hit_positions<G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 inverse) {
+#ifdef VORK_NO_POINTS
+    let t=decode_triangle<G,false>(g,instance,primitive,object,inverse);
+#else
+    let t=decode_triangle<G,true>(g,instance,primitive,object,inverse);
+#endif
+    return float3x3(t.c[0].POSITION,t.c[1].POSITION,t.c[2].POSITION);
 }
 // stream.slang varying() at barycentrics `b`: the same object transforms.
 public float3 hit_point(HitTriangle t, float3 b) {
@@ -125,17 +190,18 @@ public float3 hit_point(HitTriangle t, float3 b) {
 public Varying hit_varying(HitTriangle t, float3 b) {
     let model=object_model(t.object);
     Varying o={};
-    let tangent=t.c[0].TANGENT*b.x+t.c[1].TANGENT*b.y+t.c[2].TANGENT*b.z;
+    let tangent=t.c[0].TANGENT.xyz*b.x+t.c[1].TANGENT.xyz*b.y+t.c[2].TANGENT.xyz*b.z;
+    let tag=t.c[0].TANGENT.w;
     o.rest=t.c[0].rest*b.x+t.c[1].rest*b.y+t.c[2].rest*b.z;o.world=hit_point(t,b);
     o.NORMAL=mul(t.c[0].NORMAL*b.x+t.c[1].NORMAL*b.y+t.c[2].NORMAL*b.z,t.normal_matrix);
     o.NORMAL=winding_normal(o.NORMAL,mul(t.face,t.normal_matrix));
     o.TEXCOORD_0=t.c[0].TEXCOORD_0*b.x+t.c[1].TEXCOORD_0*b.y+t.c[2].TEXCOORD_0*b.z;
-    o.TEXCOORD_1=t.c[0].TEXCOORD_1*b.x+t.c[1].TEXCOORD_1*b.y+t.c[2].TEXCOORD_1*b.z;
+    o.TEXCOORD_1=abs(tag)>=2. ? float2(0.) : t.c[0].TEXCOORD_1*b.x+t.c[1].TEXCOORD_1*b.y+t.c[2].TEXCOORD_1*b.z;
     o.COLOR_0=t.c[0].COLOR_0*b.x+t.c[1].COLOR_0*b.y+t.c[2].COLOR_0*b.z;
-    o.TANGENT=float4(mul(float4(tangent.xyz,0.),model).xyz,tangent.w*sign(dot(cross(model[0].xyz,model[1].xyz),model[2].xyz)));
+    o.TANGENT=mul(float4(tangent.xyz,0.),model).xyz;
     o.object=t.object;o.position=float4(0.,0.,0.,1.);o.previous_clip=float4(0.,0.,0.,1.);
     // stream.slang: curve strands carry their strand index in TEXCOORD_1 (tangent w flag).
-    o.curve_strand=abs(o.TANGENT.w)>=2. ? uint(round(o.TEXCOORD_1.x)) : 0u;
+    o.tangent_metadata=float2(tag*sign(dot(cross(model[0].xyz,model[1].xyz),model[2].xyz)),abs(tag)>=2. ? t.c[0].TEXCOORD_1.x : 0.);
 #if VORK_ATTRIBUTES > 0
     o.attr0=t.c[0].attributes[0]*b.x+t.c[1].attributes[0]*b.y+t.c[2].attributes[0]*b.z;
 #endif

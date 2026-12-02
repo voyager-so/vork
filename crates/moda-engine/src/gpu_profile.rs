@@ -323,10 +323,14 @@ fn resolve_timer(
     enc.resolve_query_set(&t.queries, 0..pairs * 2, &t.resolve, 0);
     enc.copy_buffer_to_buffer(&t.resolve, 0, &t.readback, 0, bytes);
     crate::scratch::flush();
-    queue.submit([enc.finish()]);
+    if moda_text_draw::device::queue_lost(queue) { return None; }
+    let submission = queue.submit([enc.finish()]);
     let slice = t.readback.slice(0..bytes);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    if moda_text_draw::device::wait(device, Some(submission)).is_err() {
+        t.readback.unmap();
+        return None;
+    }
     let stamps: Vec<u64> = {
         let data = slice.get_mapped_range();
         stamps(&data)

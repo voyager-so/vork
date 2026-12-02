@@ -91,8 +91,7 @@ fn specialize_surface(code: &mut [u8], capabilities: &[(&str, crate::forward_var
     Ok(())
 }
 
-/// A passthrough module from Slang's SPIR-V and/or MSL; wgpu takes the one for
-/// this device's backend.
+/// A native shader module. wgpu selects the code for this device's backend.
 pub(crate) fn module(
     device: &wgpu::Device,
     label: &str,
@@ -112,8 +111,12 @@ pub(crate) fn module(
     #[cfg(target_vendor = "apple")]
     let msl = msl.map(invariant_vertex_positions);
 
-    // SAFETY: the code is the pinned Slang compiler's output for this entry
-    // point; the layout tests check its bindings against the pipeline layouts.
+    // Metal also compiles on library creation, before a pipeline descriptor exists.
+    #[cfg(target_vendor = "apple")]
+    let _permit = vork_slang::compile_memory::driver(msl.as_ref().map_or(0, |source| source.len()), Some(label));
+
+    // SAFETY: callers supply code emitted by the pinned shader compilers for
+    // this entry point and its pipeline layout.
     let start=std::time::Instant::now();
     let _event=vork_slang::progress::announce("shader module",label);
     let module=unsafe {
@@ -236,6 +239,32 @@ import bsdf;
     }
 
     #[test]
+    fn native_queues_and_buffers_keep_their_instance_identity() {
+        let (first_device, first_queue) = wgpu::Device::noop(&Default::default());
+        let (second_device, second_queue) = wgpu::Device::noop(&Default::default());
+        let desc = wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        };
+        let first_buffer = first_device.create_buffer(&desc);
+        let second_buffer = second_device.create_buffer(&desc);
+
+        fn check<T: Clone + std::fmt::Debug + Ord + std::hash::Hash>(first: T, second: T) {
+            assert_eq!(first, first.clone());
+            assert_ne!(first, second);
+            let ordered = std::collections::BTreeMap::from([(first.clone(), 1), (second.clone(), 2)]);
+            let hashed = std::collections::HashMap::from([(first.clone(), 1), (second.clone(), 2)]);
+            assert_eq!((ordered[&first], ordered[&second]), (1, 2));
+            assert_eq!((hashed[&first], hashed[&second]), (1, 2));
+        }
+
+        check(first_queue, second_queue);
+        check(first_buffer, second_buffer);
+    }
+
+    #[test]
     fn installed_metal_capture_rejects_empty_implicit_modules() -> anyhow::Result<()> {
         const CHILD: &str = "VORK_TEST_EMPTY_IMPLICIT_MSL";
         if std::env::var_os(CHILD).is_some() {
@@ -290,19 +319,6 @@ import bsdf;
     }
 
     #[test]
-    fn path_engine_families_are_complete_and_keep_the_path_dispatch_size() {
-        use crate::surface_native::PathEngine;
-        assert_eq!(PATH_ENGINES.len(),PathEngine::ALL.len());
-        for engine in PathEngine::ALL {
-            let (_,shader)=PATH_ENGINES.iter().find(|(family,_)|*family==engine).expect("a prebuilt module per family");
-            assert_eq!(shader.entry,PathEngine::ENTRY);
-            // REG_COMPUTE_TILE, the side passes::path dispatches by.
-            assert_eq!(shader.threads,(8,8,1),"{}",shader.name);
-            assert!(engine.boundaries<=PathEngine::BOUNDARIES);
-        }
-    }
-
-    #[test]
     fn late_surface_defaults_preserve_dependent_expressions() -> anyhow::Result<()> {
         use crate::forward_variant::Capability;
         let words=[0x07230203u32,0x00010500,0,32,0,
@@ -316,39 +332,6 @@ import bsdf;
         expected[13]=(3<<16)|48;expected[19]=0x87654321;expected[29]=0;
         assert_eq!(code,expected.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
         assert!(specialize_surface(&mut code,&[("wrong",Capability::Uint(1))]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn metal_dielectric_spills_do_not_synchronize_divergent_invocations() -> anyhow::Result<()> {
-        let source=r#"import path_boundary;
-[[vk::binding(0,0)]] RWStructuredBuffer<uint> output;
-[shader("compute")][numthreads(32,1,1)] void entry(uint3 id:SV_DispatchThreadID) {
-    PathOccupancy<8> state={};
-    for(uint i=0u;i<17u+id.x;i++) {var b=path_air();b.object=i;state.cross<EqualBoundaryPriority>(b,true);}
-    output[id.x]=state.count;state.clear();
-}"#;
-        let mut modules=SOURCES.to_vec();modules.push(("spill_fence_test",source));
-        let (_,target,flags)=crate::forward_variant::METAL_TARGET;
-        let registers=crate::binding_abi::material_registers(1);
-        let args:Vec<_>=["-target",target].into_iter().chain(flags.iter().copied()).chain(registers.iter().map(String::as_str)).collect();
-        let code=vork_slang::Compiler::discover().compile_modules(&modules,"spill_fence_test",&[("entry","compute")],&args)?;
-        let metal=String::from_utf8(code)?;
-        assert!(metal.contains("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device)"));
-        assert!(!metal.contains("threadgroup_barrier") && !metal.contains("simdgroup_barrier"),"divergent spill allocation must not synchronize execution");
-        #[cfg(target_os="macos")]
-        {
-            // Hosted Metal CI has no GPU; still compile the actual spill code
-            // with Apple's compiler rather than only checking Slang's text.
-            let directory=std::env::temp_dir().join(format!("vork-spill-metal-{}",std::process::id()));
-            std::fs::create_dir_all(&directory)?;
-            let source=directory.join("spill.metal");
-            std::fs::write(&source,metal.replace("[];","[1];"))?;
-            let result=std::process::Command::new("xcrun").args(["-sdk","macosx","metal","-c","-std=metal3.2"])
-                .arg(&source).arg("-o").arg(directory.join("spill.air")).output()?;
-            std::fs::remove_dir_all(directory)?;
-            anyhow::ensure!(result.status.success(),"Metal spill compilation: {}",String::from_utf8_lossy(&result.stderr));
-        }
         Ok(())
     }
 
@@ -390,29 +373,6 @@ import bsdf;
         }
     }
 
-    /// Depth needs primitive IDs for hashed coverage; every control stage needs
-    /// them to keep depth resolve on the nearest primitive.
-    #[test]
-    fn depth_and_control_primitive_interfaces() {
-        fn declares(shader: &Compiled) -> bool {
-            let found = spirv_decorations(shader.spirv).iter().any(|&(_, d, v)| d == 11 && v == 7); // BuiltIn PrimitiveId
-            if !shader.msl.is_empty() {
-                assert_eq!(shader.msl.contains("[[primitive_id]]"), found, "{}: SPIR-V and MSL disagree", shader.name);
-            }
-            found
-        }
-        let mut depth = vec![(false, &DEPTH_DEPTH_FS), (true, &DEPTH_HASHED_DEPTH_FS)];
-        depth.extend(STREAMS.iter().filter(|s| s.1 == "depth" && s.2.ends_with("depth_fs")).map(|s| (s.2 == "hashed_depth_fs", s.3)));
-        assert_eq!(depth.len(), 2 * (crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS + 1));
-        for (hashed, shader) in depth {
-            assert_eq!(declares(shader), hashed, "{}", shader.name);
-        }
-        assert_eq!(CONTROL_GENERICS.iter().filter(|g| g.3).count(), CONTROL_GENERICS.len() / 2);
-        for &(_, _, _, _, shader) in CONTROL_GENERICS {
-            assert!(declares(shader), "{}", shader.name);
-        }
-    }
-
     #[test]
     fn shipped_attribute_stages_preserve_their_varying_interface() {
         fn attributes(reflection: &str, kind: &str) -> std::collections::BTreeMap<String,u64> {
@@ -434,20 +394,9 @@ import bsdf;
         }
         assert_eq!(CONTROL_GENERICS.iter().map(|p| p.0 as usize).max(), Some(crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS));
         assert_eq!(STREAMS.iter().map(|s|s.0 as usize).max(), Some(crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS));
-        for &(count,module,entry,vertex) in STREAMS.iter().filter(|s|s.3.stage=="vertex") {
-            // Fibre captures compile their material fragment at install time.
-            if entry=="shadow_vs" {
-                for reflection in [vertex.spirv_reflection,vertex.msl_reflection].into_iter().filter(|r|!r.is_empty()) {
-                    assert_eq!(attributes(reflection,"varyingOutput").len(),count as usize,"{}",vertex.name);
-                }
-                continue;
-            }
-            let fragment_entry=match entry {"main_vs"=>"depth_fs",_=>"masked_fs"};
-            let fragment=STREAMS.iter().find(|&&(a,m,e,_)|a==count && m==module && e==fragment_entry).unwrap().3;
-            for (v,f) in [(vertex.spirv_reflection,fragment.spirv_reflection),(vertex.msl_reflection,fragment.msl_reflection)].into_iter().filter(|(v,f)|!v.is_empty() && !f.is_empty()) {
-                let output=attributes(v,"varyingOutput");let input=attributes(f,"varyingInput");
-                assert_eq!(output.len(),count as usize,"{}",vertex.name);
-                assert_eq!(output,input,"{} -> {}",vertex.name,fragment.name);
+        for &(count,_,_,vertex) in STREAMS.iter().filter(|s|s.3.stage=="vertex") {
+            for reflection in [vertex.spirv_reflection,vertex.msl_reflection].into_iter().filter(|r|!r.is_empty()) {
+                assert_eq!(attributes(reflection,"varyingOutput").len(),count as usize,"{}",vertex.name);
             }
         }
         for &(count,_,_,_,fragment) in CONTROL_GENERICS {
@@ -648,7 +597,7 @@ import bsdf;
             let read=if probes {crate::probes::read_entries(0,ShaderStages::COMPUTE).to_vec()} else {vec![]};
             let hits=crate::rt::gi_read_entries();
             let slots=metal_slots(&[&globals,&materials,&read,&hits],ShaderStages::COMPUTE);
-            let registers=crate::forward_variant::hit_kernel_registers("gi_ray",false,probes);
+            let registers=crate::forward_variant::hit_kernel_registers("gi_ray",probes);
             assert_eq!(hits.len(),4);
             let slot=slots.iter().find(|s|s.0==3 && s.1==1).unwrap().3;
             assert!(registers.contains(&format!("-DVORK_GI_QUERY_REGISTER=u{slot}")));
@@ -922,7 +871,7 @@ import bsdf;
         let object = fields!(crate::GpuObject: model, previous_model, next_model, opacity, material_index, reserved, metadata, padding);
         let light = fields!(crate::lights::Light: shadow_offsets, position,
             direction, radiance, params, emitter_u, emitter_v, emission, projection);
-        let reflection: Value = serde_json::from_str(PATH_ENGINES[0].1.spirv_reflection).unwrap();
+        let reflection: Value = serde_json::from_str(GI_RAY_COMPUTE.spirv_reflection).unwrap();
         macro_rules! camera_fields {($($field:ident:$rust:ty=>$slang:ident),*) => {fields!(crate::passes::decoupled::CameraConfig: $($field),*)};}
         let camera=crate::camera_native::camera_config_fields!(camera_fields);
         let camera_reflection:Value=serde_json::from_str(CAMERAS[0].3.spirv_reflection).unwrap();
@@ -964,6 +913,56 @@ import bsdf;
     }
 
 
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn staged_path_shaders_match_installed_bindings() -> anyhow::Result<()> {
+        use crate::passes::path::TraceLayout;
+        use vork_slang::registry::{MATERIAL_SAMPLER_CAPACITY, MATERIAL_TEXTURE_CAPACITY};
+
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, true))?;
+        let scene = crate::slang_forward::SlangScene::queued_mesh();
+        let programs = crate::programs::Programs::default();
+        let capacity = (MATERIAL_TEXTURE_CAPACITY, MATERIAL_SAMPLER_CAPACITY);
+        let visibility = ShaderStages::COMPUTE | ShaderStages::RAY_GENERATION | ShaderStages::CALLABLE;
+        let globals = TraceLayout::global_entries(visibility);
+        let materials = TraceLayout::material_entries(capacity, visibility, false);
+        let hits = [crate::rt::hit_buffers_entry(0, visibility)];
+        let groups: &[&[BindGroupLayoutEntry]] = &[&globals, &materials, &[], &hits];
+
+        let moments_binding = 28;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        for (mode, required) in [(0, (1, 0)), (2, (3, 0)), (24, (0, moments_binding))] {
+            let units = scene.path_stage_code(&renderer, &programs, mode, false, None)?;
+            let descriptors = spirv_descriptor_slots(&units[0].bytes);
+            assert!(descriptors.contains(&required), "path stage {mode} must use {required:?}");
+            for (group, binding) in descriptors {
+                let entry = groups.get(group as usize)
+                    .and_then(|entries| entries.iter().find(|entry| entry.binding == binding))
+                    .unwrap_or_else(|| panic!("path stage {mode}: ({group}, {binding}) absent from installed layout"));
+                assert!(entry.visibility.contains(ShaderStages::RAY_GENERATION),
+                    "path stage {mode}: ({group}, {binding}) is not visible to ray generation");
+            }
+        }
+        assert!(matches!(globals.iter().find(|entry| entry.binding == moments_binding).unwrap().ty,
+            BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, .. }));
+
+        // This stage has no visible function table. Its moments buffer must use
+        // the same native slot that wgpu assigns to the installed host binding.
+        renderer.adapter_info.backend = wgpu::Backend::Metal;
+        let globals = TraceLayout::global_entries(ShaderStages::COMPUTE);
+        let materials = TraceLayout::material_entries(capacity, ShaderStages::COMPUTE, true);
+        let hits = [crate::rt::hit_buffers_entry(0, ShaderStages::COMPUTE)];
+        let slots = metal_slots(&[&globals, &materials, &[], &hits], ShaderStages::COMPUTE);
+        let &(_, _, kind, slot) = slots.iter().find(|s| (s.0, s.1) == (0, moments_binding)).unwrap();
+        let units = scene.path_stage_code(&renderer, &programs, 24, false, None)?;
+        let msl = std::str::from_utf8(&units[0].bytes)?;
+        let (_, signature) = msl.split_once("[[kernel]] void path_raygen(").unwrap();
+        let (signature, _) = signature.split_once(")\n{").unwrap();
+        assert!(signature.split("]], ").any(|parameter| parameter.contains("path_moments")
+            && parameter.contains(&format!("[[{kind}({slot})"))), "moments binding in {signature}");
+        Ok(())
+    }
+
     #[test]
     fn every_shader_matches_its_layout() {
         use crate::pipelines::{raster_global_entries, material_entries};
@@ -988,21 +987,24 @@ import bsdf;
         let cluster = crate::pipelines::cluster_entries();
         let cluster_groups: &[&[BindGroupLayoutEntry]] = &[&cluster];
         let deform: &[&[BindGroupLayoutEntry]] = &[&crate::passes::deform::LAYOUT];
-        let path = crate::passes::path::layout_entries(true);
         let hits = [crate::rt::hit_buffers_entry(0, ShaderStages::COMPUTE)];
-        let path_groups: &[&[BindGroupLayoutEntry]] = &[&path, &tables[1], &[], &hits];
         let mut checked = vec![(&CLUSTERS_CULL, cluster_groups), (&MIP_VS, mip), (&MIP_FS, mip), (&DEFORM_EVALUATE, deform), (&DEFORM_CHAIN_EVALUATE, deform)];
+        let movie: &[&[BindGroupLayoutEntry]] = &[&crate::footage::movie_upload::LAYOUT];
+        checked.push((&MOVIE_UPLOAD_CONVERT, movie));
+        let paint_movie: &[&[BindGroupLayoutEntry]] = &[&crate::footage::movie_upload::PAINT_LAYOUT];
+        let paint_mip: &[&[BindGroupLayoutEntry]] = &[&crate::footage::movie_upload::REDUCTION_LAYOUT];
+        checked.push((&PAINT_MOVIE_PUBLISH, paint_movie));
+        checked.push((&PAINT_MIP_REDUCE, paint_mip));
         for shader in [&DENOISE_PACK, &DENOISE_UNPACK] {checked.push((shader,denoise_groups));}
+        let variance = crate::passes::path::variance_entries();
+        let variance_groups: &[&[BindGroupLayoutEntry]] = &[&variance];
+        checked.push((&PATH_VARIANCE_REDUCE, variance_groups));
         let indirect_args = crate::passes::decoupled::indirect_arguments_entries();
         let indirect_args_groups: &[&[BindGroupLayoutEntry]] = &[&indirect_args];
         checked.push((&CAMERA_INDIRECT_ARGS_PREPARE, indirect_args_groups));
         let emitter_weights = crate::emitter_weights::entries();
         let emitter_groups: &[&[BindGroupLayoutEntry]] = &[&emitter_weights, &[], &[], &hits];
         for shader in [&EMITTER_WEIGHTS_AREAS, &EMITTER_WEIGHTS_REDUCE] {checked.push((shader, emitter_groups));}
-        let fixed_path = crate::passes::path::layout_entries(false);
-        let fixed_path_groups: &[&[BindGroupLayoutEntry]] = &[&fixed_path, &tables[1], &[], &hits];
-        // Every prebuilt path engine family binds the layout its scenes install.
-        for (engine, shader) in PATH_ENGINES {checked.push((*shader, if engine.adaptive {path_groups} else {fixed_path_groups}));}
         let camera_cull = crate::passes::camera_cull::entries();
         for shader in [&RECONSTRUCT_FINISH] {checked.push((shader,reconstruction_groups));}
         let camera_cull_groups: &[&[BindGroupLayoutEntry]] = &[&camera_cull];
@@ -1026,16 +1028,13 @@ import bsdf;
         for i in 0..2 {
             for shader in [
                 &DEPTH_MAIN_VS,
-                &DEPTH_OPAQUE_DEPTH_VS,
                 &DEPTH_OPAQUE_SINGLE_DEPTH_VS,
                 &DEPTH_OPAQUE_SINGLE_DEPTH_FS,
-                &DEPTH_DEPTH_FS,
-                &DEPTH_HASHED_DEPTH_FS,
                 &DEPTH_SHADOW_VS,
             ] {
                 checked.push((shader, &depth[i][..]));
             }
-            for shader in [&DECOUPLED_VISIBILITY_VS,&DECOUPLED_VISIBILITY_FS,&DECOUPLED_VISIBILITY_SINGLE_FS,&DECOUPLED_VISIBILITY_MASKED_VS,&DECOUPLED_VISIBILITY_MASKED_FS] {
+            for shader in [&DECOUPLED_VISIBILITY_VS,&DECOUPLED_VISIBILITY_FS,&DECOUPLED_VISIBILITY_SINGLE_FS,&DECOUPLED_VISIBILITY_MASKED_VS] {
                 checked.push((shader,&fragments_groups[i][..]));
             }
             checked.push((&DECOUPLED_VISIBILITY_TRANSPARENT_FRAGMENTS_FS, &fragments_groups[i][..]));

@@ -27,9 +27,13 @@ escapes and opacity passthrough; light the scene with an environment.
 
 SESSION
 CLI session framing is private. Use SDK Session to retain the GPU, pipelines and scene (vork help sdk).
+A reported GPU loss or GPU timeout ends the session, so quit and restart vork before trying again because repeated attempts can leave a Mac GPU unresponsive.
 Restart the session after changing the compiler, its runtime or helpers, or the media decoder installation.
 Edits through a shared writable mapping become visible to a kept session when the OS updates the file timestamps, which can happen on sync or unmap.
 open accepts a scene path or document; base resolves document-relative files.
+Before the first successful render, open validates and publishes the scene. The first render
+installs its requested profile and delivery. If installation fails, render reports the error
+and the revision stays current. Later opens prepare edits using the last successful delivery.
 Reopen the whole edit; omitted fields reset to defaults, failed opens keep the
 previous revision. Replies identify revision and changed track paths (unnamed
 items by position). Identical scenes report reused; eligible edits report updated

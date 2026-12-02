@@ -50,15 +50,15 @@ pub(crate) fn frame_bindings<const N: usize>(
     let scaled = |w: u32| [w, (u64::from(w) * u64::from(height) / u64::from(width)).max(1) as u32];
     let smaller = largest(width, &|w| w > 0 && fits(scaled(w), samples));
     let mut remedies = Vec::new();
-    if fewer >= vork_scene::Settings::for_level(0, Default::default()).samples {
-        remedies.push("choose --profile std/draft for a lower camera budget".to_owned());
+    if fewer > 0 {
+        remedies.push(format!("request at most {fewer} samples"));
     }
     if smaller > 0 {
         let [w, h] = scaled(smaller);
         remedies.push(format!("reduce the rendered resolution to {w}x{h} or smaller"));
     }
     let advice = if remedies.is_empty() {
-        "use a GPU with larger storage binding and buffer limits; no supported profile budget or resolution fits this allocation".to_owned()
+        "use a GPU with larger storage binding and buffer limits; no sample budget or resolution fits this allocation".to_owned()
     } else {
         remedies.join(", or ")
     };
@@ -81,20 +81,19 @@ pub(crate) fn wait(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors, 
         profile_span!(_profile, "gpu_wait");
     #[cfg(feature = "frame-profile")]
     crate::frame_profile::count("gpu_wait_calls", 1);
+    errors.check()?;
     let target = submission.unwrap_or_else(|| crate::command_finish::Segments::flush(queue));
     loop {
         match device.poll(wgpu::PollType::Wait { submission_index: Some(target.clone()), timeout: Some(LOSS_PROBE) }) {
             Ok(_) => return errors.check(),
             Err(wgpu::PollError::Timeout) => {
+                errors.check()?;
                 crate::command_finish::Segments::flush(queue);
                 #[cfg(test)]
                 WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1));
                 errors.check()?;
             }
-            Err(error) => {
-                errors.check()?;
-                return Err(anyhow::Error::from(error).context(crate::failure::FailureKind::Device));
-            }
+            Err(error) => return errors.poll_failed(error),
         }
     }
 }
@@ -127,7 +126,7 @@ fn creating_failed() -> Option<String> {
     })
 }
 
-type WeakErrors = std::sync::Weak<Mutex<Option<Failure>>>;
+type WeakErrors = std::sync::Weak<DeviceErrors>;
 static DEVICE_ERRORS: Mutex<Vec<(u64, WeakErrors)>> = Mutex::new(Vec::new());
 static LEDGERS: Mutex<Vec<(u64, std::sync::Weak<crate::residency::Ledger>)>> = Mutex::new(Vec::new());
 pub(crate) fn ledger(device: &wgpu::Device) -> Arc<crate::residency::Ledger> {
@@ -139,16 +138,49 @@ pub(crate) fn ledger(device: &wgpu::Device) -> Arc<crate::residency::Ledger> {
     ledgers.push((key, Arc::downgrade(&value)));
     value
 }
+fn device_errors(device: &wgpu::Device) -> Option<Errors> {
+    let key = device_key(device);
+    DEVICE_ERRORS.lock().unwrap().iter().find(|(id, _)| *id == key)
+        .and_then(|(_, weak)| weak.upgrade()).map(Errors)
+}
+
+pub(crate) fn device_health(device: &wgpu::Device) -> vork_encode::gpu_memory::DeviceHealth {
+    device_errors(device).map(|errors| errors.health().clone()).unwrap_or_default()
+}
+
+pub(crate) fn session_loss(device: &wgpu::Device) -> crate::failure::SessionLoss {
+    device_errors(device).map(|errors| errors.health().session.clone()).unwrap_or_default()
+}
+
+/// Record even a diagnostic or reclamation poll whose result the caller discards.
+pub(crate) fn poll(device: &wgpu::Device) -> Result<wgpu::PollStatus, wgpu::PollError> {
+    device.poll(wgpu::PollType::Poll).inspect_err(|error| observe_poll(device, error))
+}
+
+/// Interop and canvas workers can hold the device and queue without a Renderer.
+pub(crate) fn wait_for_device(device: &wgpu::Device, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
+    wait(device, queue, &device_errors(device).unwrap_or_default(), submission)
+}
+
+pub(crate) fn observe_poll(device: &wgpu::Device, error: &wgpu::PollError) {
+    if let wgpu::PollError::DeviceLost(reason, message) = error {
+        if let Some(errors) = device_errors(device) { errors.callback(*reason, message); }
+    }
+}
+
 fn try_allocation<T>(device: &wgpu::Device, _bytes: u64, mut create: impl FnMut() -> T) -> std::result::Result<T, (T, wgpu::Error)> {
     let mut first = true;
     ledger(device).retry(|| {
-        if !first { let _ = device.poll(wgpu::PollType::Poll); }
+        if !first { let _ = poll(device); }
         first = false;
         let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let value = create();
         match pollster::block_on(scope.pop()) {
             None => Ok(value),
-            Some(error) => Err((value, error)),
+            Some(error) => {
+                device_health(device).observe_source(&error);
+                Err((value, error))
+            }
         }
     }, |_| !is_lost(device), || Ok(()))
 }
@@ -158,13 +190,21 @@ fn allocation<T>(device: &wgpu::Device, bytes: u64, create: impl FnMut() -> T) -
         Ok(value) => value,
         Err((value, error)) => {
             creating_failed();
-            let errors = DEVICE_ERRORS.lock().unwrap().iter().find(|(key, _)|*key==device_key(device))
-                .and_then(|(_, failure)|failure.upgrade().map(Errors));
-            if let Some(errors) = errors {errors.record(error);}
+            if let Some(errors) = device_errors(device) { errors.record(error); }
             value
         }
     }
 }
+/// The staging caller decides whether an OOM is fatal or an optional cache miss.
+pub(crate) fn upload_staging(device: &wgpu::Device, size: u64) -> Result<wgpu::Buffer> {
+    try_allocation(device, size, || device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("large upload staging"),
+        size,
+        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    })).map_err(|(_, error)| anyhow::Error::new(error).context("allocating large upload staging"))
+}
+
 /// Optional retention must never turn a successful simulation into an OOM.
 pub(crate) fn optional_buffer(device: &wgpu::Device, desc: &wgpu::BufferDescriptor<'_>) -> Option<wgpu::Buffer> {
     if is_lost(device) {return None;}
@@ -189,39 +229,63 @@ pub(crate) fn retention_buffer(device: &wgpu::Device, desc: &wgpu::BufferDescrip
     if is_lost(device) { return None; }
     let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let value = device.create_buffer(desc);
-    (pollster::block_on(scope.pop()).is_none() && !is_lost(device)).then_some(value)
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        device_health(device).observe_source(&error);
+        return None;
+    }
+    (!is_lost(device)).then_some(value)
 }
 
 pub(crate) fn optional_buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
     let size = (contents.len() as u64).div_ceil(wgpu::COPY_BUFFER_ALIGNMENT)*wgpu::COPY_BUFFER_ALIGNMENT;
-    let buffer = optional_buffer(device, &wgpu::BufferDescriptor {label:Some(label),size,usage,mapped_at_creation:true})?;
-    buffer.get_mapped_range_mut(..).slice(..contents.len()).copy_from_slice(contents);
-    buffer.unmap();
+    let uploads = (contents.len() > crate::upload::CHUNK_BYTES).then(|| crate::upload::Uploads::for_device(device)).flatten();
+    let buffer = optional_buffer(device, &wgpu::BufferDescriptor {
+        label: Some(label), size, usage: if uploads.is_some() {usage | wgpu::BufferUsages::COPY_DST} else {usage},
+        mapped_at_creation: uploads.is_none() && !contents.is_empty(),
+    })?;
+    if let Some(uploads) = uploads {
+        uploads.buffer(&buffer, 0, size as usize, crate::upload::CHUNK_BYTES, |start, view| copy_init_chunk(contents, start, view)).ok()?;
+    } else if !contents.is_empty() {
+        copy_init_chunk(contents, 0, &mut buffer.get_mapped_range_mut(..));
+        buffer.unmap();
+    }
     Some(buffer)
 }
 
 /// Devices that have been lost, by wgpu identity (its id carries an epoch, so
 /// it is never reused). A lost device returns every later resource invalid.
 static LOST: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-fn device_key(device: &wgpu::Device) -> u64 {
+pub(crate) fn device_key(device: &wgpu::Device) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     device.hash(&mut hasher);
     hasher.finish()
 }
 pub(crate) fn is_lost(device: &wgpu::Device) -> bool {
-    LOST.lock().unwrap().contains(&device_key(device))
+    LOST.lock().unwrap().contains(&device_key(device)) || session_loss(device).is_lost()
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Errors(Arc<Mutex<Option<Failure>>>);
+pub(crate) struct Errors(Arc<DeviceErrors>);
+#[derive(Default)]
+struct DeviceErrors {
+    first: Mutex<Option<Failure>>,
+    health: vork_encode::gpu_memory::DeviceHealth,
+}
 struct Failure {
+    lost: bool,
     oom: bool,
     message: String,
 }
 impl Errors {
-    pub(crate) fn install(device: &wgpu::Device) -> Self {
-        let errors = Self::default();
+    fn new(session: crate::failure::SessionLoss) -> Self {
+        Self(Arc::new(DeviceErrors {
+            first: Mutex::default(), health: vork_encode::gpu_memory::DeviceHealth::new(session),
+        }))
+    }
+    pub(crate) fn health(&self) -> &vork_encode::gpu_memory::DeviceHealth { &self.0.health }
+    pub(crate) fn install(device: &wgpu::Device, session: crate::failure::SessionLoss) -> Self {
+        let errors = Self::new(session);
         {
             let mut registry = DEVICE_ERRORS.lock().unwrap();
             registry.retain(|(_, failure)|failure.strong_count()>0);
@@ -235,28 +299,49 @@ impl Errors {
         let key = device_key(device);
         device.set_device_lost_callback(move |reason, message| {
             LOST.lock().unwrap().push(key);
-            lost.lose(&format!("{reason:?} {message}"));
+            lost.callback(reason, &message);
         });
         errors
     }
+    fn callback(&self, reason: wgpu::DeviceLostReason, message: &str) {
+        if reason == wgpu::DeviceLostReason::Destroyed {
+            self.0.first.lock().unwrap().get_or_insert_with(|| Failure {
+                lost: false, oom: false, message: "GPU device lost: explicitly destroyed".into(),
+            });
+            return;
+        }
+        self.record_invalidation(reason, message);
+    }
+
+    fn lose(&self, message: &str) {
+        self.record_invalidation(wgpu::DeviceLostReason::Unknown, message);
+    }
+
     /// The device is gone, so this failure outranks errors it caused; an
     /// out-of-memory failure that preceded it remains the root cause. wgpu
     /// reports a loss synchronously from the call that noticed it, so a
     /// resource being created on this thread is named.
-    fn lose(&self, message: &str) {
+    fn record_invalidation(&self, reason: wgpu::DeviceLostReason, message: &str) {
         let creating = creating_failed();
-        let mut first = self.0.lock().unwrap();
-        if let Some(failure)=first.as_mut().filter(|failure| failure.oom) {
-            failure.message.push_str(&format!("; subsequent device loss: {message}"));
+        let mut first = self.0.first.lock().unwrap();
+        if !self.health().report_loss(reason, message) {
+            first.get_or_insert_with(|| Failure { lost: false, oom: false, message: format!("GPU logical device invalidated: {message}") });
             return;
         }
+        if first.as_ref().is_some_and(|failure| failure.lost) { return; }
         let message = match creating {
             Some(resource) => format!("GPU device lost while creating {resource}: {message}"),
             None => format!("GPU device lost: {message}"),
         };
-        *first = Some(Failure { oom: false, message });
+        if let Some(prior) = first.as_mut().filter(|f| f.oom) {
+            prior.lost = true;
+            prior.message.push_str(&format!("; subsequent device loss: {message}"));
+        } else {
+            *first = Some(Failure { lost: true, oom: false, message });
+        }
     }
     fn record(&self, error: wgpu::Error) {
+        self.health().observe_source(&error);
         let kind = match &error {
             wgpu::Error::OutOfMemory { .. } => "out of memory",
             wgpu::Error::Validation { .. } => "validation error",
@@ -265,35 +350,80 @@ impl Errors {
         let context = creating_failed().map(|a| format!(" creating {a}")).unwrap_or_default();
         // Invalid resources can produce secondary validation errors. Retain the
         // creation failure that caused them, including its requested size.
-        let mut first = self.0.lock().unwrap();
+        let mut first = self.0.first.lock().unwrap();
         let oom = matches!(error, wgpu::Error::OutOfMemory { .. });
         if first.as_ref().is_none_or(|failure| oom && !failure.oom) {
-            let mut message=format!("GPU {kind}{context}: {error}");
+            let detail = if oom {
+                format!("{:#}", anyhow::Error::new(error))
+            } else {
+                error.to_string()
+            };
+            let mut message = format!("GPU {kind}{context}: {detail}");
             if let Some(prior)=first.as_ref() {
                 message.push_str(&format!("; earlier GPU failure: {}",prior.message));
             }
-            *first = Some(Failure { oom, message });
+            let lost = first.as_ref().is_some_and(|failure| failure.lost);
+            *first = Some(Failure { lost, oom, message });
         }
+    }
+    pub(crate) fn record_upload(&self, result: Result<()>) {
+        if let Err(error) = result {
+            let context = creating_failed().map(|resource| format!(" creating {resource}")).unwrap_or_default();
+            let oom = matches!(error.downcast_ref::<wgpu::Error>(), Some(wgpu::Error::OutOfMemory { .. }));
+            self.health().observe_error(&error);
+            let mut first = self.0.first.lock().unwrap();
+            if first.as_ref().is_none_or(|failure| oom && !failure.oom) {
+                *first = Some(Failure {
+                    lost: self.health().session.is_lost(),
+                    oom,
+                    message: format!("GPU upload failed{context}: {error:#}"),
+                });
+            }
+        }
+    }
+
+    /// A diagnostic probe keeps its bounded wait outcome for the shader report,
+    /// but a real poll loss must survive even if the caller discards that report.
+    pub(crate) fn probe(&self, submit: impl FnOnce(), poll: impl FnOnce() -> Result<wgpu::PollStatus, wgpu::PollError>)
+        -> Result<Result<wgpu::PollStatus, wgpu::PollError>>
+    {
+        self.check()?;
+        submit();
+        self.check()?;
+        let result = poll();
+        if let Err(wgpu::PollError::DeviceLost(reason, message)) = &result { self.callback(*reason, message); }
+        self.check()?;
+        Ok(result)
+    }
+    fn poll_failed(&self, error: wgpu::PollError) -> Result<()> {
+        if let wgpu::PollError::DeviceLost(reason, message) = &error {
+            // The callback may have the native command-buffer reason already.
+            // A loss returned by poll is terminal even if the callback has yet to run.
+            self.callback(*reason, message);
+        }
+        self.check()?;
+        Err(anyhow::Error::from(error).context(crate::failure::FailureKind::Device))
     }
     /// A completed map alone does not establish that frame execution succeeded.
-    pub(crate) fn frame_complete(&self, validity: Result<()>) -> Result<()> {
-        if let Err(error) = validity {
-            // The callback can lag successful fence/map results after a reset.
-            // Preserve an existing native failure (especially OOM), and retain
-            // this failure so no successor can publish from the suspect device.
-            self.0.lock().unwrap().get_or_insert_with(|| Failure {
-                oom: false,
-                message: format!("GPU device lost: frame completion could not be verified: {error:#}"),
-            });
-        }
-        self.check().map_err(|error| error.context("frame discarded"))
+    pub(crate) fn frame_complete<T>(&self, validity: Result<T>) -> Result<T> {
+        self.check().map_err(|error| error.context("frame discarded"))?;
+        validity.map_err(|error| {
+            self.lose(&format!("frame completion could not be verified: {error:#}"));
+            self.check().unwrap_err().context("frame discarded")
+        })
     }
     pub(crate) fn check(&self) -> Result<()> {
-        if let Some(error) = self.0.lock().unwrap().as_ref() {
+        if let Some(error) = self.0.first.lock().unwrap().as_ref() {
             let message=error.message.clone();
-            return Err(anyhow::anyhow!(message).context(crate::failure::FailureKind::Device));
+            let cause = anyhow::anyhow!(message);
+            let cause = if error.lost {
+                cause.context(crate::failure::GpuLost)
+            } else if let Err(lost) = self.health().session.check() {
+                lost.context(cause.to_string())
+            } else { cause };
+            return Err(cause.context(crate::failure::FailureKind::Device));
         }
-        Ok(())
+        self.health().session.check().map_err(crate::failure::device)
     }
 }
 
@@ -315,10 +445,24 @@ fn creating<T>(description: String, create: impl FnOnce() -> T) -> T {
 }
 
 pub(crate) fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+    let code_bytes = desc.vertex.module.passthrough_code_bytes()
+        + desc.fragment.as_ref().map_or(0, |fragment| fragment.module.passthrough_code_bytes());
+    let _permit = vork_slang::compile_memory::driver(
+        code_bytes,
+        desc.fragment.as_ref().and_then(|fragment| fragment.entry_point),
+    );
+    let _driver = vork_slang::progress::driver_guard();
+    let _progress = vork_slang::progress::Job::pipeline(desc.label.unwrap_or("pipeline"));
     creating(format!("render pipeline {:?}", desc.label.unwrap_or("unnamed")), || allocation(device, 0, ||device.create_render_pipeline(desc)))
 }
 
 pub(crate) fn compute_pipeline(device: &wgpu::Device, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
+    let _permit = vork_slang::compile_memory::driver(
+        desc.module.passthrough_code_bytes(),
+        desc.entry_point,
+    );
+    let _driver = vork_slang::progress::driver_guard();
+    let _progress = vork_slang::progress::Job::pipeline(desc.label.unwrap_or("pipeline"));
     creating(format!("compute pipeline {:?}", desc.label.unwrap_or("unnamed")), || allocation(device, 0, ||device.create_compute_pipeline(desc)))
 }
 
@@ -355,26 +499,48 @@ pub(crate) fn buffer_init(
     contents: &[u8],
     usage: wgpu::BufferUsages,
 ) -> wgpu::Buffer {
+    let bytes = contents.len().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+    buffer_init_with(device, label, bytes, usage, crate::upload::CHUNK_BYTES, |start, view| {
+        copy_init_chunk(contents, start, view);
+    })
+}
+
+pub(crate) fn copy_init_chunk(contents: &[u8], start: usize, view: &mut wgpu::BufferViewMut) {
+    let len = view.len().min(contents.len() - start);
+    view.slice(..len).copy_from_slice(&contents[start..start + len]);
+    if len < view.len() {
+        let padding = view.len() - len;
+        view.slice(len..).copy_from_slice(&[0; wgpu::COPY_BUFFER_ALIGNMENT as usize][..padding]);
+    }
+}
+
+pub(crate) fn buffer_init_with(
+    device: &wgpu::Device,
+    label: &str,
+    bytes: usize,
+    usage: wgpu::BufferUsages,
+    chunk_bytes: usize,
+    mut fill: impl FnMut(usize, &mut wgpu::BufferViewMut),
+) -> wgpu::Buffer {
     #[cfg(test)] trace_buffer(label);
-    let bytes =
-        (contents.len() as u64).div_ceil(wgpu::COPY_BUFFER_ALIGNMENT) * wgpu::COPY_BUFFER_ALIGNMENT;
+    let uploads = (bytes > chunk_bytes).then(|| crate::upload::Uploads::for_device(device)).flatten();
     creating(format!("buffer {label:?} ({bytes} bytes)"), || {
-        let buffer = allocation(device, bytes, || device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = allocation(device, bytes as u64, || device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: bytes,
-            usage,
-            mapped_at_creation: !contents.is_empty(),
+            size: bytes as u64,
+            usage: if uploads.is_some() {usage | wgpu::BufferUsages::COPY_DST} else {usage},
+            mapped_at_creation: uploads.is_none() && bytes != 0,
         }));
-        // Do not map a failed allocation or a lost device's invalid buffer:
-        // mapping would panic before the renderer can return the GPU error.
+        // A failed allocation or lost device can return an invalid buffer.
         let failed = CREATING.with(|current| current.borrow().as_ref().is_some_and(|r| r.failed))
             || is_lost(device);
-        if !failed && !contents.is_empty() {
-            buffer
-                .get_mapped_range_mut(..)
-                .slice(..contents.len())
-                .copy_from_slice(contents);
-            buffer.unmap();
+        if !failed && bytes != 0 {
+            if let Some(uploads) = uploads {
+                uploads.initialize(&buffer, bytes, chunk_bytes, fill);
+            } else {
+                fill(0, &mut buffer.get_mapped_range_mut(..));
+                buffer.unmap();
+            }
         }
         buffer
     })
@@ -524,6 +690,7 @@ mod tests {
         );
         assert!(!message.contains("secondary"), "{message}");
         errors.lose("Metal native fault 0x42");
+        assert!(errors.check().unwrap_err().is::<crate::failure::GpuLost>());
         let combined=format!("{:#}",errors.check().unwrap_err());
         assert!(combined.contains("GPU out of memory") && combined.contains("Metal native fault 0x42"), "{combined}");
     }
@@ -548,10 +715,87 @@ mod tests {
         let errors = Errors::default();
         errors.frame_complete(Ok(())).unwrap();
         errors.lose("simulated delayed driver reset");
-        let error = errors.frame_complete(Err(anyhow::anyhow!("secondary invalid timestamp"))).unwrap_err();
+        let error = errors.frame_complete::<()>(Err(anyhow::anyhow!("secondary invalid timestamp"))).unwrap_err();
         assert_eq!(crate::failure::exit_code(&error), 4);
         let message = format!("{error:#}");
         assert!(message.contains("simulated delayed driver reset") && message.contains("frame discarded"), "{message}");
+    }
+
+    #[test]
+    fn reported_loss_is_terminal_with_or_without_the_callback() {
+        const TIMEOUT: &str = "Caused GPU Timeout Error (kIOGPUCommandBufferCallbackErrorTimeout)";
+        for callback in [false, true] {
+            let errors = Errors::default();
+            if callback { errors.lose(TIMEOUT); }
+            let reason = if callback { wgpu::DeviceLostReason::Parent } else { wgpu::DeviceLostReason::Unknown };
+            let poll = errors.poll_failed(wgpu::PollError::DeviceLost(reason, TIMEOUT.into())).unwrap_err();
+            for error in [poll, errors.check().unwrap_err()] {
+                assert!(error.is::<crate::failure::GpuLost>());
+                assert_eq!(crate::failure::exit_code(&error), 4);
+                assert!(format!("{error:#}").contains(TIMEOUT));
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostic_probe_records_poll_loss_before_another_submission() {
+        let session = crate::failure::SessionLoss::default();
+        let errors = Errors::new(session.clone());
+        let error = errors.probe(|| {}, || Err(wgpu::PollError::DeviceLost(wgpu::DeviceLostReason::Unknown, "injected probe loss".into()))).unwrap_err();
+        assert!(error.is::<crate::failure::GpuLost>());
+        drop(errors);
+        let successor = Errors::new(session);
+        assert!(successor.probe(|| panic!("probe submitted after loss"), || unreachable!()).is_err());
+    }
+
+    #[test]
+    fn teardown_callback_survives_renderer_replacement_and_early_return() {
+        let session = crate::failure::SessionLoss::default();
+        let device = Errors::new(session.clone());
+        let callback = device.clone();
+        drop(device);
+        callback.callback(wgpu::DeviceLostReason::Unknown, "Timed out draining the GPU queue during teardown");
+        drop(callback);
+        let error = crate::failure::after_gpu(&session, Err::<(), _>(anyhow::anyhow!("unrelated request error"))).unwrap_err();
+        assert!(error.is::<crate::failure::GpuLost>());
+        assert!(format!("{error:#}").contains("during teardown"));
+        assert!(Errors::new(session).check().is_err());
+    }
+
+    #[test]
+    fn fence_oom_invalidates_only_the_logical_device() {
+        let session = crate::failure::SessionLoss::default();
+        let device = Errors::new(session.clone());
+        device.callback(wgpu::DeviceLostReason::OutOfMemory, "Out of memory");
+        for reason in [wgpu::DeviceLostReason::OutOfMemory, wgpu::DeviceLostReason::Parent] {
+            let error = device.poll_failed(wgpu::PollError::DeviceLost(reason, "driver detail".into())).unwrap_err();
+            assert!(!error.is::<crate::failure::GpuLost>());
+        }
+        let replacement = Errors::new(session);
+        replacement.check().unwrap();
+        replacement.callback(wgpu::DeviceLostReason::Parent, "Parent device is lost");
+        assert!(replacement.check().unwrap_err().is::<crate::failure::GpuLost>());
+    }
+
+    #[test]
+    fn metal_completion_retains_its_code_through_callback_and_poll() {
+        for callback in [false, true] {
+            for (code, terminal) in [(8, false), (2, true), (11, true)] {
+                let device = Errors::default();
+                let reason = wgpu::DeviceLostReason::MetalCommandBuffer(code);
+                let detail = "driver-localized description with a buffer label";
+                let poll_reason = if callback {
+                    device.callback(reason, detail);
+                    wgpu::DeviceLostReason::Parent
+                } else {
+                    reason
+                };
+                let error = device.poll_failed(wgpu::PollError::DeviceLost(poll_reason, detail.into())).unwrap_err();
+                assert_eq!(error.is::<crate::failure::GpuLost>(), terminal);
+                assert_eq!(device.health().session.is_lost(), terminal);
+                assert!(device.health().check().is_err());
+            }
+        }
     }
 
     #[test]
@@ -578,6 +822,7 @@ mod tests {
         errors.record(wgpu::Error::OutOfMemory {
             source: Box::new(std::io::Error::other("later allocation failure")),
         });
+        assert!(errors.check().unwrap_err().is::<crate::failure::GpuLost>());
         let combined=format!("{:#}",errors.check().unwrap_err());
         assert!(combined.contains("GPU out of memory") && combined.contains("native command fault 0x42"), "{combined}");
     }

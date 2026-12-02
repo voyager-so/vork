@@ -13,3 +13,4 @@ serde_json = "1"
 
 [build-dependencies]
 naga = { version = "29", features = ["wgsl-in"] }
+serde_json = "1"

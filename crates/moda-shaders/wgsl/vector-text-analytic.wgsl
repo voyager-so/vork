@@ -7,7 +7,7 @@ struct VectorPlacement {
 @group(0) @binding(4) var<storage, read> placements: array<VectorPlacement>;
 
 struct DrawUniforms {
-  placement: u32,
+  placement: u32, inputs: u32, clock: u32, site: u32,
   color: vec4<f32>,
   params: vec4<f32>,   // x=zDepth, y=opacity, z=blur(px), w=stroke(px) — z/w solid analytic only
   pageClip: vec4<f32>, // x, y, w, h in world space
@@ -34,6 +34,7 @@ fn vectorWarpLocal(draw: DrawUniforms, local: vec2<f32>) -> vec3<f32> {
   return vec3<f32>(dot(draw.distort0.xyz, p), dot(draw.distort1.xyz, p), dot(draw.distort2.xyz, p));
 }
 // #include "frame-uniform.wgsl"
+// #include "text-output.wgsl"
 // #include "rect-clip.wgsl"
 @group(0) @binding(1) var<storage, read> draws: array<DrawUniforms>;
 // Quadratic outline segments: 3 control points per curve, em units (y-down, pen origin).
@@ -45,6 +46,7 @@ struct VSOut {
   @location(1) em: vec2<f32>,
   @location(2) @interpolate(flat) curveRange: vec2<u32>, // firstCurve, curveCount
   @location(3) @interpolate(flat) fontSizePx: f32,
+  // TEXT_PAINT_VARYINGS
   @location(5) @interpolate(flat) operation: u32,
   @location(4) @interpolate(flat) glyphOpacity: f32, // KineticText per-glyph opacity
 };
@@ -64,6 +66,7 @@ struct VSOut {
   @location(6) glyphOff: vec2<f32>,    // KineticText per-glyph px offset
   @location(7) glyphOpacity: f32,      // KineticText per-glyph opacity
   @location(8) localAaPx: f32,
+  // TEXT_PAINT_ATTRIBUTES
 ) -> VSOut {
   let operation = vertexIndex / 6u;
   let draw = draws[operation];
@@ -86,6 +89,7 @@ struct VSOut {
   o.pos.z = draw.params.x * h.z; // hardware divide restores params.x
   o.clip = projectRectClip(draw.pageClip);
   o.em = vertex.em;
+  // TEXT_PAINT_VERTEX
   o.curveRange = curveRange;
   o.fontSizePx = fontSizePx;
   o.glyphOpacity = glyphOpacity;
@@ -239,15 +243,12 @@ fn vectorNearestEdgeIsInterior(first: u32, count: u32, em: vec2<f32>, nearest: V
   return abs(wa) > 0.5 && abs(wb) > 0.5;
 }
 
-@fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+fn glyphAlpha(in: VSOut) -> f32 {
   let draw = draws[in.operation];
   // Pixel footprint in em units (derivatives must be computed before any discard).
   let footprint = max(fwidth(in.em), vec2<f32>(1e-6));
   let invDiameter = 1.0 / footprint;
 
-  if (outsideRectClip(in.pos.xy, in.clip)) {
-    discard;
-  }
 
   let coverage = vectorGlyphCoverage(in.curveRange.x, in.curveRange.y, in.em, invDiameter);
 
@@ -295,6 +296,12 @@ fn vectorNearestEdgeIsInterior(first: u32, count: u32, em: vec2<f32>, nearest: V
   // KineticText: per-glyph opacity multiplies coverage on the fill AND
   // every effect pass (shadow/stroke/glow/echo re-emit the glyph carrying it), so
   // a glyph at opacity 0 contributes zero everywhere. Exactly 1.0 for static text.
+  return alpha;
+}
+@fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+  let draw = draws[in.operation];
+  let alpha = glyphAlpha(in);
+  if (outsideRectClip(in.pos.xy, in.clip)) { discard; }
   let finalAlpha = draw.color.a * draw.params.y * in.glyphOpacity * alpha;
-  return vec4<f32>(workingRgb(draw.color.rgb), finalAlpha);
+  return nativeTextOutput(workingRgb(draw.color.rgb), finalAlpha);
 }

@@ -89,10 +89,10 @@ test('Session keeps its listener count flat over a long request sequence', async
    const counts=new Set();
    for (let i=0;i<100;i++) {
      try { await s.render({out:i%2?'x.jpg':'a.png'}); } catch (e) { if (!/unrecognized extension/.test(e.message)) throw e; }
-     counts.add(child.listenerCount('error')+'/'+child.listenerCount('exit'));
+     counts.add(child.listenerCount('error')+'/'+child.listenerCount('close'));
    }
    await s.close();
-   console.log(JSON.stringify({counts:[...counts],warnings,errorListeners:child.listenerCount('error'),exitListeners:child.listenerCount('exit')}));`;
+   console.log(JSON.stringify({counts:[...counts],warnings,errorListeners:child.listenerCount('error'),exitListeners:child.listenerCount('close')}));`;
   const output=execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,VORK_BIN:executable,VORK_ARGS_CAPTURE:capture},encoding:'utf8'});
   const result=JSON.parse(output.trim().split('\n').at(-1));
   assert.deepEqual(result.counts,['1/0']);
@@ -158,5 +158,30 @@ test('A queued Session request sends the values its arguments had at the call', 
   assert.deepEqual(requests[4].questions,[{kind:'kept'}]);
   // A request that cannot be serialised is refused at the call and uses no id.
   assert.deepEqual(requests.map(r=>r.id),[1,2,3,4,5,6,7]);
+ } finally { await rm(directory,{recursive:true,force:true}); }
+});
+
+test('Session retains the terminal reply for queued and later requests', async () => {
+ const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-session-loss-'));
+ try {
+  const executable = join(directory, 'vork');
+  writeExecutable(executable, `#!/usr/bin/env node
+process.stdin.once('data', () => {
+  const reply = {id:1, ok:false, kind:'device', error:'injected frame timeout', terminal_error:'the GPU was lost; restart the session'};
+  process.stdout.write(JSON.stringify(reply)+'\\n', () => process.exit(4));
+});
+`, {mode:0o700});
+  const module = new URL('../dist/index.js', import.meta.url).href;
+  const source = `import {Session} from ${JSON.stringify(module)};
+   const s = new Session();
+   const errors = await Promise.allSettled([s.render({out:'first.png'}), s.open('queued.json')]);
+   const [later] = await Promise.allSettled([s.open('later.json')]);
+   await s.close();
+   console.log(JSON.stringify([...errors,later].map(e => e.reason.message)));`;
+  const output = execFileSync(process.execPath, ['--input-type=module','-e',source], {
+    env:{...process.env,VORK_BIN:executable}, encoding:'utf8', timeout:10000
+  });
+  const restart = 'device: the GPU was lost; restart the session';
+  assert.deepEqual(JSON.parse(output.trim()), ['device: injected frame timeout', restart, restart]);
  } finally { await rm(directory,{recursive:true,force:true}); }
 });

@@ -3,6 +3,12 @@ image.color_space overrides embedded colour tags. Untagged Radiance HDR (.hdr)
 and OpenEXR (.exr) use Linear Rec.709. Untagged PNG and TIFF use sRGB at both
 8 and 16 bits, and untagged JPEG uses sRGB. IES stores linear intensity.
 Use Non-Color for data.
+To tile, scale and rotate a texture, set wrap_s and wrap_t to repeat and
+transform UVs and both UV derivatives in a surface program. Pass them to
+std.texture's texture_footprint and sample with texture_sample. For a rotated
+Non-Color normal map, use texture_normal with derived=true to rebuild its
+tangent frame from the transformed derivatives.
+  vork render examples/recipes/texture-transform.json --profile std/path --out textures.png
 Canvas PQ/HLG footage maps to SDR (100-nit nominal white) via FFmpeg’s clip tone map
 in linear light before working-space conversion; requires zscale and tonemap. Other tagged HDR images and unsupported
 wide-gamut footage need explicit color_space.
@@ -17,6 +23,9 @@ Sound: vork help render.
 <!-- all -->
 image.file supports .mov/.mp4/.mkv/.webm (install ffmpeg and ffprobe), or %d/%04d
 frame patterns. VP8/VP9 alpha uses FFmpeg libvpx.
+<!-- generated-limits:start -->
+A footage sequence field accepts a padding width of up to 20 digits.
+<!-- generated-limits:end -->
 Animate image.time (seconds into clip) at ["images",name,"time"]; default node
 clock or scene time without one. Canvas fills and strokes use ordinary image binding.
 Sequence time zero is the first file. Sequences use render.fps unless the first EXR supplies

@@ -1,7 +1,37 @@
+import re
 import unittest
 from typing import get_args, get_type_hints, is_typeddict
+import vork
 from vork import std, _render_arguments as render_arguments
 import vork.types as types
+
+
+class TextPaintRename(unittest.TestCase):
+    message = 'TextPaint was renamed to Paint in vork 0.7.0; use Paint'
+
+    def test_old_types_import_names_replacement(self):
+        with self.assertRaisesRegex(ImportError, f'^{re.escape(self.message)}$'):
+            from vork.types import TextPaint
+
+    def test_old_types_attribute_names_replacement(self):
+        with self.assertRaisesRegex(ImportError, f'^{re.escape(self.message)}$'):
+            types.TextPaint
+
+    def test_old_types_attribute_probes_name_replacement(self):
+        with self.assertRaisesRegex(ImportError, f'^{re.escape(self.message)}$'):
+            hasattr(types, "TextPaint")
+        with self.assertRaisesRegex(ImportError, f'^{re.escape(self.message)}$'):
+            getattr(types, "TextPaint", None)
+
+    def test_package_import_reports_missing_export(self):
+        with self.assertRaisesRegex(ImportError, "^cannot import name 'TextPaint' from 'vork'"):
+            from vork import TextPaint
+
+    def test_other_missing_attributes_raise_attribute_error(self):
+        with self.assertRaises(AttributeError):
+            vork.TextPaint
+        with self.assertRaises(AttributeError):
+            types.MissingPaint
 
 
 class GeneratedTypes(unittest.TestCase):

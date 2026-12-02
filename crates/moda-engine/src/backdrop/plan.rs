@@ -1365,8 +1365,7 @@ fn backdrop_split_for(
             bounds: [0.0; 4],
             positions: verts,
             fill_dropped: None,
-            stroke_dropped: None,
-            stroke_uv: Vec::new(),
+            ..Default::default()
         })
     };
 

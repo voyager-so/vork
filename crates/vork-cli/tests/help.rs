@@ -12,6 +12,35 @@ fn help_args(args: &[&str]) -> String {
 fn help(topic: &str) -> String { help_args(&[topic]) }
 
 #[test]
+fn unknown_canvas_terms_point_to_existing_help() {
+    for (topic, destinations) in [
+        ("canvas", &["composition", "nodes"][..]),
+        ("mask", &["field node.mask"]),
+        ("clip", &["field node.clip-path"]),
+        ("effect", &["field node.filter", "compositor"]),
+        ("filter", &["field node.filter"]),
+        ("blend", &["field node.mix-blend-mode"]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vork"))
+            .args(["help", topic])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{topic}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for destination in destinations {
+            assert!(stderr.contains(&format!("`vork help {destination}`")), "{stderr}");
+            help_args(&destination.split_whitespace().collect::<Vec<_>>());
+        }
+    }
+    for topic in ["paint", "compositor"] {
+        let page = help(topic);
+        assert!(page.lines().any(|line| {
+            ["vork help std --all", "std/bloom", "std.procedurals"].iter().all(|term| line.contains(term))
+        }), "{topic} is missing the std pointer");
+    }
+}
+
+#[test]
 fn primitive_and_object_topics_resolve_generated_fields() {
     for topic in ["text", "path", "composition", "camera", "mesh", "light", "asset"] {
         let fields = help_args(&["field", topic]);
@@ -87,6 +116,7 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
     }
     assert!(std_all.contains("vork std expand - < scene.json > expanded.json"));
     assert!(std_all.contains("Expansion does not validate the whole scene"));
+    assert!(std_all.contains("Image references are relative to the working directory by default. Pass an existing scene_dir for a scene saved elsewhere."));
     assert!(!root.contains("rounded_box:"));
     let command_help = Command::new(env!("CARGO_BIN_EXE_vork")).args(["std", "--help"]).output().unwrap();
     assert!(command_help.status.success());
@@ -101,6 +131,9 @@ fn help_routes_concepts_fields_and_diagnostics_without_losing_the_schema() {
 fn field_and_program_routes_and_topic_suggestions() {
     assert!(help_args(&["field", "node.target"]).contains("aims -Z"));
     assert!(help_args(&["field", "settings.seed"]).contains("u32"));
+    let geometry = help_args(&["field", "geometry"]);
+    assert!(geometry.contains("geometry.material_ranges.start: u32; first index offset, a multiple of 3"));
+    assert!(geometry.contains("geometry.material_ranges.count: u32; number of indices, a multiple of 3"));
     for path in ["program.bindings", "mesh.instances.attributes"] {
         assert!(help_args(&["field", path]).contains("JSON shape: {name: string|Buffer object}"));
     }
@@ -410,7 +443,7 @@ fn deferred_help_contracts_are_explicit_on_public_routes() {
     for contract in ["full width", "full height", "width/height", "Horizontal", "Vertical", "Auto", "scene bounds"] {
         assert!(cameras.contains(contract), "camera help lost {contract}");
     }
-    assert!(help("outputs").contains("EXR stills also require %06d"));
+    assert!(help("outputs").contains("EXR stills require %06d"));
     assert!(help("profiles").contains("unchanged evaluated scene inputs, frame identity, render settings and backend"));
     assert!(help("sdk").contains("Regenerate SDK-written scenes with the matching SDK after upgrading."));
 }
@@ -442,6 +475,17 @@ fn path_stroke_shape_includes_supported_image_paint() {
     for field in ["node.stroke (path)", "node.fill (path)"] {
         let paint = help_args(&["field", field]);
         assert!(paint.contains("ImagePaint object"), "{paint}");
+    }
+}
+
+#[test]
+fn fill_help_lists_image_fit_options() {
+    let fill = help_args(&["field", "node.fill"]);
+    for kind in ["path", "text"] {
+        assert!(fill.lines().any(|line| {
+            line.starts_with(&format!("node.fill ({kind}):"))
+                && line.contains("fit: contain|cover|fill|none|null")
+        }), "{fill}");
     }
 }
 

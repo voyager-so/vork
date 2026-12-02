@@ -1,5 +1,6 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
+#include "../../../vork-encode/native/gpu_status.h"
 
 @interface VorkConversion : NSObject {
 @public
@@ -54,9 +55,14 @@ void *vork_conversion_frame(void *ptr, CVPixelBufferRef pixels, int matrix) {
             [encoder setBytes:&matrix length:sizeof(matrix) atIndex:0];
             [encoder dispatchThreadgroups:MTLSizeMake((w/2+15)/16,(h+15)/16,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
             [encoder endEncoding];
+            if (vork_gpu_stopped()) { result = nil; goto done; }
             [buffer commit];
             [buffer waitUntilCompleted];
-            if (buffer.status != MTLCommandBufferStatusCompleted) result = nil;
+            if (buffer.status != MTLCommandBufferStatusCompleted) {
+                if ([buffer.error.domain isEqualToString:MTLCommandBufferErrorDomain])
+                    vork_gpu_report(VORK_METAL, buffer.error.code);
+                result = nil;
+            }
         }
 done:
         for (unsigned i = 0; i < 2; i++) if (planes[i]) CFRelease(planes[i]);

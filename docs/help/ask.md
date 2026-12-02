@@ -15,4 +15,10 @@ audio names a subtree; window [start,end) seconds required; at offsets it
 JSON; requires one at time.
 read loudness: rms, peak, rms_dbfs, peak_dbfs (silence: null dBFS; no LUFS/true peak).
 read spectrum: Hann-windowed mono average; magnitudes and frequency_step in Hz.
+<!-- generated-limits:start -->
 Spectrum window: 4..65536 power-of-two samples at 48000 Hz.
+<!-- generated-limits:end -->
+
+Inside a composited canvas group, path length and text size use the child's local
+geometry. Transform includes the group's placement. Bounds and screen that depend
+on a group compositor report its name because its shader can move or replace pixels.

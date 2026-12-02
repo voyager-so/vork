@@ -705,6 +705,9 @@ pub struct BindGroupLayoutDescriptor<'a> {
     ///
     /// This will show up in graphics debuggers for easy identification.
     pub label: Label<'a>,
+    /// Allocate only populated descriptors for the trailing texture array when supported.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub variable_texture_count: bool,
     /// Array of entries in this BindGroupLayout
     pub entries: Cow<'a, [wgt::BindGroupLayoutEntry]>,
 }

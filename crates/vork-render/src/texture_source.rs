@@ -68,6 +68,12 @@ pub(crate) enum TextureSource {
 impl TextureSource {
     /// Render images are rendered again every frame; file images never change.
     pub(crate) fn changes_between_frames(&self) -> bool { matches!(self, Self::Render(_) | Self::Media {..} | Self::Canvas(_)) }
+    /// These file decoders produce integer channels. Texture preparation normalizes
+    /// their alpha, and the sampling and colour conversion paths preserve its range.
+    pub(crate) fn has_unit_alpha(&self) -> bool {
+        matches!(self, Self::File(path)
+            if matches!(file_format(path), Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg)))
+    }
     pub(crate) fn scene(name: &str, image: &vork_scene::v2::Image) -> Self {
         if image.picture_of.is_some() { return Self::Canvas(name.into()); }
         match &image.render {
@@ -81,6 +87,10 @@ impl TextureSource {
     }
 }
 
+fn file_format(path: &std::path::Path) -> image::ImageResult<image::ImageFormat> {
+    image::ImageFormat::from_path(path)
+}
+
 /// Decode an image file at its native precision: 8/16-bit integer or 32-bit float
 /// channels (PNG, JPEG, TIFF, Radiance HDR, OpenEXR), or IES photometry. Material,
 /// program and environment images share this one decoder.
@@ -92,7 +102,7 @@ pub(crate) fn decode(
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies")) {
         return crate::ies::decode(bytes);
     }
-    decode_format(image::ImageFormat::from_path(path)?, bytes, max_side)
+    decode_format(file_format(path)?, bytes, max_side)
 }
 
 /// Decode colour into `destination`, the encoding the caller uploads: any of the working spaces. Explicit
@@ -130,15 +140,74 @@ pub(crate) fn decode_light(
 ) -> anyhow::Result<image::DynamicImage> {
     crate::failure::contain("the colour decoder", || decode_color_impl(path,bytes,max_side,explicit,destination,true)).map(|(image,_)|image)
 }
-/// Decode an upright still for canvas paint. The pattern owner keeps the
+/// Decode an upright still or numbered frame for canvas paint. The pattern owner keeps the
 /// association and sizing policy, including straight texels for float canvases.
-pub(crate) fn decode_canvas_still(
-    path: &std::path::Path, bytes: &[u8], explicit: Option<vork_scene::v2::ColorSpace>,
+pub(crate) fn decode_canvas_paint(
+    path: &std::path::Path, bytes: &[u8], max_side: u32, explicit: Option<vork_scene::v2::ColorSpace>,
+) -> anyhow::Result<image::DynamicImage> {
+    decode_canvas(path, bytes, max_side, explicit, vork_scene::v2::WorkingColorSpace::Srgb, RasterColor::CanvasPaint)
+}
+
+/// Canvas compositor textures use the canvas raster policy with floating-point working colour.
+pub(crate) fn decode_canvas_graph(
+    path: &std::path::Path,
+    bytes: &[u8],
+    max_side: u32,
+    explicit: Option<vork_scene::v2::ColorSpace>,
+    destination: vork_scene::v2::WorkingColorSpace,
+) -> anyhow::Result<image::DynamicImage> {
+    decode_canvas(path, bytes, max_side, explicit, destination, RasterColor::CanvasGraph)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RasterColor {
+    Native,
+    CanvasPaint,
+    CanvasGraph,
+}
+
+fn decode_canvas(
+    path: &std::path::Path,
+    bytes: &[u8],
+    max_side: u32,
+    explicit: Option<vork_scene::v2::ColorSpace>,
+    destination: vork_scene::v2::WorkingColorSpace,
+    color: RasterColor,
 ) -> anyhow::Result<image::DynamicImage> {
     crate::failure::contain("the colour decoder", || {
-        let (decoded, description) = prepare(path, bytes, u32::MAX, explicit.is_none(), true)?;
-        convert_described(decoded, description, explicit, vork_scene::v2::WorkingColorSpace::Srgb, true)
+        let (decoded, description) = prepare(path, bytes, max_side, explicit.is_none(), color)?;
+        convert_described(decoded, description, explicit, destination, color)
     })
+}
+
+/// An upright canvas image in the paint's working encoding. PNG and JPEG use
+/// the ordinary canvas decoder, including its embedded profile and orientation.
+/// High precision inputs retain the compositor decoder's associated EXR values.
+/// One upright file revision can supply the browser-style paint and the deep
+/// material interpretation. Retain the source samples and their description.
+pub(crate) struct PaintRaster {
+    pixels: image::DynamicImage,
+    description: Description,
+}
+
+impl PaintRaster {
+    pub(crate) fn read(path: &std::path::Path, bytes: &[u8], describe: bool, limit: u32) -> anyhow::Result<Self> {
+        crate::failure::contain("the colour decoder", || {
+            let (pixels, description) = prepare(path, bytes, limit, describe, RasterColor::CanvasGraph)?;
+            Ok(Self { pixels, description })
+        })
+    }
+
+    pub(crate) fn material(&self, explicit: Option<vork_scene::v2::ColorSpace>, destination: vork_scene::v2::WorkingColorSpace) -> anyhow::Result<(image::DynamicImage,bool)> {
+        let associated = self.description.format == Some(image::ImageFormat::OpenExr);
+        let image = convert_described(self.pixels.clone(), self.description.clone(), explicit, destination, RasterColor::CanvasGraph)
+            .map_err(|error| if explicit.is_some() || error.is::<DeclaredColour>() { error } else { declared_colour(error) })?;
+        Ok((image, associated))
+    }
+
+    pub(crate) fn direct(&self, explicit: Option<vork_scene::v2::ColorSpace>) -> anyhow::Result<image::DynamicImage> {
+        convert_described(self.pixels.clone(), self.description.clone(), explicit, vork_scene::v2::WorkingColorSpace::Srgb, RasterColor::CanvasPaint)
+    }
 }
 
 /// Whether a float image has a colour sample that is not light: negative, or not finite.
@@ -165,7 +234,7 @@ pub(crate) fn limit_to_gamut(image: image::DynamicImage) -> image::DynamicImage 
     image::DynamicImage::ImageRgba32F(pixels)
 }
 /// What a file says about its own colour, as its format holds it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Description {
     /// The decoder's format, absent for IES photometry.
     format: Option<image::ImageFormat>,
@@ -180,6 +249,7 @@ struct Description {
     gamma: Option<f32>,
 }
 
+#[derive(Clone)]
 enum Chromaticities {
     Png(png::SourceChromaticities),
     /// CIE xy of red, green, blue and white.
@@ -210,17 +280,17 @@ fn usable_png_chromaticities(points: [(png::ScaledFloat, png::ScaledFloat); 4]) 
 /// the ICC profile and the pixels. The image crate's decoders do not expose a PNG's colour chunks or an EXR's
 /// attributes, so those come from one read of the format's header, which also bounds an EXR's data windows;
 /// it stands where the dimensions-only decoder of `bounded` stands for other callers.
-fn prepare(path: &std::path::Path, bytes: &[u8], max_side: u32, describe: bool, canvas: bool) -> anyhow::Result<(image::DynamicImage, Description)> {
+fn prepare(path: &std::path::Path, bytes: &[u8], max_side: u32, describe: bool, color: RasterColor) -> anyhow::Result<(image::DynamicImage, Description)> {
     use image::ImageDecoder;
     use vork_scene::v2::WorkingColorSpace as S;
-    let mut description = Description::default();
-    if !canvas && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies")) {
-        return Ok((crate::ies::decode(bytes)?, description));
+    let canvas = color != RasterColor::Native;
+    let paint = color == RasterColor::CanvasPaint;
+    let format = if canvas { image::guess_format(bytes) } else { file_format(path) };
+    if !paint && format.is_err() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies")) {
+        return Ok((crate::ies::decode(bytes)?, Description::default()));
     }
-    // Canvas sources have already been admitted as PNG or JPEG, and their store key may be a
-    // canonical path whose extension differs from the authored path.
-    let format = if canvas { image::guess_format(bytes)? } else { image::ImageFormat::from_path(path)? };
-    description.format = Some(format);
+    let format = format?;
+    let mut description = Description { format: Some(format), ..Default::default() };
     if format == image::ImageFormat::OpenExr {
         // The EXR decoder allocates each part's data window, which a header may place far outside the image
         // it displays.
@@ -274,7 +344,7 @@ fn prepare(path: &std::path::Path, bytes: &[u8], max_side: u32, describe: bool, 
     }
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     // As `bounded`: sides are checked on the decoder's header below, before any pixel is decoded.
-    if !canvas { reader.no_limits(); }
+    if !paint { reader.no_limits(); }
     let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     side(max_side, "image", width as usize, height as usize)?;
@@ -287,14 +357,14 @@ fn prepare(path: &std::path::Path, bytes: &[u8], max_side: u32, describe: bool, 
     Ok((decoded, description))
 }
 fn decode_color_impl(path:&std::path::Path,bytes:&[u8],max_side:u32,explicit:Option<vork_scene::v2::ColorSpace>,destination:vork_scene::v2::WorkingColorSpace,light:bool) -> anyhow::Result<(image::DynamicImage, image::ColorType)> {
-    let (decoded, description) = prepare(path, bytes, max_side, explicit.is_none(), false)?;
+    let (decoded, description) = prepare(path, bytes, max_side, explicit.is_none(), RasterColor::Native)?;
     let stored = decoded.color();
     // Light is finite and not negative. The file's own samples are judged here, as stored, before a conversion
     // can hide them; what conversion then carries outside the gamut is limited to it.
     let light = light && explicit != Some(vork_scene::v2::ColorSpace::NonColor);
     anyhow::ensure!(!(light && not_light(&decoded)), "the image has negative or non-finite colour samples; environment radiance must be finite and nonnegative");
     // Without a declaration the pixels are decoded by now: what fails here is the reading of the file's description.
-    let image = convert_described(decoded, description, explicit, destination, false)
+    let image = convert_described(decoded, description, explicit, destination, RasterColor::Native)
         .map_err(|error| if explicit.is_some() || error.is::<DeclaredColour>() {error} else {declared_colour(format!("the image's colour description is not usable ({error:#})"))})?;
     Ok((if light {limit_to_gamut(image)} else {image}, stored))
 }
@@ -329,14 +399,16 @@ fn icc_is_srgb(profile: &moxcms::ColorProfile) -> bool {
         && srgb(&profile.red_trc) && srgb(&profile.green_trc) && srgb(&profile.blue_trc)
 }
 /// The stored image converted into the upload encoding by what describes it: the declaration, else the file.
-fn convert_described(decoded:image::DynamicImage,description:Description,explicit:Option<vork_scene::v2::ColorSpace>,destination:vork_scene::v2::WorkingColorSpace,canvas:bool) -> anyhow::Result<image::DynamicImage> {
+fn convert_described(decoded:image::DynamicImage,description:Description,explicit:Option<vork_scene::v2::ColorSpace>,destination:vork_scene::v2::WorkingColorSpace,color:RasterColor) -> anyhow::Result<image::DynamicImage> {
     use vork_scene::v2::WorkingColorSpace as S;
+    let paint = color == RasterColor::CanvasPaint;
+    let canvas = color != RasterColor::Native;
     // EXR pixels are stored associated, and stay so.
     let associated = description.format == Some(image::ImageFormat::OpenExr);
     let convert = |image,source: S,destination| {
-        if canvas {
+        if paint {
             let conversion = source.conversion(destination);
-            if conversion.is_identity() { image } else { map_straight_rgba8(image, |rgb| conversion.apply(rgb)) }
+            if conversion.is_identity() { image } else { image::DynamicImage::ImageRgba8(map_straight_rgba8(std::borrow::Cow::Owned(image), |rgb| conversion.apply(rgb))) }
         } else {
             convert_associated_image(image,source,destination,associated)
         }
@@ -356,7 +428,7 @@ fn convert_described(decoded:image::DynamicImage,description:Description,explici
     let Description {named: source, icc: profile, srgb: tagged_srgb, chromaticities, gamma, ..} = description;
     if let Some(source) = source {return Ok(convert(decoded,source,destination));}
     if let Some(icc) = profile {
-        if canvas {
+        if paint {
             let source = decoded.color();
             let mut pixels = decoded.into_rgba8();
             // Canvas paints have always accepted an unusable profile as stored
@@ -364,35 +436,12 @@ fn convert_described(decoded:image::DynamicImage,description:Description,explici
             let _ = moda_assets::decode::apply_icc_to_srgb(pixels.as_mut(), &icc, source);
             return Ok(image::DynamicImage::ImageRgba8(pixels));
         }
-        use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
-        let profile = ColorProfile::new_from_slice(&icc)?;
-        if !matches!(profile.color_space,DataColorSpace::Rgb|DataColorSpace::Gray) {
-            return Err(declared_colour("the image's ICC profile is not RGB or grey (CMYK, for one), which is not read"));
-        }
-        if profile.cicp.as_ref().is_some_and(|cicp|matches!(cicp.transfer_characteristics,moxcms::TransferCharacteristics::Smpte2084|moxcms::TransferCharacteristics::Hlg)) {
-            return Err(declared_colour("the image is tagged PQ or HLG, which is not decoded yet"));
-        }
-        let gray = profile.color_space == DataColorSpace::Gray;
-        // A profile that describes sRGB itself changes nothing: the image is an sRGB image, and keeps its samples
-        // and their precision, as one with an sRGB chunk does.
-        if icc_is_srgb(&profile) {return Ok(convert(decoded,S::Srgb,destination));}
-        let transform = profile.create_transform_f32(if gray {Layout::GrayAlpha} else {Layout::Rgba}, &ColorProfile::new_srgb(), Layout::Rgba, TransformOptions {allow_extended_range_rgb_xyz:true,prefer_fixed_point:false,..Default::default()})?;
-        let input = decoded.to_rgba32f();
-        let mut output = input.clone();
-        if gray {
-            let channels:Vec<f32> = input.pixels().flat_map(|p|[p[0],p[3]]).collect();
-            transform.transform(&channels,output.as_mut())?;
-        } else {transform.transform(input.as_raw(), output.as_mut())?;}
-        // The transform's result is sRGB code values.
-        let to_destination = S::Srgb.conversion(destination);
-        for (original,pixel) in input.pixels().zip(output.pixels_mut()) {
-            pixel[3] = original[3];
-            if !to_destination.is_identity() {
-                let rgb = to_destination.apply([pixel[0],pixel[1],pixel[2]]);
-                pixel.0[..3].copy_from_slice(&rgb);
-            }
-        }
-        return Ok(image::DynamicImage::ImageRgba32F(output));
+        return match convert_icc(&decoded, &icc, destination) {
+            Ok(Some(image)) => Ok(image),
+            Ok(None) => Ok(convert(decoded, S::Srgb, destination)),
+            Err(_) if canvas => Ok(convert(decoded, S::Srgb, destination)),
+            Err(error) => Err(error),
+        };
     }
     if tagged_srgb {return Ok(convert(decoded,S::Srgb,destination));}
     if chromaticities.is_some() || gamma.is_some() {
@@ -424,8 +473,8 @@ fn convert_described(decoded:image::DynamicImage,description:Description,explici
             let rgb = rgb.map(|v|gamma.map_or_else(||decode_srgb(v),|g|v.signum()*v.abs().powf(1./g)));
             encode.apply((matrix * glam::Vec3::from_array(rgb)).to_array())
         };
-        if canvas {
-            return Ok(map_straight_rgba8(decoded, convert));
+        if paint {
+            return Ok(image::DynamicImage::ImageRgba8(map_straight_rgba8(std::borrow::Cow::Owned(decoded), convert)));
         }
         let mut pixels = decoded.to_rgba32f();
         for pixel in pixels.pixels_mut() {
@@ -439,9 +488,46 @@ fn convert_described(decoded:image::DynamicImage,description:Description,explici
     Ok(convert(decoded,fallback,destination))
 }
 
+fn convert_icc(
+    decoded: &image::DynamicImage,
+    icc: &[u8],
+    destination: vork_scene::v2::WorkingColorSpace,
+) -> anyhow::Result<Option<image::DynamicImage>> {
+    use vork_scene::v2::WorkingColorSpace as S;
+    use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
+    let profile = ColorProfile::new_from_slice(icc)?;
+    if !matches!(profile.color_space,DataColorSpace::Rgb|DataColorSpace::Gray) {
+        return Err(declared_colour("the image's ICC profile is not RGB or grey (CMYK, for one), which is not read"));
+    }
+    if profile.cicp.as_ref().is_some_and(|cicp|matches!(cicp.transfer_characteristics,moxcms::TransferCharacteristics::Smpte2084|moxcms::TransferCharacteristics::Hlg)) {
+        return Err(declared_colour("the image is tagged PQ or HLG, which is not decoded yet"));
+    }
+    let gray = profile.color_space == DataColorSpace::Gray;
+    // A profile that describes sRGB itself changes nothing: the image is an sRGB image, and keeps its samples
+    // and their precision, as one with an sRGB chunk does.
+    if icc_is_srgb(&profile) {return Ok(None);}
+    let transform = profile.create_transform_f32(if gray {Layout::GrayAlpha} else {Layout::Rgba}, &ColorProfile::new_srgb(), Layout::Rgba, TransformOptions {allow_extended_range_rgb_xyz:true,prefer_fixed_point:false,..Default::default()})?;
+    let input = decoded.to_rgba32f();
+    let mut output = input.clone();
+    if gray {
+        let channels:Vec<f32> = input.pixels().flat_map(|p|[p[0],p[3]]).collect();
+        transform.transform(&channels,output.as_mut())?;
+    } else {transform.transform(input.as_raw(), output.as_mut())?;}
+    // The transform's result is sRGB code values.
+    let to_destination = S::Srgb.conversion(destination);
+    for (original,pixel) in input.pixels().zip(output.pixels_mut()) {
+        pixel[3] = original[3];
+        if !to_destination.is_identity() {
+            let rgb = to_destination.apply([pixel[0],pixel[1],pixel[2]]);
+            pixel.0[..3].copy_from_slice(&rgb);
+        }
+    }
+    Ok(Some(image::DynamicImage::ImageRgba32F(output)))
+}
+
 /// Convert straight SDR source samples into the paint upload without an
 /// intermediate float image. Preserve 16-bit input precision until quantization.
-fn map_straight_rgba8(decoded: image::DynamicImage, convert: impl Fn([f32; 3]) -> [f32; 3]) -> image::DynamicImage {
+pub(super) fn map_straight_rgba8(decoded: std::borrow::Cow<'_, image::DynamicImage>, convert: impl Fn([f32; 3]) -> [f32; 3]) -> image::RgbaImage {
     use image::{DynamicImage as D, Pixel, Rgba};
 
     let quantize = |v: f32| (v.min(1.).max(0.) * 255.).round() as u8;
@@ -457,20 +543,22 @@ fn map_straight_rgba8(decoded: image::DynamicImage, convert: impl Fn([f32; 3]) -
             })
         }};
     }
-    let pixels = match decoded {
+    match decoded.as_ref() {
         D::ImageLuma16(pixels) => convert_pixels!(pixels),
         D::ImageLumaA16(pixels) => convert_pixels!(pixels),
         D::ImageRgb16(pixels) => convert_pixels!(pixels),
         D::ImageRgba16(pixels) => convert_pixels!(pixels),
-        decoded => {
-            let mut pixels = decoded.into_rgba8();
+        _ => {
+            let mut pixels = match decoded {
+                std::borrow::Cow::Owned(image) => image.into_rgba8(),
+                std::borrow::Cow::Borrowed(image) => image.to_rgba8(),
+            };
             for pixel in pixels.pixels_mut() {
                 *pixel = convert_pixel(pixel.0.map(f32::from), 255.);
             }
             pixels
         }
-    };
-    D::ImageRgba8(pixels)
+    }
 }
 
 /// Convert an image's colour between two spaces. `associated`: its colour is multiplied by alpha (EXR); a
@@ -645,7 +733,7 @@ mod tests {
             (malformed, [64, 100, 150, 128]),
             (tagged_png(9, 16), [255, 0, 0, 128]),
         ] {
-            let pixels = super::decode_canvas_still(path, &bytes, None).unwrap().into_rgba8();
+            let pixels = super::decode_canvas_paint(path, &bytes, u32::MAX, None).unwrap().into_rgba8();
             assert_eq!(pixels.get_pixel(0, 0).0, expected);
         }
     }
@@ -684,7 +772,7 @@ mod tests {
                 let mut writer = encoder.write_header().unwrap();
                 writer.write_image_data(&pixel).unwrap();
             }
-            let paint = super::decode_canvas_still(path, &bytes, None).unwrap().into_rgba8();
+            let paint = super::decode_canvas_paint(path, &bytes, u32::MAX, None).unwrap().into_rgba8();
             assert_eq!(paint.get_pixel(0, 0).0 == pixel, keeps_samples, "{white:?}");
             assert_eq!(super::decode_color(path, &bytes, 16, None, super::upload(false)).is_err(), native_refuses);
         }
@@ -740,7 +828,7 @@ mod tests {
         let decoded=super::decode_color(path,&bytes,16,None,super::upload(true)).unwrap();
         assert_eq!(decoded.as_rgba8().unwrap().get_pixel(0,0).0,[255,0,0,128]);
         let bytes=png(moxcms::ColorProfile::new_gray_with_gamma(1.),true,false);
-        let paint=super::decode_canvas_still(path,&bytes,None).unwrap().into_rgba8();
+        let paint=super::decode_canvas_paint(path,&bytes,u32::MAX,None).unwrap().into_rgba8();
         assert!(paint.get_pixel(0,0).0[..3].iter().all(|&code| code.abs_diff(188) <= 1));
         assert_eq!(paint.get_pixel(0,0).0[3],64);
         let bytes=png(moxcms::ColorProfile::new_gray_with_gamma(2.2),true,false);

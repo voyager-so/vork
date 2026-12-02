@@ -146,13 +146,11 @@ float3 layer_direct<V:IVariant>(Layers l, Closure c, float3 view, float3 light, 
     var result=float3(0.);
     if (V.has_coat && c.coat_weight>0. && (mask&REG_RAY_SPECULAR)!=0u) {
         let n=c.geometry_coat_normal;let h=normalize(view+light);
-        let nl=max(dot(n,light),0.);let nv=max(dot(n,view),.0001);
+        let nl=max(dot(n,light),0.);
         if (nl>0.) {
-            if(V.has_coat_anisotropy && c.coat_roughness_anisotropy>0.) {
-                let coat=transport_coat_closure(c);
-                result+=l.throughput*c.coat_weight*fresnel(max(dot(view,h),0.),c.coat_ior)
-                    *microfacet_distribution(coat,h)*microfacet_visibility(coat,view,light)*nl;
-            } else result+=l.throughput*coat_brdf(c.coat_weight,c.coat_roughness,c.coat_ior,nv,nl,max(dot(n,h),0.),max(dot(view,h),0.))*nl;
+            let coat=transport_coat_closure(c);
+            result+=l.throughput*c.coat_weight*fresnel(max(dot(view,h),0.),c.coat_ior)
+                *microfacet_distribution(coat,h)*microfacet_visibility(coat,view,light)*nl;
         }
     }
     if (V.has_fuzz && c.fuzz_weight>0. && (mask&REG_RAY_DIFFUSE)!=0u) {
@@ -213,7 +211,7 @@ float3 transport_probabilities(Closure c, float3 view) {
 }
 // Retain direction-independent transport work across sampling and both NEE
 // strategies. Directional response and joint event PDFs stay with each query.
-struct TransportPreparation { float3 probabilities; float coat_probability; float3 diffuse; float coat_albedo; float3 metal_compensation; float3 smooth_normal; float bump_alpha_squared; float3 interface_normal; };
+struct TransportPreparation { float3 probabilities; float coat_probability; float3 diffuse; float coat_albedo; float3 metal_compensation; float3 smooth_normal; float bump_alpha_squared; float3 interface_normal; int emitter_side; };
 // Rotate an invalid mapped interface normal toward the incident face until
 // its mirror ray is above that face (Cycles' geometric reflection criterion).
 // In the face-normal plane R.z=Iz*cos(2 theta)+Ix*sin(2 theta). Solve the
@@ -242,7 +240,7 @@ TransportPreparation transport_prepare<V:IVariant=Unspecialized>(Closure c, floa
     let deviation=abs(dot(smooth_normal,c.geometry_normal));
     // Estevez, Lecocq & Stein (Ray Tracing Gems, ch. 12), Eq. 2.
     let bump_alpha_squared=clamp((1.-deviation*deviation)/max(8.*deviation*deviation,1e-20),0.,1.);
-    return TransportPreparation(probabilities,coat_probability,direct_diffuse(base_c,view),coat,transport_metal_compensation(base_c,view),smooth_normal,bump_alpha_squared,base_c.geometry_normal);
+    return TransportPreparation(probabilities,coat_probability,direct_diffuse(base_c,view),coat,transport_metal_compensation(base_c,view),smooth_normal,bump_alpha_squared,base_c.geometry_normal,0);
 }
 TransportPreparation transport_prepare<V:IVariant=Unspecialized>(Closure c, float3 view, bool coat_albedo=false) {
     // Closure-only queries have no separate face: retain the authored interface.
@@ -265,7 +263,8 @@ float transport_bump_shadow(Closure c, float3 direction, TransportPreparation pr
 bool transport_shared_interface(Closure c) {
     return transport_rough_transmission(c) && c.transmission_weight>0. && c.base_metalness<1.;
 }
-float transport_interface_reflection(Closure c,float3 view,float3 h) {
+float transport_interface_reflection(Closure c,float3 view,float3 h,int emitter_side) {
+    if (emitter_side!=0) {return emitter_side>0 ? 1. : 0.;}
     var f=fresnel(max(dot(view,h),0.),dielectric_ior(c));
     if (c.thin_film_weight>0.) {f=lerp(f,dot(film_dielectric(max(dot(view,h),0.),dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness),REG_LUMINANCE),c.thin_film_weight);}
     if (c.geometry_thin_walled) {f=sheet_reflectance(f);}
@@ -273,11 +272,11 @@ float transport_interface_reflection(Closure c,float3 view,float3 h) {
     let transmission=max(c.transmission_weight*(1.-c.base_metalness)*(1.-f),0.);
     return reflection+transmission>0. ? reflection/(reflection+transmission) : 0.;
 }
-float transport_transmission_probability(Closure c,float3 view,float3 direction,float3 probabilities) {
+float transport_transmission_probability(Closure c,float3 view,float3 direction,float3 probabilities,int emitter_side) {
     if (!transport_shared_interface(c)) {return probabilities.z;}
     var h=normalize(select(c.geometry_thin_walled,view-direction,view+dielectric_ior(c)*direction));
     if (dot(c.geometry_normal,h)<0.) {h=-h;}
-    return (1.-probabilities.x)*(1.-transport_interface_reflection(c,view,h));
+    return (1.-probabilities.x)*(1.-transport_interface_reflection(c,view,h,emitter_side));
 }
 // Joint event/direction density. Path visibility and light contribution are
 // event-specific, so MIS must compare the selected event's density rather
@@ -294,17 +293,20 @@ Closure transport_coat_closure(Closure c) {
     return coat;
 }
 float transport_pdf_mask(Closure c, float3 view, float3 direction, uint mask, TransportPreparation prepared) {
-    let base=transport_interface_closure(c,prepared);let n=base.geometry_normal;let nl=dot(n,direction);let p=prepared.probabilities;
+    let p=prepared.probabilities;
     let q=prepared.coat_probability;
     var pdf=(1.-q)*select((mask&REG_RAY_DIFFUSE)!=0u,p.x*(dot(c.geometry_normal,direction)>0. ? 1.-thin_diffuse_probability(c) : thin_diffuse_probability(c))*abs(dot(c.geometry_normal,direction))/REG_PI,0.);
+    // A diffuse-only connection has no competing microfacet event.
+    if (mask==REG_RAY_DIFFUSE) {return pdf;}
+    let base=transport_interface_closure(c,prepared);let n=base.geometry_normal;let nl=dot(n,direction);
     if ((mask&REG_RAY_SPECULAR)!=0u && q>0. && c.coat_roughness>0. && dot(c.geometry_coat_normal,view)>0. && dot(c.geometry_coat_normal,direction)>0.) {
         let coat=transport_coat_closure(c);let h=normalize(view+direction);
         pdf+=q*microfacet_distribution(coat,h)*transport_visible_scale(coat,view)/4.;
     }
-    if (nl<=0.) {return pdf+(1.-q)*select((mask&REG_RAY_TRANSMISSION)!=0u,transport_transmission_probability(base,view,direction,p)*transport_transmission(base,view,direction,layers<Unspecialized>(c,view,prepared.coat_albedo)).pdf,0.);}
+    if (nl<=0.) {return pdf+(1.-q)*select((mask&REG_RAY_TRANSMISSION)!=0u,transport_transmission_probability(base,view,direction,p,prepared.emitter_side)*transport_transmission(base,view,direction,layers<Unspecialized>(c,view,prepared.coat_albedo)).pdf,0.);}
     let h=normalize(view+direction);
     let d=microfacet_distribution(base,h);
-    let reflection=transport_shared_interface(base) ? (1.-p.x)*transport_interface_reflection(base,view,h) : p.y;
+    let reflection=transport_shared_interface(base) ? (1.-p.x)*transport_interface_reflection(base,view,h,prepared.emitter_side) : p.y;
     return pdf+(1.-q)*select((mask&REG_RAY_SPECULAR)!=0u,reflection*(d*transport_visible_scale(base,view)/4.),0.);
 }
 float transport_pdf_mask(Closure c, float3 view, float3 direction, uint mask) {
@@ -325,15 +327,12 @@ TransmissionResponse transport_transmission(Closure c, float3 view, float3 direc
     var h=normalize(select(c.geometry_thin_walled,view-direction,view+dielectric_ior(c)*direction));
     if (dot(n,h)<0.) {h=-h;}
     var f=0.;
-    if (c.geometry_thin_walled) {f=ggx_sheet_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),c.specular_roughness,dielectric_ior(c),result.pdf);}
-    else {f=ggx_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),dot(direction,h),c.specular_roughness,dielectric_ior(c),result.pdf);}
+    if (c.geometry_thin_walled) {f=ggx_sheet_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),c.specular_roughness,dielectric_ior(c),microfacet_distribution(c,h),result.pdf);}
+    else {f=ggx_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),dot(direction,h),c.specular_roughness,dielectric_ior(c),microfacet_distribution(c,h),result.pdf);}
     var transmission_scale=float3(1.);
     if (c.specular_roughness_anisotropy>0.) {
         let a=specular_alpha(c.specular_roughness);
-        let original_d=distribution(max(dot(n,h),0.),a);
-        let ratio=microfacet_distribution(c,h)/max(original_d,1e-30);
-        result.pdf*=ratio;
-        f*=ratio*microfacet_visibility(c,view,direction)/max(smith_visibility(max(dot(n,view),.0001),abs(dot(n,direction)),a,1e-20),1e-30);
+        f*=microfacet_visibility(c,view,direction)/max(smith_visibility(max(dot(n,view),.0001),abs(dot(n,direction)),a,1e-20),1e-30);
     }
     if (c.thin_film_weight>0.) {
         let base_f=fresnel(abs(dot(view,h)),dielectric_ior(c));
@@ -443,7 +442,14 @@ float3 transport_null_transmittance<V:IVariant=Unspecialized>(Closure c,float3 v
     return transport_delta_transmittance(c,view,transport_prepare<V>(c,view,true,smooth_normal,geometric));
 }
 
-BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPreparation prepared) {
+BsdfSample transport_continuous_weight(Closure c,float3 view,BsdfSample result,TransportPreparation prepared) {
+    result.pdf=transport_pdf_mask(c,view,result.direction,result.event,prepared);
+    if (result.pdf>0.) {result.weight=transport_eval_mask(c,view,result.direction,result.event,prepared)/result.pdf;}
+    return result;
+}
+
+BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPreparation prepared,out bool continuous) {
+    continuous=false;
     BsdfSample result={};let p=prepared.probabilities;let n=prepared.interface_normal;
     let q=prepared.coat_probability;
     let coat_selected=random.z<q;
@@ -470,7 +476,7 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
             result.event=REG_RAY_DIFFUSE;
         } else if (transport_shared_interface(base)) {
             let h=transport_visible_normal(base,view,random.xy);
-            let reflection=transport_interface_reflection(base,view,h);
+            let reflection=transport_interface_reflection(base,view,h,prepared.emitter_side);
             if ((random.z-p.x)/(1.-p.x)<reflection) {
                 result.direction=reflect(-view,h);result.event=REG_RAY_SPECULAR;
             } else {
@@ -504,9 +510,14 @@ BsdfSample transport_sample(Closure c, float3 view, float3 random, TransportPrep
         } else {return result;}
     }
     if (!coat_selected && result.event==REG_RAY_SPECULAR && dot(n,result.direction)<=0.) {return BsdfSample();}
-    result.pdf=transport_pdf_mask(c,view,result.direction,result.event,prepared);
-    if (result.pdf>0.) {result.weight=transport_eval_mask(c,view,result.direction,result.event,prepared)/result.pdf;}
+    continuous=true;
     return result;
+}
+
+BsdfSample transport_sample(Closure c,float3 view,float3 random,TransportPreparation prepared) {
+    bool continuous;
+    let proposal=transport_sample(c,view,random,prepared,continuous);
+    return continuous ? transport_continuous_weight(c,view,proposal,prepared) : proposal;
 }
 
 BsdfSample transport_sample(Closure c, float3 view, float3 random) {

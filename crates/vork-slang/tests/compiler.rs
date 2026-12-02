@@ -323,7 +323,18 @@ Closure surface(ShadingContext ctx,Inputs inputs) {
 }"#;
     for home in ["blender", "std"] {
         let source = source.replace("import blender.vector;", &format!("import {home}.vector;"));
-        Compiler::discover().compile_surface(&abi(),&source,Path::new("vector.slang"),"vector").unwrap();
+        let compile = |source: &str| Compiler::discover()
+            .compile_surface(&abi(),source,Path::new("vector.slang"),"vector").unwrap();
+        assert!(!compile(&source).capabilities.dependencies.surface_differentials);
+        let from_hit = source.replace("float3(1.,0.,0.),float3(0.,1.,0.)",
+            "ctx.position_dx,ctx.position_dy");
+        assert!(compile(&from_hit).capabilities.dependencies.surface_differentials);
+        let filtered = r#"import vork;
+struct Inputs {};
+Closure surface(ShadingContext ctx,Inputs inputs) {
+    Closure result={};result.base_color=ctx.POSITION+ctx.position_dx+ctx.position_dy;return result;
+}"#;
+        assert!(!compile(filtered).capabilities.dependencies.surface_differentials);
     }
 }
 

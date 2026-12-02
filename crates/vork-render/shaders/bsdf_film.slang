@@ -56,6 +56,9 @@ float3 film_polarized(float r12, float r23, FilmSpectrum spectrum) {
     }
     return max(result,float3(0.));
 }
+#if defined(VORK_QUEUED_PATH) && defined(VORK_HIT_ATTRIBUTE_TABLE)
+[noinline]
+#endif
 float3 film_dielectric(float cosine, float eta, float film_ior, FilmSpectrum spectrum) {
     let c=clamp(cosine,0.,1.);let s2=max(1.-c*c,0.);
     let cf2=1.-s2/(film_ior*film_ior);let cb2=1.-s2/(eta*eta);
@@ -67,6 +70,9 @@ float3 film_dielectric(float cosine, float eta, float film_ior, FilmSpectrum spe
     let rp23=(eta*cf-film_ior*cb)/(eta*cf+film_ior*cb);
     return .5*(film_polarized(rs12,rs23,spectrum)+film_polarized(rp12,rp23,spectrum));
 }
+#if defined(VORK_QUEUED_PATH) && defined(VORK_HIT_ATTRIBUTE_TABLE)
+[noinline]
+#endif
 float3 film_dielectric(float cosine, float eta, float film_ior, float thickness) {
     // TIR needs no observer evaluation, including for exiting dielectric films.
     let mu=clamp(cosine,0.,1.);

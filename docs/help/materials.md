@@ -1,5 +1,5 @@
 MATERIALS
-A 2D path can bind a material to its fill or stroke. See vork help paint for the fragment entry and coordinates.
+A 2D path or text node can bind a material to its fill or stroke. See vork help paint for the fragment entry and coordinates.
 Use std/openpbr (the default) for constant, image and named attribute inputs.
 Instance attributes are equal-length columns in node.instances.attributes;
 material attribute bindings select a column by name.
@@ -15,6 +15,11 @@ makes metal; specular_roughness controls highlight width. Inputs and defaults:
 vork help field material.inputs
 Image inputs bind {"image": name}; std/openpbr uses UV0, red for scalar inputs
 and RGB for colour. Custom factors, channels and UV transforms need a program.
+For tiled colour textures and rotated normal maps, see vork help images.
+For true displacement, subdivide the mesh or supply a dense grid. Bind a height
+image and UV attribute to an authored program with surface and displace stages.
+Return an object-local offset from displace. std/openpbr has no displacement input.
+  vork render examples/recipes/displaced-terrain.json --profile std/path --out terrain.png
 For glass panes use transmission_weight: 1 and geometry_thin_walled: true.
 Use transmission_color for glass tint and subsurface_color for scattering colour.
 Use std/path when refraction or indirect lighting is important.
@@ -41,7 +46,6 @@ index-matched diffuse boundary; zero mean-free-path channels retain local respon
 geometry_normal and geometry_coat_normal accept tangent-space XYZ vectors or
 linear RGB textures. An omitted coat normal stays unperturbed by the base normal map.
 Normal-map frames follow glTF/MikkTSpace (vork help geometry).
-For transformed normal maps, custom programs use std.texture.
 Raster ambient/GI reserves the same dielectric diffuse response as direct/path
 shading, including mixed metals and thin subsurface. Raster transport remains an
 approximation; use std/path to assess indirect lighting.

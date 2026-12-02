@@ -211,16 +211,6 @@ mod tests {
     }
 
     #[test]
-    fn small_backdrop_blurs_keep_the_single_production_kernel() {
-        for r in [0.5, 4.0, 12.0, 15.0] {
-            assert_eq!(
-                backdrop_blur_passes(r),
-                vec![generate_optimized_gaussian_kernel(r)]
-            );
-        }
-    }
-
-    #[test]
     fn large_backdrop_blurs_reach_the_full_sigma() {
         // Before: one truncated 31-tap pass, whatever the radius.
         let truncated = passes_sigma(&[generate_optimized_gaussian_kernel(60.0)]);

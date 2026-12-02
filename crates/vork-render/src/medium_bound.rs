@@ -4,11 +4,13 @@ use super::*;
 pub(crate) fn certify(
     program: &MediumProgram,
     words: &[Option<u32>],
+    ranges: &std::collections::BTreeMap<usize, vork_slang::MediumInputRange>,
     bounds: (Vec3, Vec3),
+    world: Option<(Vec3, Vec3)>,
     times: [f32; 2],
 ) -> Result<f32> {
-    program.extinction_majorant(&programs::abi(),words,
-        std::array::from_fn(|i|[bounds.0[i],bounds.1[i]]),times)
+    program.carrier_extinction_majorant_with_inputs(&programs::abi(),words,ranges,
+        std::array::from_fn(|i|[bounds.0[i],bounds.1[i]]),world.map(|(lo,hi)| std::array::from_fn(|i|[lo[i],hi[i]])),times)
 }
 
 /// Include every render view's shutter, including captured render images.

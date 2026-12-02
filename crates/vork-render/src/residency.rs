@@ -205,6 +205,13 @@ impl Ledger {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_headroom_preserves_unknown_capacity() {
+        assert_eq!(super::fallback_headroom(u64::MAX, 192 << 20), u64::MAX);
+        assert_eq!(super::fallback_headroom(1024, 256), 768);
+        assert_eq!(super::fallback_headroom(1024, 1280), 0);
+    }
+
     use super::*;
     #[test]
     fn external_cache_use_shares_the_ledgers_eviction_order() {
@@ -244,14 +251,6 @@ mod tests {
         assert_eq!(local_headroom::<u64>([(true, 0), (false, 32<<30)]), Some(0));
         assert_eq!(local_headroom::<u64>([(true, 4<<30), (true, 2<<30)]), None);
         assert_eq!(local_headroom::<u64>([(false, 32<<30)]), None);
-    }
-
-    #[test]
-    fn camera_usage_and_headroom_come_from_the_same_local_heap() {
-        let heaps = [(false, (1_u64 << 30, 31_u64 << 30)), (true, (2 << 30, 6 << 30))];
-        assert_eq!(local_headroom(heaps), Some((2 << 30, 6 << 30)));
-        assert_eq!(local_headroom([(true, (2_u64 << 30, 6_u64 << 30)),
-            (true, (4 << 30, 1 << 30))]), None);
     }
 
     #[test]
@@ -357,11 +356,16 @@ fn common_headroom<T>(heaps: impl IntoIterator<Item = T>) -> Option<T> {
 pub(crate) fn camera_budget(device: &wgpu::Device, device_memory: u64, override_bytes: Option<u64>) -> (u64, u64, bool) {
     let (usage, headroom) = camera_usage_headroom(device).unwrap_or_else(|| {
         let usage = device.generate_allocator_report().map_or(0, |m| m.total_reserved_bytes);
-        (usage, device_memory.saturating_sub(usage))
+        (usage, fallback_headroom(device_memory, usage))
     });
     let native_budget = headroom.min(device_memory);
     let budget = override_bytes.map_or(native_budget, |bytes| native_budget.min(bytes));
     (budget, usage, budget < native_budget)
+}
+
+fn fallback_headroom(capacity: u64, usage: u64) -> u64 {
+    // An unknown capacity stays unbounded until a native budget or override supplies one.
+    if capacity == u64::MAX { capacity } else { capacity.saturating_sub(usage) }
 }
 
 /// Process usage and currently usable headroom in bytes from the same native

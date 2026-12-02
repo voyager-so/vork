@@ -35,15 +35,17 @@ pub struct BaselineResult {
 /// `computeBaselineForLine` (`lineMetrics.ts:8-24`) +
 /// `computeBaselineForLineWithFallback` (`lineMetrics.ts:33-45`): half-leading
 /// baseline (negative leading allowed), 0.8/0.2-em fallback when the provider
-/// has no metrics for any segment.
+/// has no metrics for any segment or the style of an empty line.
 pub fn compute_baseline_for_line_with_fallback<P: FontMetricsProvider>(
     line: &Line,
     line_height_px: f64,
     fallback_font_size: f64,
+    empty_style: Option<&InlineStyle>,
     provider: &P,
 ) -> BaselineResult {
-    let mut max_ascent = 0.0f64;
-    let mut max_descent = 0.0f64;
+    let (mut max_ascent, mut max_descent) = if line.segments.is_empty() {
+        empty_style.map_or((0., 0.), |style| provider.metrics(style))
+    } else { (0., 0.) };
     for seg in &line.segments {
         let (a, d) = provider.metrics(&seg.style);
         if a > max_ascent {

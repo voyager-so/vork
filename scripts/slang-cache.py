@@ -23,23 +23,46 @@ def digest(data):
 def locked(path):
     with path.open('a+b') as file:
         if os.name == 'nt':
-            import msvcrt
-            # Windows permits locking beyond EOF. Do not read/write byte zero
-            # before acquiring it: another process may already hold that byte.
-            while True:
-                try:
-                    file.seek(0); msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(.1)
+            with windows_lock(file):
+                yield
         else:
             import fcntl
             fcntl.flock(file, fcntl.LOCK_EX)
-        try:
             yield
-        finally:
-            if os.name == 'nt':
-                file.seek(0); msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextlib.contextmanager
+def windows_lock(file):
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [('Internal', ctypes.c_size_t), ('InternalHigh', ctypes.c_size_t),
+                    ('Offset', wintypes.DWORD), ('OffsetHigh', wintypes.DWORD),
+                    ('hEvent', wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    lock = kernel32.LockFileEx
+    lock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                     wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    lock.restype = wintypes.BOOL
+    unlock = kernel32.UnlockFileEx
+    unlock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    unlock.restype = wintypes.BOOL
+
+    # Lock byte zero on the live handle, even for an empty lock file. The
+    # synchronous handle lets Windows wait for contention without a retry limit.
+    handle = msvcrt.get_osfhandle(file.fileno())
+    exclusive = 0x2  # LOCKFILE_EXCLUSIVE_LOCK
+    if not lock(handle, exclusive, 0, 1, 0, ctypes.byref(Overlapped())):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        if not unlock(handle, 0, 1, 0, ctypes.byref(Overlapped())):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
 def snapshot(compiler, args):
@@ -183,11 +206,20 @@ def run(root, compiler, args):
     started = time.monotonic()
     # Only the renderer's known output-producing commands enter this tool.
     # Unknown/path-sensitive commands still execute normally.
-    if not supported(args) or any(os.environ.get(k) for k in ('LD_PRELOAD', 'LD_AUDIT', 'DYLD_INSERT_LIBRARIES')):
+    # A depfile describes the checkout consuming a hit. Keep it out of the
+    # portable key and reconstruct it from this lookup's compiler capture.
+    capture_args = args.copy()
+    depfile = None
+    if capture_args.count('-depfile') == 1:
+        i = capture_args.index('-depfile')
+        if i + 1 < len(capture_args):
+            depfile = Path(capture_args[i + 1])
+            del capture_args[i:i + 2]
+    if not supported(capture_args) or any(os.environ.get(k) for k in ('LD_PRELOAD', 'LD_AUDIT', 'DYLD_INSERT_LIBRARIES')):
         return subprocess.call([str(compiler), *args])
     outputs = [Path(args[args.index(flag) + 1]) for flag in ('-o', '-reflection-json') if flag in args]
     try:
-        before = snapshot(compiler, args)
+        before = snapshot(compiler, capture_args)
         identity = toolchain(compiler)
     except (OSError, ValueError):
         before = None
@@ -201,6 +233,11 @@ def run(root, compiler, args):
     with locked(root / (key + '.lock')):
         entry = root / key
         if current(before[1]) and toolchain(compiler) == identity and native_libraries() == libraries and restore(entry, outputs, key):
+            if depfile is not None:
+                def escape(path):
+                    return re.sub(r'([\\ :#\[\]])', r'\\\1', str(path)).replace('$', '$$')
+                files = [escape(stamp[0]) for stamp in before[1] if len(stamp) == 5]
+                depfile.write_text(escape(outputs[0]) + ': ' + ' '.join(files) + '\n')
             os.utime(entry / 'manifest.json', None)
             event = 'hit'; code = 0
         else:

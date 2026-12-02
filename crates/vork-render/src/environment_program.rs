@@ -199,14 +199,14 @@ fn bake_animated(
     // evaluation. Installation releases bakes no longer read by transport.
     let size=images.as_ref().and_then(|i|i.size(&image_words)).map_or(constants::ENVIRONMENT_PROGRAM_SIZE,
         |[w,h]|[w.max(constants::ENVIRONMENT_PROGRAM_SIZE[0]),h.max(constants::ENVIRONMENT_PROGRAM_SIZE[1])]);
-    let [w,h]=size;
     let mut shader = program.wgsl.clone();
-    shader.push_str(&format!("\n@group(0) @binding(0) var<storage,read> words:array<u32>;\n@group(0) @binding(1) var pixels:texture_storage_2d_array<rgba32uint,write>;\n@group(0) @binding(2) var<uniform> environment_time:vec4<f32>;\nfn {}(i:u32)->u32 {{return words[i];}}\n@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{if gid.x>={w}u || gid.y>=u32(environment_time.z) {{return;}}let theta=3.141592653589793*(f32(gid.y)+environment_time.y+.5)/{h}.;let phi=6.283185307179586*((f32(gid.x)+.5)/{w}.-.5);let direction=vec3(sin(theta)*cos(phi),cos(theta),sin(theta)*sin(phi));var result:array<vec4<f32>,2>;{}(vec3<f32>(0.),direction,environment_time.x,0u,&result);textureStore(pixels,vec2<i32>(gid.xy),0,bitcast<vec4<u32>>(result[1]));textureStore(pixels,vec2<i32>(gid.xy),1,bitcast<vec4<u32>>(result[0]));}}\n",vork_slang::MATERIAL_WORD,program.entry));
+    shader.push_str(&format!("\n@group(0) @binding(0) var<storage,read> words:array<u32>;\n@group(0) @binding(1) var pixels:texture_storage_2d_array<rgba32uint,write>;\n@group(0) @binding(2) var<uniform> bake:vec4<f32>;\nfn {}(i:u32)->u32 {{return words[i];}}\n@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{let size=textureDimensions(pixels);if any(gid.xy>=size) {{return;}}let theta=(f32(gid.y)+.5)*bake.z;let phi=fma(f32(gid.x),bake.y,bake.w);let direction=vec3(sin(theta)*cos(phi),cos(theta),sin(theta)*sin(phi));var result:array<vec4<f32>,2>;{}(vec3<f32>(0.),direction,bake.x,0u,&result);textureStore(pixels,vec2<i32>(gid.xy),0,bitcast<vec4<u32>>(result[1]));textureStore(pixels,vec2<i32>(gid.xy),1,bitcast<vec4<u32>>(result[0]));}}\n",vork_slang::MATERIAL_WORD,program.entry));
     if let Some(images)=&images {shader.push_str(&images.shader());}
     let mut hash = blake3::Hasher::new();
     hash.update(bytemuck::cast_slice(&image_words));
     if let Some(images)=&images {hash.update(images.identity().as_bytes());}
     hash.update(shader.as_bytes());
+    hash.update(bytemuck::bytes_of(&size));
     hash.update(bytemuck::cast_slice(&words));
     if let Some(animation) = &animation {
         hash.update(animation.identity().as_bytes());
@@ -262,16 +262,17 @@ fn bake_animated(
         bytemuck::cast_slice(if words.is_empty() { &[0] } else { &words }),
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     );
-    let output=source_texture(r,[w,h]);
+    let output=source_texture(r,size);
     let time = init(
         d,
         "environment time",
         &[0; 16],
         wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     );
-    let image_data=crate::gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:Some("environment image float bits"),size:(image_capacity*4) as u64,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:true});
-    image_data.get_mapped_range_mut(..).slice(..image_words.len()*4).copy_from_slice(bytemuck::cast_slice(&image_words));
-    image_data.unmap();
+    let image_data=crate::gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:Some("environment image float bits"),size:(image_capacity*4) as u64,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+    r.errors.check()?;
+    r.uploads.write_buffer(&image_data, 0, bytemuck::cast_slice(&image_words));
+    r.errors.check()?;
     let image_sizes=installed.images.as_ref().map(|i|i.sizes(&image_words)).unwrap_or_default();
     if let Some(primary)=&mut primary {primary.image_data=Some(image_data.clone());}
     let output_view=output.create_view(&wgpu::TextureViewDescriptor {array_layer_count:Some(2),..Default::default()});
@@ -338,9 +339,20 @@ impl Program {
         if let Some(images)=&self.images {if images.animated() {images.upload(r,&resources.image_data,&resources.image_sizes,&images.words(&media)?)?;}}
         if let Some(animation)=&self.animation {
             let mut words=self.inputs.clone();animation.words_request(&request,time,&mut words)?;
-            r.queue.write_buffer(&resources.input,0,bytemuck::cast_slice(&words));
+            r.uploads.write_buffer(&resources.input,0,bytemuck::cast_slice(&words));
         }
-        r.queue.write_buffer(&resources.time,0,bytemuck::cast_slice(&[time,0.,self.size[1] as f32,0.]));
+        // Evaluate longitude as a fused step from the first texel center.
+        // This keeps the constant-size bake's rounding at the default size.
+        let [width, height] = self.size;
+        let tau = std::f32::consts::TAU;
+        let width = width as f32;
+        let bake = [
+            time,
+            tau / width,
+            std::f32::consts::PI / height as f32,
+            tau * (0.5 / width - 0.5),
+        ];
+        r.queue.write_buffer(&resources.time, 0, bytemuck::bytes_of(&bake));
         let mut encoder=r.device.create_command_encoder(&Default::default());
         {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&resources.pipeline);pass.set_bind_group(0,&resources.bind,&[]);pass.dispatch_workgroups(self.size[0].div_ceil(8),self.size[1].div_ceil(8),1);}
         crate::command_finish::Segments::submit(&r.queue,encoder);
@@ -405,7 +417,7 @@ mod tests {
         assert_eq!(times.len(),presentation.len());
         assert!(times.windows(3).any(|t|((t[2].as_f64()-t[1].as_f64())-(t[1].as_f64()-t[0].as_f64())).abs()>0.001));
         let frames:Vec<_>=times.iter().map(|time|source.frame(time,vork_time::Time::integer(30),u32::MAX).map(|frame|frame.into_rgb32f())).collect::<Result<_>>()?;
-        let argument=serde_json::json!({"file":movie,"output":root.join("weight.exr"),"fps":30,"threshold":0.25,"color_space":"Linear Rec.709"}).to_string();
+        let argument=serde_json::json!({"file":movie,"output":root.join("weight.exr"),"scene_dir":root,"fps":30,"threshold":0.25,"color_space":"Linear Rec.709"}).to_string();
         let fragment=vork_std::environment::prepare_frames(&argument,source.files(),&times,|time| {
             Ok(image::DynamicImage::ImageRgb32F(frames[times.iter().position(|t|t==time).unwrap()].clone()))
         },|_|None,|_,_|{})?;
@@ -713,6 +725,8 @@ float3 environment(EnvironmentContext ctx,Inputs inputs) {
         };
         let pinhole=render(value.clone())?;
  value["nodes"][1]["material"]["inputs"].as_object_mut().unwrap().extend(serde_json::json!({"focus_distance":10,"aperture_fstop":0.1,"use_dof":true}).as_object().unwrap().clone());
+        // A physical aperture needs path transport outside previs.
+        value["render"]["settings"]["integrator"]="path".into();
         let aperture=render(value)?;
         assert!(aperture[0]>pinhole[0]+40,"nonlinear aperture radiance must be averaged after evaluation: pinhole={pinhole:?}, aperture={aperture:?}");
         Ok(())

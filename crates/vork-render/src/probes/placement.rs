@@ -59,7 +59,7 @@ impl Bricks {
         if let Some(headroom) = available {
             if bytes > headroom {
                 crate::gpu_memory::ledger(device).evict(bytes - headroom);
-                let _ = device.poll(wgpu::PollType::Poll);
+                let _ = crate::gpu_memory::poll(device);
                 available = crate::residency::available(device);
             }
         }

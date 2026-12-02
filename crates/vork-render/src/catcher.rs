@@ -9,13 +9,6 @@ pub(crate) fn has_catchers(scene:&Scene)->bool {
     fn any(nodes:&[vork_scene::Node])->bool {nodes.iter().any(|n|n.is_shadow_catcher || any(&n.children))}
     any(&scene.nodes)
 }
-#[cfg(test)]
-fn promote(scene:&mut Scene) {
-    if has_mattes(scene) && !scene.render.settings.integrator.is_path() {
-        crate::rt::promote_to_path(scene);
-    }
-}
-
 /// Restore opaque-film catcher background after exposure integration, before
 /// authored compositors. Transparent film keeps the catcher at zero RGBA.
 pub(crate) fn finish(s:&InstalledScene,r:&Renderer,uniform:&wgpu::Buffer,targets:&crate::view::Targets,source:&wgpu::Buffer,size:[u32;2],normalization:crate::compositor::Normalization)->Result<(wgpu::Buffer,crate::graph::Dispatch)> {
@@ -93,6 +86,25 @@ mod tests {
     }
     #[test]
     #[ignore="requires real GPU with ray queries and pinned Slang"]
+    fn neutral_catcher_preserves_camera_environment()->Result<()> {
+        let r = crate::test_renderer()?;
+        let mut input=scene();
+        input["render"]["background"]=json!("environment");
+        input["programs"]["sky"]=json!({"source":"struct Inputs {}; float3 environment(EnvironmentContext c,Inputs i) {return float3(0.2,0.6,1.4)*abs(c.direction.z);}"});
+        input["nodes"][2]["energy"]=1.into();
+        input["nodes"][2]["material"]=json!({"program":"sky"});
+        // Every orthographic ray faces -Z. The sun lights the receiver, so
+        // accidentally compositing receiver radiance gives a different colour.
+        let pixels=render(&r,input,true)?.linear_rgba.unwrap();
+        for pixel in pixels {
+            for (actual,expected) in pixel.into_iter().zip([0.2,0.6,1.4,1.]) {
+                assert!((actual-expected).abs()<0.003,"camera environment: {pixel:?}");
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore="requires real GPU with ray queries and pinned Slang"]
     fn shadow_occlusion_and_added_cg_light_are_unclamped()->Result<()> {
         let r = crate::test_renderer()?;
         let mut input=scene();
@@ -144,16 +156,6 @@ mod tests {
         assert!(ratio[8*16+8][0]<0.02,"implicit CG must be absent from the reference transport: {:?}",ratio[8*16+8]);
         assert!((ratio[1*16+1][0]-1.).abs()<0.02,"outside the implicit shadow is neutral");
         assert!(output.linear_rgba.unwrap().iter().all(|p|*p==[0.;4]),"catcher stays transparent");
-        Ok(())
-    }
-    #[test]
-    fn matte_profiles_select_full_transport_and_preserve_sample_budget()->Result<()> {
-        let mut input:Scene=vork_scene::v2::from_test_value(scene())?;
-        input.render.settings.integrator=Default::default();
-        let samples=input.render.settings.samples;
-        promote(&mut input);
-        assert!(input.render.settings.integrator.is_path());
-        assert_eq!(input.render.settings.samples,samples);
         Ok(())
     }
 }

@@ -196,7 +196,26 @@ mod tests {
 // thread under its own key for as long as its `CaptureTexture` lives, so the pool texture outlives the passes that
 // sample it; nested captures have keys of their own.
 thread_local! {
-    static CAPTURES: std::cell::RefCell<std::collections::HashMap<String, crate::pixel::pool::PoolTexture>> = Default::default();
+    static CAPTURES: std::cell::RefCell<std::collections::HashMap<String, CaptureBacking>> = Default::default();
+}
+
+enum CaptureBacking {
+    Pending { size: [u32; 2], revision: u64 },
+    Pooled(crate::pixel::pool::PoolTexture),
+    Published { texture: wgpu::Texture, revision: u64 },
+}
+
+/// One immutable publication travelling with a frame's coverage plan.
+pub struct SharedCapture {
+    key: String,
+    upload_id: u64,
+    texture: wgpu::Texture,
+}
+impl SharedCapture {
+    pub fn enter(&self) -> CaptureTexture {
+        CAPTURES.with_borrow_mut(|c| c.insert(self.key.clone(), CaptureBacking::Published { texture: self.texture.clone(), revision: self.upload_id }));
+        CaptureTexture { key: self.key.clone(), upload_id: self.upload_id }
+    }
 }
 
 pub struct CaptureTexture {
@@ -206,11 +225,43 @@ pub struct CaptureTexture {
 
 impl CaptureTexture {
     pub fn new(texture: crate::pixel::pool::PoolTexture) -> Self {
+        Self::register(|_| CaptureBacking::Pooled(texture))
+    }
+
+    /// Declare the grid for coverage planning. Each painter span binds its
+    /// actual pixels under this key immediately before recording its reads.
+    pub fn pending(size: [u32; 2]) -> Self {
+        Self::register(|revision| CaptureBacking::Pending { size, revision })
+    }
+
+    /// Publish an already associated graph result directly to the parent picture draw.
+    pub fn published(texture: wgpu::Texture) -> Self {
+        Self::register(|revision| CaptureBacking::Published { texture, revision })
+    }
+
+    /// A worker uses the slot name recorded by the serial host. Declare its
+    /// dimensions while compiling this frame, then bind the immutable pixels.
+    pub fn pending_as(slot: &str, size: [u32; 2]) -> Self {
+        Self::register_as(Some(slot), |revision| CaptureBacking::Pending { size, revision })
+    }
+
+    fn register(backing: impl FnOnce(u64) -> CaptureBacking) -> Self {
+        Self::register_as(None, backing)
+    }
+
+    fn register_as(slot: Option<&str>, backing: impl FnOnce(u64) -> CaptureBacking) -> Self {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let upload_id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = format!("{}gpu/{upload_id}", crate::effects::PIXEL_SINK_SRC_PREFIX);
-        CAPTURES.with(|c| c.borrow_mut().insert(key.clone(), texture));
+        let key = slot.map_or_else(|| format!("{}gpu/{upload_id}", crate::effects::PIXEL_SINK_SRC_PREFIX), str::to_owned);
+        CAPTURES.with(|c| c.borrow_mut().insert(key.clone(), backing(upload_id)));
         Self { key, upload_id }
+    }
+
+    pub fn share_as(&self, slot: &str) -> Option<SharedCapture> {
+        CAPTURES.with_borrow(|c| match c.get(&self.key)? {
+            CaptureBacking::Published { texture, .. } => Some(SharedCapture { key: slot.to_owned(), upload_id: self.upload_id, texture: texture.clone() }),
+            _ => None,
+        })
     }
 
     pub fn key(&self) -> &str {
@@ -227,8 +278,27 @@ impl Drop for CaptureTexture {
     }
 }
 
+/// A group publication carries its own dimensions and pixel revision. Its short-lived
+/// name never enters the document asset store or invalidates an unrelated coverage plan.
+pub(crate) fn published_asset(key: &str) -> Option<moda_assets::engine_seam::ResolvedAsset> {
+    if !key.starts_with(crate::effects::PIXEL_SINK_SRC_PREFIX) { return None; }
+    CAPTURES.with_borrow(|captures| {
+        let (width, height, revision) = match captures.get(key)? {
+            CaptureBacking::Published { texture, revision } => (texture.width(), texture.height(), revision),
+            CaptureBacking::Pending { size, revision } => (size[0], size[1], revision),
+            CaptureBacking::Pooled(_) => return None,
+        };
+        Some(moda_assets::engine_seam::ResolvedAsset {
+            state: moda_assets::ImageFillState::Loaded, width, height,
+            scale_factor: (1., 1.), straight: false, pixels: moda_assets::engine_seam::ResolvedPixels::External {
+                key: key.to_owned(), upload_id: *revision, texture: None,
+            },
+        })
+    })
+}
+
 pub(crate) fn capture_texture(key: &str) -> Option<wgpu::Texture> {
-    CAPTURES.with(|c| c.borrow().get(key).map(|t| t.texture().clone()))
+    CAPTURES.with(|c| c.borrow().get(key).and_then(|t| match t { CaptureBacking::Pooled(t) => Some(t.texture().clone()), CaptureBacking::Published { texture, .. } => Some(texture.clone()), CaptureBacking::Pending { .. } => None }))
 }
 
 #[cfg(test)]

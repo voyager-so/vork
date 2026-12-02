@@ -55,10 +55,18 @@ pub fn snapshot() -> (State, usize) {
 /// coalescing already queued lines without waiting for another event. Slow
 /// redirected pipes must not serialize the compiler and pipeline threads.
 static EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static JOURNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SERIAL_DRIVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DRIVER_CALL: Mutex<()> = Mutex::new(());
+static KILL_PIPELINE: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+static EVENT_ID: AtomicUsize = AtomicUsize::new(0);
 static EVENT_WRITER: OnceLock<Mutex<Option<EventWriter>>> = OnceLock::new();
-struct EventWriter {
-    send: std::sync::mpsc::Sender<String>,
-    worker: std::thread::JoinHandle<std::io::Result<()>>,
+enum EventWriter {
+    Async {
+        send: std::sync::mpsc::Sender<String>,
+        worker: std::thread::JoinHandle<std::io::Result<()>>,
+    },
+    Journal { dir: std::path::PathBuf, stderr: Option<Box<EventWriter>> },
 }
 /// Drain diagnostic events on ordinary returns, including errors. The one-shot
 /// process-exit boundary calls `finish_events` explicitly because it skips drops.
@@ -68,21 +76,48 @@ impl Drop for Events {
     fn drop(&mut self) { if self.0 { finish_events(); } }
 }
 pub fn events(on: bool) -> Events {
-    if on {
-        let mut writer = EVENT_WRITER.get_or_init(Default::default).lock().unwrap();
-        assert!(writer.is_none(), "creation event writer already enabled");
-        let (send, receive) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || write_events(receive, std::io::stderr()));
-        *writer = Some(EventWriter { send, worker });
-        EVENTS.store(true, Ordering::Release);
+    if !on { return Events(false); }
+    start_events(stderr_events())
+}
+fn stderr_events() -> EventWriter {
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || write_events(receive, std::io::stderr()));
+    EventWriter::Async { send, worker }
+}
+/// Record driver entry before the native call so it survives worker failure.
+pub fn journal(dir: std::path::PathBuf, diagnostics: bool) -> Events {
+    JOURNAL.store(true, Ordering::Release);
+    start_events(EventWriter::Journal { dir, stderr: diagnostics.then(|| Box::new(stderr_events())) })
+}
+
+pub fn journaling() -> bool { JOURNAL.load(Ordering::Acquire) }
+
+pub fn adapter(description: &str, serialize_driver: bool) {
+    SERIAL_DRIVER.store(serialize_driver || kill_pipeline().is_some(), Ordering::Release);
+    if !journaling() { return; }
+    if let Some(EventWriter::Journal { dir, .. }) = &mut *EVENT_WRITER.get().unwrap().lock().unwrap() {
+        let _ = std::fs::write(dir.join("adapter"), description);
     }
-    Events(on)
+}
+
+fn start_events(output: EventWriter) -> Events {
+    let mut writer = EVENT_WRITER.get_or_init(Default::default).lock().unwrap();
+    assert!(writer.is_none(), "creation event writer already enabled");
+    *writer = Some(output);
+    EVENTS.store(true, Ordering::Release);
+    Events(true)
 }
 /// Drain what was announced, without waiting for unfinished optional compiles.
 pub fn finish_events() {
     EVENTS.store(false, Ordering::Release);
+    JOURNAL.store(false, Ordering::Release);
+    SERIAL_DRIVER.store(false, Ordering::Release);
     let writer = EVENT_WRITER.get().and_then(|writer| writer.lock().unwrap().take());
-    if let Some(EventWriter { send, worker }) = writer {
+    let writer = match writer {
+        Some(EventWriter::Journal { stderr, .. }) => stderr.map(|writer| *writer),
+        other => other,
+    };
+    if let Some(EventWriter::Async { send, worker }) = writer {
         drop(send);
         worker.join().expect("creation event writer panicked").expect("write creation events");
     }
@@ -102,16 +137,18 @@ fn write_events(receive: std::sync::mpsc::Receiver<String>, mut output: impl std
 
 /// Every completed creation enqueues its end after its begin. A process stopped
 /// during compilation retains the already published events and in-flight begins.
-pub struct Announced { kind: &'static str, label: String, start: Instant }
+pub struct Announced { id: usize, kind: &'static str, label: String, start: Instant }
 pub fn announce(kind: &'static str, label: &str) -> Option<Announced> {
     if !EVENTS.load(Ordering::Acquire) { return None; }
-    event_line(format!("creation: {{\"event\":\"begin\",\"kind\":{},\"label\":{}}}\n", json_string(kind), json_string(label)));
-    Some(Announced { kind, label: label.to_owned(), start: Instant::now() })
+    let id = EVENT_ID.fetch_add(1, Ordering::Relaxed);
+    event_line(id, true, format!("creation: {{\"event\":\"begin\",\"kind\":{},\"label\":{},\"id\":{id}}}\n",
+        json_string(kind), json_string(label)));
+    Some(Announced { id, kind, label: label.to_owned(), start: Instant::now() })
 }
 impl Drop for Announced {
     fn drop(&mut self) {
-        event_line(format!("creation: {{\"event\":\"end\",\"kind\":{},\"label\":{},\"ms\":{:.3}}}\n",
-            json_string(self.kind), json_string(&self.label), self.start.elapsed().as_secs_f64() * 1000.));
+        event_line(self.id, false, format!("creation: {{\"event\":\"end\",\"kind\":{},\"label\":{},\"ms\":{:.3},\"id\":{}}}\n",
+            json_string(self.kind), json_string(&self.label), self.start.elapsed().as_secs_f64() * 1000., self.id));
     }
 }
 /// Write a complete summary line without fragmented writes to redirected pipes.
@@ -120,10 +157,22 @@ pub fn line(mut text: String) {
     std::io::stderr().lock().write_all(text.as_bytes()).expect("stderr write failed");
 }
 
-fn event_line(line: String) {
+fn event_line(id: usize, begin: bool, line: String) {
     if let Some(writer) = EVENT_WRITER.get() {
-        if let Some(writer) = &*writer.lock().unwrap() {
-            writer.send.send(line).expect("creation event writer stopped");
+        match &mut *writer.lock().unwrap() {
+            Some(EventWriter::Async { send, .. }) => send.send(line).expect("creation event writer stopped"),
+            Some(EventWriter::Journal { dir, stderr }) => {
+                let path = dir.join(format!("active-{id}"));
+                if begin {
+                    let _ = std::fs::write(path, &line["creation: ".len()..]);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some(EventWriter::Async { send, .. }) = stderr.as_deref() {
+                    send.send(line).expect("creation event writer stopped");
+                }
+            }
+            None => {}
         }
     }
 }
@@ -145,10 +194,30 @@ fn json_string(text: &str) -> String {
 /// Count Slang invocations and driver pipeline creations, including driver-only work.
 /// Slang jobs also enter the pass timeline, whether or not progress is enabled.
 pub struct Job { driver: bool, enabled: bool, pass: Option<(Pass, Instant)>, announced: Option<Announced> }
+
+fn kill_pipeline() -> Option<&'static std::ffi::OsStr> {
+    KILL_PIPELINE.get_or_init(|| std::env::var_os("VORK_TEST_KILL_PIPELINE")).as_deref()
+}
+
+/// Keep a single native call identifiable on drivers known to crash during
+/// compilation. Other drivers retain their existing compile parallelism.
+pub fn driver_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    SERIAL_DRIVER.load(Ordering::Acquire).then(|| DRIVER_CALL.lock().unwrap_or_else(|error| error.into_inner()))
+}
 impl Job {
     /// A code-generating Slang invocation (`driver == false`) or a driver pipeline creation.
     pub fn start(driver: bool) -> Self {
         Self::begin(driver, (!driver).then_some(Pass::CodeGeneration))
+    }
+    pub fn pipeline(label: &str) -> Self {
+        let mut job = Self::start(true);
+        job.announced = announce("pipeline", label);
+        #[cfg(unix)]
+        if journaling() && kill_pipeline().is_some_and(|value| value == label) {
+            // Exercise the real worker boundary after publishing the active pipeline.
+            unsafe { libc::raise(libc::SIGKILL); }
+        }
+        job
     }
     /// A Slang invocation that resolves, preprocesses and checks without emitting code.
     pub fn front_end() -> Self {

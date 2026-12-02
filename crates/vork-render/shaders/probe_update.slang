@@ -76,7 +76,6 @@ struct ProbeShadows<V:IVariant,P:IProgram> : IShadows {
 };
 // Retained transport has a fixed world reference, independent of the camera
 // and of unrelated brick allocation. Surface errors use actual hit geometry.
-export float3 ray_eye() {return float3(0.);}
 static const uint PROBE_TEXELS=REG_PROBE_VISIBILITY_SIDE*REG_PROBE_VISIBILITY_SIDE;
 static const uint SOURCE_SLOTS=REG_PROBE_VEC4S+PROBE_TEXELS;
 static const uint PROBE_SLOTS=SOURCE_SLOTS+3u;
@@ -164,7 +163,7 @@ ProbeSurfaceHit probe_surface_hit<P:IProgram,let directional:bool>(RayDesc desc,
             let hit=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
             let accepts=directional
                 ? reflection_candidate_accepts<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_alpha,hit,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),desc.Direction,float2(0.),uint2(probe_identity(probe),0u),probe_sample_index(ray),probe_sample_count())
-                : candidate_coverage<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_alpha,hit,query.CandidateWorldToObject3x4(),desc.Direction,float2(0.))>=1.;
+                : candidate_fully_covered<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_alpha,hit,query.CandidateWorldToObject3x4(),desc.Direction,float2(0.));
             if(!accepts) {continue;}
             near_boundary=near_boundary || query.CandidateTriangleRayT()<=origin_error+length(surface_position_error(hit.instance_custom_data,probe_position_index(probe)));
             if(directional || material_covers_side<Unspecialized>(hit.instance_custom_data,query.CandidateTriangleFrontFace())) {query.CommitNonOpaqueTriangleHit();}

@@ -25,16 +25,10 @@ const STATE: &[&str] = &[
     "vork_root_opacity",
     "vork_root_energy",
     "vork_random_leaf",
+    "vork_only_leaf",
     "vork_found_leaf",
     "vork_selected_closure",
 ];
-
-#[derive(Clone, Copy)]
-struct Instruction {
-    at: usize,
-    len: usize,
-    op: u32,
-}
 
 // Address operands in the pinned compiler's logical SPIR-V. In particular,
 // composite member numbers and vector shuffle selectors are literals, not IDs.
@@ -59,47 +53,30 @@ fn addresses(op: u32, len: usize) -> Vec<usize> {
 /// Return None for a module whose scratch escapes the known wrapper contract.
 /// In that case the ordinary, unmodified shader remains the correct fallback.
 fn separate(code: &[u8]) -> Result<Option<Vec<u32>>> {
-    ensure!(
-        code.len() >= 20 && code.len() % 4 == 0,
-        "invalid native SPIR-V size"
-    );
+    let instructions = crate::spirv::instructions(code)?.collect::<Result<Vec<_>>>()?;
     let words: Vec<u32> = code
         .chunks_exact(4)
         .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
         .collect();
-    ensure!(words[0] == 0x07230203, "invalid native SPIR-V magic");
     if words[1] != 0x00010500 {
         return Ok(None); // The pinned native target and its entry-interface rules.
     }
-    let mut instructions = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let len = (words[at] >> 16) as usize;
-        ensure!(
-            len > 0 && len <= words.len() - at,
-            "invalid native SPIR-V instruction"
-        );
-        instructions.push(Instruction {
-            at,
-            len,
-            op: words[at] & 65535,
-        });
-        at += len;
-    }
+    let instructions = instructions.iter().map(|i| {
+        (i.opcode, &words[i.offset / 4..][..i.bytes.len() / 4])
+    });
     let mut names = BTreeMap::new();
     let mut entries = BTreeSet::new();
     let mut constants = BTreeSet::new();
-    for i in &instructions {
-        let w = &words[i.at..i.at + i.len];
-        match i.op {
+    for (op, w) in instructions.clone() {
+        match op {
             // This pass understands the logical-pointer subset used by native
             // path shaders. New capabilities (especially variable/physical
             // pointers) require an operand/escape audit before localization.
-            17 if i.len != 2 || !matches!(w[1], 1 | 49 | 50 | 4472 | 5301 | 5302 | 5307 | 5308) => {
+            17 if w.len() != 2 || !matches!(w[1], 1 | 49 | 50 | 4472 | 5301 | 5302 | 5307 | 5308) => {
                 return Ok(None);
             }
-            14 if i.len != 3 || w[1] != 0 => return Ok(None),
-            5 if i.len >= 3 => {
+            14 if w.len() != 3 || w[1] != 0 => return Ok(None),
+            5 if w.len() >= 3 => {
                 let bytes: Vec<u8> = w[2..]
                     .iter()
                     .flat_map(|v| v.to_le_bytes())
@@ -110,10 +87,11 @@ fn separate(code: &[u8]) -> Result<Option<Vec<u32>>> {
                     String::from_utf8(bytes).context("native SPIR-V name")?,
                 );
             }
-            15 if i.len >= 4 => {
+            15 => {
+                ensure!(w.len() >= 4, "malformed native SPIR-V entry point");
                 entries.insert(w[2]);
             }
-            41..=44 | 46 if i.len >= 3 => {
+            41..=44 | 46 if w.len() >= 3 => {
                 constants.insert(w[2]);
             }
             _ => {}
@@ -132,22 +110,22 @@ fn separate(code: &[u8]) -> Result<Option<Vec<u32>>> {
     let mut uses: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut calls: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut function = None;
-    for i in &instructions {
-        let w = &words[i.at..i.at + i.len];
-        match i.op {
-            59 if i.len >= 4 && state.contains(&w[2]) => {
-                if w[3] != 6 || i.len > 5 {
+    for (op, w) in instructions.clone() {
+        match op {
+            59 if w.len() >= 4 && state.contains(&w[2]) => {
+                if w[3] != 6 || w.len() > 5 {
                     return Ok(None);
                 } // Private storage only.
                 declarations.insert(w[2], w.to_vec());
-                if i.len == 5 {
+                if w.len() == 5 {
                     initial.insert(w[2], w[4]);
                 }
             }
             // Do not discard variable-specific precision or aliasing decorations.
-            71 | 332 if i.len >= 2 && state.contains(&w[1]) => return Ok(None),
+            71 | 332 if w.len() >= 2 && state.contains(&w[1]) => return Ok(None),
             74 | 75 if w[1..].iter().any(|id| state.contains(id)) => return Ok(None),
-            54 if i.len >= 5 => {
+            54 => {
+                ensure!(w.len() == 5, "malformed native SPIR-V function");
                 function = Some(w[2]);
             }
             56 => {
@@ -158,22 +136,22 @@ fn separate(code: &[u8]) -> Result<Option<Vec<u32>>> {
         let Some(f) = function else {
             continue;
         };
-        if i.op == 57 && i.len >= 4 {
+        if op == 57 && w.len() >= 4 {
             calls.entry(f).or_default().insert(w[3]);
         }
-        for operand in addresses(i.op, i.len) {
+        for operand in addresses(op, w.len()) {
             let id = w[operand];
             if !state.contains(&id) {
                 continue;
             }
             // Only direct address uses are rewritten. Escaping scratch retains
             // the original module and its original shared-storage semantics.
-            let address = matches!((i.op, operand), (61, 3) | (62, 1) | (65 | 66, 3));
+            let address = matches!((op, operand), (61, 3) | (62, 1) | (65 | 66, 3));
             if !address {
                 return Ok(None);
             }
             if entries.contains(&f) {
-                if i.op != 62 || operand != 1 || i.len != 3 || !constants.contains(&w[2]) {
+                if op != 62 || operand != 1 || w.len() != 3 || !constants.contains(&w[2]) {
                     return Ok(None);
                 }
                 if initial.insert(id, w[2]).is_some_and(|old| old != w[2]) {
@@ -242,40 +220,39 @@ fn separate(code: &[u8]) -> Result<Option<Vec<u32>>> {
     result[3] = bound;
     let mut inserted = false;
     function = None;
-    for i in &instructions {
-        let w = &words[i.at..i.at + i.len];
-        if i.op == 54 {
+    for (op, w) in instructions {
+        if op == 54 {
             if !inserted {
                 result.extend_from_slice(&clones);
                 inserted = true;
             }
             function = Some(w[2]);
         }
-        if i.op == 15 {
+        if op == 15 {
             ensure!(
-                i.len + ids.len() <= u16::MAX as usize,
+                w.len() + ids.len() <= u16::MAX as usize,
                 "native SPIR-V entry interface too large"
             );
-            result.push((((i.len + ids.len()) as u32) << 16) | 15);
+            result.push((((w.len() + ids.len()) as u32) << 16) | 15);
             result.extend_from_slice(&w[1..]);
             result.extend_from_slice(&ids);
         } else {
             let start = result.len();
             result.extend_from_slice(w);
             if let Some(map) = function.and_then(|f| maps.get(&f)) {
-                let operand = match i.op {
+                let operand = match op {
                     61 | 65 | 66 => Some(3),
                     62 => Some(1),
                     _ => None,
                 };
-                if let Some(operand) = operand.filter(|&o| o < i.len) {
+                if let Some(operand) = operand.filter(|&o| o < w.len()) {
                     if let Some(&new) = map.get(&w[operand]) {
                         result[start + operand] = new;
                     }
                 }
             }
         }
-        if i.op == 56 {
+        if op == 56 {
             function = None;
         }
     }
@@ -321,6 +298,32 @@ impl Compiler {
         let Some(input) = separate(code)? else {
             return Ok(code.to_vec());
         };
+        self.optimize_words(&input, c"native Blend scratch", &[
+            c"--private-to-local", c"--scalar-replacement=0", c"--ssa-rewrite",
+            c"--ccp", c"--eliminate-dead-branches", c"--eliminate-dead-code-aggressive",
+        ])
+    }
+
+    /// Compact callables with large control-flow graphs before driver compilation.
+    pub fn compact_large_callable(&self, code: Vec<u8>) -> Result<Vec<u8>> {
+        if !crate::spirv::callable_needs_compaction(&code)? {
+            return Ok(code);
+        }
+        let words: Vec<_> = code.chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        match self.optimize_words(&words, c"path material", &[c"-O"]) {
+            Ok(compact) => Ok(compact),
+            Err(error) => {
+                if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
+                    eprintln!("path material optimization failed: {error:#}; passing the original module to the driver");
+                }
+                Ok(code)
+            }
+        }
+    }
+
+    fn optimize_words(&self, input: &[u32], source: &std::ffi::CStr, flags: &[&std::ffi::CStr]) -> Result<Vec<u8>> {
+        let _permit = crate::compile_memory::spirv_optimizer();
         self.version()?;
         let output = compiler_output(Command::new(&self.executable).arg("-get-spirv-opt-path"))?;
         ensure!(output.status.success(), "locate pinned Slang optimizer");
@@ -330,20 +333,12 @@ impl Compiler {
             .find_map(|line| line.strip_prefix("spirv-opt path: "))
             .map(PathBuf::from)
             .context("pinned Slang did not report its optimizer library")?;
-        let flags = [
-            c"--private-to-local",
-            c"--scalar-replacement=0",
-            c"--ssa-rewrite",
-            c"--ccp",
-            c"--eliminate-dead-branches",
-            c"--eliminate-dead-code-aggressive",
-        ]
-        .map(|flag| flag.as_ptr());
+        let flags: Vec<_> = flags.iter().map(|f| f.as_ptr()).collect();
         let mut result = Vec::<u8>::new();
         let mut diagnostics = Vec::<u8>::new();
         let mut request = Request {
             size: std::mem::size_of::<Request>(),
-            source: c"native Blend scratch".as_ptr(),
+            source: source.as_ptr(),
             begin: input.as_ptr().cast(),
             end: unsafe { input.as_ptr().add(input.len()).cast() },
             diagnostic: collect,
@@ -369,7 +364,8 @@ impl Compiler {
             let status = compile(&mut request);
             ensure!(
                 status == 0 && !result.is_empty(),
-                "localize native Blend scratch: {}",
+                "optimize {}: {}",
+                source.to_string_lossy(),
                 String::from_utf8_lossy(&diagnostics)
             );
         }

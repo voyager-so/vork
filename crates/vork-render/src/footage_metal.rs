@@ -10,7 +10,7 @@ use std::{
 use wgpu::hal::api::Metal;
 
 unsafe extern "C" {
-    fn vork_decode_open(input_fd: i32, w: i32, h: i32) -> *mut c_void;
+    fn vork_decode_open(input_fd: i32, parameters: *const c_void, w: i32, h: i32) -> *mut c_void;
     fn vork_decode_pixels(decoder: *mut c_void, matrix: i32) -> *mut c_void;
     fn vork_conversion_open(device: *mut c_void, shader: *const c_char) -> *mut c_void;
     fn vork_conversion_close(conversion: *mut c_void);
@@ -40,9 +40,10 @@ impl Session {
         let input_fd = video.revision.as_fd().as_raw_fd();
         let shader = CString::new(include_str!(concat!(env!("OUT_DIR"), "/nv12.metal")))?;
         let hal = unsafe { gpu.as_hal::<Metal>() }.context("VideoToolbox canvas requires Metal")?;
+        let streams = video.revision.streams()?;
         let native = Native(
-            NonNull::new(unsafe { vork_decode_open(input_fd, w as i32, h as i32) })
-                .context("VideoToolbox unavailable")?,
+            NonNull::new(unsafe { vork_decode_open(input_fd, streams.video_parameters(), w as i32, h as i32) })
+                .context("VideoToolbox unavailable")?, crate::gpu_memory::session_loss(gpu),
         );
         let raw = Retained::as_ptr(hal.raw_device()) as *mut c_void;
         let conversion = NonNull::new(unsafe { vork_conversion_open(raw, shader.as_ptr()) })

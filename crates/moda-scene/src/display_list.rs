@@ -129,7 +129,7 @@ pub fn build_page_list(scene: &Scene, page_id: &str, visible_only: bool, mut obs
         }
         next_z += 1;
     });
-    let parallel_page = nodes.len() > 2048;
+    let parallel_page = scene.has_occurrences(2049, nodes.iter().map(|(_, node)| node.id()));
     let emit = |chunk: &[(usize, &RawNode)]| {
         let mut memo = BuildMemo { defer_groups: parallel_page, ..Default::default() };
         let mut items = Vec::with_capacity(chunk.len());
@@ -952,6 +952,20 @@ fn leaf_bounds(
             })
         }
         "path" => {
+            if let Some(run) = scene.path_instances(node.id()) {
+                let [l, t, r, b] = run.world_extents([affine.e, affine.f], |_, _| {})?;
+                // The query keeps the unrounded model product. Culling must also
+                // enclose the GPU's final f32 vertex addition on both axes.
+                let axis = |lo: f64, hi: f64| {
+                    let lo = lo.min(f64::from(lo as f32));
+                    let hi = hi.max(f64::from(hi as f32));
+                    let size = hi - lo;
+                    (lo, if lo + size < hi { size.next_up() } else { size })
+                };
+                let (x, width) = axis(l, r);
+                let (y, height) = axis(t, b);
+                return Some(Rect { x, y, width, height });
+            }
             let b = transform::bounds_from_points(node.points()?)?;
             let (x0, y0, x1, y1) = transform::transformed_aabb(
                 (b.min_x, b.min_y, b.max_x - b.min_x, b.max_y - b.min_y),

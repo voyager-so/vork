@@ -137,11 +137,12 @@ impl OutputDestination {
     pub fn peak(&self) -> f32 { self.peak_luminance.unwrap_or(if self.display_target().is_hdr() { 1000. } else { 100. }) }
     pub fn white(&self) -> f32 { self.reference_white.unwrap_or(if self.display_target().is_hdr() { 203. } else { 100. }) }
     pub fn validate(&self) -> Result<()> {
+        use vork_limits::MAX_HDR_PEAK_LUMINANCE;
         ensure!(self.color_space.is_none() || (self.display.is_none() && self.peak_luminance.is_none() && self.reference_white.is_none()),
             "output.color_space excludes output.display, peak_luminance and reference_white");
         ensure!(self.peak().is_finite() && self.peak() > 0., "output.peak_luminance must be positive and finite");
         ensure!(self.white().is_finite() && self.white() > 0. && self.white() <= self.peak(), "output.reference_white must be positive, finite and at most peak_luminance");
-        ensure!(!self.display_target().is_hdr() || self.peak() <= 10000., "output.peak_luminance must not exceed 10000 cd/m² for Rec.2100");
+        ensure!(!self.display_target().is_hdr() || self.peak() <= MAX_HDR_PEAK_LUMINANCE, "output.peak_luminance must not exceed {MAX_HDR_PEAK_LUMINANCE} cd/m² for Rec.2100");
         Ok(())
     }
 }

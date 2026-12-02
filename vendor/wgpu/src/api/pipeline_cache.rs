@@ -78,6 +78,16 @@ static_assertions::assert_impl_all!(PipelineCache: Send, Sync);
 crate::cmp::impl_eq_ord_hash_proxy!(PipelineCache => .inner);
 
 impl PipelineCache {
+    /// Borrow the native cache for external pipeline creation.
+    #[cfg(wgpu_core)]
+    pub fn with_hal_cache<A: hal::Api, T>(
+        &self,
+        use_cache: impl FnOnce(&A::PipelineCache) -> T,
+    ) -> Option<T> {
+        let cache = self.inner.as_core_opt()?;
+        cache.context.0.with_hal_cache::<A, T>(cache.id, use_cache)
+    }
+
     /// Get the data associated with this pipeline cache.
     /// The data format is an implementation detail of `wgpu`.
     /// The only defined operation on this data setting it as the `data` field

@@ -147,8 +147,7 @@ impl Recorder<'_> {
                 &s.geometry_pipelines[&(
                     draw.layout,
                     crate::pipelines::Role::of(kind, flags, &s.materials[draw.material]),
-                )]
-                    .current(true),
+                )],
             );
             b.set_vertex_buffer(
                 0,

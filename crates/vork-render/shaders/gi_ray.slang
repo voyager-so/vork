@@ -178,7 +178,6 @@ export TraceHit native_geometric_trace(float3 origin,float3 direction,float mini
 }
 #endif
 
-export float3 ray_eye() {return frame.eye.xyz;}
 uint2 image_size(Texture2D<float4> t) {uint w,h;t.GetDimensions(w,h);return uint2(w,h);}
 uint2 image_size(RWTexture2D<float4> t) {uint w,h;t.GetDimensions(w,h);return uint2(w,h);}
 
@@ -257,6 +256,17 @@ float3 gi_field_source<V:IVariant,P:IProgram>(float3 from,float3 normal,float3 g
 }
 
 // Shared surface shadows at GI hits: one ray toward each light (hit_lighting).
+struct GiHitWorld<P:IProgram> : IHitWorld {
+    float2 sample;
+    float2 footprint;
+    __init(float2 sample,float2 footprint) {
+        this.sample=sample;
+        this.footprint=footprint;
+    }
+    float3 color(HitSurface hit,Response response,float exposure) {
+        return traced_hit_world_color<P,GiGeometry,false>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,hit,response,exposure,sample,footprint);
+    }
+};
 struct GiShadows<V:IVariant,P:IProgram> : IShadows {
     static const bool probe_rays=true;
     static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return probe_connection_visible<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,position_error,probe);}
@@ -267,6 +277,10 @@ struct GiShadows<V:IVariant,P:IProgram> : IShadows {
     static const bool subsurface=true;
     static float thickness(uint object,float3 world,float3 direction) {return subsurface_exit(ray_scene,object,world,direction);}
 };
+// Secondary diffuse hits see the World only along directions that escape.
+GiHitWorld<P> gi_visible_world<P:IProgram>(uint2 pixel,uint index,uint count) {
+    return GiHitWorld<P>(sample_2d(pixel,index,count,REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT),float2(2.)/float2(image_size(receivers)));
+}
 // Outgoing diffuse radiance at a hit the camera cannot see (hit_lighting).
 float3 hit_shading<V:IVariant,P:IProgram>(RayIntersection hit,float3x4 world_to_object,float3 world,float3 direction,float3 from,float continuation_pdf,uint2 pixel,uint index,uint count,bool pilot) {
     if (ray_alpha[hit.instance_index*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) {return float3(0.);}
@@ -275,7 +289,7 @@ float3 hit_shading<V:IVariant,P:IProgram>(RayIntersection hit,float3x4 world_to_
     let u=select(P.lobes,float(screen_ray_hash(pixel,index,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE,0.);
     var h=hit_surface<V,P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,float2(2.)/float2(image_size(receivers)),Lobe(select(P.lobes,LOBE_PICK,0u),u));
     float3 emitted;
-    let radiance=finalized_hit_radiance<V,GiShadows<V,P>,P>(h,pixel,index,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,pixel,index,count,pilot,P.lit && P.lit_material(h.v)));
+    let radiance=finalized_hit_radiance<V,GiShadows<V,P>,P,GiHitWorld<P>>(h,pixel,index,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,pixel,index,count,pilot,P.lit && P.lit_material(h.v)),gi_visible_world<P>(pixel,index,count));
     // Source MIS weights emission only. Nonemitting hits need no source-tree
     // probability, triangle reconstruction or solid-angle PDF in either pass.
     let source_pdf=any(emitted!=float3(0.)) ? gi_emitter_pdf<P>(hit,world_to_object,from) : 0.;
@@ -284,7 +298,7 @@ float3 hit_shading<V:IVariant,P:IProgram>(RayIntersection hit,float3x4 world_to_
 // Absolute cell addressing: the mask contains the exact full-support OR.
 [[vk::binding(22,0)]] Texture2D<uint> demand_mask : register(t10);
 bool gi_consumed(uint2 cell) {return demand_mask.Load(int3(cell,0))!=0u;}
-// Scenes with programs compile their own entry with their Programs (SlangForward::program_kernel).
+// Scenes with programs compile their own entry with their Programs (SlangForward::compute_program).
 void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     if(any(gid.xy>=gi_source_data.tile.zw)) return;
     gid.xy+=gi_source_data.tile.xy;
@@ -314,7 +328,7 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     GiQuery prepared;
     if(begin==0u) {
     let surface=ao_surface(receivers,normals,gid.xy,int(frame.ao.w),frame.view);
-    if(!pilot && surface.depth<1.) {cell_receivers[gid.xy]=float4(surface.position,surface.depth);}
+    if(!pilot && surface.depth<1.) {cell_receivers[gid.xy]=float4(surface.position,asfloat(surface.object));}
     let active=surface.depth<1. && gi_consumed(gid.xy);
     if(active && !pilot) {
         let maximum=uint(frame.ao.z);
@@ -430,7 +444,7 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
             let h=dielectric_surface<V,P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),closest,shading_direction,float2(2.)/float2(image_size(receivers)),Lobe(0u,0.));
             hits+=direction_weight;
             float3 emitted;
-            var radiance=finalized_hit_radiance<V,GiShadows<V,P>,P>(h,sample_pixel,first+k,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,sample_pixel,first+k,count,pilot,P.lit && P.lit_material(h.v)));
+            var radiance=finalized_hit_radiance<V,GiShadows<V,P>,P,GiHitWorld<P>>(h,sample_pixel,first+k,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,sample_pixel,first+k,count,pilot,P.lit && P.lit_material(h.v)),gi_visible_world<P>(sample_pixel,first+k,count));
             let continuation=direction_weight>0. ? max(dot(n,direction),0.)/(REG_PI*direction_weight) : 0.;
             if(any(emitted!=float3(0.)))
                 radiance-=emitted*(1.-gi_mis(continuation,field_emitter_pdf<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),gi_fields(),closest.instance,position)));

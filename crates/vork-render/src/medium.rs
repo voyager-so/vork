@@ -16,6 +16,7 @@ impl std::error::Error for SampledRefusal {}
 pub(crate) struct Native {
     /// Resource-free point dispatch over the same reflected programs/words.
     pub point: String,
+    pub point_entries: Vec<String>,
     /// Certified plane specialization; other closed carriers use the boundary BVH.
     pub convex: bool,
     pub work_limit: Option<u32>,
@@ -38,6 +39,8 @@ pub(crate) struct Native {
     pub scattering_free: bool,
     pub emission_free: bool,
     pub mesh_sources: bool,
+    pub local_lights: bool,
+    pub punctual_lights: bool,
 }
 impl Native {
     #[cfg(test)]
@@ -57,9 +60,10 @@ pub(crate) fn install(
     scene: &v2::Scene,
     name: Option<&str>,
     base: &Path,
-    stages: &std::collections::BTreeMap<String, programs::Stages>,
+    transport: &install::TransportFacts,
 ) -> Result<Option<Installed>> {
-    if stages.values().any(|s| s.medium) {
+    let finite = &transport.finite_media;
+    if !finite.is_empty() {
         ensure!(
             scene.render.root.is_none()
                 && scene.images.values().all(|image| image
@@ -68,31 +72,16 @@ pub(crate) fn install(
                     .is_none_or(|render| render.root.is_none())),
             "stage 1 finite fog does not support subtree renders; render the whole scene or composite an externally rendered plate"
         );
-        fn validate_instances(stages: &std::collections::BTreeMap<String, programs::Stages>, nodes: &[v2::Node]) -> Result<()> {
-            for node in nodes {
-                if let v2::NodeKind::Mesh {
-                    materials,
-                    instances: Some(instances),
-                    ..
-                } = &node.kind
-                {
-                    ensure!(
-                        instances.count.is_none()
-                            || !materials.iter().any(|name| stages[name].medium),
-                        "stage 1 fog does not support computed carrier instance counts; bake fixed carrier instances or render the volume externally"
-                    );
-                }
-                validate_instances(stages, &node.children)?;
-            }
-            Ok(())
-        }
-        validate_instances(stages, &scene.nodes)?;
-        let mut installed=bounded::install(r, scene, name, base, stages)?;
+        ensure!(
+            !transport.computed_carriers,
+            "stage 1 fog does not support computed carrier instance counts; bake fixed carrier instances or render the volume externally"
+        );
+        let mut installed = bounded::install(r, scene, name, base, finite)?;
         installed.prepare_point_work(scene)?;
         return Ok(Some(installed));
     }
     let Some(name) = name else {return Ok(None);};
-    let mut installed = bounded::install(r, scene, Some(name), base, stages)?;
+    let mut installed = bounded::install(r, scene, Some(name), base, finite)?;
     // Prove termination before a vacuum identity can erase evaluation. An
     // unbounded callback is invalid even when its coefficients appear constant.
     installed.prepare_point_work(scene)?;
@@ -209,6 +198,7 @@ fn native_coefficients(program: &MediumProgram,id:u32,bounded:bool,native:&mut N
     } else {
         "position"
     };
+    native.point_entries.push(format!("{point}_coefficients"));
     format!("import {module};\nMediumSample volume_{id}_medium_point(float3 position,MediumTransportContext context) {{let m={point}_coefficients({position},frame.scene.x,{base},position,vork_path_wavelength);return MediumSample(m.absorption,m.scattering,m.emission,m.anisotropy);}}\n")
 }
 

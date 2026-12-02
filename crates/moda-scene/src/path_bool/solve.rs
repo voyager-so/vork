@@ -49,33 +49,12 @@ use super::{
 /// these caps bound memory and the polygon lane's O(n log n) work.
 pub(crate) const MAX_OPERANDS: usize = 2_000;
 pub(crate) const MIN_OPERANDS: usize = 2;
-/// Cap on the point list an `ok` envelope may carry — and, being one constant
-/// with two uses, on the points a single operand may hand in.
-///
-/// MIRRORED as `MAX_PATH_SEGMENTS` in `moda-engine/src/tess/tessellator.rs`,
-/// which bounds one subpath's flattening there (it used to slice the whole
-/// path to its first `MAX_PATH_SEGMENTS` commands, silently, as the TS
-/// tessellator did). A boolean result above this is refused here. moda-engine depends on moda-scene, never the reverse, so the constant
-/// lives here and `tess::tessellator::cap_parity_tests` over there fails if the
-/// two ever drift apart.
-///
-/// The exit side is not covered by the cubic budgets: `MAX_INTERMEDIATE_CUBICS`
-/// is 50_000, so without this an `ok` envelope could carry ~50_000 points —
-/// five times what the tessellator will draw — from operands well inside every
-/// other guard (two perpendicular 60-bar grids are 240 cubics each and
-/// intersect into 3_600 squares, ~18_000 points).
-pub const MAX_RESULT_POINTS: usize = 10_000;
-/// The input side of `MAX_RESULT_POINTS`, and the tessellator's per-path cap:
-/// an operand the renderer would truncate is not an operand worth solving.
-pub(crate) const MAX_POINTS_PER_OPERAND: usize = MAX_RESULT_POINTS;
 /// Budget for 1,600 operands of 20 cubics each.
 pub(crate) const MAX_TOTAL_CUBICS: usize = 32_000;
 /// Cross-operand point budget, checked before any point is converted.
 ///
-/// `MAX_POINTS_PER_OPERAND` alone admits 2_000 · 10_000 = 20M points, which
-/// `points_to_subpaths` would expand to as many as 80M cubics *before*
-/// `MAX_TOTAL_CUBICS` gets a chance to refuse them. Sizing this off the cubic
-/// budget instead caps the expansion: a line / curve / quadratic point becomes
+/// Bound the conversion across the request independently of how points are
+/// distributed between operands. A line / curve / quadratic point becomes
 /// exactly one cubic and an arc point at most four, so 40_000 points peak at
 /// 160_000 cubics (~8 MB) on the way to a cap that refuses at 32_000.
 ///
@@ -189,19 +168,8 @@ pub(crate) fn validate(
             format!("at most {MAX_OPERANDS} operands are supported"),
         ));
     }
-    let mut total_points = 0usize;
-    for (i, operand) in operands.iter().enumerate() {
-        if operand.points.len() > MAX_POINTS_PER_OPERAND {
-            return Err(err_at(
-                "too_many_points",
-                format!("operand has more than {MAX_POINTS_PER_OPERAND} points"),
-                i,
-            ));
-        }
-        total_points += operand.points.len();
-    }
-    // Before the coordinate scan, and well before `points_to_subpaths`: the
-    // per-operand cap says nothing about the sum across 64 of them.
+    // Price conversion before scanning coordinates or constructing regions.
+    let total_points: usize = operands.iter().map(|operand| operand.points.len()).sum();
     if total_points > MAX_POINTS_TOTAL {
         return Err(err(
             "too_many_points",
@@ -237,8 +205,7 @@ pub(crate) fn validate(
 /// and the last one refuses on the way out: request bytes
 /// (`check_request_bytes`, in `boolean_paths_json`, before the parse) → operand
 /// and point counts (`validate`) → coordinates (`validate`) → total cubics
-/// after conversion → flattened vertices (`overlay::flatten`) → result points
-/// (`check_result_points`) → output finiteness (`check_output_finite`,
+/// after conversion → flattened vertices (`overlay::flatten`) → output finiteness (`check_output_finite`,
 /// `check_bounds_finite`). Inside the exact lane, pairwise work at every
 /// flo_curves entry (`check_pairwise_work`) and intermediate cubics
 /// (`check_intermediate`) bound flo_curves; a refusal there hands the group to
@@ -260,6 +227,7 @@ pub(crate) enum Lane {
     /// Exact, checked against the polygon lane, which answers when they differ.
     Checked,
     Exact,
+    #[cfg(test)]
     Polygon,
 }
 
@@ -500,7 +468,6 @@ pub(crate) fn finish_region(
     }
     // Last two guards, on the way out. Size first — it is a length comparison,
     // while the finiteness scan walks every coordinate of every point.
-    check_result_points(points.len())?;
     // The inputs were finiteness-checked; the output never was.
     check_output_finite(&points)?;
     let Some(bounds) = region_bounds(&result) else {
@@ -647,20 +614,6 @@ fn solve_exclude(regions: &[Region], accuracy: f64) -> Result<Region, BooleanErr
         outside_a.extend(outside_b);
         outside_a
     })
-}
-
-/// The single gate for `MAX_RESULT_POINTS`. `too_complex` rather than
-/// `solver_failed`: an oversized result is a legitimate answer to an
-/// unreasonable question, the same class as the cubic budgets, not a solver
-/// malfunction.
-pub(crate) fn check_result_points(len: usize) -> Result<(), BooleanError> {
-    if len > MAX_RESULT_POINTS {
-        return Err(err(
-            "too_complex",
-            format!("result has {len} points (limit {MAX_RESULT_POINTS})"),
-        ));
-    }
-    Ok(())
 }
 
 /// The output gate. Inputs are finiteness-checked in `validate`; what

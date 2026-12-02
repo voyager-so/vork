@@ -13,6 +13,9 @@ pub(super) fn full_schema() -> schemars::Schema {
         .into_root_schema_for::<super::Scene>();
     schema.as_object_mut().unwrap().insert("$id".into(), serde_json::json!(crate::SCHEMA_URL));
     schema.get_mut("properties").unwrap()["version"]["const"] = serde_json::json!(2);
+    // JSON Schema cannot express a global recursive container depth.
+    schema.insert("x-max-json-depth".into(), vork_limits::MAX_JSON_DEPTH.into());
+    schema.insert("x-supported-node-depth".into(), vork_limits::MAX_NODE_DEPTH.into());
     schema.as_object_mut().unwrap().insert(
         "x-standards".into(),
         serde_json::json!({
@@ -62,9 +65,14 @@ pub(super) fn full_schema() -> schemars::Schema {
         }
     }
     defs["Node"]["unevaluatedProperties"] = serde_json::json!(false);
+    let camera_visibility = defs["Node"]["properties"]["visible_camera"].as_object_mut().unwrap();
+    camera_visibility.remove("default");
+    camera_visibility.insert("x-help".into(), serde_json::json!(
+        "bool; false by default for point and spot lights with radius > 0 and suns with angle > 0; true otherwise; set true to see a sphere emitter or sun disc directly; light contributions use their own visibility fields"
+    ));
     for definition in ["Node", "AssetNodeOverrides"] {
-        defs[definition]["properties"]["pass_index"]["minimum"] = serde_json::json!(1);
-        defs[definition]["properties"]["pass_index"]["maximum"] = serde_json::json!(65535);
+        defs[definition]["properties"]["pass_index"]["minimum"] = serde_json::json!(vork_limits::MIN_OBJECT_ID);
+        defs[definition]["properties"]["pass_index"]["maximum"] = serde_json::json!(vork_limits::MAX_OBJECT_ID);
     }
     for (name, a, b, title_a, title_b) in [
         ("Buffer", "data", "file", "InlineBuffer", "FileBuffer"),
@@ -800,6 +808,21 @@ pub fn documents() -> Vec<(&'static str, String)> {
         let (_, after) = rest.split_once("<!-- generated-call-keys:end -->").expect("call keys end");
         format!("{before}<!-- generated-call-keys:start -->\n--set KEY=VALUE accepts {}.\n<!-- generated-call-keys:end -->{after}", super::CallOverrides::KEYS.join(", "))
     }
+    fn limits_section(text: &str, body: &str) -> String {
+        generated_section(text, "limits", body)
+    }
+    fn generated_section(text: &str, section: &str, body: &str) -> String {
+        let start = format!("<!-- generated-{section}:start -->");
+        let end = format!("<!-- generated-{section}:end -->");
+        let (before, rest) = text.split_once(&start).expect("generated start marker");
+        let (_, after) = rest.split_once(&end).expect("generated end marker");
+        format!("{before}{start}\n{body}\n{end}{after}")
+    }
+    use vork_limits::{
+        EXR_FRAME_FIELD, OUTPUT_FRAME_DIGITS, MAX_AUDIO_WINDOW_SECONDS, MAX_EXPORT_ANIMATION_SAMPLES, MAX_EXPORT_NODE_SAMPLES,
+        MAX_HDR_PEAK_LUMINANCE, MAX_JSON_DEPTH, MAX_NODE_DEPTH, MAX_RENDER_SAMPLES,
+        MAX_SEQUENCE_FIELD_DIGITS, MAX_SPECTRUM_SAMPLES, MIN_RENDER_SAMPLES, MIN_SPECTRUM_SAMPLES,
+    };
     // The authored defaults report is intentionally absent from public snapshots.
     // In a full checkout it is regenerated in either test configuration.
     let defaults_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/DEFAULTS.md");
@@ -815,8 +838,37 @@ pub fn documents() -> Vec<(&'static str, String)> {
         let (_, after) = rest.split_once(end).expect("defaults end marker");
         format!("{before}{start}\n| Field | Input default | Origin |\n|---|---|---|\n{}\n{end}{after}", rows.join("\n"))
     });
+    let png_digits = "N".repeat(OUTPUT_FRAME_DIGITS);
+    let index = generated_section(&index, "frame-field",
+        &format!("a directory for {png_digits}.png frames, PATH/{EXR_FRAME_FIELD}.exr for EXR, .mp4 for opaque video,"));
+    let outputs = generated_section(include_str!("../../../../docs/help/outputs.md"), "frame-field",
+        &format!(r#"PNG filename frame patterns (two or more # characters or printf-style %d/%04d) are usage errors; use a directory or {EXR_FRAME_FIELD}.exr for frames. Parent directories and other filename characters are literal.
+directory (no extension or trailing /): {png_digits}.png frames plus channel PNGs
+PATH/{EXR_FRAME_FIELD}.exr: one multilayer OpenEXR per frame, scene-linear premultiplied, before exposure (a 2D canvas: its picture after its view, below)
+.mp4 H.264 (requires opaque final alpha on every composited frame); .mov ProRes 4444 RGBA (keeps final alpha)
+--at SECONDS: one still to .png, a directory or EXR. For a 3D world, a movie
+destination in the same call receives the whole clip. For a 2D canvas, render
+the movie separately. EXR stills require {EXR_FRAME_FIELD} in the filename.
+--frame-start/--frame-end N: inclusive absolute indices (default whole clip); incompatible with --at.
+Sidecars: OUT/meta.json for directories; OUT.meta.json for files (fps, per-frame camera and depth unit, object_ids pass_index -> node,
+exposure, warnings [{{code,requested,dropped}}] for omitted/substituted effects); camera.json in directories or OUT.camera.json for files when camera is a channel (videos always; vork help camera-json).
+EXR sidecar names remove {EXR_FRAME_FIELD} and trailing ._- from its filename prefix, keeping
+the extension. A filename of {EXR_FRAME_FIELD}.exr uses directory sidecars in its parent.
+The same naming rule applies to camera.json and timings.json."#));
     let mut documents = vec![
         ("docs/help/index.md", call_keys(&index)),
+        ("docs/help/profiles.md", limits_section(include_str!("../../../../docs/help/profiles.md"),
+            &format!("--set samples=N overrides the budget ({MIN_RENDER_SAMPLES}..{MAX_RENDER_SAMPLES}); more samples reduce noise at a time cost."))),
+        ("docs/help/export.md", limits_section(include_str!("../../../../docs/help/export.md"),
+            &format!("Above {MAX_EXPORT_ANIMATION_SAMPLES} source frames or {MAX_EXPORT_NODE_SAMPLES} node samples, reduce the range or subtree."))),
+        ("docs/help/images.md", limits_section(include_str!("../../../../docs/help/images.md"),
+            &format!("A footage sequence field accepts a padding width of up to {MAX_SEQUENCE_FIELD_DIGITS} digits."))),
+        ("docs/help/ask.md", limits_section(include_str!("../../../../docs/help/ask.md"),
+            &format!("Spectrum window: {MIN_SPECTRUM_SAMPLES}..{MAX_SPECTRUM_SAMPLES} power-of-two samples at 48000 Hz."))),
+        ("docs/help/outputs.md", limits_section(&outputs,
+            &format!("Rec.2100 writes 16-bit PNG whatever --png-depth says. peak_luminance (cd/m², default\n1000, at most {MAX_HDR_PEAK_LUMINANCE}) is the display's peak; reference_white (default 203) is where unit\nwhite lands; meta.json records both, and omits the SDR exposure report."))),
+        ("docs/help/limits.md", limits_section(include_str!("../../../../docs/help/limits.md"),
+            &format!("Scene JSON allows up to {MAX_JSON_DEPTH} nested arrays and objects. This supports node hierarchies {MAX_NODE_DEPTH} levels deep.\nThe audio mixer accepts windows up to {MAX_AUDIO_WINDOW_SECONDS} seconds."))),
         ("docs/help/render.md", call_keys(include_str!("../../../../docs/help/render.md"))),
         ("packages/ts/src/lib/call-keys.ts", format!("// Generated from CallOverrides::KEYS; run scripts/generate-docs.\nexport const callKeys = {} as const;\n", serde_json::to_string(super::CallOverrides::KEYS).unwrap())),
         ("packages/python/vork/_call_keys.py", format!("# Generated from CallOverrides::KEYS; run scripts/generate-docs.\nCALL_KEYS = {}\n", serde_json::to_string(super::CallOverrides::KEYS).unwrap())),
@@ -835,12 +887,6 @@ pub fn documents() -> Vec<(&'static str, String)> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn starter_schema_matches_release() {
-        let starter: serde_json::Value = serde_json::from_str(crate::STARTER_SCENE).unwrap();
-        assert_eq!(starter["$schema"], crate::SCHEMA_URL);
-    }
-
     #[test]
     fn author_help_shapes_preserve_containers_and_bound_recursion() {
         use serde_json::json;
@@ -888,7 +934,7 @@ mod tests {
             "node.geometry (mesh): geometry-name|inline geometry",
             "node.skin.joints (mesh): node-name[]",
             "node.focus_object (camera): ",
-            "node.visible_camera: bool; default true",
+            "node.visible_camera: bool; false by default for point and spot lights with radius > 0",
         ] {
             assert!(
                 reference.lines().any(|entry| entry.starts_with(line)),

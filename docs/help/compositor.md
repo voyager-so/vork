@@ -1,8 +1,19 @@
 COMPOSITOR
 composition.compositor is ordered material-name|{material,name?,resolution?};
 material may be inline. The last image is output. Use images.<name>.composition.compositor
-for a capture. Worlds and canvases run their own graphs before their views; a
-canvas painted inline inside another canvas cannot take a compositor.
+for a capture. Worlds and canvases run their graphs before their views.
+See `vork help std --all` for `std/bloom` (compositor bloom) and `std.procedurals` (noise and patterns).
+On a named group, "composition":{"space":"2d","compositor":["outline"]} draws
+the children over transparent black on a local grid the size of render.resolution.
+The graph sees the assembled children, including child filters. The parent places
+the result once, applying the group's filter, clip, mask, opacity and blend in
+painter order. Upper siblings draw over it. Nodes keep their names, animation
+clocks and sound routing across a group compositor. The shader context follows
+the group's local clock. Scene-owned material keys follow scene time. Use an alpha or luminance mask to
+read a group's effected pixels. A vector clip needs shape geometry.
+The group resolves antialiasing before parent blending. Overlapping edges can
+change with an identity graph, and rotating the result resamples its pixels.
+See examples/motion-graphics/group-outline/scene.json for an exterior outline.
 resolution: [width,height] or positive output scale (floor, min 1); default output
 size. Last image is resampled to output size.
 Bindings: {step:earlier-name}, {image:name}, {channel:color|depth|view_normal|object_index|motion|shadow_catcher}, {aov:name}.

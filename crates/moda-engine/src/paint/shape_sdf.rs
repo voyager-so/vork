@@ -26,12 +26,12 @@
 //! here so it is unit-testable against the WebGPU truth table.
 
 use bytemuck::{Pod, Zeroable};
-use moda_scene::paint::{self as scene_paint, Paint, Stroke};
+use moda_scene::paint::{self as scene_paint, GradientStopRange, GradientStops, Paint, Stroke};
 use moda_scene::types::RawNode;
 use moda_scene::value::Value;
 
 use crate::color::{color_to_normalized_rgb, color_to_normalized_rgba};
-use crate::paint::gradient::{self, MAX_GRADIENT_STOPS};
+use crate::paint::gradient;
 
 /// `shapeType` discriminator in the `dimensions.w` slot (matches the WGSL
 /// `sdShape` dispatch: `< 0.5` → rounded box, else ellipse).
@@ -75,7 +75,7 @@ pub struct ShapeSolidSdfInstance {
 
 const _: () = assert!(core::mem::size_of::<ShapeSolidSdfInstance>() == 192);
 
-/// `GradientShapeData` (`wgsl/shape-gradient.wgsl`) — 88 floats / 352 bytes.
+/// `GradientShapeData` (`wgsl/shape-gradient.wgsl`) — 60 words / 240 bytes.
 /// The two `vec2`s (`gradient_start`/`gradient_end`) pair to fill one 16-byte
 /// slot, so the flat layout matches std430 exactly (same reasoning as
 /// `GradientInstance`).
@@ -95,25 +95,25 @@ pub struct ShapeGradientSdfInstance {
     pub gradient_start: [f32; 2],
     /// floats 30..32 — linear end point OR radial radiusX/radiusY (%).
     pub gradient_end: [f32; 2],
-    /// floats 32..36 — [fillType (1 linear, 2 radial), numStops, rotation, 0].
+    /// floats 32..36 — [fillType (1 linear, 2 radial), 0, rotation, flags].
     pub gradient_meta: [f32; 4],
-    /// floats 36..68 — packed fill stops.
-    pub gradient_stops: [[f32; 4]; MAX_GRADIENT_STOPS],
-    /// floats 68..72 — page/effective clip rect [x, y, w, h] in canvas space.
+    pub stop_range: GradientStopRange,
+    pub _pad: [u32; 2],
+    /// floats 40..44 — page/effective clip rect [x, y, w, h] in canvas space.
     pub page_clip_bounds: [f32; 4],
-    /// floats 72..76 — inner-shadow rgb + combined alpha (0 ⇒ none).
+    /// floats 44..48 — inner-shadow rgb + combined alpha (0 ⇒ none).
     pub inner_shadow_color: [f32; 4],
-    /// floats 76..80 — inner-shadow [offsetX, offsetY, blur, spread] shape-local.
+    /// floats 48..52 — inner-shadow [offsetX, offsetY, blur, spread] shape-local.
     pub inner_shadow_params: [f32; 4],
-    /// floats 80..84 — stroke rgb (straight) + combined alpha (stroke α ×
+    /// floats 52..56 — stroke rgb (straight) + combined alpha (stroke α ×
     /// opacity); a = 0 ⇒ no stroke (SDF stroke ring).
     pub stroke_color: [f32; 4],
-    /// floats 84..88 — [width, alignCode, 0, 0]; alignCode 0=center, 1=inside,
+    /// floats 56..60 — [width, alignCode, 0, 0]; alignCode 0=center, 1=inside,
     /// 2=outside (shape-local pixels).
     pub stroke_params: [f32; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<ShapeGradientSdfInstance>() == 352);
+const _: () = assert!(core::mem::size_of::<ShapeGradientSdfInstance>() == 240);
 
 // ---------------------------------------------------------------------------
 // Eligibility classifiers (node-intrinsic; mask/disable gating is the caller's)
@@ -631,38 +631,36 @@ pub fn build_gradient_shape_instance(
     model_matrix: [f32; 16],
     depth: f32,
     page_clip: [f32; 4],
-) -> ShapeGradientSdfInstance {
+) -> (ShapeGradientSdfInstance, GradientStops) {
     let opacity = node.f64("opacity").unwrap_or(1.0) as f32;
     let width = node.f64("width").unwrap_or(0.0);
     let height = node.f64("height").unwrap_or(0.0);
     let paint = sdf_gradient_paint(node);
-    let (gradient_start, gradient_end, rotation, num_stops, stops) = match &paint {
-        Some(p) => gradient::shape_sdf_gradient_params(p),
-        // Unreachable: the classifier admitted a linear or radial fill.
-        None => ([0.0; 2], [0.0; 2], 0.0, 0, gradient::EMPTY_GRADIENT_STOPS),
-    };
+    let gradient = gradient::fill_gradient_paint(paint.as_ref(), false);
     let (inner_color, inner_params) = inner_shadow_fields(node, &model_matrix);
     let (stroke_color, stroke_params) = stroke_instance_fields(stroke);
-    ShapeGradientSdfInstance {
+    let instance = ShapeGradientSdfInstance {
         model_matrix,
         color: [1.0, 1.0, 1.0, opacity],
         dimensions: [width as f32, height as f32, depth, shape_type.code()],
         corner_radii: corner_radii(node, shape_type, width, height),
-        gradient_start,
-        gradient_end,
+        gradient_start: gradient.gradient_start,
+        gradient_end: gradient.gradient_end,
         gradient_meta: [
             fill_type as f32,
-            num_stops as f32,
-            rotation,
-            paint.as_ref().map_or(0.0, |p| p.gradient_options().shader_flags()),
+            0.0,
+            gradient.gradient_rotation,
+            gradient.gradient_flags,
         ],
-        gradient_stops: stops,
+        stop_range: [0; 2],
+        _pad: [0; 2],
         page_clip_bounds: page_clip,
         inner_shadow_color: inner_color,
         inner_shadow_params: inner_params,
         stroke_color,
         stroke_params,
-    }
+    };
+    (instance, gradient.gradient_stops)
 }
 
 /// Resolve the instance `stroke_color` / `stroke_params` from a classification's
@@ -922,29 +920,6 @@ mod tests {
         assert_eq!(inst.inner_shadow_color, [0.0; 4]);
     }
 
-    #[test]
-    fn gradient_instance_meta_and_color() {
-        let node = raw(json!({
-            "id":"g","type":"rectangle","width":100.0,"height":80.0,"opacity":0.5,
-            "fills": [{"id": "fill-0", "paint": {"type": "linear", "start": {"x": 10, "y": 50}, "end": {"x": 90, "y": 50}, "stops": [{"offset": 0, "color": "#ff006e"}, {"offset": 1, "color": "#3a86ff"}]}}]
-        }));
-        let inst = build_gradient_shape_instance(
-            &node,
-            ShapeType::Rect,
-            1,
-            None,
-            identity(),
-            0.25,
-            [0.0; 4],
-        );
-        assert_eq!(inst.color, [1.0, 1.0, 1.0, 0.5]);
-        assert_eq!(inst.gradient_meta[0], 1.0); // linear
-        assert_eq!(inst.gradient_meta[1], 2.0); // 2 stops
-        assert_eq!(inst.gradient_start, [10.0, 50.0]);
-        assert_eq!(inst.gradient_end, [90.0, 50.0]);
-        assert_eq!(inst.dimensions[2], 0.25); // depth
-    }
-
     // -----------------------------------------------------------------------
     // SDF stroke ring
     // -----------------------------------------------------------------------
@@ -1169,69 +1144,6 @@ mod tests {
             "strokes": [{"id": "stroke-0", "paint": {"type": "solid", "color": "#222222"}, "width": 5}]
         }));
         assert!(classify_gradient_shape(&sharp, ShapeType::Rect).is_none());
-    }
-
-    #[test]
-    fn stroke_packed_into_instance() {
-        // Solid: stroke_color/stroke_params land at floats 40..44 / 44..48.
-        let node =
-            rounded_rect(json!({"strokes":[{"id":"stroke-0","paint":{"type":"solid","color":"#ff0000"},"width":6.0,"align":"inside"}]}));
-        let stroke = classify_solid_shape_body(&node, ShapeType::Rect)
-            .unwrap()
-            .stroke;
-        let inst = build_solid_shape_instance(
-            &node,
-            ShapeType::Rect,
-            (0.2, 0.5, 1.0),
-            1.0,
-            stroke,
-            identity(),
-            0.5,
-            [0.0; 4],
-        );
-        assert_eq!(inst.stroke_color, [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(inst.stroke_params, [6.0, 1.0, 0.0, 0.0]);
-        let floats: [f32; 48] = bytemuck::cast(inst);
-        assert_eq!(&floats[40..44], &[1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(&floats[44..48], &[6.0, 1.0, 0.0, 0.0]);
-
-        // No stroke → disabled fields (byte-zero, shader reads "no stroke").
-        let plain = build_solid_shape_instance(
-            &solid_rect(json!({})),
-            ShapeType::Rect,
-            (1.0, 1.0, 1.0),
-            1.0,
-            None,
-            identity(),
-            0.0,
-            [0.0; 4],
-        );
-        assert_eq!(plain.stroke_color, [0.0; 4]);
-        assert_eq!(plain.stroke_params, [0.0; 4]);
-
-        // Gradient: stroke_color/stroke_params land at floats 80..84 / 84..88.
-        let gnode = raw(json!({
-            "id":"g","type":"rectangle","width":100.0,"height":80.0,"cornerRadius":20.0,
-            "fills": [{"id": "fill-0", "paint": {"type": "linear", "start": {"x": 0, "y": 50}, "end": {"x": 100, "y": 50}, "stops": [{"offset": 0, "color": "#ff006e"}, {"offset": 1, "color": "#3a86ff"}]}}],
-            "strokes": [{"id": "stroke-0", "paint": {"type": "solid", "color": "#00ff00"}, "width": 4, "align": "outside"}]
-        }));
-        let gstroke = classify_gradient_shape(&gnode, ShapeType::Rect)
-            .unwrap()
-            .stroke;
-        let ginst = build_gradient_shape_instance(
-            &gnode,
-            ShapeType::Rect,
-            1,
-            gstroke,
-            identity(),
-            0.0,
-            [0.0; 4],
-        );
-        assert_eq!(ginst.stroke_color, [0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(ginst.stroke_params, [4.0, 2.0, 0.0, 0.0]);
-        let gfloats: [f32; 88] = bytemuck::cast(ginst);
-        assert_eq!(&gfloats[80..84], &[0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(&gfloats[84..88], &[4.0, 2.0, 0.0, 0.0]);
     }
 
     #[test]

@@ -2,7 +2,10 @@
 //! stream the engine draws (`TextOp` / `TextNodeOps`: decoration and emoji draws), and the gradient-stop parser.
 //! The glyph lanes live in `crate::vector`.
 
+use crate::node_layout::{inline_wrap_width, wrap_width};
 use crate::runs::{MsdfRun, RunKind};
+use moda_scene::paint::GradientStops;
+pub use moda_scene::paint::append_gradient_stops;
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
@@ -36,21 +39,17 @@ pub struct TextOp {
     pub indices: Vec<u32>,
 }
 
-/// `msdf-text-gradient` group(0) bindings 5-8, packed exactly like
-/// `MsdfTextRenderer.drawRunsWithSharedLayout` (lines 988-1030).
+/// A prepared vector text gradient, shared by node and run fills.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextGradientUniforms {
-    /// binding 5: [x, y, width, height] local space.
+    /// [x, y, width, height] local space.
     pub text_bounds: [f32; 4],
-    /// binding 6: linear [startX, startY, endX, endY] · radial
+    /// Linear [startX, startY, endX, endY] · radial
     /// [centerX, centerY, radiusX, radiusY] (0-100 percentages).
     pub params: [f32; 4],
-    /// binding 7: [numStops, fillType (1 linear | 2 radial), rotation, flags (`GradientSpec::flags`)].
+    /// [reserved, fillType (1 linear | 2 radial), rotation, flags (`GradientSpec::flags`)].
     pub config: [f32; 4],
-    /// binding 8: 8 × [offset, r, g, floor(b·255) + a·0.99999]; unused slots
-    /// stay ZERO (text gradients have no 10000-offset sentinel — that's the
-    /// path-gradient packer).
-    pub stops: [[f32; 4]; 8],
+    pub stops: GradientStops,
 }
 
 /// Legacy per-glyph quad info (the seam's `TextQuad` payload) — main fill
@@ -89,12 +88,49 @@ pub struct GradientSpec {
     pub flags: f32,
 }
 
+pub use moda_scene::paint::PathProgram;
+
+/// Packed path-style gradients and decoded image brushes for a fallback bitmap.
+#[derive(Default, Debug, PartialEq)]
+pub struct BitmapBrushes {
+    pub frames: Vec<std::sync::Arc<moda_assets::ImageFrame>>,
+    pub by_run: Vec<Option<usize>>,
+    pub descriptors: Vec<Vec<u32>>,
+    /// Source key and ordinal of every image the bitmap captured.
+    pub images: Vec<(String, Option<usize>)>,
+}
+
+/// Shaped text context shared by the glyph coverage draws in one text batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextProgram {
+    pub site: u32,
+    pub clock: u32,
+    pub fills: Vec<Option<moda_scene::paint::PathProgram>>,
+    /// Native gradient or image sampling descriptors, indexed by authored run.
+    pub fixed_fills: std::sync::Arc<BitmapBrushes>,
+    pub line_units: std::sync::Arc<std::collections::BTreeSet<u32>>,
+    pub spatial_units: std::sync::Arc<std::collections::BTreeSet<u32>>,
+    pub individual_units: std::sync::Arc<std::collections::BTreeSet<u32>>,
+    pub default_fill: Option<moda_scene::paint::PathProgram>,
+    pub stroke: Option<moda_scene::paint::PathProgram>,
+    pub size: [f32; 2],
+    pub glyphs: std::sync::Arc<Vec<GlyphPaintContext>>,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct GlyphPaintContext {
+    pub ink: [f32; 4],
+    pub indices: [u32; 4],
+    pub run: u32,
+}
+
 /// Node fields the walk consumes (extracted by `moda_engine::text_draw`;
 /// coercions applied by the caller per `renderWithMsdf`):
 /// `width ?? 400`, `height ?? 200`, `opacity ?? 1`,
 /// `paragraphSpacing || 0` max 0, `verticalAlign || 'top'`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TextNodeSpec {
+    pub program: Option<std::sync::Arc<TextProgram>>,
     pub node_id: String,
     /// htmlContent with CSS variables already resolved.
     pub html: std::sync::Arc<str>,
@@ -172,7 +208,7 @@ impl TextNodeSpec {
     /// Whether changing the supplied solid colours leaves the vector op stream and geometry intact.
     /// Effects and non-vector drawing are admitted separately by the caller.
     pub fn same_paint_geometry(&self, other: &Self) -> bool {
-        if self.run_colors.len() != other.run_colors.len()
+        if self.program != other.program || self.run_colors.len() != other.run_colors.len()
             || self.stroke_color.as_ref().is_some_and(|s| !s.is_empty()) != other.stroke_color.as_ref().is_some_and(|s| !s.is_empty())
             || self.fill_override.as_ref().is_some_and(|s| !s.is_empty()) != other.fill_override.as_ref().is_some_and(|s| !s.is_empty()) {
             return false;
@@ -202,20 +238,12 @@ impl TextNodeSpec {
     /// The width lines wrap at: the box width (`width ?? 400`), or unbounded for
     /// auto-width text.
     pub fn wrap_width(&self) -> f64 {
-        if self.auto_width {
-            f64::INFINITY
-        } else {
-            self.width.unwrap_or(400.0).max(0.0)
-        }
+        wrap_width(self.width, self.auto_width)
     }
 
     /// Vertical text: the length lines wrap at, the box height (`height ?? 200`), or unbounded for auto-width text.
     pub fn inline_wrap_width(&self) -> f64 {
-        if self.auto_width {
-            f64::INFINITY
-        } else {
-            self.height.unwrap_or(200.0).max(0.0)
-        }
+        inline_wrap_width(self.height, self.auto_width)
     }
 }
 
@@ -280,7 +308,6 @@ pub enum TextEffectSpec {
 // parseGradientStops port (`WebGPUGradientSystem.ts:420-477`)
 // ---------------------------------------------------------------------------
 
-const MAX_GRADIENT_STOPS: usize = 8;
 
 /// Strict color parse used by gradient stops: `colorToNormalizedRgba`
 /// DIRECTLY (hex / integer-rgb only — named colors and hsl() fall to the
@@ -297,7 +324,7 @@ pub fn parse_gradient_stops(color_stops: Option<&Vec<Value>>) -> Vec<(f64, [f64;
         return vec![(0.0, [1.0, 1.0, 1.0, 1.0])];
     };
     let mut i = 0;
-    while i < arr.len() && stops.len() < MAX_GRADIENT_STOPS {
+    while i < arr.len() {
         let offset = arr[i].as_f64().unwrap_or(f64::NAN);
         let color_value = arr.get(i + 1);
         // Math.max(0, Math.min(1, offset)) — NaN propagates to NaN in JS;

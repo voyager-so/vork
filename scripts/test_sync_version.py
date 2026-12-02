@@ -26,7 +26,7 @@ class VersionTests(unittest.TestCase):
                                 ('0.1.0-internal.9', '0.1.0.dev9')]:
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                for name in ['scripts/sync-version', 'docs/help/index.md',
+                for name in ['scripts/sync-version', 'docs/help/index.md', 'dist/release.json',
                              'packages/ts/package.json',
                              'packages/ts/package-lock.json',
                              'install.sh', 'install.ps1', 'packages/python/pyproject.toml', 'packages/python/vork/_version.py']:
@@ -46,6 +46,19 @@ class VersionTests(unittest.TestCase):
                 self.assertIn('VERSION:-' + version, (root / 'install.sh').read_text())
                 self.assertIn("else { '" + version + "' }", (root / 'install.ps1').read_text())
                 self.assertNotEqual(subprocess.run(command + ['--check', '--tag', 'v9.9.9'], capture_output=True).returncode, 0)
+                if version == '1.2.3':
+                    policy = root / 'dist/release.json'
+                    original = policy.read_text()
+                    policy.write_text(json.dumps(dict(windows_fallback_version='0.6.3')))
+                    subprocess.run(command, check=True, capture_output=True)
+                    subprocess.run(command + ['--check'], check=True, capture_output=True)
+                    self.assertIn("$windowsFallback = '0.6.3'", (root / 'install.ps1').read_text())
+                    self.assertIn("WINDOWS_FALLBACK_VERSION = '0.6.3'", (root / 'packages/python/vork/_version.py').read_text())
+                    policy.write_text(original)
+                    self.assertNotEqual(subprocess.run(command + ['--check'], capture_output=True).returncode, 0)
+                    subprocess.run(command, check=True, capture_output=True)
+                    self.assertIn("$windowsFallback = ''", (root / 'install.ps1').read_text())
+                    self.assertIn("WINDOWS_FALLBACK_VERSION = ''", (root / 'packages/python/vork/_version.py').read_text())
                 (root / 'install.sh').write_text('drift')
                 self.assertNotEqual(subprocess.run(command + ['--check'], capture_output=True).returncode, 0)
 

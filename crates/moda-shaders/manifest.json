@@ -3582,7 +3582,6 @@
   "pinned_constants": {
     "AA_PIXEL_EXPANSION": 0.5,
     "INVERSE_SQRT_2": 0.7071067811865476,
-    "MAX_GRADIENT_STOPS": 8,
     "MIN_BLUR_RADIUS": 0.01,
     "MIN_GRADIENT_STOP_DIFF": 0.0001,
     "STROKE_DEPTH_OFFSET": -1.4901161193847656e-06,
@@ -4769,8 +4768,7 @@
     "DEGENERATE_EPSILON_SQ": 1e-12,
     "EFFECT_PAD_MAX_EM": 4,
     "MAX_CUBIC_SEGMENTS": 8,
-    "TEXT_GRADIENT_UNIFORM_BYTES": 176,
-    "TEXT_GRADIENT_UNIFORM_FLOATS": 44,
+    "TEXT_GRADIENT_UNIFORM_BYTES": 64,
     "effect_width_units": "local canvas px (params.z=blur, params.w=stroke; shader converts px\u2192em via instance fontSizePx) \u2014 intentionally differs from MSDF screen-px widths, docs/text/vector-text-architecture.md",
     "fallbacks": "emoji and unsupported (.notdef) glyphs fall back to MSDF at the node level (WebGPUTextSystem)",
     "floats_per_curve": 6

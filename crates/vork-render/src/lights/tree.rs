@@ -31,7 +31,7 @@ pub(crate) struct Node {
     pub upper_infinite: [f32; 4],
     /// left, right, parent, number of descendant sources. MAX children = leaf.
     pub links: [u32; 4],
-    /// kind, installed identity, input source index, reserved.
+    /// kind, installed identity, input source index. Lane 3 maps active rank to leaf in analytic trees.
     pub source: [u32; 4],
 }
 pub(crate) struct Tree {

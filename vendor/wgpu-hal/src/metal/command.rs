@@ -496,24 +496,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // Guard against exhausting Metal's command buffer budget. Use the hard
         // limit (`MAX_COMMAND_BUFFERS`) so we fail before Metal can hang inside
         // `new_command_buffer`.
-        let previous = self
-            .queue_shared
-            .command_buffer_created_not_submitted
-            .fetch_add(1, atomic::Ordering::AcqRel);
-        if previous >= adapter::MAX_COMMAND_BUFFERS {
-            let current = previous + 1;
-            log::warn!(
-                "metal: refusing to create new command buffer; {current} outstanding command \
-                 buffers exceeds the limit of {}. Treating this as device lost. \
-                 Ensure command encoders are submitted or dropped rather than kept alive \
-                 to avoid exhausting Metal's command buffer budget.",
-                adapter::MAX_COMMAND_BUFFERS
-            );
-            return Err(crate::DeviceError::LostWithReason(format!(
-                "Metal command buffer admission refused: {current} outstanding buffers; limit {}",
-                adapter::MAX_COMMAND_BUFFERS
-            )));
-        }
+        let outstanding = &self.queue_shared.command_buffer_created_not_submitted;
+        outstanding.fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire, |count| {
+            (count < adapter::MAX_COMMAND_BUFFERS).then_some(count + 1)
+        }).map_err(|count| {
+            crate::DeviceError::ResourceLimit(format!(
+                "Metal command buffer admission refused at {count} outstanding buffers"
+            ))
+        })?;
 
         let raw = autoreleasepool(move |_| {
             let cmd_buf_ref = if retain_references {
@@ -521,12 +511,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
             } else {
                 queue.commandBufferWithUnretainedReferences()
             }
-            .unwrap();
+            .ok_or_else(|| {
+                outstanding.fetch_sub(1, atomic::Ordering::AcqRel);
+                crate::DeviceError::OutOfMemory
+            })?;
             if let Some(label) = label {
                 cmd_buf_ref.setLabel(Some(&NSString::from_str(label)));
             }
-            cmd_buf_ref.to_owned()
-        });
+            Ok::<_, crate::DeviceError>(cmd_buf_ref.to_owned())
+        })?;
 
         self.raw_cmd_buf = Some(raw);
         // Independently submitted command buffers must not satisfy one
@@ -1183,6 +1176,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             );
             // Call useResource on all textures and buffers used indirectly so they are alive
             for (resource, use_info) in group.resources_to_use.iter() {
+                if use_info.stages.is_empty() { continue; }
                 encoder.useResource_usage_stages(
                     unsafe { resource.as_ref() },
                     use_info.uses,
@@ -1810,6 +1804,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let encoder = self.state.compute.as_ref().unwrap();
         encoder.setComputePipelineState(&pipeline.raw);
+        if let Some(table) = &pipeline.material_table {
+            unsafe { encoder.setVisibleFunctionTable_atBufferIndex(Some(table), 30) };
+        }
 
         if let Some((index, sizes)) = self
             .state

@@ -94,6 +94,7 @@ impl Codec {
 pub(crate) struct Context {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
+    uploads: std::sync::Arc<crate::upload::Uploads>,
     pub(crate) errors: crate::gpu_memory::Errors,
     codec: Codec,
     mips: ([wgpu::RenderPipeline; 3], wgpu::Sampler),
@@ -106,6 +107,7 @@ impl Context {
         Ok(Self {
             device: r.device.clone(),
             queue: r.queue.clone(),
+            uploads: r.uploads.clone(),
             errors: r.errors.clone(),
             codec,
             mips,
@@ -436,7 +438,7 @@ impl Scratch {
             offset += length;
         }
         ensure!(offset == bytes as u64, "GPU BC7 mip layout mismatch");
-        ctx.queue.write_texture(
+        ctx.uploads.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: source,
                 mip_level: 0,
@@ -556,7 +558,7 @@ impl Pending {
                         mh,
                         &mut bytes[offset..offset + length],
                     ) {
-                        ctx.queue.write_texture(
+                        ctx.uploads.write_texture(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &texture,
                                 mip_level: mip,

@@ -1,2 +1,3 @@
 CONTRACT
-Shader and device validation happen during rendering. Resource sizes are fixed at install.
+Shader and device validation happen during rendering. Authored buffer and geometry
+capacities are fixed for each installation.

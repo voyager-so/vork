@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "level": 2,
+  "description": "Path transport (raster cannot draw the depth-of-field aperture) at the former final budget, for the wetland murmuration.",
+  "settings": {
+    "samples": 8,
+    "denoise": true
+  }
+}

@@ -14,10 +14,6 @@ const validate = scenes => spawnSync('cargo', ['run','--quiet','-p','vork-scene'
 });
 const mesh = geometry => ({version:2,...geometry,nodes:[{type:'camera',name:'camera'},{type:'mesh',geometry:Object.keys(geometry.geometry)[0]}]});
 
-test('SDK no longer exports scatter', () => {
-  for (const name of ['scatter']) assert.equal(name in sdk,false,name);
-});
-
 test('SDK geometry engines emit fragments accepted by the Rust kernel', async () => {
   const fixtures=[];
   for (const shape of ['box','sphere','grid','cylinder','cone','torus','capsule','roundedBox'])

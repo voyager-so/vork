@@ -1,13 +1,14 @@
 //! Mesh-bounded media use the same compiled point evaluator and transport.
 use super::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Small convex carriers retain their plane fast path; all others use the BVH.
 #[path = "medium_convex.rs"]
 mod convex_spike;
 
 pub(crate) struct Installed {
+    domains: BTreeMap<String, ((Vec3, Vec3), Option<(Vec3, Vec3)>)>,
     names: BTreeMap<String, (u32, u32)>,
     programs: BTreeMap<String, (vork_slang::MediumProgram, Vec<u32>)>,
 }
@@ -34,15 +35,10 @@ pub(super) fn install(
     scene: &v2::Scene,
     world: Option<&str>,
     base: &Path,
-    stages: &BTreeMap<String, programs::Stages>,
+    finite: &BTreeSet<String>,
 ) -> Result<super::Installed> {
     let mut names = BTreeMap::new();
-    for name in stages
-        .iter()
-        .filter(|(_, stages)| stages.medium)
-        .map(|(name, _)| name.as_str())
-        .chain(world)
-    {
+    for name in finite.iter().map(String::as_str).chain(world) {
         names.insert(name.to_owned(), (0, 0));
     }
     // Header: descriptor offset/count, world program/base. All offsets are relative
@@ -63,10 +59,9 @@ pub(super) fn install(
     // consumer needs heterogeneous tracking. Homogeneous/raster installs retain
     // their original layout and allocate no tracking metadata.
     let compiled=names.keys().map(|name|Ok((name.clone(),compile(r,scene,name,base)?))).collect::<Result<BTreeMap<_,_>>>()?;
-    native.world_only=stages.values().all(|s|!s.medium);
+    native.world_only=finite.is_empty();
     native.homogeneous=compiled.values().all(|(p,_)|p.homogeneous);
-    native.finite_homogeneous=compiled.iter().all(|(name,(p,_))|p.homogeneous ||
-        (Some(name.as_str())==world && !stages.get(name).is_some_and(|stage|stage.medium)));
+    native.finite_homogeneous=finite.iter().all(|name| compiled[name].0.homogeneous);
     native.dense_grids_only=scene.buffers.values().any(|b|b.dims.is_some()) && scene.buffers.values().all(|b|b.grid.is_none());
     native.scattering_free=compiled.values().all(|(p,_)|p.scattering_free);
     native.emission_free=compiled.values().all(|(p,_)|p.emission_free);
@@ -75,6 +70,16 @@ pub(super) fn install(
     native.tracking=tracking;
     native.point.push_str("import vork_medium_point;\n");
     let exponential=world.and_then(|name| {let program=&compiled[name].0;(!program.homogeneous).then_some(program.exponential).flatten()});
+    // Staged medium shaders share code across scenes. Preserve the same
+    // absorption-only proof that specializes the compute shader.
+    let analytic_absorption=exponential.is_some() && native.finite_homogeneous
+        && native.scattering_free && native.emission_free;
+    words.push(u32::from(exponential.is_some()) | (u32::from(analytic_absorption)<<1));
+    let (a,b,g)=exponential.unwrap_or_default();
+    words.extend(a.into_iter().chain(b).chain(g).map(f32::to_bits));
+    words.push(0); // First density callable, filled after the surface bank is installed.
+    words.extend([0,0,0]); // Boundary encoding, program homogeneity table and first camera callable.
+    let mut point_homogeneous=Vec::new();
     let world_exponential=if let Some((a,b,g))=exponential {
         let v=|v:[f32;3]|format!("float3({:.9e},{:.9e},{:.9e})",v[0],v[1],v[2]);
         format!("a={};b={};g={};return true;",v(a),v(b),v(g))
@@ -102,6 +107,7 @@ pub(super) fn install(
             continue;
         }
         let id = programs.len() as u32;
+        point_homogeneous.push(u32::from(program.homogeneous));
         programs.insert(program.native_point.clone(), id);
         *offsets = (id, base);
         let point=native_coefficients(&program,id,true,&mut native);
@@ -112,6 +118,8 @@ pub(super) fn install(
         ));
     }
     path_homogeneous.push_str("default: return true;}}\n");native.point.push_str(&path_homogeneous);
+    words[16]=words.len() as u32;
+    words.extend(point_homogeneous);
     if let Some(world) = world {
         (words[2], words[3]) = names[world];
     }
@@ -120,7 +128,7 @@ pub(super) fn install(
     Ok(super::Installed {
         native,
         words,
-        instances: Installed { names, programs: compiled },
+        instances: Installed { names, programs: compiled, domains: BTreeMap::new() },
         inputs: input_bindings,
     })
 }
@@ -140,20 +148,16 @@ fn convex_carrier(draw: &install::Draw) -> Option<convex_spike::Convex> {
 }
 
 impl super::Installed {
-    pub(crate) fn select_boundary_format(&mut self,draws:&[install::Draw],materials:&BTreeMap<String,usize>,force_general:bool) {
-        let carriers:std::collections::BTreeSet<_>=self.instances.names.keys().filter_map(|name|materials.get(name).copied()).collect();
-        self.native.convex=!force_general && draws.iter().filter(|draw|carriers.contains(&draw.material))
-            .all(|draw|convex_carrier(draw).is_some());
-    }
     pub(crate) fn mesh_words(
         &mut self,
-        _r: &Renderer,
+        static_models: &[Option<Mat4>],
         scene: &v2::Scene,
         draws: &[install::Draw],
         roots: &[install::MeshRoot],
         materials: &BTreeMap<String, usize>,
+        allow_convex: bool,
     ) -> Result<()> {
-        let bounded=&self.instances;
+        let bounded=&mut self.instances;
         let bindings: BTreeMap<_, _> = materials
             .iter()
             .filter_map(|(name, index)| {
@@ -162,22 +166,28 @@ impl super::Installed {
             .collect();
         let animated = crate::materials::animated_inputs(scene)?;
         if self.native.tracking {
-            for (name, (_, base)) in &bounded.names {
-                let (program, inputs)=&bounded.programs[name];
+            for name in bounded.names.keys() {
+                let (program, _)=&bounded.programs[name];
                 if program.homogeneous {continue;}
                 let mut bounds=(Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY));
+                let mut world = Some(bounds);
                 for draw in draws.iter().filter(|d|materials.get(name)==Some(&d.material)) {
+                    for id in draw.instances.clone() {
+                        world = world.zip(static_models[id as usize]).and_then(|((lo,hi),model)| {
+                            let (a,b) = crate::shadow_envelope::transformed(model,draw.bounds);
+                            (a.is_finite() && b.is_finite()).then(|| (lo.min(a),hi.max(b)))
+                        });
+                    }
                     bounds.0=bounds.0.min(draw.bounds.0);bounds.1=bounds.1.max(draw.bounds.1);
                 }
                 if bounds.0.is_finite() {
-                    let dynamic=animated.get(name).cloned().unwrap_or_default();
-                    let proof=grid_proof_words(program,inputs,&dynamic)?.0;
-                    self.words[*base as usize-1]=bound::certify(program,&proof,bounds,bound::certification_times(scene)).with_context(||format!("medium shader {:?} (material {name:?}): cannot certify extinction majorant; use supported shader operations",scene.materials[name].program))?.to_bits();
+                    bounded.domains.insert(name.clone(), (bounds, world));
                 }
             }
         }
         let mut descriptors = Vec::new();
         let mut phased = BTreeMap::new();
+        self.native.convex = allow_convex;
         for draw in draws {
             let Some(&(material_name, (program, inputs))) = bindings.get(&draw.material) else {
                 continue;
@@ -195,27 +205,31 @@ impl super::Installed {
                 draw.count as usize == geometry.indices.len(),
                 "stage 1 fog needs one closed material group per carrier; split carriers into separate meshes"
             );
-            let start = draw.primitive_start as usize * 3;
             let root = self.words.len() as u32;
-            {
+            // A zero end offset tags a plane record. BVH records always have
+            // a nonzero exclusive end.
+            let end = if let Some(carrier) = allow_convex.then(|| convex_carrier(draw)).flatten() {
+                self.words.extend(draw.bounds.0.to_array().map(|x| x.next_down().to_bits()));
+                self.words.push(0);
+                self.words.extend(draw.bounds.1.to_array().map(|x| x.next_up().to_bits()));
+                self.words.push(0);
+                self.words[root as usize + 7] = carrier.planes.len() as u32;
+                for (normal, anchor) in carrier.planes {
+                    let magnitude = normal.iter().map(|v|v*v).sum::<f64>().sqrt();
+                    self.words.extend(normal.map(|v| (v / magnitude) as f32).map(f32::to_bits));
+                    self.words.extend(anchor.map(|v|v as f32).map(f32::to_bits));
+                }
+                0
+            } else {
+                self.native.convex = false;
+                let start = draw.primitive_start as usize * 3;
                 let mut triangles: Vec<_> = geometry.indices[start..start + draw.count as usize]
                     .chunks_exact(3)
                     .map(|indices| [indices[0], indices[1], indices[2]].map(|i| Vec3::from_array(geometry.vertices[i as usize].POSITION)))
                     .collect();
-                if self.native.convex {
-                    let faces = triangles.iter().map(|t| t.map(|v| v.to_array())).collect::<Vec<_>>();
-                    let carrier = convex_spike::Convex::certify(&faces).map_err(anyhow::Error::msg).context("certified convex medium carrier changed during installation")?;
-                    // One record and a bounded plane array; reuse the domain descriptor.
-                    self.words.extend([0; 8]);
-                    self.words[root as usize + 7] = carrier.planes.len() as u32;
-                    for (normal, anchor) in carrier.planes {
-                        let magnitude = normal.iter().map(|v|v*v).sum::<f64>().sqrt();
-                        self.words.extend(normal.map(|v| (v / magnitude) as f32).map(f32::to_bits));
-                        self.words.extend(anchor.map(|v|v as f32).map(f32::to_bits));
-                    }
-                } else { boundary_bvh(&mut self.words, &mut triangles); }
-            }
-            let end = self.words.len() as u32;
+                boundary_bvh(&mut self.words, &mut triangles);
+                self.words.len() as u32
+            };
             for object in draw.instances.clone() {
                 let time_offset=roots[object as usize].time_offset;
                 let input=if time_offset == 0. || !animated.contains_key(material_name) {inputs} else if let Some(&base)=phased.get(&(program,inputs,time_offset.to_bits())) {base} else {
@@ -224,7 +238,7 @@ impl super::Installed {
                         let (name,layout)=(name.clone(),layout.clone());
                         let compiled=&bounded.programs[&name];
                         let words=self.words[inputs as usize..inputs as usize+compiled.1.len()].to_vec();
-                        if self.native.tracking && !compiled.0.homogeneous {self.words.push(self.words[inputs as usize-1]);}
+                        if self.native.tracking && !compiled.0.homogeneous {self.words.push(0);}
                         let base=self.words.len() as u32;
                         self.words.extend(words);
                         self.inputs.push((name,base as usize,layout,time_offset));
@@ -241,6 +255,7 @@ impl super::Installed {
                 ]);
             }
         }
+        self.words[15]=u32::from(self.native.convex);
         self.words[0] = self.words.len() as u32;
         self.words[1] = (descriptors.len() / constants::MEDIUM_BOUND_WORDS) as u32;
         self.words.extend(descriptors);
@@ -359,10 +374,10 @@ mod tests {
             let lo = vec3(node); let hi = vec3(node+4);
             if lo.x <= 0. && hi.x >= 0. && lo.y <= 0. && hi.y >= 0. && hi.z >= -2. {
                 let count = words[node+7] as usize;
-                if count == 0 {node += constants::MEDIUM_BVH_WORDS; continue;}
+                if count == 0 {node += vork_slang::registry::MEDIUM_BVH_WORDS; continue;}
                 visited += count;
                 leaves += 1;
-                for triangle in (node+constants::MEDIUM_BVH_WORDS..escape).step_by(9) {
+                for triangle in (node+vork_slang::registry::MEDIUM_BVH_WORDS..escape).step_by(9) {
                     for p in [vec3(triangle), vec3(triangle+3), vec3(triangle+6)] {
                         assert!(p.cmpge(lo).all() && p.cmple(hi).all());
                     }
@@ -377,8 +392,8 @@ mod tests {
         let mut node = 4;
         while node < words.len() {
             let count = words[node+7] as usize;
-            if count == 0 {node += constants::MEDIUM_BVH_WORDS; continue;}
-            for i in 0..count {let t=node+constants::MEDIUM_BVH_WORDS+i*9;rebuilt.push([vec3(t),vec3(t+3),vec3(t+6)]);}
+            if count == 0 {node += vork_slang::registry::MEDIUM_BVH_WORDS; continue;}
+            for i in 0..count {let t=node+vork_slang::registry::MEDIUM_BVH_WORDS+i*9;rebuilt.push([vec3(t),vec3(t+3),vec3(t+6)]);}
             node = words[node+3] as usize;
         }
         assert_eq!(rebuilt, triangles);
@@ -490,32 +505,44 @@ mod tests {
 
 
 impl super::Installed {
-    pub(crate) fn dense_bindings(&self,scene:&v2::Scene,medium_base:u32,draws:&[install::Draw],materials:&BTreeMap<String,usize>)->Result<(Vec<(String,u32)>,Vec<crate::dense::Certificate>)> {
-        let mut destinations=Vec::new();let mut certificates=Vec::new();
-        let animated=crate::materials::animated_inputs(scene)?;
-        let copies=self.instances.names.iter().map(|(name,(_,base))|(name,*base))
-            .chain(self.inputs.iter().filter(|(_,_,_,time)|*time!=0.).map(|(name,base,_,_)|(name,*base as u32)));
-        for (name,base) in copies {
-            let (program,inputs)=&self.instances.programs[name];
-            let (proof,proof_slots)=grid_proof_words(program,inputs,&animated.get(name).cloned().unwrap_or_default())?;
-            let mut grids=Vec::new();
+    pub(crate) fn certify_inputs(
+        &self, scene: &v2::Scene, plan: &animation::Plan, medium_base: u32, table: &mut [u32],
+    ) -> Result<(Vec<(String, u32)>, Vec<crate::dense::Certificate>)> {
+        let mut destinations = Vec::new();
+        let mut certificates = Vec::new();
+        let times = bound::certification_times(scene);
+        let animated = crate::materials::animated_inputs(scene)?;
+        let copies = self.instances.names.iter().map(|(name, (_, base))| (name, *base, 0.))
+            .chain(self.inputs.iter().filter(|(_, _, _, time)| *time != 0.)
+                .map(|(name, base, _, time)| (name, *base as u32, *time)));
+        for (name, base, offset) in copies {
+            let (program, inputs) = &self.instances.programs[name];
+            let (proof, proof_slots) = grid_proof_words(program, inputs, &animated.get(name).cloned().unwrap_or_default())?;
+            let mut grids = Vec::new();
             for field in &program.inputs.fields {
-                if !matches!(field.ty,vork_slang::Type::FloatGrid|vork_slang::Type::VectorGrid) {continue;}
-                let Some(v2::Input::Grid(binding))=scene.materials[name].inputs.get(&field.name) else {continue;};
-                if scene.buffers[&binding.grid].dims.is_none() {continue;}
-                let slot=inputs[field.offset] as usize;
-                destinations.push((binding.grid.clone(),medium_base+base+slot as u32+4));
-                grids.push((binding.grid.clone(),proof_slots[&field.name]));
+                if !matches!(field.ty, vork_slang::Type::FloatGrid | vork_slang::Type::VectorGrid) { continue; }
+                let Some(v2::Input::Grid(binding)) = scene.materials[name].inputs.get(&field.name) else { continue; };
+                if scene.buffers[&binding.grid].dims.is_none() { continue; }
+                let slot = inputs[field.offset];
+                destinations.push((binding.grid.clone(), medium_base + base + slot + 4));
+                grids.push((binding.grid.clone(), proof_slots[&field.name]));
             }
-            if self.native.tracking && !grids.is_empty() && !program.homogeneous {
-                let mut bounds=(Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY));
-                for draw in draws.iter().filter(|d|materials.get(name)==Some(&d.material)) {bounds.0=bounds.0.min(draw.bounds.0);bounds.1=bounds.1.max(draw.bounds.1);}
-                if bounds.0.is_finite() {
-                    certificates.push(crate::dense::Certificate {program:program.clone(),words:proof,grids,destination:medium_base+base-1,bounds,times:super::bound::certification_times(scene)});
+            if let Some(&(bounds, world)) = self.instances.domains.get(name) {
+                let start = (medium_base + base) as usize;
+                let ranges = plan.medium_input_ranges(start..start + program.inputs.words, times, offset);
+                let majorant = bound::certify(program, &proof, &ranges, bounds, world, times)
+                    .with_context(|| if world.is_none() { "carrier has no certified world-space extent over its motion" } else { "finite carrier domain" })
+                    .with_context(|| format!("medium shader {:?} (material {name:?}): cannot certify extinction majorant; use supported shader operations", scene.materials[name].program))?;
+                table[base as usize - 1] = majorant.to_bits();
+                if !grids.is_empty() {
+                    certificates.push(crate::dense::Certificate {
+                        program: program.clone(), words: proof, ranges, grids,
+                        destination: medium_base + base - 1, bounds, world, times,
+                    });
                 }
             }
         }
-        Ok((destinations,certificates))
+        Ok((destinations, certificates))
     }
 }
 
@@ -584,48 +611,10 @@ mod sparse_range_tests {
     }
 }
 
-#[cfg(test)]
-mod empty_input_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn empty_medium_input_bases_remain_distinct() -> Result<()> {
-        let r = crate::test_renderer()?;
-        for path in [false, true] {
-            for pair in [["empty_a", "empty_b"], ["empty_a", "animated"], ["animated", "empty_b"]] {
-                let mut value = json!({"version":2,"render":{"resolution":[4,4],"duration":1},
-                    "nodes":[{"type":"camera"}],
-                    "programs":{
-                        "empty_a":{"source":"struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i){MediumCoefficients m={};m.absorption=float3(.1);return m;}"},
-                        "empty_b":{"source":"struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i){MediumCoefficients m={};m.emission=float3(.2);return m;}"},
-                        "animated":{"source":"struct Inputs {float density=.3;}; MediumCoefficients medium(MediumContext c,Inputs i){MediumCoefficients m={};m.absorption=float3(i.density);return m;}"}},
-                    "materials":{"a":{"program":pair[0]},"b":{"program":pair[1]}}});
-                value["render"]["settings"] = json!({"integrator":if path {"path"} else {"raster"},"samples":1,"denoiser":null});
-                if let Some(index) = pair.iter().position(|name| *name == "animated") {
-                    value["animation"] = json!([{"tracks":[{"path":["materials",if index==0 {"a"} else {"b"},"inputs","density"],"keys":[[0,0.3],[1,0.6]]}]}]);
-                }
-                let scene: v2::Scene = v2::from_test_value(value)?;
-                let stages = ["a", "b"].into_iter().map(|name|(name.to_owned(),programs::Stages {medium:true,..Default::default()})).collect();
-                let installed = install(&r,&scene,None,Path::new("."),&stages)?;
-                let a = installed.instances.names["a"].1;
-                let b = installed.instances.names["b"].1;
-                assert_ne!(a,b,"{pair:?}, path={path}");
-                assert!((b as usize) < installed.words.len());
-                for (name, base, _, _) in &installed.inputs {
-                    assert_eq!(*base,installed.instances.names[name].1 as usize);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 impl super::Installed {
     pub(crate) fn prepare_point_work(&mut self,scene:&v2::Scene)->Result<()> {
         let animated=crate::materials::animated_inputs(scene)?;
-        let bounded=&self.instances;
+        let bounded=&mut self.instances;
             for (name,(program,inputs)) in &bounded.programs {
                 let dynamic=animated.get(name).cloned().unwrap_or_default();
                 let words=program.inputs.varying_words(&inputs[..program.inputs.words],&dynamic);

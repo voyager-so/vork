@@ -50,9 +50,9 @@ public float2 sample_2d(uint2 pixel,uint index,uint count,uint stream) {
     // An affine bijection decorrelates camera jitter and effect streams without
     // losing any radial/angular stratum. Use integer bits, not float(uint), to
     // keep rotations strictly below one on both host and shader.
-    let step=sample_coprime(count,1u+(seed>>16u)%count);
-    let order=sample_add_mod(sample_mul_mod(index%count,step,count),(seed&65535u)%count,count);
-    let rotation=float2(float(seed&65535u),float(pixel_hash(seed)&65535u))/65536.;
+    let step=sample_coprime(count,1u+(seed>>REG_SAMPLE_PERMUTATION_BITS)%count);
+    let order=sample_add_mod(sample_mul_mod(index%count,step,count),(seed&REG_SAMPLE_PERMUTATION_MASK)%count,count);
+    let rotation=float2(float(seed&REG_SAMPLE_PERMUTATION_MASK),float(pixel_hash(seed)&REG_SAMPLE_PERMUTATION_MASK))/float(REG_SAMPLE_PERMUTATION_CHOICES);
     return frac(sample_lattice(order,count)+rotation);
 }
 // A contiguous part of the shared sequence. Setup is paid once per integral;
@@ -67,11 +67,11 @@ public struct Sample2DSequence {
 public Sample2DSequence sample_2d_sequence(uint2 pixel,uint index,uint count,uint stream) {
     count=max(count,1u);
     let seed=screen_ray_hash(pixel,0u,stream);
-    let step=sample_coprime(count,1u+(seed>>16u)%count);
+    let step=sample_coprime(count,1u+(seed>>REG_SAMPLE_PERMUTATION_BITS)%count);
     let lattice=sample_lattice_step(count);
-    let order=sample_add_mod(sample_mul_mod(index%count,step,count),(seed&65535u)%count,count);
+    let order=sample_add_mod(sample_mul_mod(index%count,step,count),(seed&REG_SAMPLE_PERMUTATION_MASK)%count,count);
     let stride=step%count;
-    let rotation=float2(float(seed&65535u),float(pixel_hash(seed)&65535u))/65536.;
+    let rotation=float2(float(seed&REG_SAMPLE_PERMUTATION_MASK),float(pixel_hash(seed)&REG_SAMPLE_PERMUTATION_MASK))/float(REG_SAMPLE_PERMUTATION_CHOICES);
     Sample2DSequence sequence;
     sequence.count=count;
     sequence.residue=uint2(order,sample_mul_mod(order,lattice,count));
@@ -91,33 +91,33 @@ public float2 sample_lattice_precomputed(uint index,uint count,uint step) {
 }
 // The host supplies precisely the same coprime parameters as sample_2d.
 // Requires (count-1)*max(permutation,lattice)+(count-1) to fit uint.
-// Shadow-ray samples satisfy this for their complete validated domain: at most
-// 4096 camera samples * 4 rays. Wider exposure-wide filters use sample_2d.
+// The Rust registry checks that the public camera budget and the conservative
+// shadow domain fit. Wider exposure-wide filters use sample_2d.
 public float2 sample_2d_precomputed(uint seed,uint index,uint count,uint permutation,uint lattice) {
-    let order=((index%count)*permutation+(seed&65535u)%count)%count;
+    let order=((index%count)*permutation+(seed&REG_SAMPLE_PERMUTATION_MASK)%count)%count;
     let point=sample_lattice_precomputed(order,count,lattice);
-    let rotation=float2(float(seed&65535u),float(pixel_hash(seed)&65535u))/65536.;
+    let rotation=float2(float(seed&REG_SAMPLE_PERMUTATION_MASK),float(pixel_hash(seed)&REG_SAMPLE_PERMUTATION_MASK))/float(REG_SAMPLE_PERMUTATION_CHOICES);
     return frac(point+rotation);
 }
-// Camera samples are validated at <=4096: both affine and lattice products fit uint.
+// The public camera budget fits both affine and lattice uint products.
 public float2 sample_2d_installed(StructuredBuffer<uint> parameters,uint base,uint2 pixel,uint index,uint count,uint stream) {
     count=max(count,1u);
     let seed=screen_ray_hash(pixel,0u,stream);
-    return sample_2d_precomputed(seed,index,count,parameters[base+2u+(seed>>16u)%count],parameters[base+1u]);
+    return sample_2d_precomputed(seed,index,count,parameters[base+2u+(seed>>REG_SAMPLE_PERMUTATION_BITS)%count],parameters[base+1u]);
 }
 // Exact modular initialization also supports wider filter domains. Only setup
 // multiplies; every subsequent tap advances residues with overflow-safe addition.
 public Sample2DSequence sample_2d_sequence_installed(StructuredBuffer<uint> parameters,uint base,uint2 pixel,uint index,uint count,uint stream) {
     count=max(count,1u);
     let seed=screen_ray_hash(pixel,0u,stream);
-    let step=parameters[base+2u+(seed>>16u)%count];
+    let step=parameters[base+2u+(seed>>REG_SAMPLE_PERMUTATION_BITS)%count];
     let lattice=parameters[base+1u];
-    let order=sample_add_mod(sample_mul_mod(index%count,step,count),(seed&65535u)%count,count);
+    let order=sample_add_mod(sample_mul_mod(index%count,step,count),(seed&REG_SAMPLE_PERMUTATION_MASK)%count,count);
     Sample2DSequence sequence;
     sequence.count=count;
     sequence.residue=uint2(order,sample_mul_mod(order,lattice,count));
     sequence.stride=uint2(step%count,sample_mul_mod(step%count,lattice,count));
-    sequence.rotation=float2(float(seed&65535u),float(pixel_hash(seed)&65535u))/65536.;
+    sequence.rotation=float2(float(seed&REG_SAMPLE_PERMUTATION_MASK),float(pixel_hash(seed)&REG_SAMPLE_PERMUTATION_MASK))/float(REG_SAMPLE_PERMUTATION_CHOICES);
     return sequence;
 }
 

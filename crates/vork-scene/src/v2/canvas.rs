@@ -32,7 +32,7 @@ pub struct Composition {
     pub color_space: Option<WorkingColorSpace>,
     /// This composition's image graph, run in its working space before its view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("x-source" = "vork colour contract (docs/design/colour.md)", "x-help-path" = "composition.compositor", "x-help" = "(material-name|{material,name?,resolution?})[]; ordered image graph in the working space, before the view; last is the output; material may be inline; a canvas's graph works in the canvas's working encoding (sRGB code values by default)"))]
+    #[schemars(extend("x-source" = "vork colour contract (docs/design/colour.md)", "x-help-path" = "composition.compositor", "x-help" = "(material-name|{material,name?,resolution?})[]; ordered image graph in the working space, before the view; last is the output; material may be inline; a 2D group with entries draws its children over transparent black on a render-sized local grid and places the result in painter order; values are premultiplied in its working encoding (sRGB by default)"))]
     pub compositor: Vec<CompositeEntry>,
     /// SVG 2 `viewBox`: min-x, min-y, width, height of the canvas's own coordinates; unsupported on a canvas inside a canvas.
     #[serde(default, rename = "viewBox", skip_serializing_if = "Option::is_none")]
@@ -104,7 +104,7 @@ impl AspectRatio {
     }
 }
 
-/// Path fill or stroke. Material paints shade the path's existing coverage.
+/// Path or text fill or stroke. Material paints shade the existing coverage.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Paint {
@@ -113,23 +113,14 @@ pub enum Paint {
     /// `radial-gradient()` or `conic-gradient()` over the shape's bounding box.
     Css(String),
     Image(ImagePaint),
-    /// A path fragment program, evaluated inside the fill or stroke coverage.
+    /// A canvas fragment program, evaluated inside the fill or stroke coverage.
     Material(MaterialPaint),
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialPaint {
-    #[schemars(with = "NameOr<Material>", extend("x-source" = "END-STATE-API §7", "x-help-path" = "paint.material", "x-help" = "material-name|inline material; path fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA"))]
+    #[schemars(with = "NameOr<Material>", extend("x-source" = "END-STATE-API §7", "x-help-path" = "paint.material", "x-help" = "material-name|inline material; path or text fill or stroke; float4 paint(PaintContext, Inputs) returns premultiplied canvas working RGBA"))]
     pub material: String,
-}
-/// Paints admitted in shaped text positions.
-#[derive(JsonSchema)]
-#[serde(untagged)]
-#[allow(dead_code)]
-pub(super) enum TextPaint {
-    None(NoPaint),
-    Css(String),
-    Image(ImagePaint),
 }
 /// The string `"none"` (SVG `fill="none"`): nothing is painted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -161,10 +152,10 @@ impl<'de> Deserialize<'de> for Paint {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImagePaint {
-    #[schemars(extend("x-source" = "END-STATE-API §2 (a picture is a path filled with an image)", "x-help-path" = "paint.image", "x-help" = "image-name; PNG or JPEG, sRGB; clipped by the shape"))]
+    #[schemars(extend("x-source" = "END-STATE-API §2 (a picture is a path filled with an image)", "x-help-path" = "paint.image", "x-help" = "image-name; still, movie or frame sequence; clipped by the shape"))]
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-source" = "CSS object-fit", "x-help-path" = "paint.fit", "x-help" = "contain|cover|fill|none|null; centred in the shape's box; null = natural size from the box's top-left, repeated as the image's wrap_s and wrap_t say"))]
+    #[schemars(extend("x-source" = "CSS object-fit", "x-help-path" = "paint.fit", "x-help" = "contain = fit inside; cover = fill and crop; fill = stretch; none = natural size; all centred; null or omitted = natural size from the box's top-left with image.wrap_s and image.wrap_t"))]
     pub fit: Option<Fit>,
 }
 /// CSS `object-fit`.
@@ -379,8 +370,8 @@ pub(super) fn refuse_unbuilt(document: &serde_json::Value) -> Result<()> {
                     for field in ["fill", "stroke"] {
                         if let Some(value) = value.get(field) {
                             if let Some(paint) = value.as_object() {
-                                ensure!(!paint.contains_key("program") && !paint.contains_key("material"),
-                                    "{}.{field}: program paint is supported on paths only; for text write a CSS colour or gradient, or {{\"image\": name}}",
+                                ensure!(!paint.contains_key("program"),
+                                    "{}.{field}: put the program in a material: {{\"material\": {{\"program\": name}}}}",
                                     match run { Some(i) => format!("{here}.content[{i}]"), None => here.to_string() });
                             }
                         }
@@ -434,6 +425,162 @@ pub(super) fn refuse_unbuilt(document: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// A pixel mask draws the source in the consumer's coordinates. A vector
+/// clip reads only fill geometry and the intersection with its own clip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum DrawingRead { Pixels, Geometry }
+
+impl DrawingRead {
+    /// Construct the placement and named edges of one drawing occurrence.
+    /// Sampled fields yield one selection. Authored fields can yield several.
+    pub fn edges<T>(self, children: impl IntoIterator<Item=T>, clips: impl IntoIterator<Item=T>,
+        masks: impl IntoIterator<Item=T>) -> impl Iterator<Item=(T, Self)> {
+        children.into_iter().map(move |n| (n, self))
+            .chain(clips.into_iter().map(|n| (n, Self::Geometry)))
+            .chain(masks.into_iter().filter(move |_| self == Self::Pixels).map(|n| (n, Self::Pixels)))
+    }
+
+}
+
+/// Check authored or sampled references with the read semantics of the canvas
+/// writer. A node reached for geometry can intersect its clip but never draws
+/// its own pixel mask. Checking all definitions also catches an isolated cycle.
+pub fn drawing_cycle<T: Copy, K: Eq + std::hash::Hash>(roots: impl Iterator<Item = T>, key: impl Fn(T) -> K,
+    mut edges: impl FnMut(T, DrawingRead, &mut Vec<(T, DrawingRead)>)) -> Option<T> {
+    let mut states = std::collections::HashMap::new();
+    let mut stack = Vec::new();
+    let mut children = Vec::new();
+    for root in roots {
+        stack.push(((root, DrawingRead::Pixels), false));
+        while let Some(((node, read), exit)) = stack.pop() {
+            let entry = (key(node), read);
+            if exit { states.insert(entry, true); continue; }
+            match states.get(&entry) {
+                Some(false) => return Some(node),
+                Some(true) => continue,
+                None => {}
+            }
+            states.insert(entry, false);
+            stack.push(((node, read), true));
+            edges(node, read, &mut children);
+            stack.extend(children.drain(..).map(|child| (child, false)));
+        }
+    }
+    None
+}
+
+/// Static counterpart of the sampled drawing graph. A track can select
+/// several sources over its lifetime. Resource installation needs their union;
+/// a sampled frame selects precisely one edge for each reference.
+pub(super) struct DrawingSources<'a> {
+    names: BTreeMap<&'a str, &'a Node>,
+    // All possible assignments (including an unset reference) for each field.
+    choices: BTreeMap<(String, bool), std::collections::BTreeSet<Option<String>>>,
+    permanent: std::collections::BTreeSet<String>,
+    possible: std::collections::BTreeSet<String>,
+}
+
+impl<'a> DrawingSources<'a> {
+    pub(super) fn new(scene: &'a Scene) -> Self {
+        let mut nodes = Vec::new();
+        let mut names = BTreeMap::new();
+        let mut pending: Vec<_> = scene.nodes.iter().collect();
+        while let Some(node) = pending.pop() {
+            nodes.push(node);
+            if !node.name.is_empty() { names.insert(node.name.as_str(), node); }
+            pending.extend(&node.children);
+        }
+        let mut choices = BTreeMap::new();
+        for (track, target) in scene.resolved_tracks().unwrap_or_default() {
+            let TrackTarget::Node { node, property: NodeProperty::Style(prop) } = target else { continue };
+            if !matches!(prop.name(), "clip-path" | "mask") { continue; }
+            let mask = prop.name() == "mask";
+            let Some(reader) = names.get(node.as_str()) else { continue };
+            let rest = if mask { &reader.mask } else { &reader.clip_path };
+            let values = choices.entry((node.clone(), mask)).or_insert_with(|| std::collections::BTreeSet::from([rest.clone()]));
+            if let Values::Inline(keys) = &track.values {
+                values.extend(keys.iter().map(|key| key.as_str().map(str::to_owned)));
+            }
+        }
+        let mut permanent = std::collections::BTreeSet::new();
+        let mut possible = std::collections::BTreeSet::new();
+        for node in &nodes {
+            for (mask, rest) in [(false, &node.clip_path), (true, &node.mask)] {
+                if let Some(values) = choices.get(&(node.name.clone(), mask)) {
+                    possible.extend(values.iter().flatten().cloned());
+                    if values.len() == 1 { permanent.extend(values.iter().flatten().cloned()); }
+                } else if let Some(name) = rest {
+                    permanent.insert(name.clone());
+                    possible.insert(name.clone());
+                }
+            }
+        }
+        Self { names, choices, permanent, possible }
+    }
+
+    fn edges<'n>(&'n self, node: &'n Node, read: DrawingRead, definite: bool) -> impl Iterator<Item=(&'n Node, DrawingRead)> {
+        let hidden = if definite { &self.possible } else { &self.permanent };
+        let targets = move |mask| {
+            let rest = if mask { &node.mask } else { &node.clip_path };
+            let choices = self.choices.get(&(node.name.clone(), mask));
+            rest.iter().filter(move |_| choices.is_none())
+                .chain(choices.into_iter().filter(move |values| !definite || values.len() == 1).flatten().flatten())
+                .filter_map(|name| self.names.get(name.as_str()).copied())
+        };
+        read.edges(node.children.iter().filter(move |n| !hidden.contains(&n.name)), targets(false), targets(true))
+    }
+
+    fn visit<'n>(&'n self, roots: impl Iterator<Item = &'n Node>, read: DrawingRead, definite: bool,
+        mut visit: impl FnMut(&'n Node, DrawingRead) -> bool) {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending: Vec<_> = roots.map(|node| (node, read)).collect();
+        while let Some((node, read)) = pending.pop() {
+            if seen.insert((node as *const Node, read)) && visit(node, read) {
+                pending.extend(self.edges(node, read, definite));
+            }
+        }
+    }
+
+    pub(super) fn visit_pixels(&self, node: &Node, mut visit: impl FnMut(&Node) -> bool) {
+        self.visit(std::iter::once(node), DrawingRead::Pixels, false, |n, read| read == DrawingRead::Pixels && visit(n));
+    }
+
+    /// Index only edges reached as pixels from the scene. Keep every reader of
+    /// a shared source, even when another occurrence already visited that source.
+    pub(super) fn pixel_parents<'n>(&'n self, roots: &'n [Node], mut visit: impl FnMut(&'n Node))
+        -> std::collections::HashMap<*const Node, Vec<*const Node>> {
+        let mut parents = std::collections::HashMap::new();
+        let mut pending = Vec::new();
+        for root in roots.iter().filter(|n| !self.permanent.contains(&n.name)) {
+            parents.insert(std::ptr::from_ref(root), Vec::new());
+            pending.push(root);
+        }
+        while let Some(node) = pending.pop() {
+            visit(node);
+            for (input, read) in self.edges(node, DrawingRead::Pixels, false) {
+                if read == DrawingRead::Pixels {
+                    parents.entry(std::ptr::from_ref(input)).or_insert_with(|| {
+                        pending.push(input);
+                        Vec::new()
+                    }).push(std::ptr::from_ref(node));
+                }
+            }
+        }
+        parents
+    }
+
+    /// Reject a definite picture at open. The sampled occurrence walk checks
+    /// conditional reference edges after the frame's keys have selected them.
+    pub(super) fn clip_reads_picture(&self, source: &Node) -> bool {
+        let mut found = false;
+        self.visit(std::iter::once(source), DrawingRead::Geometry, true, |node, _| {
+            found |= node.composition.as_ref().is_some_and(|c| c.space == Space::Canvas && !c.compositor.is_empty());
+            !found
+        });
+        found
+    }
+}
+
 impl Scene {
     /// Whether the document is a 2D canvas (`composition: {space: "2d"}`).
     pub fn is_canvas(&self) -> bool {
@@ -462,15 +609,18 @@ impl Scene {
             let name = &binding.material;
             let material = self.materials.get(name).with_context(|| format!("unknown paint material {name:?}"))?;
             for (field, value) in &material.inputs {
-                ensure!(matches!(value, Input::Number(_) | Input::Vector(_)),
-                    "materials.{name}.inputs.{field}: path paint accepts numeric inputs only");
+                ensure!(matches!(value, Input::Number(_) | Input::Vector(_) | Input::Texture(_)),
+                    "materials.{name}.inputs.{field}: paint expects a number, vector or image");
             }
         }
         Ok(())
     }
     /// That view's material and, for a named one, its name.
     pub fn view_material(&self) -> Result<(Option<String>, Material)> {
-        match self.view() {
+        self.resolve_view(self.view())
+    }
+    pub fn resolve_view(&self, view: NameOr<Material>) -> Result<(Option<String>, Material)> {
+        match view {
             NameOr::Name(name) => {
                 let material = self.materials.get(&name).with_context(|| format!("composition.view: unknown material {name}"))?.clone();
                 Ok((Some(name), material))
@@ -485,15 +635,12 @@ impl Scene {
                 let mut inside = space;
                 if let Some(composition) = &node.composition {
                     composition.validate_built(&format!("node {:?}: composition", node.name))?;
-                    // A canvas inside a canvas paints inline in its parent: it has no picture of its own to
-                    // view, to run an image graph on, or to blend in an encoding of its own.
-                    let inline = space == Space::Canvas && composition.space == Space::Canvas;
+                    // An unmaterialized group paints in its parent's encoding.
+                    let inline = space == Space::Canvas && composition.space == Space::Canvas && composition.compositor.is_empty();
                     ensure!(!(inline && composition.color_space.is_some()),
                         "node {:?}: composition.color_space on a canvas inside a canvas is not built yet; it paints inline in its parent", node.name);
                     ensure!(!(inline && composition.view.is_some()),
                         "node {:?}: composition.view on a canvas inside a canvas is not built yet; it paints inline in its parent", node.name);
-                    ensure!(!(inline && !composition.compositor.is_empty()),
-                        "node {:?}: composition.compositor on a canvas inside a canvas is not built yet; it paints inline in its parent", node.name);
                     inside = composition.space;
                 }
                 visit(&node.children, inside)?;
@@ -515,7 +662,7 @@ impl Scene {
     }
     /// The canvas's checks after decoding: its text and path nodes' fields, its node references and
     /// its composition.
-    pub(super) fn validate_canvas(&self, names: &BTreeMap<&str, &Node>) -> Result<()> {
+    pub(super) fn validate_canvas(&self, names: &NodeIndex<'_>, drawing: &MediaReaders<'_>) -> Result<()> {
         if let Background::Css(color) = &self.render.background {
             ensure!(self.is_canvas(), "render.background {color:?}: a CSS colour is a 2D canvas's background; a 3D world takes environment, transparent or RGB");
         }
@@ -526,74 +673,92 @@ impl Scene {
                 "scene.composition.viewBox: [min-x, min-y, width, height] with a positive width and height");
         }
         AspectRatio::parse(composition.preserve_aspect_ratio.as_deref()).map_err(|e| anyhow::anyhow!("scene.composition.{e}"))?;
-        // A canvas's image graph reads the canvas's picture, earlier steps and image files. A world's channels
-        // and AOVs do not exist on a canvas, and a rendered image is a world's.
-        for (index, entry) in composition.compositor.iter().enumerate() {
-            let Some(material) = self.materials.get(entry.material()) else { continue };
-            for (input, value) in &material.inputs {
-                let at = format!("composition.compositor[{index}]: input {input}");
-                match value {
-                    Input::Channel(binding) => ensure!(binding.channel == KernelChannel::Color,
-                        "{at}: channel {} is a 3D world's; a 2D canvas has color", binding.channel.token()),
-                    Input::Aov(binding) => bail!("{at}: AOV {} is a 3D world's; a 2D canvas has color", binding.aov),
-                    Input::Texture(binding) => ensure!(self.images.get(&binding.image).is_none_or(|image| image.file.is_some()),
-                        "{at}: image {} is rendered; a 2D canvas's compositor reads image files", binding.image),
-                    _ => {}
-                }
-            }
-        }
-        fn visit(scene: &Scene, nodes: &[Node], names: &BTreeMap<&str, &Node>) -> Result<()> {
-            for node in nodes {
-                Scene::validate_text(node, &scene.images)?;
-                let name = &node.name;
-                ensure!(node.opacity.is_finite(), "node {name:?}: opacity must be a finite number");
-                for (field, target) in [("clip-path", &node.clip_path), ("mask", &node.mask)] {
-                    let Some(target) = target else { continue };
-                    ensure!(names.contains_key(target.as_str()), "node {name:?}: {field} names {target:?}, which is no node in the canvas");
-                }
-                if let NodeKind::Path { fill_opacity, stroke_width, stroke_miterlimit, stroke_dasharray, stroke_dashoffset, stroke_opacity, path_length, stroke, fill, .. } = &node.kind {
-                    ensure!(fill_opacity.is_finite() && stroke_opacity.is_finite(), "path {name:?}: fill-opacity and stroke-opacity must be finite numbers");
-                    ensure!(stroke_width.is_finite() && *stroke_width >= 0., "path {name:?}: stroke-width must be a nonnegative number of px");
-                    ensure!(stroke_miterlimit.is_finite() && *stroke_miterlimit >= 1., "path {name:?}: stroke-miterlimit must be at least 1");
-                    ensure!(stroke_dasharray.lengths().iter().all(|v| v.is_finite() && *v >= 0.), "path {name:?}: stroke-dasharray lengths must be nonnegative px");
-                    ensure!(stroke_dashoffset.is_finite(), "path {name:?}: stroke-dashoffset must be a finite number of px");
-                    if let Some(length) = path_length {
-                        ensure!(length.is_finite() && *length > 0., "path {name:?}: pathLength is the author's length of d and must be positive");
-                    }
-                    for (field, paint) in [("fill", fill), ("stroke", stroke)] {
-                        scene.validate_path_material(paint).with_context(|| format!("path {name:?}.{field}"))?;
-                        if let Paint::Image(image) = paint {
-                            ensure!(scene.images.contains_key(&image.image), "path {name:?}: {field} names image {:?}, which is not in images", image.image);
-                        }
+        fn canvas_inputs(scene: &Scene, composition: &Composition) -> Result<()> {
+            // A canvas's image graph reads the canvas's picture, earlier steps and image files. A world's channels
+            // and AOVs do not exist on a canvas, and a rendered image is a world's.
+            for (index, entry) in composition.compositor.iter().enumerate() {
+                let Some(material) = scene.materials.get(entry.material()) else { continue };
+                for (input, value) in &material.inputs {
+                    let at = format!("composition.compositor[{index}]: input {input}");
+                    match value {
+                        Input::Channel(binding) => ensure!(binding.channel == KernelChannel::Color,
+                            "{at}: channel {} is a 3D world's; a 2D canvas has color", binding.channel.token()),
+                        Input::Aov(binding) => bail!("{at}: AOV {} is a 3D world's; a 2D canvas has color", binding.aov),
+                        Input::Texture(binding) => ensure!(scene.images.get(&binding.image).is_none_or(|image| image.file.is_some()),
+                            "{at}: image {} is rendered; a 2D canvas's compositor reads image files", binding.image),
+                        _ => {}
                     }
                 }
-                visit(scene, &node.children, names)?;
             }
             Ok(())
         }
-        visit(self, &self.nodes, names)?;
-        // Rendering dependencies include children and both kinds of references. Check every
-        // definition before hiding referenced roots, including invisible and unused nodes.
-        let mut states = BTreeMap::new();
-        for &root in names.values() {
-            let mut stack = vec![(root, false)];
-            while let Some((node, exiting)) = stack.pop() {
-                let name = node.name.as_str();
-                if exiting {
-                    states.insert(name, 2u8);
-                    continue;
+        canvas_inputs(self, composition)?;
+        let mut references = vec![[None; 2]; names.nodes.len()];
+        for (id, &node) in names.nodes.iter().enumerate() {
+            if let Some(group) = node.composition.as_ref().filter(|c| c.space == Space::Canvas && !c.compositor.is_empty()) {
+                ensure!(!node.name.is_empty(), "a node with a composition needs a name");
+                self.validate_picture_stages(group.local_view(), &group.compositor, self.render.resolution)
+                    .and_then(|_| canvas_inputs(self, group)).with_context(|| format!("node {:?}", node.name))?;
+                for (image, binding) in &self.images {
+                    ensure!(binding.render.as_ref().and_then(|r| r.root.as_ref()) != Some(&node.name),
+                        "images.{image}.render.root: a separate image reader of group {:?} is not built; draw the group in its canvas", node.name);
                 }
-                match states.get(name) {
-                    Some(1) => bail!("clip-path/mask dependency cycle at node {name:?}"),
-                    Some(2) => continue,
-                    _ => {}
+            }
+            Scene::validate_text(node, &self.images)?;
+            if let NodeKind::Text { fill, stroke, content, .. } = &node.kind {
+                for paint in [fill, stroke].into_iter().chain(content.runs().iter().flat_map(|r| r.fill.iter().chain(&r.stroke))) {
+                    self.validate_path_material(paint).with_context(|| format!("text {:?}", node.name))?;
                 }
-                states.insert(name, 1);
-                stack.push((node, true));
-                stack.extend(node.children.iter().map(|child| (child, false)));
-                for target in [&node.clip_path, &node.mask].into_iter().flatten() {
-                    stack.push((names[target.as_str()], false));
+            }
+            let name = &node.name;
+            ensure!(node.opacity.is_finite(), "node {name:?}: opacity must be a finite number");
+            for (edge, (field, target)) in references[id].iter_mut().zip([("clip-path", &node.clip_path), ("mask", &node.mask)]) {
+                let Some(target) = target else { continue };
+                let id = *names.names.get(target.as_str()).with_context(|| format!("node {name:?}: {field} names {target:?}, which is no node in the canvas"))?;
+                *edge = Some(id);
+                if field == "clip-path" {
+                    ensure!(!drawing.structure().clip_reads_picture(names.nodes[id]), "node {name:?}: clip-path {target:?} contains a group compositor; use a vector shape as the clip source or use an alpha mask for its picture");
                 }
+            }
+            if let NodeKind::Path { fill_opacity, stroke_width, stroke_miterlimit, stroke_dasharray, stroke_dashoffset, stroke_opacity, path_length, stroke, fill, .. } = &node.kind {
+                ensure!(fill_opacity.is_finite() && stroke_opacity.is_finite(), "path {name:?}: fill-opacity and stroke-opacity must be finite numbers");
+                ensure!(stroke_width.is_finite() && *stroke_width >= 0., "path {name:?}: stroke-width must be a nonnegative number of px");
+                ensure!(stroke_miterlimit.is_finite() && *stroke_miterlimit >= 1., "path {name:?}: stroke-miterlimit must be at least 1");
+                ensure!(stroke_dasharray.lengths().iter().all(|v| v.is_finite() && *v >= 0.), "path {name:?}: stroke-dasharray lengths must be nonnegative px");
+                ensure!(stroke_dashoffset.is_finite(), "path {name:?}: stroke-dashoffset must be a finite number of px");
+                if let Some(length) = path_length {
+                    ensure!(length.is_finite() && *length > 0., "path {name:?}: pathLength is the author's length of d and must be positive");
+                }
+                for (field, paint) in [("fill", fill), ("stroke", stroke)] {
+                    self.validate_path_material(paint).with_context(|| format!("path {name:?}.{field}"))?;
+                    if let Paint::Image(image) = paint {
+                        ensure!(self.images.contains_key(&image.image), "path {name:?}: {field} names image {:?}, which is not in images", image.image);
+                    }
+                }
+            }
+        }
+        if references.iter().any(|row| row != &[None; 2]) && let Some(first) = names.possible_cycle(&references) {
+            let graph = drawing.structure();
+            let roots = || std::iter::once(names.nodes[first]).chain(names.nodes.iter().copied());
+            let actual = drawing_cycle(roots(), std::ptr::from_ref, |node, read, edges| {
+                edges.extend(graph.edges(node, read, true));
+            });
+            let cycle = actual.or_else(|| {
+                // Named sources leave their authored placement. A closed loop of
+                // sources with no drawing entry must still refuse, even when a
+                // geometry occurrence of one of those sources would skip its mask.
+                let mut reachable = std::collections::HashSet::new();
+                graph.visit(self.nodes.iter().filter(|node| !graph.permanent.contains(&node.name)),
+                    DrawingRead::Pixels, false, |node, _| { reachable.insert(std::ptr::from_ref(node)); true });
+                let unused = |node: &Node| !reachable.contains(&std::ptr::from_ref(node));
+                drawing_cycle(roots().filter(|node| unused(node)), std::ptr::from_ref, |node, _, edges| {
+                    edges.extend(graph.edges(node, DrawingRead::Pixels, true)
+                        .filter(|(target, _)| unused(target))
+                        .map(|(target, _)| (target, DrawingRead::Pixels)));
+                })
+            });
+            if let Some(node) = cycle {
+                bail!("clip-path/mask dependency cycle at node {:?}", node.name);
             }
         }
         Ok(())
@@ -699,9 +864,11 @@ mod tests {
         let part = keyed.composition_scene("sign", [8, 8])?;
         let paths: Vec<Vec<String>> = part.animation.iter().flat_map(|layer| layer.tracks.iter().flatten()).map(|track| track.path.clone()).collect();
         assert_eq!(paths, vec![vec!["materials", "read", "inputs", "gain"], vec!["images", "clip", "time"]]);
-        // A canvas inside a canvas paints inline: it has no picture to run a graph on.
-        assert!(refusal(serde_json::json!({"composition":{"space":"2d"},"nodes":[{"name":"child","composition":{"space":"2d","compositor":["grade"]}}]}))
-            .contains("node \"child\": composition.compositor on a canvas inside a canvas is not built yet; it paints inline in its parent"));
+        let grouped = scene(serde_json::json!({"composition":{"space":"2d"},"nodes":[{"name":"child","composition":{"space":"2d","compositor":["grade"]}}]}))?;
+        assert!(grouped.composition_parts().is_empty());
+        assert_eq!(grouped.nodes[0].composition.as_ref().unwrap().compositor.len(), 1);
+        assert!(refusal(serde_json::json!({"composition":{"space":"2d"},"nodes":[{"name":"child","composition":{"space":"2d","compositor":["missing"]}}]}))
+            .contains("unknown material missing"));
         // A canvas's graph reads no world channel, AOV or rendered image.
         let canvas_graph = |inputs: serde_json::Value, extra: serde_json::Value| {
             let mut document = serde_json::json!({"composition":{"space":"2d","compositor":["read"]},"nodes":[],
@@ -751,6 +918,53 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn clock_span_uses_the_read_kind_of_the_source_occurrence() -> Result<()> {
+        for (reference, reads_pixels) in [("clip-path", false), ("mask", true)] {
+            let scene = Scene::from_json(&serde_json::to_vec(&serde_json::json!({
+                "version":2, "composition":{"space":"2d"}, "images":{"film":{"file":"plate-%04d.png"}},
+                "nodes":[{"name":"source","time":{"speed":1},"children":[
+                    {"type":"path","d":"M0 0H8V8Z","fill":{"image":"film"}}]},
+                    {"type":"path","d":"M0 0H8V8Z",(reference):"source"}]
+            }))?)?;
+            assert_eq!(scene.media_readers().media_sources(&scene.nodes[0]).contains("film"), reads_pixels);
+        }
+        Ok(())
+    }
+    #[test]
+    fn borrowed_footage_returns_to_its_parent_only_when_the_mask_can_be_unset() -> Result<()> {
+        let doc = serde_json::json!({"version":2, "composition":{"space":"2d"},
+            "images":{"film":{"file":"plate-%04d.png"}},
+            "nodes":[{"name":"bank","children":[{"name":"source","type":"path","d":"M0 0H8V8Z","fill":{"image":"film"}}]},
+                {"type":"path","d":"M0 0H8V8Z","mask":"source"}]});
+        let check = |doc: &serde_json::Value, inline: bool| -> Result<()> {
+            let scene = Scene::from_json(&serde_json::to_vec(doc)?)?;
+            let reads = scene.media_readers();
+            assert_eq!(reads.media_sources(&scene.nodes[0]).contains("film"), inline);
+            assert!(reads.media_sources(&scene.nodes[1]).contains("film"));
+            Ok(())
+        };
+        check(&doc, false)?;
+        let mut doc = doc;
+        doc["nodes"][1]["name"] = "reader".into();
+        doc["animation"] = serde_json::json!([{"tracks":[{"path":["nodes","reader","mask"],
+            "interpolation":"STEP","keys":[[0,"source"],[1,"source"]]}]}]);
+        check(&doc, false)?;
+        doc["animation"][0]["tracks"][0]["keys"][1][1] = serde_json::Value::Null;
+        check(&doc, true)
+    }
+
+    #[test]
+    fn a_geometry_read_ends_before_its_own_pixel_mask() -> Result<()> {
+        let scene = serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[
+            {"name":"surface","type":"path","d":"M0 0H8V8Z","mask":"matte"},
+            {"name":"matte","type":"path","d":"M0 0H8V8Z","clip-path":"shape"},
+            {"name":"shape","type":"path","d":"M0 0H8V8Z","mask":"matte"}
+        ]});
+        Scene::from_json(&serde_json::to_vec(&scene)?)?;
+        Ok(())
+    }
+
     #[test]
     fn recursive_clip_through_mask_source_child_refuses() {
         // The source is reached through a reference, then its child refers back to it.

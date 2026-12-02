@@ -52,10 +52,10 @@ use i_overlay::mesh::float::stroke::offset::StrokeOffset;
 use i_overlay::mesh::float::style::{LineCap, LineJoin, OutlineStyle, StrokeStyle};
 use crate::value::{json, Value};
 
-use super::simplify::{flatten, simplify_path, split_subpaths, subpath_cubics, SimplifyOptions};
-use super::vec2::V2;
+use super::bounds::path_bounds;
+use super::simplify::{simplify_path, split_subpaths, subpath_cubics, visit_flattened, SimplifyOptions};
 use crate::blend::BlendPathPoint;
-use crate::path_bool::{BooleanError, BooleanOutcome, Bounds, FillRule};
+use crate::path_bool::{BooleanError, BooleanOutcome, FillRule};
 use crate::types::Affine;
 
 /// Largest |distance| accepted (path units).
@@ -129,19 +129,46 @@ fn err(code: &str, message: &str) -> BooleanError {
 type Contour = Vec<[f64; 2]>;
 
 /// Every subpath as a polyline (curves within `flat`), repeated points dropped.
-fn polylines(points: &[BlendPathPoint], closed: bool, flat: f64) -> Vec<Contour> {
+fn polylines(points: &[BlendPathPoint], closed: bool, flat: f64) -> Result<Vec<Contour>, BooleanError> {
     let mut out = Vec::new();
+    let mut remaining = MAX_POLYGON_VERTICES;
+    let too_complex = || err(
+        "too_complex",
+        "the path flattens to too many vertices (raise the tolerance)",
+    );
     for sub in split_subpaths(points) {
-        let mut poly: Vec<V2> = flatten(&subpath_cubics(&sub, false), flat);
-        poly.dedup_by(|b, a| a.dist(*b) <= 1e-9);
-        if closed && poly.len() > 1 && poly[0].dist(poly[poly.len() - 1]) <= 1e-9 {
+        let mut poly = Contour::new();
+        let close = |[x, y]: [f64; 2], [u, v]: [f64; 2]| (x - u).hypot(y - v) <= 1e-9;
+        visit_flattened(&subpath_cubics(&sub, false), flat, |p| {
+            let point = [p.x, p.y];
+            if !in_range(&point) {
+                return Err(err(
+                    "non_finite_coordinate",
+                    "the path has a non-finite or out-of-range coordinate",
+                ));
+            }
+            if poly.last().is_some_and(|&last| close(last, point)) {
+                return Ok(());
+            }
+            // A final repeat of the first point is discarded on a closed
+            // contour. Allow it temporarily at the budget boundary.
+            if poly.len() >= remaining.max(1)
+                && !(closed && poly.len() == remaining && close(poly[0], point))
+            {
+                return Err(too_complex());
+            }
+            poly.push(point);
+            Ok(())
+        })?;
+        if closed && poly.len() > 1 && close(poly[0], poly[poly.len() - 1]) {
             poly.pop();
         }
         if poly.len() >= 2 {
-            out.push(poly.iter().map(|p| [p.x, p.y]).collect());
+            remaining -= poly.len();
+            out.push(poly);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The larger side of the box around the path's points (anchors and handles; 0 for none or a non-finite one).
@@ -203,19 +230,7 @@ pub fn offset_path(request: &OffsetRequest) -> Result<BooleanOutcome, BooleanErr
     } else {
         DEFAULT_OFFSET_MITER_LIMIT
     };
-    let contours = polylines(&request.points, request.closed, tolerance / 3.0);
-    if contours.iter().any(|c| !c.iter().all(in_range)) {
-        return Err(err(
-            "non_finite_coordinate",
-            "the path has a non-finite or out-of-range coordinate",
-        ));
-    }
-    if contours.iter().map(Vec::len).sum::<usize>() > MAX_POLYGON_VERTICES {
-        return Err(err(
-            "too_complex",
-            "the path flattens to too many vertices (raise the tolerance)",
-        ));
-    }
+    let contours = polylines(&request.points, request.closed, tolerance / 3.0)?;
     if contours.is_empty() {
         return Ok(BooleanOutcome::Empty);
     }
@@ -317,7 +332,7 @@ pub fn offset_path(request: &OffsetRequest) -> Result<BooleanOutcome, BooleanErr
     if polygon.is_empty() {
         return Ok(BooleanOutcome::Empty);
     }
-    Ok(refit(polygon, tolerance * 2.0 / 3.0))
+    refit(polygon, tolerance * 2.0 / 3.0)
 }
 
 /// A closed ring without the vertices it runs (almost) straight through: within `within` of the line between its
@@ -450,7 +465,7 @@ fn miter_wedges(rings: &[(&Contour, bool)], closed: bool, d: f64, limit: f64) ->
 
 /// The polygonal result refitted to curves within `tolerance` (corners kept;
 /// a contour that can't be fitted within it stays polygonal).
-fn refit(points: Vec<BlendPathPoint>, tolerance: f64) -> BooleanOutcome {
+fn refit(points: Vec<BlendPathPoint>, tolerance: f64) -> Result<BooleanOutcome, BooleanError> {
     // Simplify works in px: it holds its tolerance to at least 0.01 and samples at least every 0.5. A finer
     // tolerance (a small offset) is fitted in a copy scaled up until it is REFIT_SCALE_TOLERANCE, then scaled back.
     let k = if tolerance < REFIT_SCALE_TOLERANCE {
@@ -509,26 +524,10 @@ fn refit(points: Vec<BlendPathPoint>, tolerance: f64) -> BooleanOutcome {
     } else {
         fitted.points
     };
-    let mut bounds = Bounds {
-        min_x: f64::INFINITY,
-        min_y: f64::INFINITY,
-        max_x: f64::NEG_INFINITY,
-        max_y: f64::NEG_INFINITY,
-    };
-    let subs = split_subpaths(&points);
-    for sub in &subs {
-        for c in subpath_cubics(sub, true) {
-            for t in 0..=16 {
-                let p = c.eval(t as f64 / 16.0);
-                bounds.include(p.x, p.y);
-            }
-        }
-    }
-    BooleanOutcome::Shape {
-        subpath_count: subs.len(),
-        points,
-        bounds,
-    }
+    let bounds = path_bounds(&points)
+        .ok_or_else(|| err("solver_failed", "the offset could not be fit to a finite path"))?;
+    let subpath_count = points.iter().filter(|p| matches!(p, BlendPathPoint::Move { .. })).count();
+    Ok(BooleanOutcome::Shape { subpath_count, points, bounds })
 }
 
 fn error_json(e: &BooleanError) -> String {

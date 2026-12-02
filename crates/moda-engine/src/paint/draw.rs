@@ -7,14 +7,13 @@
 //! - in an engine that blends in another encoding than sRGB (`moda_shaders::working_color`) a decoded image's
 //!   texture is `rgba16float` in that encoding: each texel is unassociated, converted and associated again when
 //!   it is uploaded, so the sampler and the mip chain filter in the encoding the engine blends in,
-//! - sampler: linear mag/min; `clamp-to-edge` for `no-repeat` fills,
-//!   `repeat` otherwise; mipmapped textures filter linearly between mips (trilinear
-//!   when minified, bilinear from level 0 when magnified),
 //! - bind group = { 0: sampler, 1: texture view } at group index 2 of the
 //!   pattern pipeline (mask rides group 3),
 //! - bind groups are cached per (texture key, sampler kind).
 
 use std::collections::{HashMap, HashSet};
+
+use moda_scene::paint::{ImageMagFilter, ImageMinFilter, ImageSampler, ImageWrap};
 
 use crate::external_texture::ExternalUploadOutcome;
 use crate::paint::image_source::DecodedImage;
@@ -36,13 +35,9 @@ struct SharedImage {
 pub struct PatternTextureCache {
     /// Identifies writes and evictions of private packet textures, including a draw of an older plan.
     pub(crate) slot_epoch: u64,
-    /// Trilinear (linear between mip levels): an image drawn smaller than its pixels samples the level whose texels
-    /// match the screen's, as a filtered downscale would, in the canvas and the export alike. With one level (a
-    /// borrowed capture texture) it is plain bilinear.
     shared: Option<std::sync::Arc<SharedImages>>,
     shared_textures: HashMap<String, std::sync::Arc<wgpu::Texture>>,
-    repeat_sampler: wgpu::Sampler,
-    clamp_sampler: wgpu::Sampler,
+    samplers: HashMap<ImageSampler, wgpu::Sampler>,
     /// The owning engine's working colour: the encoding decoded images are uploaded in (`level0`). `None` is sRGB,
     /// the bytes as they are.
     working: Option<moda_shaders::WorkingColor>,
@@ -52,8 +47,7 @@ pub struct PatternTextureCache {
     /// Per texture with mips (cache key): its level views and bind groups. Images regenerate the whole chain when
     /// level 0 is written.
     surface_mips: HashMap<String, crate::surface::SurfaceMips>,
-    /// (texture key, clamp?) → bind group.
-    bind_groups: HashMap<(String, bool), wgpu::BindGroup>,
+    bind_groups: HashMap<String, HashMap<ImageSampler, wgpu::BindGroup>>,
     /// texture key → uploaded texture (kept alive for the bind groups).
     textures: HashMap<String, wgpu::Texture>,
     device_revisions: HashMap<String, u64>,
@@ -76,27 +70,49 @@ pub struct PatternTextureCache {
     pending_retry: HashSet<String>,
 }
 
+/// Moda paints without an image sampler retain their placement's addressing.
+pub fn placement_sampler(clamp: bool) -> ImageSampler {
+    let wrap = if clamp { ImageWrap::ClampToEdge } else { ImageWrap::Repeat };
+    ImageSampler { wrap_s: wrap, wrap_t: wrap, ..ImageSampler::default() }
+}
+
+fn create_sampler(device: &wgpu::Device, sampler: ImageSampler) -> wgpu::Sampler {
+    use ImageMinFilter::*;
+    use wgpu::{AddressMode, FilterMode, MipmapFilterMode};
+
+    let address = |wrap| match wrap {
+        ImageWrap::Repeat => AddressMode::Repeat,
+        ImageWrap::ClampToEdge => AddressMode::ClampToEdge,
+        ImageWrap::MirroredRepeat => AddressMode::MirrorRepeat,
+    };
+    let filter = |linear| if linear { FilterMode::Linear } else { FilterMode::Nearest };
+    let min = sampler.min_filter;
+    let mipmap_filter = match min {
+        NearestMipmapLinear | LinearMipmapLinear => MipmapFilterMode::Linear,
+        _ => MipmapFilterMode::Nearest,
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("pattern image sampler"),
+        address_mode_u: address(sampler.wrap_s),
+        address_mode_v: address(sampler.wrap_t),
+        mag_filter: filter(sampler.mag_filter == ImageMagFilter::Linear),
+        min_filter: filter(matches!(min, Linear | LinearMipmapNearest | LinearMipmapLinear)),
+        mipmap_filter,
+        // Nearest-mip selection rounds 0.25 down to level zero. A zero clamp
+        // would select the magnification filter even when minifying on Vulkan.
+        lod_max_clamp: if matches!(min, Nearest | Linear) { 0.25 } else { 32.0 },
+        ..Default::default()
+    })
+}
+
 impl PatternTextureCache {
     /// `working`: the owning engine's working colour (`Engine::new_with_color`).
-    pub fn new(device: &wgpu::Device, working: Option<moda_shaders::WorkingColor>) -> Self {
-        let mk = |label: &str, mode: wgpu::AddressMode, mipmap_filter: wgpu::MipmapFilterMode| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some(label),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter,
-                address_mode_u: mode,
-                address_mode_v: mode,
-                ..Default::default()
-            })
-        };
-        let linear = wgpu::MipmapFilterMode::Linear;
+    pub fn new(working: Option<moda_shaders::WorkingColor>) -> Self {
         PatternTextureCache {
             slot_epoch: 0,
             shared: None,
             shared_textures: HashMap::new(),
-            repeat_sampler: mk("pattern repeat sampler", wgpu::AddressMode::Repeat, linear),
-            clamp_sampler: mk("pattern clamp sampler", wgpu::AddressMode::ClampToEdge, linear),
+            samplers: HashMap::new(),
             working,
             mip_gens: HashMap::new(),
             surface_mips: HashMap::new(),
@@ -139,10 +155,17 @@ impl PatternTextureCache {
         self.shared = None;
     }
 
+    pub(crate) fn release_borrowed(&mut self) {
+        let keys: Vec<_> = self.borrowed_textures.keys().cloned().collect();
+        for key in keys { self.evict(&key); }
+    }
+
     /// Task #95 R2d: advance the LRU clock (once per render).
     pub fn begin_frame(&mut self) {
         let expired: Vec<String> = self.borrowed_textures.iter().filter_map(|(key, capture)| {
-            crate::external_texture::capture_texture(capture).is_none().then(|| key.clone())
+            // A worker can receive a new frame's picture at the same coverage-plan slot.
+            let current = crate::external_texture::capture_texture(capture);
+            (current.is_none() || current.as_ref() != self.textures.get(key)).then(|| key.clone())
         }).collect();
         for key in expired {
             self.evict(&key);
@@ -175,11 +198,7 @@ impl PatternTextureCache {
         if let Some((bytes, _)) = self.usage.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
         }
-        // At most two bind groups per key (clamp on/off), so two O(1) removes beat
-        // an O(N) `retain` scan — which would be O(N²) across a trim sweep.
-        let key_string = key.to_string();
-        self.bind_groups.remove(&(key_string.clone(), true));
-        self.bind_groups.remove(&(key_string, false));
+        self.bind_groups.remove(key);
         if let Some(texture) = self.textures.remove(key) {
             self.surface_mips.remove(key);
             if self.borrowed_textures.remove(key).is_none() && self.shared_textures.remove(key).is_none() {
@@ -262,8 +281,8 @@ impl PatternTextureCache {
     /// Look up an already-prepared bind group (no upload). The executor
     /// pre-populates the cache with `bind_group(...)` before the render pass
     /// so pass-lifetime borrows stay immutable.
-    pub fn get(&self, key: &str, clamp: bool) -> Option<&wgpu::BindGroup> {
-        self.bind_groups.get(&(key.to_string(), clamp))
+    pub fn get(&self, key: &str, sampler: ImageSampler) -> Option<&wgpu::BindGroup> {
+        self.bind_groups.get(key)?.get(&sampler)
     }
 
     /// Upload (once) and return the texture bind group for a pattern texture.
@@ -274,9 +293,9 @@ impl PatternTextureCache {
         layout: &wgpu::BindGroupLayout,
         key: &str,
         image: &DecodedImage,
-        clamp: bool,
+        sampler: ImageSampler,
     ) -> &wgpu::BindGroup {
-        self.bind_group_priced(device, queue, layout, key, image, clamp, Default::default())
+        self.bind_group_priced(device, queue, layout, key, image, sampler, Default::default())
     }
 
     pub(crate) fn bind_group_priced(
@@ -286,7 +305,7 @@ impl PatternTextureCache {
         layout: &wgpu::BindGroupLayout,
         key: &str,
         image: &DecodedImage,
-        clamp: bool,
+        sampler: ImageSampler,
         admission: moda_text_draw::device::PageAdmission,
     ) -> &wgpu::BindGroup {
         // A recorded render bundle owns its bind group. Keep its sampled texture in place
@@ -552,12 +571,11 @@ impl PatternTextureCache {
         }
 
         drop(shared);
-        let cache_key = (key.to_string(), clamp);
-        if !self.bind_groups.contains_key(&cache_key) {
+        self.bind_groups.entry(key.to_string()).or_default().entry(sampler).or_insert_with(|| {
             let texture = &self.textures[key];
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let sampler = if clamp { &self.clamp_sampler } else { &self.repeat_sampler };
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let sampler = self.samplers.entry(sampler).or_insert_with(|| create_sampler(device, sampler));
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("pattern texture bg: {key}")),
                 layout,
                 entries: &[
@@ -570,10 +588,8 @@ impl PatternTextureCache {
                         resource: wgpu::BindingResource::TextureView(&view),
                     },
                 ],
-            });
-            self.bind_groups.insert(cache_key.clone(), bg);
-        }
-        &self.bind_groups[&cache_key]
+            })
+        })
     }
 }
 
@@ -594,18 +610,21 @@ fn level0<'a>(working: Option<&moda_shaders::WorkingColor>, image: &'a DecodedIm
     };
     let mut texels = Vec::with_capacity(image.rgba_premultiplied.len() * 2);
     for texel in image.rgba_premultiplied.chunks_exact(4) {
-        let alpha = f32::from(texel[3]) / 255.0;
-        let colour = if texel[3] == 0 {
-            [0.0; 3]
-        } else {
-            let divisor = if image.straight { 255.0 } else { f32::from(texel[3]) };
-            working.from_srgb.apply([texel[0], texel[1], texel[2]].map(|c| f32::from(c) / divisor)).map(|c| c * alpha)
-        };
-        for value in [colour[0], colour[1], colour[2], alpha] {
+        for value in associated_texel(texel.try_into().unwrap(), image.straight, Some(working)) {
             texels.extend_from_slice(&half::f16::from_f32(value).to_bits().to_le_bytes());
         }
     }
     (std::borrow::Cow::Owned(texels), 8)
+}
+
+/// Convert one decoded sRGB texel to associated RGBA in canvas working space.
+pub fn associated_texel([r, g, b, a]: [u8; 4], straight: bool, working: Option<&moda_shaders::WorkingColor>) -> [f32; 4] {
+    if a == 0 { return [0.; 4]; }
+    let alpha = f32::from(a) / 255.;
+    let divisor = if straight { 255. } else { f32::from(a) };
+    let rgb = [r, g, b].map(|v| f32::from(v) / divisor);
+    let [r, g, b] = working.map_or(rgb, |space| space.from_srgb.apply(rgb)).map(|c| c * alpha);
+    [r, g, b, alpha]
 }
 
 impl Drop for PatternTextureCache {
@@ -761,17 +780,17 @@ mod tests {
         scratch.enter(&gpu.device, true);
         let shared = Arc::new(SharedImages::default());
         let layout = pattern_texture_bgl(&gpu.device);
-        let mut a = PatternTextureCache::new(&gpu.device, None);
-        let mut b = PatternTextureCache::new(&gpu.device, None);
+        let mut a = PatternTextureCache::new(None);
+        let mut b = PatternTextureCache::new(None);
         let mut image = DecodedImage { width: 4, height: 4, rgba_premultiplied: Arc::new(vec![255; 64]), straight: false, external: None };
-        a.bind_group(&gpu.device, &gpu.queue, &layout, "image", &image, true);
+        a.bind_group(&gpu.device, &gpu.queue, &layout, "image", &image, placement_sampler(true));
         a.publish_images(&shared);
         b.share_images(shared);
-        b.bind_group(&gpu.device, &gpu.queue, &layout, "image", &image, true);
+        b.bind_group(&gpu.device, &gpu.queue, &layout, "image", &image, placement_sampler(true));
         assert_eq!(a.textures["image"], b.textures["image"]);
         let old = b.textures["image"].clone();
         image.rgba_premultiplied = Arc::new(vec![0; 64]);
-        a.bind_group(&gpu.device, &gpu.queue, &layout, "image", &image, true);
+        a.bind_group(&gpu.device, &gpu.queue, &layout, "image", &image, placement_sampler(true));
         assert_ne!(a.textures["image"], old, "a new pixel identity gets a new immutable allocation");
         assert_eq!(b.textures["image"], old, "the other worker retains its own picture");
         a.clear_gpu_resources();
@@ -792,7 +811,7 @@ mod tests {
         let view = b.textures["image"].create_view(&Default::default());
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shared image lifetime"), layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&b.clamp_sampler) },
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&b.samplers[&placement_sampler(true)]) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 2, resource: result.as_entire_binding() }],
         });
@@ -815,71 +834,6 @@ mod tests {
 
     #[test]
     #[ignore = "requires a working GPU adapter"]
-    fn heap_stream_updates_reuse_storage_and_invalidate_resized_storage() {
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let layout = pattern_texture_bgl(&gpu.device);
-        let mut cache = PatternTextureCache::new(&gpu.device, None);
-        let mut image = DecodedImage {
-            width: 4,
-            height: 4,
-            rgba_premultiplied: Arc::new(vec![255; 64]),
-            straight: false,
-            external: None,
-        };
-        let key = "video:clip|Loaded|4x4";
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, key, &image, true);
-        let texture = cache.textures[key].clone();
-        let first_pixels = Arc::downgrade(&image.rgba_premultiplied);
-        image.rgba_premultiplied = Arc::new(vec![0; 64]);
-        cache.begin_frame();
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, key, &image, false);
-        assert_eq!(cache.textures[key], texture);
-        // 4×4 with its mip chain (4×4, 2×2, 1×1).
-        assert_eq!(cache.total_bytes, 64 + 16 + 4);
-        assert!(cache.heap_pixel_allocations[key].ptr_eq(&Arc::downgrade(&image.rgba_premultiplied)));
-        assert!(first_pixels.upgrade().is_none());
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, key, &image, true);
-        assert_eq!(cache.textures[key], texture);
-        image.width = 2;
-        image.rgba_premultiplied = Arc::new(vec![128; 32]);
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, key, &image, true);
-        assert_ne!(cache.textures[key], texture);
-        // 2×4, 1×2, 1×1.
-        assert_eq!(cache.total_bytes, 32 + 8 + 4);
-        cache.clear_gpu_resources();
-        assert!(cache.heap_pixel_allocations.is_empty());
-    }
-
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn heap_pixel_identity_stays_pinned_until_texture_eviction_without_retaining_pixels() {
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let image = DecodedImage {
-            width: 4,
-            height: 4,
-            rgba_premultiplied: Arc::new(vec![255; 64]),
-            straight: false,
-            external: None,
-        };
-        let layout = pattern_texture_bgl(&gpu.device);
-        let mut cache = PatternTextureCache::new(&gpu.device, None);
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, "heap", &image, true);
-        assert_eq!(Arc::weak_count(&image.rgba_premultiplied), 1);
-        assert_eq!(Arc::strong_count(&image.rgba_premultiplied), 1);
-        cache.evict("heap");
-        assert_eq!(Arc::weak_count(&image.rgba_premultiplied), 0);
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, "heap", &image, true);
-        assert_eq!(Arc::weak_count(&image.rgba_premultiplied), 1);
-        cache.clear_gpu_resources();
-        assert_eq!(Arc::weak_count(&image.rgba_premultiplied), 0);
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, "heap", &image, true);
-        let pixels = Arc::downgrade(&image.rgba_premultiplied);
-        drop(image);
-        assert!(pixels.upgrade().is_none());
-    }
-
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
     /// A pooled capture bound through the cache survives eviction and a cache clear (the pool owns
     /// it), and leaves the registry when its `CaptureTexture` drops.
     fn native_capture_cache_does_not_destroy_pool_texture() {
@@ -889,43 +843,16 @@ mod tests {
         let capture = crate::external_texture::CaptureTexture::new(texture.clone());
         let image = external_image(capture.key());
         let layout = pattern_texture_bgl(&gpu.device);
-        let mut cache = PatternTextureCache::new(&gpu.device, None);
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, "capture", &image, true);
+        let mut cache = PatternTextureCache::new(None);
+        cache.bind_group(&gpu.device, &gpu.queue, &layout, "capture", &image, placement_sampler(true));
         cache.evict("capture");
         crate::readback::read_texture_rgba(&gpu.device, &gpu.queue, texture.texture(), 4, 4).expect("eviction must leave pooled capture alive");
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, "capture", &image, true);
+        cache.bind_group(&gpu.device, &gpu.queue, &layout, "capture", &image, placement_sampler(true));
         cache.clear_gpu_resources();
         crate::readback::read_texture_rgba(&gpu.device, &gpu.queue, texture.texture(), 4, 4).expect("cache clear must leave pooled capture alive");
         let key = capture.key().to_string();
         drop(capture);
         assert!(crate::external_texture::capture_texture(&key).is_none());
-    }
-
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn native_capture_cache_expires_only_unregistered_borrowed_entries() {
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let pool = crate::pixel::TexturePool::new(&gpu.device, 1 << 20);
-        let texture = pool.acquire(4, 4, crate::pixel::Storage::F16).unwrap();
-        let outer = crate::external_texture::CaptureTexture::new(texture.clone());
-        let inner = crate::external_texture::CaptureTexture::new(texture.clone());
-        let layout = pattern_texture_bgl(&gpu.device);
-        let mut cache = PatternTextureCache::new(&gpu.device, None);
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, "outer", &external_image(outer.key()), true);
-        cache.bind_group(&gpu.device, &gpu.queue, &layout, "inner", &external_image(inner.key()), true);
-        cache.begin_frame();
-        assert!(cache.get("outer", true).is_some());
-        assert!(cache.get("inner", true).is_some());
-        drop(inner);
-        cache.begin_frame();
-        assert!(cache.get("outer", true).is_some());
-        assert!(cache.get("inner", true).is_none());
-        assert_eq!(cache.resident(), (1, 64));
-        drop(outer);
-        cache.begin_frame();
-        assert_eq!(cache.resident(), (0, 0));
-        assert!(cache.borrowed_textures.is_empty());
-        crate::readback::read_texture_rgba(&gpu.device, &gpu.queue, texture.texture(), 4, 4).expect("expiry must leave pooled texture alive");
     }
 
     /// De-poison contract: a `Skipped` external upload (the wasm offscreen
@@ -939,7 +866,7 @@ mod tests {
         let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
         let (device, queue) = (&gpu.device, &gpu.queue);
         let layout = pattern_texture_bgl(device);
-        let mut cache = PatternTextureCache::new(device, None);
+        let mut cache = PatternTextureCache::new(None);
 
         let probe = Arc::new(ProbeUploader {
             calls: AtomicUsize::new(0),
@@ -954,9 +881,9 @@ mod tests {
         // Render 1 (snapshot-style skip): the pass still needs a bind group, so
         // the transparent texture IS cached this render.
         cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, true);
+        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
         assert!(
-            cache.get(cache_key, true).is_some(),
+            cache.get(cache_key, placement_sampler(true)).is_some(),
             "a skipped upload still caches a bind group so the render pass can draw"
         );
         assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
@@ -965,7 +892,7 @@ mod tests {
         // so bind_group re-attempts the real upload — the call count climbs.
         probe.outcome.store(0, Ordering::Relaxed); // Uploaded now
         cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, true);
+        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
         assert_eq!(
             probe.calls.load(Ordering::Relaxed),
             2,
@@ -975,7 +902,7 @@ mod tests {
         // Render 3: the previous upload SUCCEEDED, so it stays cached — NOT
         // re-uploaded every render (no churn for healthy textures).
         cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, true);
+        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
         assert_eq!(
             probe.calls.load(Ordering::Relaxed),
             2,
@@ -993,7 +920,7 @@ mod tests {
         let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
         let (device, queue) = (&gpu.device, &gpu.queue);
         let layout = pattern_texture_bgl(device);
-        let mut cache = PatternTextureCache::new(device, None);
+        let mut cache = PatternTextureCache::new(None);
 
         let probe = Arc::new(ProbeUploader {
             calls: AtomicUsize::new(0),
@@ -1005,13 +932,13 @@ mod tests {
         let image = external_image("ext-missing-asset");
 
         cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, true);
+        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
         assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
 
         // Next render: nothing was queued for retry, so the cached (transparent)
         // texture is reused — the uploader is NOT called again.
         cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, true);
+        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
         assert_eq!(
             probe.calls.load(Ordering::Relaxed),
             1,

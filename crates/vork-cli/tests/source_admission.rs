@@ -1,10 +1,13 @@
 use serde_json::{Value, json};
 use std::{io::Write, process::{Command, Output, Stdio}};
 
+mod support;
+use support::binary;
+
 fn check(scene: &Value) -> Output { check_profile(scene, "std/path") }
 
 fn check_profile(scene: &Value, profile: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vork"))
+    let mut child = Command::new(binary())
         .args(["check", "-", "--profile", profile])
         // A check must not consult device selection or try this invalid ICD.
         .env("VORK_GPU", "not-a-device")
@@ -280,28 +283,40 @@ fn imported_buffer_io_keeps_the_importer_exit_category() {
 }
 
 #[test]
-fn fog_callback_refusal_uses_source_stages_before_device_startup() {
+fn fog_source_admission_refuses_only_shared_surface_boundaries() {
     let medium = "import vork; struct Inputs {}; MediumCoefficients medium(MediumContext c, Inputs i) { return MediumCoefficients(); }";
     let surface = "import vork; struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { return Closure(); }";
-    for world in [false, true] {
-        let mut nodes = vec![json!({"type":"camera"}), json!({"type":"mesh","geometry":{"std":"box"},"materials":["paint"]})];
-        nodes.push(if world { json!({"type":"light","shape":"environment","medium":"mist"}) }
-            else { json!({"type":"mesh","geometry":{"std":"box"},"materials":["mist"]}) });
-        let scene = json!({"version":2,"nodes":nodes,"programs":{"volume":{"source":medium},"surface":{"source":surface}},
+    let carrier = json!({"type":"mesh","geometry":{"std":"box"},"materials":["mist"]});
+    let world = json!({"type":"light","shape":"environment","medium":"mist"});
+    let shared = format!("{medium} Closure surface(ShadingContext c, Inputs i) {{ return Closure(); }}");
+    for (node, volume, refused) in [
+        (world, medium, false), (carrier.clone(), medium, false), (carrier, shared.as_str(), true),
+    ] {
+        let scene = json!({"version":2,"nodes":[{"type":"camera"},
+            {"type":"mesh","geometry":{"std":"box"},"materials":["paint"]},node],
+            "programs":{"volume":{"source":volume},"surface":{"source":surface}},
             "materials":{"mist":{"program":"volume"},"paint":{"program":"surface"}}});
-        for render in [false, true] {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_vork"))
-                .args(if render { vec!["render", "-", "--profile", "std/path", "--out", "/tmp/vork-fog-admission-must-not-write.png"] }
-                    else { vec!["check", "-", "--profile", "std/path"] })
-                .env("VORK_GPU", "not-a-device").env("VK_ICD_FILENAMES", "/missing/fog-must-not-open-vulkan.json")
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-            child.stdin.take().unwrap().write_all(scene.to_string().as_bytes()).unwrap();
-            let output=child.wait_with_output().unwrap();
-            let error=String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success(), "{error}");
-            assert!(error.contains("material mist: fog with custom surface callbacks is not supported; remove its medium stage or use std/openpbr for surface materials"), "{error}");
-            assert!(!error.contains("not-a-device") && !error.contains("preparing scene, shaders and encoder"), "{error}");
-            assert_eq!(error.lines().filter(|line|line.starts_with("Error:")).count(),1,"{error}");
+        // An admitted render reaches device selection. A shared-boundary
+        // refusal must precede it and give the same diagnostic as check.
+        let mut child = Command::new(binary())
+            .args(["render", "-", "--profile", "std/path", "--out", "/tmp/vork-fog-admission-must-not-write.png"])
+            .env("WGPU_BACKEND", "not-a-backend")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(scene.to_string().as_bytes()).unwrap();
+        let rendered = child.wait_with_output().unwrap();
+        let checked = check(&scene);
+        if refused {
+            for output in [checked, rendered] {
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(3), "{error}");
+                assert!(error.contains("material mist: fog with custom surface callbacks is not supported; remove its medium stage or use std/openpbr for surface materials"), "{error}");
+                assert!(!error.contains("unsupported WGPU_BACKEND") && !error.contains("preparing scene, shaders and encoder"), "{error}");
+                assert_eq!(error.lines().filter(|line| line.starts_with("Error:")).count(), 1, "{error}");
+            }
+        } else {
+            assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+            let error = String::from_utf8_lossy(&rendered.stderr);
+            assert!(!rendered.status.success() && error.contains("unsupported WGPU_BACKEND"), "{error}");
         }
     }
 }
@@ -355,7 +370,7 @@ fn surface_only_source_admission_does_not_start_slang() {
 }
 
 #[test]
-fn indirect_medium_declarations_still_refuse_before_device_startup() {
+fn indirect_medium_declarations_preserve_shared_boundary_refusal() {
     let root = std::env::temp_dir().join(format!("vork-indirect-fog-admission-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let medium = "import vork; struct Inputs {}; MediumCoefficients medium(MediumContext c, Inputs i) { return MediumCoefficients(); }";
@@ -367,7 +382,7 @@ fn indirect_medium_declarations_still_refuse_before_device_startup() {
         format!("#define ENTRY medium\n{}", medium.replace("medium(", "ENTRY(")),
     ] {
         let file = root.join("carrier.slang");
-        std::fs::write(&file, source).unwrap();
+        std::fs::write(&file, &source).unwrap();
         let scene = json!({"version":2,"nodes":[{"type":"camera"},
             {"type":"mesh","geometry":{"std":"box"},"materials":["paint"]},
             {"children":[{"type":"mesh","geometry":{"std":"box"},"materials":["mist"]}]}],
@@ -381,8 +396,11 @@ fn indirect_medium_declarations_still_refuse_before_device_startup() {
         child.stdin.take().unwrap().write_all(scene.to_string().as_bytes()).unwrap();
         let output = child.wait_with_output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("material mist: fog with custom surface callbacks is not supported"), "{error}");
-        assert!(!error.contains("unsupported WGPU_BACKEND"), "{error}");
+        if source.contains("Closure surface") {
+            assert!(error.contains("fog with custom surface callbacks is not supported"), "{error}");
+        } else {
+            assert!(error.contains("unsupported WGPU_BACKEND"), "{error}");
+        }
         assert_eq!(error.lines().filter(|line| line.starts_with("Error:")).count(), 1, "{error}");
         assert!(!root.join("must-not-render.png").exists());
     }
@@ -452,4 +470,149 @@ fn qa_2d_reference_cycles_refuse_even_when_unused_or_invisible() {
     let output = check_canvas_bounded(&json!({"version":2,"composition":{"space":"2d"},
         "nodes":[{"name":"a","mask":"shared"},{"name":"b","clip-path":"shared"},{"name":"shared"}]}));
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn missing_file_diagnostics_name_the_authored_path_resolution_and_field() {
+    let root = std::env::temp_dir().join(format!("vork-missing-references-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("rig.gltf"), r#"{"asset":{"version":"2.0"}}"#).unwrap();
+    std::fs::write(root.join("mesh.gltf"), r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"absent%20data.bin","byteLength":4}]}"#).unwrap();
+    let world = || json!({"version":2, "nodes":[{"type":"camera","name":"camera"}]});
+    let mut asset = world();
+    asset["nodes"].as_array_mut().unwrap().push(json!({"type":"asset","name":"hero","file":"absent.glb"}));
+    let mut splat = asset.clone();
+    splat["nodes"][1]["file"] = json!("absent.spz");
+    let mut sidecar = asset.clone();
+    sidecar["nodes"][1]["file"] = json!("mesh.gltf");
+    let mut clip = asset.clone();
+    clip["nodes"][1]["file"] = json!("rig.gltf");
+    clip["animation"] = json!([{"clip":{"target":"hero","file":"absent.gltf","index":0}}]);
+    let mut audio = world();
+    audio["nodes"][0]["audio"] = json!({"file":"absent.wav"});
+    let mut buffer = world();
+    buffer["buffers"] = json!({"positions":{"type":"f32","file":"absent.bin"}});
+    let mut grid = world();
+    grid["buffers"] = json!({"density":{"type":"f32","grid":"density","file":"absent.vdb"}});
+    let mut source = world();
+    source["composition"] = json!({"space":"3d","view":{"program":"paint"}});
+    source["programs"] = json!({"paint":{"file":"absent.slang"}});
+    let mut ies = world();
+    ies["nodes"].as_array_mut().unwrap().push(json!({"type":"light","shape":"point","image":"profile"}));
+    ies["images"] = json!({"profile":{"file":"absent.ies"}});
+    let mut environment = world();
+    environment["nodes"].as_array_mut().unwrap().push(json!({"type":"light","shape":"environment","material":"sky"}));
+    environment["materials"] = json!({"sky":{"program":"std/environment_image","inputs":{"image":{"image":"panorama"}}}});
+    environment["images"] = json!({"panorama":{"file":"absent.mp4"}});
+    let mut sequence = environment.clone();
+    sequence["images"]["panorama"]["file"] = json!("absent-dir/sky%04d.exr");
+    let mut display = world();
+    display["composition"] = json!({"space":"3d","view":{"program":"std/agx","inputs":{"lut":{"image":"lut"}}}});
+    display["images"] = json!({"lut":{"file":"absent.exr"}});
+    let mut include = world();
+    include["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","geometry":{"std":"box"},"materials":["surface"]}));
+    include["materials"] = json!({"surface":{"program":"paint"}});
+    std::fs::write(root.join("carrier.slang"), "#include \"absent-dir/helper.slang\"\n").unwrap();
+    include["programs"] = json!({"paint":{"file":"carrier.slang"}});
+    let mut import = include.clone();
+    std::fs::write(root.join("importer.slang"), "import absent_module;\n").unwrap();
+    import["programs"]["paint"]["file"] = json!("importer.slang");
+    let mut display_png = display.clone();
+    display_png["images"]["lut"]["file"] = json!("absent.png");
+    let mut geometry_font = world();
+    geometry_font["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","name":"title","geometry":{"std":"text","body":"A","font":"absent.ttf"}}));
+
+    let assert_diagnostic = |message: &str, field: &str, authored: &str, resolved: &str| {
+        assert_eq!(message.trim_end().lines().count(), 1, "{message}");
+        assert!(message.contains(field), "{message}");
+        assert!(message.contains(&format!("{authored:?}")) || message.contains(&format!("restore display image {authored}")), "{message}");
+        assert_eq!(message.matches(&format!("{:?}", root.join(resolved))).count(), 1, "{message}");
+    };
+    let scene_path = root.join("scene_final.json");
+    for (scene, field, authored, resolved) in [
+        (asset, r#"asset node "hero".file"#, "absent.glb", "absent.glb"),
+        (splat, r#"asset node "hero".file"#, "absent.spz", "absent.spz"),
+        (sidecar, "glTF buffers[0].uri", "absent%20data.bin", "absent data.bin"),
+        (clip, "animation[0].clip.file", "absent.gltf", "absent.gltf"),
+        (audio, r#"node "camera".audio.file"#, "absent.wav", "absent.wav"),
+        (buffer, "buffers.positions.file", "absent.bin", "absent.bin"),
+        (grid, "buffers.density.file", "absent.vdb", "absent.vdb"),
+        (source, "programs.paint.file", "absent.slang", "absent.slang"),
+        (ies, "images.profile.file", "absent.ies", "absent.ies"),
+        (environment, "images.panorama.file", "absent.mp4", "absent.mp4"),
+        (sequence, "images.panorama.file", "absent-dir/sky%04d.exr", "absent-dir/sky%04d.exr"),
+        (display, "images.lut.file", "absent.exr", "absent.exr"),
+        (display_png, "images.lut.file", "absent.png", "absent.png"),
+        (geometry_font, r#"node "title": geometry: read font"#, "absent.ttf", "absent.ttf"),
+        (include, "carrier.slang:1:", "absent-dir/helper.slang", "absent-dir/helper.slang"),
+        (import, "importer.slang:1:", "absent_module.slang", "absent_module.slang"),
+    ] {
+        std::fs::write(&scene_path, scene.to_string()).unwrap();
+        for mode in ["check", "render", "session"] {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_vork"));
+            child.arg(mode).env("WGPU_BACKEND", "not-a-backend").env("VORK_NO_UPDATE_NOTIFIER", "1");
+            if mode == "session" {
+                child.stdin(Stdio::piped());
+            } else {
+                child.arg(&scene_path).args(["--profile", "std/path"]);
+                if mode == "render" { child.arg("--out").arg(root.join("must-not-render.png")); }
+            }
+            let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            if mode == "session" {
+                writeln!(child.stdin.take().unwrap(), "{}", json!({"id":1,"op":"open","scene":scene_path})).unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            if mode == "session" {
+                let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_diagnostic(reply["error"].as_str().unwrap_or_else(|| panic!("{reply}: {error}")), field, authored, resolved);
+            } else {
+                assert!(!output.status.success(), "{mode} admitted {scene}");
+                let (_, diagnostic) = error.split_once("Error: ").unwrap_or_else(|| panic!("{mode}: {error}"));
+                assert_diagnostic(diagnostic, field, authored, resolved);
+            }
+        }
+    }
+
+    for (scene, field, file) in [
+        (json!({"version":2,"composition":{"space":"2d"},"nodes":[
+            {"type":"text","name":"headline","font":"absent.ttf","content":"A"}]}),
+            r#"node "headline".font"#, "absent.ttf"),
+        (json!({"version":2,"composition":{"space":"2d"},
+            "nodes":[{"type":"path","name":"screen","d":"M0 0H8V8H0Z","fill":{"image":"plate"}}],
+            "images":{"plate":{"file":"absent.mp4"}}}),
+            "images.plate.file", "absent.mp4"),
+        (json!({"version":2,"composition":{"space":"2d"},
+            "nodes":[{"type":"path","name":"screen","d":"M0 0H8V8H0Z","fill":{"image":"plate"}}],
+            "images":{"plate":{"file":"absent-dir/plate%04d.png"}}}),
+            "images.plate.file", "absent-dir/plate%04d.png"),
+        (json!({"version":2,"composition":{"space":"2d"},
+            "nodes":[{"type":"path","name":"screen","d":"M0 0H8V8H0Z","fill":{"material":"ink"}}],
+            "materials":{"ink":{"program":"fragment"}},
+            "programs":{"fragment":{"file":"absent-fragment.slang"}}}),
+            "programs.fragment.file", "absent-fragment.slang"),
+    ] {
+        std::fs::write(&scene_path, scene.to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_vork")).arg("check").arg(&scene_path)
+            .env("VORK_NO_UPDATE_NOTIFIER", "1").output().unwrap();
+        assert!(!output.status.success(), "{scene}");
+        assert_diagnostic(&String::from_utf8_lossy(&output.stderr), field, file, file);
+    }
+    #[cfg(unix)]
+    {
+        let frame = root.join("frame0001.png");
+        std::os::unix::fs::symlink("missing-target.png", &frame).unwrap();
+        let scene = json!({"version":2,"composition":{"space":"2d"},
+            "nodes":[{"type":"path","name":"screen","d":"M0 0H8V8H0Z","fill":{"image":"plate"}}],
+            "images":{"plate":{"file":"frame%04d.png"}}});
+        std::fs::write(&scene_path, scene.to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_vork")).arg("check").arg(&scene_path)
+            .env("VORK_NO_UPDATE_NOTIFIER", "1").output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_diagnostic(&error, "images.plate.file", "frame%04d.png", "frame%04d.png");
+        let resolved_frame = root.canonicalize().unwrap().join(frame.file_name().unwrap());
+        assert!(error.contains(resolved_frame.to_str().unwrap()), "{error}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

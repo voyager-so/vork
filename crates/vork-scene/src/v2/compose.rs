@@ -26,14 +26,7 @@ impl Scene {
     /// Visit the document's own nodes. A node starting another space is reported
     /// as a part, whose children belong to that part's document.
     pub fn visit_space_nodes<'a>(&'a self, mut visit: impl FnMut(&'a Node, bool)) {
-        fn walk<'a>(nodes: &'a [Node], space: Space, visit: &mut impl FnMut(&'a Node, bool)) {
-            for node in nodes {
-                let part = node.composition.as_ref().is_some_and(|c| c.space != space);
-                visit(node, part);
-                if !part { walk(&node.children, space, visit); }
-            }
-        }
-        walk(&self.nodes, self.own_space(), &mut visit);
+        walk_space(&self.nodes, self.own_space(), &mut visit);
     }
     /// Whether some part still holds its nodes (a part emptied by `without_compositions` holds none).
     pub fn has_composition_parts(&self) -> bool {
@@ -113,8 +106,9 @@ impl Scene {
         }
         // Pictures wholly inside another composition are installed by that composition.
         out.images.retain(|_, image| image.render.as_ref().and_then(|r| r.root.as_ref()).is_none_or(|root| !inside.contains(root)));
-        let images = out.images.keys().collect::<BTreeSet<_>>();
-        out.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains(&binding.image))));
+        let fields = out.fields_mut();
+        let images = &fields.images;
+        fields.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains_key(&binding.image))));
         for layer in &mut out.animation {
             if let Some(tracks) = &mut layer.tracks {
                 tracks.retain(|track| !keys_node_in(&track.path, &inside));
@@ -136,23 +130,25 @@ impl Scene {
         let mut inside = BTreeSet::new();
         descendants(&node.children, &mut inside);
         let clocked = node.has_clock() || ancestors.iter().any(|a| a.has_clock());
-        // The movies its nodes show, and the images its image graph reads.
-        let mut media = self.media_readers().media_sources(node);
-        media.extend(self.compositor_image_reads(&composition.compositor));
-        // What the part can read decides the material and image tracks it keeps. A world may read any material
-        // or image, and so may a part with a world anywhere inside it: that world is extracted from this part
-        // and finds its tracks here. A canvas itself reads the materials it binds: its view and its image
-        // graph's entries.
-        let reads_any = composition.space == Space::World || holds_world(&node.children);
-        let own_materials: BTreeSet<&str> = composition.view.iter().filter_map(|view| match view { NameOr::Name(name) => Some(name.as_str()), _ => None })
-            .chain(composition.compositor.iter().map(|entry| entry.material().as_str())).collect();
+        let media_readers = self.media_readers();
+        let mut resources = BTreeMap::<&str, BTreeSet<String>>::new();
+        let mut reads_any = composition.space == Space::World;
+        media_readers.visit_pixels(node, |drawing| {
+            let boundary = drawing.composition.as_ref().is_some_and(|c| c.space != composition.space);
+            // A descendant world can use any material or image in this document.
+            reads_any |= boundary;
+            media_readers.drawing_reads(drawing, |read| {
+                let (table, name) = read.resource();
+                resources.entry(table).or_default().insert(name.to_owned());
+            });
+            !boundary
+        });
         let mut animation = Vec::new();
         for layer in &self.animation {
             let moved_clip = layer.clip.as_ref().is_some_and(|clip| inside.contains(&clip.target));
             let tracks: Vec<Track> = layer.tracks.iter().flatten().filter(|track| keys_node_in(&track.path, &inside)
-                || (track.path.first().is_some_and(|field| field == "images") && track.path.get(1).is_some_and(|image| media.contains(image)))
-                || (reads_any && matches!(track.path.first().map(String::as_str), Some("materials" | "images")))
-                || (track.path.first().is_some_and(|field| field == "materials") && track.path.get(1).is_some_and(|material| own_materials.contains(material.as_str())))).cloned().collect();
+                || matches!(track.path.as_slice(), [table, name, ..] if resources.get(table.as_str()).is_some_and(|names| names.contains(name)))
+                || (reads_any && matches!(track.path.first().map(String::as_str), Some("materials" | "images")))).cloned().collect();
             if tracks.is_empty() && !moved_clip { continue; }
             if clocked {
                 let path = tracks.first().map_or_else(|| "a clip".to_string(), |t| display_path(&t.path));
@@ -192,8 +188,9 @@ impl Scene {
         part.nodes = node.children.clone();
         // Pictures of nodes outside the part, and what reads them, stay outside.
         part.images.retain(|_, image| image.render.as_ref().and_then(|r| r.root.as_ref()).is_none_or(|root| inside.contains(root)));
-        let images = part.images.keys().cloned().collect::<BTreeSet<_>>();
-        part.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains(&binding.image))));
+        let fields = part.fields_mut();
+        let images = &fields.images;
+        fields.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains_key(&binding.image))));
         part.animation = animation;
         part.render = Render {
             resolution, fps: self.render.fps, duration: self.render.duration.clone(),
@@ -255,16 +252,21 @@ impl Scene {
     }
 }
 
+/// Visit each drawing node, stopping at a crossing to a different space.
+fn walk_space<'a>(nodes: &'a [Node], space: Space, visit: &mut impl FnMut(&'a Node, bool)) {
+    for node in nodes {
+        let boundary = node.composition.as_ref().is_some_and(|c| c.space != space);
+        visit(node, boundary);
+        if !boundary { walk_space(&node.children, space, visit); }
+    }
+}
+
 /// Every named node under `nodes`.
 fn descendants(nodes: &[Node], out: &mut BTreeSet<String>) {
     for node in nodes {
         if !node.name.is_empty() { out.insert(node.name.clone()); }
         descendants(&node.children, out);
     }
-}
-/// Whether a world composition starts at one of `nodes` or below them.
-fn holds_world(nodes: &[Node]) -> bool {
-    nodes.iter().any(|node| node.composition.as_ref().is_some_and(|composition| composition.space == Space::World) || holds_world(&node.children))
 }
 /// Whether a scene track path keys a node in `names`.
 fn keys_node_in(path: &[String], names: &BTreeSet<String>) -> bool {
@@ -341,7 +343,7 @@ mod tests {
                 "nodes":[{"type":"camera","name":"cam"},{"type":"mesh","name":"tv","geometry":"g","materials":["screen"]},
                     {"name":"panel","composition":{"space":"2d","color_space":space},"children":[
                         {"name":"label","type":"path","d":"M0 0H10V10Z","fill":"red"}]}]})).unwrap();
-            assert_eq!(world.composition_scene("panel", [256, 128]).unwrap().composition.unwrap().working_space(), expected);
+            assert_eq!(world.composition_scene("panel", [256, 128]).unwrap().composition.as_ref().unwrap().working_space(), expected);
             // A canvas inside a canvas paints inline in its parent, in the parent's encoding.
             let inline = scene(serde_json::json!({"version":2,"composition":{"space":"2d"},
                 "nodes":[{"name":"inner","composition":{"space":"2d","color_space":space}}]}))
@@ -484,6 +486,44 @@ mod tests {
     }
 
     #[test]
+    fn canvas_keeps_inputs_of_authored_and_keyed_path_paints() {
+        let doc = serde_json::json!({"version":2,
+            "images":{"screen":{"render":{"root":"canvas","resolution":[64,48]}}},
+            "programs":{"shade":{"source":"struct Inputs {float gain;}; float4 paint(PaintContext c, Inputs i) { return i.gain.xxxx; }"}},
+            "materials":{"first":{"program":"shade","inputs":{"gain":0}},"later":{"program":"shade","inputs":{"gain":0}}},
+            "nodes":[{"type":"camera","name":"cam"},{"name":"canvas","composition":{"space":"2d"},"children":[
+                {"name":"ink","type":"path","d":"M0 0H10V10Z","fill":{"material":"first"},
+                 "animation":[{"tracks":[{"path":["fill"],"keys":[[0,{"material":"first"}],[1,{"material":"later"}]]}]}]}]}],
+            "animation":[{"tracks":[{"path":["materials","first","inputs","gain"],"keys":[[0,0],[1,1]]},
+                                   {"path":["materials","later","inputs","gain"],"keys":[[0,0],[1,1]]}]}]});
+        let world = scene(doc).unwrap();
+        let canvas = world.composition_scene("canvas", [64,48]).unwrap();
+        assert_eq!(canvas.animation[0].tracks.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn canvas_extraction_keeps_static_and_keyed_run_materials() {
+        let world = scene(serde_json::json!({
+            "version":2, "nodes":[{"type":"camera","name":"camera"}, {"name":"panel",
+                "composition":{"space":"2d"},"children":[{"type":"text","name":"label","font":"font.ttf",
+                    "content":[{"content":"A","fill":{"material":"ink"}}]}]}],
+            "images":{"panelimg":{"render":{"root":"panel","resolution":[64,32]}}},
+            "materials":{"ink":{"program":"brush","inputs":{"x":0}},
+                         "other":{"program":"brush","inputs":{"x":0}}},
+            "programs":{"brush":{"source":"struct Inputs { float x; }; float4 paint(PaintContext c,Inputs i){return float4(i.x,0,0,1);}"}},
+            "animation":[{"tracks":[
+                {"path":["materials","ink","inputs","x"],"keys":[[0,0],[1,1]]},
+                {"path":["materials","other","inputs","x"],"keys":[[0,0],[1,1]]},
+                {"path":["nodes","label","glyphs",0,"fill"],"keys":[[0,{"material":"other"}]]}
+            ]}]
+        })).unwrap();
+        let canvas = world.composition_scene("panel", [64,32]).unwrap();
+        let tracks = |scene: &Scene| scene.animation[0].tracks.as_ref().unwrap().iter()
+            .map(|track| track.path.clone()).collect::<Vec<_>>();
+        assert_eq!(tracks(&canvas), tracks(&world));
+    }
+
+    #[test]
     fn movie_paint_time_tracks_follow_the_canvas_resource() {
         let mut doc = serde_json::json!({"version":2,
             "images":{"outer":{"render":{"root":"panel","resolution":[64,32]}},"clip":{"file":"clip.mp4"}},
@@ -500,7 +540,7 @@ mod tests {
             let world = scene(doc.clone()).unwrap();
             let canvas = world.composition_scene("panel", [64,32]).unwrap();
             assert_eq!(canvas.animation.len(), 1);
-            assert_eq!(canvas.media_readers().node_media(&canvas.nodes[0]), vec!["clip"]);
+            assert_eq!(canvas.media_readers().node_media_at(0, &canvas.nodes[0]), vec!["clip"]);
         }
     }
 

@@ -10,8 +10,13 @@ pub(crate) struct Registry {
     pub(crate) environment_reduce: OnceLock<wgpu::ComputePipeline>,
     pub(crate) display_stats: OnceLock<[wgpu::ComputePipeline; 2]>,
     pub(crate) light_temperature: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) path_variance: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) fragment_clear: OnceLock<wgpu::RenderPipeline>,
     pub(crate) camera_indirect_args: OnceLock<wgpu::ComputePipeline>,
     pub(crate) mips: OnceLock<([wgpu::RenderPipeline; 3], wgpu::Sampler)>,
+    pub(crate) movie_transfer: std::sync::Arc<OnceLock<wgpu::Buffer>>,
+    pub(crate) movie_paint: std::sync::Arc<OnceLock<[wgpu::ComputePipeline; 2]>>,
+    pub(crate) movie_upload: OnceLock<(wgpu::ComputePipeline, wgpu::Buffer)>,
     pub(crate) reconstruction: OnceLock<std::sync::Arc<crate::denoise::spatial::Pipelines>>,
     pub(crate) bc7: OnceLock<crate::gpu_bc7::Codec>,
 }
@@ -90,6 +95,7 @@ impl std::ops::Deref for Compiler {
 }
 
 pub(crate) struct CompilerState {
+    loss: crate::failure::SessionLoss,
     #[cfg(test)]
     pub(crate) hit_selections: Mutex<Vec<(ProgramKernel, ProgramKernel)>>,
     device: wgpu::Device,
@@ -99,7 +105,7 @@ pub(crate) struct CompilerState {
     pub(crate) timings: Mutex<std::collections::BTreeMap<String, f64>>,
     known: Mutex<Known>,
     pending: std::sync::Arc<(Mutex<Pending>, std::sync::Condvar)>,
-    schedule: std::sync::Arc<(Mutex<Schedule>, std::sync::Condvar)>,
+    schedule: (Mutex<Schedule>, std::sync::Condvar),
     /// Driver creations so far; unchanged since the last save means nothing to persist.
     created: std::sync::atomic::AtomicUsize,
     persistence: std::sync::Arc<Persistence>,
@@ -118,11 +124,134 @@ fn cache_additions(device: &wgpu::Device) -> Option<usize> {
     let _ = device;
     None
 }
+/// Native blobs and ledgers must be published by the compiler generation
+/// that produced them. Ledger-only backends use ordinary cache entries.
+#[derive(Clone)]
+pub(crate) enum PipelineTarget {
+    Native(std::sync::Weak<disk_cache::NativeWriter>),
+    File(PathBuf),
+}
+
+impl From<PathBuf> for PipelineTarget {
+    fn from(path: PathBuf) -> Self { Self::File(path) }
+}
+
+impl PipelineTarget {
+    fn keys(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Native(writer) => writer.upgrade().map(|writer| writer.keys()),
+            Self::File(path) => disk_cache::read(path),
+        }
+    }
+
+    fn publish_blob(&self, bytes: &[u8]) -> std::io::Result<bool> {
+        match self {
+            Self::Native(writer) => writer.upgrade().map_or(Ok(false), |writer| writer.publish_blob(bytes)),
+            Self::File(path) => disk_cache::write_entry(path, bytes),
+        }
+    }
+
+    pub(crate) fn publish_keys(&self, bytes: &[u8]) -> std::io::Result<bool> {
+        match self {
+            Self::Native(writer) => writer.upgrade().map_or(Ok(false), |writer| writer.publish_keys(bytes)),
+            Self::File(path) => disk_cache::write_entry(path, bytes),
+        }
+    }
+}
+
+/// A driver cache admitted by the backend, with its matching persistence target.
+pub(crate) struct NativeCache {
+    pub(crate) cache: wgpu::PipelineCache,
+    pub(crate) path: PathBuf,
+    pub(crate) status: &'static str,
+    pub(crate) input_bytes: usize,
+    pub(crate) rejection: Option<String>,
+    target: PipelineTarget,
+    loaded: Option<blake3::Hash>,
+}
+
+impl NativeCache {
+    pub(crate) fn open(
+        store: &mut disk_cache::Store,
+        device: &wgpu::Device,
+        adapter: &wgpu::AdapterInfo,
+        family: disk_cache::PipelineFamily,
+    ) -> Option<Self> {
+        let (path, writer, mut input) = store.open_pipeline(device, adapter, family)?;
+        let target = PipelineTarget::Native(writer);
+        let mut retry_input = true;
+        let health = crate::gpu_memory::device_health(device);
+        loop {
+            if health.session.is_lost() { return None; }
+            let input_bytes = input.as_ref().map_or(0, |data| data.len());
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            // SAFETY: the store verified the identity, the blob and its bound ledger.
+            let cache = unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("vork disk cache"),
+                    data: input.as_deref(),
+                    fallback: false,
+                })
+            };
+            let Some(error) = pollster::block_on(scope.pop()) else {
+                if let Some(accepted) = &input {
+                    store.accepted_pipeline(accepted);
+                }
+                return Some(Self {
+                    cache, path, target, input_bytes, rejection: None,
+                    status: if input.is_some() { "accepted" } else { "empty" },
+                    loaded: input.as_deref().map(blake3::hash),
+                });
+            };
+            health.observe_source(&error);
+            if health.session.is_lost() { return None; }
+            // An intact envelope can contain a driver-rejected archive. Try the
+            // other source once before opening an empty cache.
+            let permanent = std::iter::successors(
+                Some(&error as &dyn std::error::Error),
+                |cause| cause.source(),
+            ).any(|cause| matches!(
+                cause.downcast_ref(),
+                Some(wgpu::wgc::pipeline::CreatePipelineCacheError::Rejected(_))
+            ));
+            input = input.as_ref().and_then(|failed| {
+                store.rejected_pipeline(failed, permanent, retry_input)
+            });
+            if input.is_some() {
+                retry_input = false;
+                continue;
+            }
+            // SAFETY: no opaque data supplied to this empty cache.
+            let cache = unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("vork recovered cache"),
+                    data: None,
+                    fallback: true,
+                })
+            };
+            return Some(Self {
+                cache, path, target, input_bytes, rejection: Some(error.to_string()),
+                status: "rejected", loaded: None,
+            });
+        }
+    }
+
+    pub(crate) fn compiler(&self, device: &wgpu::Device) -> Compiler {
+        let known = Known::load(self.target.clone(), self.status == "accepted");
+        Compiler::new(device, Some(&self.cache), known, Blob {
+            target: self.target.clone(),
+            marker: None,
+            loaded: self.loaded,
+            save: true,
+        })
+    }
+}
+
 /// Where a compiler's finished driver work is saved in the disk store.
 #[derive(Clone)]
 pub(crate) struct Blob {
     /// The driver's pipeline-cache entry.
-    pub(crate) path: std::path::PathBuf,
+    pub(crate) target: PipelineTarget,
     /// Without a persistent pipeline cache: the entry recording that this process's driver work reached
     /// the system shader cache.
     pub(crate) marker: Option<std::path::PathBuf>,
@@ -135,7 +264,7 @@ impl Blob {
     /// A compiler without a driver cache saves only its ledger.
     #[cfg(test)]
     pub(crate) fn ledger_only() -> Self {
-        Self { path: Default::default(), marker: None, loaded: None, save: true }
+        Self { target: PathBuf::new().into(), marker: None, loaded: None, save: true }
     }
 }
 /// What of a compiler's driver work is on disk; one state for all its clones.
@@ -161,7 +290,6 @@ struct Pending {
 #[derive(Default)]
 struct Schedule {
     critical: bool,
-    foreground_preparations: usize,
     foreground_creations: usize,
 }
 /// One admitted driver pipeline creation; frees its place when dropped.
@@ -174,21 +302,11 @@ impl Drop for Permit<'_> {
         }
     }
 }
-/// Defer optional variants until every foreground preparation has finished.
-/// This covers Slang admission as well as driver calls, including error exits.
-pub(crate) struct ForegroundPreparation(std::sync::Arc<(Mutex<Schedule>, std::sync::Condvar)>);
-impl Drop for ForegroundPreparation {
-    fn drop(&mut self) {
-        self.0.0.lock().unwrap().foreground_preparations -= 1;
-        self.0.1.notify_all();
-    }
-}
 impl<'a> Permit<'a> {
     fn new(schedule: &'a (Mutex<Schedule>, std::sync::Condvar), background: bool) -> Self {
         let (state, signal) = schedule;
         let mut state = signal.wait_while(state.lock().unwrap(), |s| {
-            (background && s.foreground_preparations != 0)
-                || s.critical && (background || s.foreground_creations >= crate::constants::CRITICAL_PIPELINE_THREADS)
+            s.critical && (background || s.foreground_creations >= crate::constants::CRITICAL_PIPELINE_THREADS)
         }).unwrap();
         if !background { state.foreground_creations += 1; }
         Self { schedule, background }
@@ -209,6 +327,7 @@ impl Compiler {
             queued: Default::default(),
         });
         Self(std::sync::Arc::new(CompilerState {
+            loss: crate::gpu_memory::session_loss(device),
             #[cfg(test)]
             hit_selections: Default::default(),
             device: device.clone(),
@@ -220,6 +339,26 @@ impl Compiler {
             created: Default::default(),
             persistence,
         }))
+    }
+    /// Record each raw Vulkan creation in this compiler's save generation.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn path_pipeline<T>(
+        &self,
+        recipe: Option<blake3::Hash>,
+        create: impl FnOnce(Option<&wgpu::PipelineCache>) -> Result<T>,
+    ) -> Result<T> {
+        let pipeline = create(self.cache.as_ref())?;
+        // A save snapshots the counter and ledger together. Publish the recipe
+        // only after the driver has completed the creation.
+        {
+            let mut known = self.known.lock().unwrap();
+            self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if let Some(recipe) = recipe {
+                known.remember(recipe);
+            }
+        }
+        self.checkpoint(self.cache.as_ref());
+        Ok(pipeline)
     }
     pub(crate) fn created(&self) -> usize {
         self.created.load(std::sync::atomic::Ordering::Acquire)
@@ -234,10 +373,6 @@ impl Compiler {
     /// work; background variants only once it has finished.
     fn permit(&self, background: bool) -> Permit<'_> {
         Permit::new(&self.schedule, background)
-    }
-    pub(crate) fn foreground_preparation(&self) -> ForegroundPreparation {
-        self.schedule.0.lock().unwrap().foreground_preparations += 1;
-        ForegroundPreparation(self.schedule.clone())
     }
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
@@ -254,7 +389,7 @@ impl Compiler {
     /// in the next one.
     pub(crate) fn save(&self) -> Result<()> {
         let persistence = &*self.persistence;
-        if !persistence.blob.save {
+        if self.loss.is_lost() || !persistence.blob.save {
             return Ok(());
         }
         // Serialize snapshot and publication together so an older save cannot
@@ -271,16 +406,19 @@ impl Compiler {
         *self.persistence.saved.lock().unwrap() = None;
     }
     fn save_holding(&self, saved: &mut (usize, Option<blake3::Hash>)) -> Result<()> {
+        if self.loss.is_lost() { return Ok(()); }
         let persistence = &*self.persistence;
         // Snapshot the keys before the blob: a variant finishing during serialization must not
         // be recorded as warm unless its binary is in the saved blob.
-        let known = self.known_snapshot();
-        let created = self.created();
+        let (known, created) = {
+            let known = self.known.lock().unwrap();
+            (known.snapshot(), self.created())
+        };
         // Serialize only after new driver work, and rewrite only changed bytes: a
         // warm process (all cache hits) leaves the blob untouched.
         if created != saved.0 {
             if let Some(marker) = &persistence.blob.marker {
-                if !self.publish("shader-warm", marker, b"warm")? {
+                if !self.publish("shader-warm", 4, || disk_cache::write_entry(marker, b"warm"))? {
                     return Ok(());
                 }
             }
@@ -291,12 +429,13 @@ impl Compiler {
             // Every creation since the last serialization was a hit: the cache on disk is the cache.
             if let (Some(cache), false) = (&self.cache, unchanged) {
                 let step = crate::timing::begin_cache_save(&self.device, "serialize", "pipeline");
+                if self.loss.is_lost() { return Ok(()); }
                 let data = cache.get_data();
                 step.finish(data.as_ref().map_or(0, Vec::len), data.is_some());
                 let Some(data) = data else { return Ok(()); };
                 let hash = blake3::hash(&data);
                 if saved.1 != Some(hash) {
-                    if !self.publish("pipeline", &persistence.blob.path, &data)? {
+                    if !self.publish("pipeline", data.len(), || persistence.blob.target.publish_blob(&data))? {
                         return Ok(());
                     }
                     saved.1 = Some(hash);
@@ -316,21 +455,21 @@ impl Compiler {
         Ok(())
     }
     /// Write one entry of a save; false when the store's budget refused it.
-    fn publish(&self, entry: &'static str, path: &std::path::Path, payload: &[u8]) -> Result<bool> {
+    fn publish(&self, entry: &'static str, bytes: usize, write: impl FnOnce() -> std::io::Result<bool>) -> Result<bool> {
         let step = crate::timing::begin_cache_save(&self.device, "publish", entry);
-        let written = crate::disk_cache::write_entry(path, payload);
-        step.finish(payload.len(), matches!(written, Ok(true)));
+        let written = write();
+        step.finish(bytes, matches!(written, Ok(true)));
         Ok(written?)
     }
     /// Save in the background, on the cache persistence worker: the caller never waits for the
     /// driver's serialization or for the filesystem. Requests coalesce, and one made when no driver
-    /// work is new does nothing. Ask when the pipelines a piece of work needs all exist: every request
-    /// after an addition serializes the whole cache again, 0.02 to 0.1 s on Metal. A process that ends mid-save leaves the previous entries, which stay
+    /// work is new does nothing. Pipeline completions request a save immediately, so a long creation
+    /// that is still in flight does not delay publication of earlier work. A process that ends mid-save leaves the previous entries, which stay
     /// valid: entries are published by atomic rename, and the next writer removes an abandoned
     /// temporary file. A failed save is retried by the next request, as its dirty state is kept.
     pub(crate) fn save_soon(&self) {
         let persistence = &*self.persistence;
-        if !persistence.blob.save {
+        if self.loss.is_lost() || !persistence.blob.save {
             return;
         }
         // A save in flight holds `saved`: work finished since it began needs the save queued behind it.
@@ -377,6 +516,13 @@ impl Compiler {
     pub(crate) fn saved(&self) -> (usize, Option<blake3::Hash>) {
         self.persistence.saved.lock().unwrap().expect("live compiler")
     }
+    pub(crate) fn verify_saved(&self, path: &std::path::Path) -> Result<()> {
+        let (created, hash) = self.saved();
+        anyhow::ensure!(created == self.created()
+            && disk_cache::read_mapped(path).is_some_and(|data| Some(blake3::hash(&data)) == hash),
+            "setup could not persist the complete driver cache; increase VORK_CACHE_BYTES or free disk space");
+        Ok(())
+    }
     /// This compiler's place in the store, with what is on disk now: a replacement compiler on the
     /// same device keeps saving there.
     #[cfg(test)]
@@ -386,21 +532,19 @@ impl Compiler {
     /// Block until every background variant has finished; a failed worker is an error.
     pub(crate) fn settle(&self) -> Result<()> {
         let (pending, done) = &*self.pending;
-        let pending = done.wait_while(pending.lock().unwrap(), |p| p.workers > 0).unwrap();
+        let mut pending = pending.lock().unwrap();
+        while pending.workers > 0 {
+            self.loss.check()?;
+            pending = done.wait_timeout(pending, std::time::Duration::from_millis(100)).unwrap().0;
+        }
         match &pending.failure {
             Some(failure) => Err(anyhow::anyhow!("pipeline variant: {failure}")),
             None => Ok(()),
         }
     }
-    /// Run one optional variant compilation after foreground preparation. A failure
-    /// or panic still retires the worker (its drawn key keeps the superset fallback),
-    /// so settling reports it instead of waiting forever.
+    /// Run an optional variant compilation. A failure or panic still retires
+    /// the worker so settling reports it instead of waiting forever.
     pub(crate) fn spawn_variant(&self, mode: VariantCompile, build: impl FnOnce() -> Result<()> + Send + 'static) {
-        self.spawn_worker(mode, true, build)
-    }
-    /// One background compilation, counted until it retires. `after_foreground`
-    /// holds it back until foreground preparation has finished.
-    fn spawn_worker(&self, mode: VariantCompile, after_foreground: bool, build: impl FnOnce() -> Result<()> + Send + 'static) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         crate::compile_idle::started();
         self.pending.0.lock().unwrap().workers += 1;
@@ -410,10 +554,7 @@ impl Compiler {
                 let (open, signal) = &**gate;
                 let _open = signal.wait_while(open.lock().unwrap(), |open| !*open);
             }
-            let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if after_foreground { drop(c.permit(true)); }
-                build()
-            })) {
+            let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(format!("{error:#}")),
                 Err(_) => Some("worker panicked".into()),
@@ -441,50 +582,42 @@ impl Compiler {
             .entry(label.unwrap_or("pipeline").into())
             .or_default() += ms;
     }
+    /// A private specialization cache is published by its owner. Only a creation through
+    /// this compiler's cache can have added data to its checkpoint.
+    fn checkpoint(&self, cache: Option<&wgpu::PipelineCache>) {
+        if cache.is_some() && cache == self.cache.as_ref() {
+            self.save_soon();
+        }
+    }
+
     pub(crate) fn render(&self, descriptor: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
         let _permit = self.permit(false);
         let start = std::time::Instant::now();
-        let _progress = vork_slang::progress::Job::start(true).named(descriptor.label.unwrap_or("pipeline"));
         let pipeline = crate::gpu_memory::render_pipeline(&self.device, descriptor);
         self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.time(descriptor.label, start);
+        self.checkpoint(descriptor.cache);
         pipeline
     }
     pub(crate) fn compute(&self, descriptor: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
         self.compute_admitted(descriptor, false)
     }
     /// One compute pipeline creation, admitted as foreground work or as
-    /// background work: the latter enters the driver only while no foreground
-    /// preparation and no critical-path work is in flight.
+    /// background work: the latter enters the driver only while no critical-path
+    /// work is in flight.
     fn compute_admitted(&self, descriptor: &wgpu::ComputePipelineDescriptor<'_>, background: bool) -> wgpu::ComputePipeline {
         let _permit = self.permit(background);
         let start = std::time::Instant::now();
-        let _progress = vork_slang::progress::Job::start(true).named(descriptor.label.unwrap_or("pipeline"));
         let pipeline = crate::gpu_memory::compute_pipeline(&self.device, descriptor);
         self.created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.time(descriptor.label, start);
+        self.checkpoint(descriptor.cache);
         pipeline
     }
     /// Publish an optional pipeline through the same retained slot for every install.
     pub(crate) fn install_variant<P:Clone+Send+Sync+'static>(&self,mode:&VariantCompile,slot:std::sync::Arc<OnceLock<P>>,fallback:Option<P>,build:impl FnOnce(&Compiler)->Result<P>+Send+'static)->Result<Drawn<P>> {
         if let (true,Some(pipeline))=(mode.fallback(),&fallback) {return Ok(Drawn::inline(pipeline.clone()));}
         let deferred=fallback.is_some();
-        self.publish_variant(mode,slot,fallback,deferred,build)
-    }
-    /// Install a kernel behind the prebuilt engine. Longer renders can promote
-    /// it at an exposure boundary; delivery never waits for optional compilation.
-    /// Completed pipelines are saved normally; explicit settling joins workers.
-    pub(crate) fn install_behind_engine<P:Clone+Send+Sync+'static>(&self,mode:&VariantCompile,slot:std::sync::Arc<OnceLock<P>>,engine:P,build:impl FnOnce(&Compiler)->Result<P>+Send+'static)->Drawn<P> {
-        let (worker,target)=(self.clone(),slot.clone());
-        self.spawn_worker(mode.clone(),false,move || try_init(&target,||build(&worker)).map(drop));
-        Drawn {variant:slot,fallback:Some(engine),deferred:true}
-    }
-    /// The caller keeps its existing pass sequence until this optional kernel is ready.
-    pub(crate) fn install_optional<P:Clone+Send+Sync+'static>(&self,mode:&VariantCompile,slot:std::sync::Arc<OnceLock<P>>,warm:bool,build:impl FnOnce(&Compiler)->Result<P>+Send+'static)->Result<Drawn<P>> {
-        let deferred=mode.defer(slot.get().is_some() || warm,true);
-        self.publish_variant(mode,slot,None,deferred,build)
-    }
-    fn publish_variant<P:Clone+Send+Sync+'static>(&self,mode:&VariantCompile,slot:std::sync::Arc<OnceLock<P>>,fallback:Option<P>,deferred:bool,build:impl FnOnce(&Compiler)->Result<P>+Send+'static)->Result<Drawn<P>> {
         if deferred {
             let (worker,target)=(self.clone(),slot.clone());
             self.spawn_variant(mode.clone(),move || try_init(&target,||build(&worker)).map(drop));
@@ -510,22 +643,16 @@ impl Compiler {
     }
     pub(crate) fn remember(&self, key: impl Into<Option<blake3::Hash>>) {
         let Some(key)=key.into() else {return;};
-        let mut known = self.known.lock().unwrap();
-        if known.keys.insert(*key.as_bytes()) {
-            known.added = true;
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            crate::compile_idle::compiled();
-        }
+        self.known.lock().unwrap().remember(key);
+        // A checkpoint may already have taken its key snapshot by the time a
+        // builder computes the recipe. Publish that key in the next save.
+        self.checkpoint(self.cache.as_ref());
     }
     /// Snapshot without consuming dirty state: every unsuccessful save can retry.
     /// The renderer serializes saves before taking this snapshot.
+    #[cfg(test)]
     pub(crate) fn known_snapshot(&self) -> Option<Known> {
-        let known = self.known.lock().unwrap();
-        known.added.then(|| Known {
-            path: known.path.clone(),
-            keys: known.keys.clone(),
-            added: true,
-        })
+        self.known.lock().unwrap().snapshot()
     }
     /// Acknowledge only a published ledger, after its blob or system-cache marker.
     /// False when the store's budget refused it.
@@ -543,6 +670,16 @@ impl Compiler {
 /// Moda's 2D pipelines are created like vork's own: through the persistent pipeline cache (a Metal binary archive
 /// on macOS), admitted, timed and counted, so a save after new canvas pipelines writes them to disk.
 impl moda_text_draw::device::PipelineHost for Compiler {
+    fn gpu_lost(&self) -> bool { self.loss.is_lost() }
+    fn wait_for_gpu(&self, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>) -> Option<Result<()>> {
+        Some(crate::gpu_memory::wait_for_device(&self.device, queue, submission))
+    }
+    fn creation_failed(&self, error: &wgpu::Error) {
+        crate::gpu_memory::device_health(&self.device).observe_source(error);
+    }
+    fn poll_failed(&self, error: &wgpu::PollError) {
+        crate::gpu_memory::observe_poll(&self.device, error);
+    }
     fn has_capture_hint(&self, hint: &str) -> bool { self.is_known(&blake3::hash(hint.as_bytes())) }
     fn remember_capture_hint(&self, hint: &str) { self.remember(blake3::hash(hint.as_bytes())); }
 
@@ -564,18 +701,37 @@ impl moda_text_draw::device::PipelineHost for Compiler {
         self.compute_cached(descriptor)
     }
 }
-/// Content keys of geometry pipelines the persistent pipeline cache holds: a known
-/// variant is a warm hit and compiles inline; an unknown one compiles in the background.
-#[derive(Default)]
+/// Content keys retained for warm compute variant selection.
 pub(crate) struct Known {
-    path: std::path::PathBuf,
+    target: PipelineTarget,
     keys: std::collections::HashSet<[u8; 32]>,
     added: bool,
 }
+#[cfg(test)]
+impl Default for Known {
+    fn default() -> Self { Self::load(PathBuf::new(), false) }
+}
 impl Known {
-    pub(crate) fn load(path: std::path::PathBuf, blob_accepted: bool) -> Self {
+    fn remember(&mut self, key: blake3::Hash) {
+        if self.keys.insert(*key.as_bytes()) {
+            self.added = true;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            crate::compile_idle::compiled();
+        }
+    }
+
+    fn snapshot(&self) -> Option<Self> {
+        self.added.then(|| Self {
+            target: self.target.clone(),
+            keys: self.keys.clone(),
+            added: true,
+        })
+    }
+
+    pub(crate) fn load(target: impl Into<PipelineTarget>, blob_accepted: bool) -> Self {
+        let target = target.into();
         let keys = blob_accepted
-            .then(|| crate::disk_cache::read(&path))
+            .then(|| target.keys())
             .flatten()
             .map(|bytes| {
                 bytes
@@ -585,7 +741,7 @@ impl Known {
             })
             .unwrap_or_default();
         Self {
-            path,
+            target,
             keys,
             added: false,
         }
@@ -597,148 +753,9 @@ impl Known {
     fn save(&self) -> Result<bool> {
         let mut keys: Vec<_> = self.keys.iter().collect();
         keys.sort_unstable();
-        Ok(crate::disk_cache::write_entry(
-            &self.path,
+        Ok(self.target.publish_keys(
             &keys.into_iter().flatten().copied().collect::<Vec<u8>>(),
         )?)
-    }
-}
-#[cfg(test)]
-mod release_case_tests {
-    use super::*;
-    use crate::forward_variant::*;
-
-    fn path(features: FeatureMask, boundaries: u32) -> ProgramKernel {
-        ProgramKernel::Path { adaptive: true, catchers: false, random_walk: false, features, boundaries, emitter_profiles: false, media: None }
-    }
-    fn features(kernel: ProgramKernel) -> FeatureMask {
-        let ProgramKernel::Path { features, .. } = kernel else { unreachable!() };
-        features
-    }
-    const SUN: FeatureMask = 1 << FEATURE_LIGHT_SHIFT;
-    const POINT: FeatureMask = 1 << (FEATURE_LIGHT_SHIFT + 1);
-    const AREA: FeatureMask = 1 << (FEATURE_LIGHT_SHIFT + 3);
-
-    /// Whatever lights and camera the prepared scene has, the bundle holds the
-    /// same cases: its materials decide everything else in the key.
-    #[test]
-    fn a_prepared_path_scene_covers_the_same_light_and_camera_cases_whatever_its_own() {
-        let materials = FEATURE_SPECIALIZED | FEATURE_INSTALLED | FEATURE_COAT | FEATURE_SUBSURFACE | FEATURE_TRANSMISSION;
-        let lights = [SUN, AREA, FEATURE_LIGHT_TYPES];
-        // No solids: three light cases, the camera fact as installed.
-        for camera in [0, FEATURE_CAMERA_EXTERIOR] {
-            for own in [SUN, POINT, AREA, FEATURE_LIGHT_TYPES] {
-                let scene = path(materials | own | camera, 0);
-                let cases = scene.release_cases();
-                let (cases, covers) = cases.split_at(cases.len() - 8);
-                assert!(covers.contains(&scene.covering().unwrap()));
-                assert_eq!(cases.iter().map(|&case| features(case)).collect::<Vec<_>>(),
-                    lights.iter().map(|light| materials | light | camera).collect::<Vec<_>>());
-            }
-        }
-        // Solids: both camera cases for each light case, from either starting point.
-        let expected: Vec<_> = lights.iter().flat_map(|light| [FEATURE_CAMERA_EXTERIOR, 0].map(|camera| materials | light | camera)).collect();
-        for camera in [0, FEATURE_CAMERA_EXTERIOR] {
-            let scene = path(materials | folded_light_kinds(POINT) | camera, 2);
-            let cases = scene.release_cases();
-            let (cases, covers) = cases.split_at(cases.len() - 8);
-            assert!(covers.contains(&scene.covering().unwrap()));
-            assert_eq!(cases.iter().map(|&case| features(case)).collect::<Vec<_>>(), expected);
-            // Only the two facts vary: every other field of the kernel is the scene's.
-            for &case in cases {
-                assert_eq!(path(features(case), 2), case);
-                assert_eq!(features(case) & !(FEATURE_LIGHT_TYPES | FEATURE_CAMERA_EXTERIOR), materials);
-            }
-        }
-    }
-
-    /// The cases are keys a real scene installs: every light case is one
-    /// `folded_light_kinds` produces, so a prepared kernel is found by its key.
-    #[test]
-    fn release_light_cases_are_installable_keys() {
-        for case in path(FEATURE_SPECIALIZED | FEATURE_INSTALLED | POINT, 0).release_cases() {
-            if features(case) & FEATURE_INSTALLED == 0 { continue; } // the covering key is no scene's own
-            let lights = features(case) & FEATURE_LIGHT_TYPES;
-            assert_eq!(folded_light_kinds(lights), lights);
-        }
-        assert_eq!(folded_light_kinds(0), FEATURE_LIGHT_TYPES, "no analytic light is the every-kind case");
-        assert_eq!(folded_light_kinds(SUN | AREA), FEATURE_LIGHT_TYPES, "a mix is the every-kind case");
-    }
-
-    /// Refinements share a cover; material unions retain their arithmetic, with
-    /// every combination prepared regardless of the original scene's facts.
-    #[test]
-    fn prepared_families_cover_every_material_union_and_refinement() {
-        assert_eq!(FEATURE_SCATTERING & FEATURE_COVERING, 0);
-        let materials = FEATURE_SPECIALIZED | FEATURE_INSTALLED | FEATURE_COAT | FEATURE_TRANSMISSION;
-        let refinements = [SUN, AREA, SUN | POINT, FEATURE_CAMERA_EXTERIOR,
-            FEATURE_WEIGHTED_IOR, FEATURE_GLTF_TINT, FEATURE_COAT_ANISOTROPY, FEATURE_SCATTERING, FEATURE_SURFACE_COVERAGE];
-        let covering = path(materials, 1).covering().unwrap();
-        for refinement in refinements {
-            assert_eq!(path(materials | refinement, 1).covering(), Some(covering), "{refinement:#x}");
-        }
-        assert_eq!(covering.covering(), None, "a covering key is not an exact scene key");
-        assert_ne!(path(materials | FEATURE_FUZZ, 1).covering(), Some(covering));
-        assert_ne!(path(materials, 2).covering(), Some(covering));
-        let capabilities = variant_capabilities(features(covering), false, false, false);
-        let value = |name: &str| capabilities.iter().find(|(field, _)| *field == name).unwrap().1;
-        for present in ["installed", "has_camera_interior", "has_weighted_ior", "has_gltf_tint", "has_coat_anisotropy", "has_scattering", "has_surface_coverage"] {
-            assert_eq!(value(present), Capability::Bool(true), "{present}");
-        }
-        for absent in ["has_null_connection", "has_subsurface", "has_hair", "has_fuzz"] {
-            assert_eq!(value(absent), Capability::Bool(false), "{absent}");
-        }
-        assert_eq!(value("light_types"), Capability::Uint(15));
-        assert_eq!(value("has_coat"), Capability::Bool(true));
-        let unions: Vec<_> = [0, FEATURE_NULL_CONNECTION].into_iter().flat_map(|null|
-            [0, FEATURE_SUBSURFACE].into_iter().flat_map(move |sss|
-                [0, FEATURE_HAIR].into_iter().map(move |hair| null | sss | hair))).collect();
-        for transmission in [0, FEATURE_TRANSMISSION] {
-            let family = materials & !FEATURE_TRANSMISSION | transmission;
-            for &own in &unions {
-                let cases = path(family | own, 1).release_cases();
-                let covers: Vec<_> = cases.iter().copied().filter(|case| features(*case) & FEATURE_COVERING != 0).collect();
-                assert_eq!(covers.len(), 8);
-                for &facts in &unions {
-                    let cover = path(family | facts, 1).covering().unwrap();
-                    assert!(covers.contains(&cover), "{own:#x} prepares {facts:#x}");
-                    assert_eq!(features(cover) & FEATURE_SCENE_UNIONS, facts);
-                }
-            }
-        }
-        let open = path(materials | FEATURE_CAMERA_EXTERIOR, 0).covering().unwrap();
-        assert_ne!(features(open) & FEATURE_CAMERA_EXTERIOR, 0);
-    }
-
-    #[test]
-    fn ready_path_selection_does_not_wait_for_an_unfinished_exact_pipeline() {
-        let exact = path(FEATURE_SPECIALIZED | FEATURE_INSTALLED, 0);
-        let covering = exact.covering().unwrap();
-        let engine = exact.path_engine().unwrap();
-        for (warm, stored, expected) in [
-            (vec![], vec![covering], covering),
-            (vec![covering], vec![covering], covering),
-            // Worker has published Slang output, but no completed driver cache.
-            (vec![covering], vec![covering, exact], covering),
-            (vec![engine], vec![covering, exact], engine),
-            (vec![exact, engine, covering], vec![covering, exact], exact),
-            // Preserve an existing exact bundle hit when all driver paths are cold.
-            (vec![], vec![covering, exact], exact),
-            (vec![], vec![], exact),
-        ] {
-            assert_eq!(ready_path_kernel(exact, Some(engine), |k| warm.contains(&k), |k| stored.contains(&k)), expected);
-        }
-        assert_eq!(ready_path_kernel(exact, None, |k| k == covering, |k| k == exact), covering,
-            "covering readiness also works for scenes the prebuilt engine refuses");
-    }
-
-    /// Engine and test keys are not scene unions; other kernels have no cases.
-    #[test]
-    fn only_scene_keys_have_release_cases() {
-        let engine = path((SHADING_LAYERS | SHADING_METAL) as FeatureMask, 1);
-        assert_eq!(engine.release_cases(), vec![engine]);
-        let gi = ProgramKernel::Gi { features: FEATURE_SPECIALIZED | SUN };
-        assert_eq!(gi.release_cases(), vec![gi]);
     }
 }
 #[cfg(test)]
@@ -887,12 +904,8 @@ pub(crate) enum VariantCompile {
     #[default]
     Background,
     /// Draw only the generic; one-frame shots have no use for a later variant.
-    /// The path kernel behind its prebuilt engine is the exception: it compiles
-    /// for the next render of the scene (Compiler::install_behind_engine).
     Fallback,
-    /// A path world inside a page: Fallback's choices, and nothing compiles behind the kernel it draws. A
-    /// page renders on many frame workers under one memory admission; a detached specializer would open a
-    /// second process and GPU device beside them.
+    /// One-frame choices for nested worlds.
     Page,
     /// `vork setup`: Fallback's choices, and the hit kernels compile the superset
     /// key a later Fallback install draws with (CachedPipelines::drawn_kernel).
@@ -907,8 +920,8 @@ pub(crate) enum VariantCompile {
 }
 impl VariantCompile {
     /// The caller admits a generic only when it is suitable for foreground use.
-    /// Geometry generics are cheap shipped controls; camera generics need a warm
-    /// driver cache, otherwise their larger JIT loses to direct specialization.
+    /// Camera generics need a warm driver cache, otherwise their larger JIT
+    /// loses to direct specialization.
     pub(crate) fn defer(&self,warm:bool,generic_ready:bool)->bool {
         match self {
             Self::Inline=>false,
@@ -942,55 +955,24 @@ impl<P> Drawn<P> {
 impl crate::InstalledScene {
     /// Whether every drawn pipeline is its final variant (no superset fallback in use).
     pub(crate) fn variants_ready(&self) -> bool {
-        self.geometry_pipelines.values().all(Drawn::ready) && self.decoupled.as_ref().is_none_or(|d|d.variants_ready())
+        self.decoupled.as_ref().is_none_or(|d|d.variants_ready())
             && self.gi.as_ref().is_none_or(Drawn::ready) && self.reflections.as_ref().is_none_or(Drawn::ready)
-            && self.path.as_ref().is_none_or(|path|path.drawn().ready())
+            && self.path.as_ref().map(|path|path.trace_variant()).is_none_or(|p|p.ready())
     }
     /// Drawn pipelines installed behind a superset fallback (cold variants).
     pub(crate) fn deferred_variants(&self) -> usize {
-        self.geometry_pipelines
-            .values()
-            .filter(|d| d.deferred())
-            .count() + self.decoupled.as_ref().map_or(0,|d|d.deferred_variants())
+        self.decoupled.as_ref().map_or(0,|d|d.deferred_variants())
             + usize::from(self.gi.as_ref().is_some_and(Drawn::deferred))
             + usize::from(self.reflections.as_ref().is_some_and(Drawn::deferred))
-            + usize::from(self.path.as_ref().is_some_and(|path|path.drawn().deferred()))
+            + usize::from(self.path.as_ref().map(|path|path.trace_variant()).is_some_and(|p|p.deferred()))
     }
 }
 
-/// The shader one drawn key uses: module plus fragment override constants. Variant
-/// backends implement this; the fallback key must cover every drawn feature and each
-/// feature gate must stay `FEATURE && weight > 0`, so fallback pixels match.
-pub(crate) trait VariantShader: Send + Sync {
-    /// The vertex and fragment modules (one module may serve both stages).
-    fn modules(&self, key: GeometryKey) -> Result<[wgpu::ShaderModule; 2]>;
-    /// Whether the generic control shader ships with the renderer.
-    fn generic_shipped(&self) -> bool;
-    fn constants(&self, key: GeometryKey) -> Vec<(&'static str, f64)>;
-    /// Shipped table evaluator, when it can serve the scene's transport.
-    fn camera_generic(&self, kernel: ProgramKernel) -> Option<&'static crate::native::Compiled>;
-    fn geometry_input_key(&self, key: GeometryKey,lookup_only:bool) -> Result<blake3::Hash>;
-    /// Captured compiler inputs (or selected shipped bytes), before pipeline layout/state.
-    /// A missing resolver receipt is cold and must not invoke Slang during scheduling.
-    fn kernel_input_key(&self, kernel: ProgramKernel,lookup_only:bool) -> Result<blake3::Hash>;
-    /// A compute kernel with the scene's programs at hits, and its entry.
-    fn program_kernel(&self, kernel: ProgramKernel) -> Result<(wgpu::ShaderModule, &'static str)>;
-    /// Whether `program_kernel` would compile nothing: shipped, or its code is stored.
-    fn kernel_stored(&self, kernel: ProgramKernel) -> Result<bool>;
-    fn detached_request(&self, kernel: ProgramKernel) -> Result<crate::specialization::Source>;
-    /// The prebuilt path engine key that draws `kernel`'s scene, or what in the
-    /// scene the engine cannot draw.
-    fn path_engine(&self, kernel: ProgramKernel) -> std::result::Result<ProgramKernel, &'static str>;
-}
 /// Compute kernels that evaluate surfaces at ray hits. GI, reflections and path
 /// transport specialize over installed capabilities; other kernels compile per
 /// scene when programs or attributes require it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ProgramKernel {
-    /// Path transport with adaptive or fixed sampling.
-    Path { adaptive: bool, catchers: bool, random_walk: bool, features: FeatureMask, boundaries: u32, emitter_profiles: bool, media: Option<u32> },
-    /// Environment radiance at the exact straight path-camera sample.
-    PathEnvironment { adaptive: bool },
     /// Ray-traced diffuse indirect.
     Gi { features: FeatureMask },
     /// Ray-traced reflections that shade unseen hits.
@@ -1000,105 +982,7 @@ pub(crate) enum ProgramKernel {
     /// Fixed camera stages and the scene's authored-program evaluation.
     Decoupled { stage: ShadeStage, features: FeatureMask, subsurface: bool, emitter_profiles: bool, boundaries: u32 },
 }
-/// Stored exact code can be published while its driver pipeline is still
-/// compiling. A completed fallback must continue drawing in that interval.
-fn ready_path_kernel(
-    kernel: ProgramKernel, engine: Option<ProgramKernel>,
-    warm: impl Fn(ProgramKernel) -> bool, stored: impl Fn(ProgramKernel) -> bool,
-) -> ProgramKernel {
-    if warm(kernel) { return kernel; }
-    if let Some(engine) = engine.filter(|&engine| warm(engine)) { return engine; }
-    if let Some(covering) = kernel.covering().filter(|&covering| warm(covering)) { return covering; }
-    if stored(kernel) { return kernel; }
-    kernel.covering().filter(|&covering| stored(covering)).unwrap_or(kernel)
-}
-
 impl ProgramKernel {
-    /// The prebuilt path engine's key for this path kernel: the same family
-    /// (sampling, boundary capacity) with every capability, or why the engine has
-    /// no such family. The engine draws the scene's picture with the scene's
-    /// tables; the kernel's own key is the same engine compiled for what the
-    /// scene installs. Whether a scene's resources fit the engine is the
-    /// shader's question (VariantShader::path_engine).
-    pub(crate) fn path_engine(self) -> std::result::Result<Self, &'static str> {
-        let Self::Path { adaptive, catchers, random_walk, features, boundaries, media, .. } = self else {
-            return Err("not path transport");
-        };
-        if random_walk { return Err("random-walk subsurface is installed"); }
-        if catchers { return Err("a shadow catcher is installed"); }
-        if media.is_some() { return Err("a participating medium is installed"); }
-        if boundaries > crate::surface_native::PathEngine::BOUNDARIES { return Err("dielectric solids nest or overlap"); }
-        // An engine key has no specialised bit, so it carries no geometry union.
-        if features & crate::forward_variant::FEATURE_SPECIALIZED != 0
-            && features & crate::forward_variant::FEATURE_IMPLICIT_GEOMETRY != 0 { return Err("implicit geometry is installed"); }
-        let all = (crate::forward_variant::SHADING_LAYERS | crate::forward_variant::SHADING_METAL) as FeatureMask;
-        Ok(Self::Path { adaptive, catchers, random_walk, features: all, boundaries, emitter_profiles: true, media })
-    }
-    /// The covering kernel of a scene's path key: the same kernel with every
-    /// refinement fact present, retaining its material unions
-    /// (forward_variant::covering_features). It draws any
-    /// scene that differs from this one only in those facts, so a release bundle
-    /// that holds it serves each of them without a Slang compile. A key that is
-    /// not a scene union has no refinements to drop. Without solids no camera can
-    /// start inside one (passes::path::camera_exterior), so that proof is no
-    /// refinement there and stays.
-    pub(crate) fn covering(self) -> Option<Self> {
-        use crate::forward_variant::{FEATURE_CAMERA_EXTERIOR, FEATURE_INSTALLED};
-        let Self::Path { features: own, boundaries, .. } = self else { return None };
-        if own & FEATURE_INSTALLED == 0 { return None; }
-        let mut covering = self;
-        if let Self::Path { features, .. } = &mut covering {
-            *features = crate::forward_variant::covering_features(own)
-                | if boundaries == 0 { own & FEATURE_CAMERA_EXTERIOR } else { 0 };
-        }
-        Some(covering)
-    }
-    /// The keys a release bundle holds for one prepared path scene: the scene's
-    /// materials, programs and resources at each covered case of the two key
-    /// facts that come from elsewhere in a scene, and covering kernels for every
-    /// other refinement difference (all eight material-union combinations).
-    /// - Lights: a single sun, area lights only, and every kind (which is also the
-    ///   key of a scene with no analytic light or with several kinds). Points or
-    ///   spots alone can use the covering key instead of adding more exact cases.
-    /// - Camera: with solids installed, both the proof that no camera starts
-    ///   inside one and its absence. Without solids the proof always holds
-    ///   (passes::path::camera_exterior), so the scene's own value is the only one.
-    /// A key that is not a scene union has neither fact and is its only case.
-    pub(crate) fn release_cases(self) -> Vec<Self> {
-        use crate::forward_variant::{FEATURE_CAMERA_EXTERIOR, FEATURE_HAIR, FEATURE_SUBSURFACE, FEATURE_NULL_CONNECTION, FEATURE_SCENE_UNIONS, FEATURE_INSTALLED, FEATURE_LIGHT_SHIFT, FEATURE_LIGHT_TYPES};
-        let Self::Path { features, boundaries, .. } = self else { return vec![self] };
-        if features & FEATURE_INSTALLED == 0 { return vec![self]; }
-        let sun: FeatureMask = 1 << FEATURE_LIGHT_SHIFT;
-        let area: FeatureMask = 1 << (FEATURE_LIGHT_SHIFT + 3);
-        let cameras = if boundaries > 0 { vec![FEATURE_CAMERA_EXTERIOR, 0] } else { vec![features & FEATURE_CAMERA_EXTERIOR] };
-        let mut cases = Vec::new();
-        for lights in [sun, area, FEATURE_LIGHT_TYPES] {
-            for &camera in &cameras {
-                let mut case = self;
-                if let Self::Path { features, .. } = &mut case {
-                    *features = *features & !(FEATURE_LIGHT_TYPES | FEATURE_CAMERA_EXTERIOR) | lights | camera;
-                }
-                cases.push(case);
-            }
-        }
-        // Retain the shader's material proofs without losing coverage when any
-        // one of them changes. These are facts, not scene-specific exceptions.
-        for null in [0, FEATURE_NULL_CONNECTION] {
-            for subsurface in [0, FEATURE_SUBSURFACE] {
-                for hair in [0, FEATURE_HAIR] {
-                    let mut case = self;
-                    if let Self::Path { features, .. } = &mut case {
-                        *features = *features & !FEATURE_SCENE_UNIONS | null | subsurface | hair;
-                    }
-                    cases.extend(case.covering());
-                }
-            }
-        }
-        cases
-    }
-    /// Untextured, unlayered table materials share one hit evaluator across light
-    /// mixes. Keep runtime metalness, sidedness and every analytic light kind;
-    /// do not turn on unrelated texture/layer/transport capabilities.
     pub(crate) fn plain_hit(self) -> Option<Self> {
         use crate::forward_variant::*;
         let lighting = FEATURE_LIGHT_TYPES | FEATURE_PUNCTUAL | FEATURE_FINITE
@@ -1121,11 +1005,11 @@ impl ProgramKernel {
             Self::Gi {..} => Some(Self::Gi { features: all }),
             Self::Reflections {..} => Some(Self::Reflections { features: all }),
             Self::Probes {directional,..} => Some(Self::Probes { features: all, directional }),
-            // These stages store evaluations, whose record size belongs to the scene.
-            Self::Decoupled { stage: ShadeStage::Indirect | ShadeStage::Evaluate | ShadeStage::EvaluateOpaque, .. } => {
-                use crate::forward_variant::{FEATURE_EXACT_RECORD,FEATURE_RECORD_WORDS};
+            // Evaluation and composition share the scene's record layout and diffusion storage.
+            Self::Decoupled { stage: ShadeStage::Indirect | ShadeStage::Evaluate | ShadeStage::EvaluateOpaque | ShadeStage::Compose, .. } => {
+                use crate::forward_variant::{FEATURE_EXACT_RECORD, FEATURE_RECEIVER_DIFFUSION, FEATURE_RECORD_WORDS};
                 let mut superset = self;
-                if let Self::Decoupled { features, .. } = &mut superset { *features = all | FEATURE_EXACT_RECORD | *features & FEATURE_RECORD_WORDS; }
+                if let Self::Decoupled { features, .. } = &mut superset { *features = all | FEATURE_EXACT_RECORD | *features & (FEATURE_RECORD_WORDS | FEATURE_RECEIVER_DIFFUSION); }
                 Some(superset)
             }
             Self::Decoupled { stage: ShadeStage::Occupancy, .. } => {
@@ -1143,7 +1027,6 @@ impl ProgramKernel {
             ShadeStage::Evaluate=>"camera material evaluate table".into(),
             ShadeStage::EvaluateProgram(id)=>format!("camera material evaluate program {id}"),
             ShadeStage::Compose=>"camera result composition".into(),
-            ShadeStage::Fused=>"camera fused table shading".into(),
             ShadeStage::Indirect=>"camera unsupported indirect work".into(),
             ShadeStage::Occupancy=>"camera dielectric occupancy".into(),
             ShadeStage::Index=>"camera occupied slots".into(),
@@ -1155,12 +1038,11 @@ impl ProgramKernel {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShadeStage {
-    Indirect, Fused, Occupancy, Index, Classify, Prefix, Scatter, EvaluateOpaque, Evaluate, EvaluateProgram(u32), Compose }
+    Indirect, Occupancy, Index, Classify, Prefix, Scatter, EvaluateOpaque, Evaluate, EvaluateProgram(u32), Compose }
 impl ShadeStage {
-    pub(crate) fn composes(self)->bool {matches!(self,Self::Compose|Self::Fused)}
-    /// Stages that evaluate the built-in material table (Evaluate, EvaluateOpaque, Fused);
+    /// Stages that evaluate the built-in material table (Evaluate, EvaluateOpaque);
     /// each program evaluates its own bin.
-    pub(crate) fn table(self)->bool {matches!(self,Self::Evaluate|Self::EvaluateOpaque|Self::Fused)}
+    pub(crate) fn table(self)->bool {matches!(self,Self::Evaluate|Self::EvaluateOpaque)}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub(crate) enum CoverageStage {Depth,Visibility}
@@ -1247,15 +1129,6 @@ impl Role {
             _ => 0,
         }
     }
-    /// The shared pipeline evaluating every material feature, when this role specializes.
-    /// The superset keeps the key's hashed coverage: the generic is shipped with and without it.
-    fn superset(self) -> Option<Self> {
-        let (Self::Controls(m) | Self::TransparentControls(m)) = self else {return None};
-        let all = FeatureMask::from(crate::materials::SHADING_LAYERS | crate::materials::SHADING_METAL)
-            | m & crate::forward_variant::FEATURE_DITHERED;
-        if m == all {return None;}
-        Some(if matches!(self, Self::Controls(_)) {Self::Controls(all)} else {Self::TransparentControls(all)})
-    }
     /// Bundle kinds a draw is recorded in; mirrors the recorder's draw filters.
     /// Raster colour is decoupled: opaque draws record visibility keys and
     /// controls, transparent ones fragment lists and controls, and the shade
@@ -1275,20 +1148,72 @@ impl Role {
 }
 /// A compute pipeline's identity: its shader inputs and the entries of its bind
 /// groups. Compute pipeline state is fixed: no overrides or immediate data.
-/// Installs and scene-free warming (passes::path::warm_engines) both use it.
 pub(crate) fn compute_pipeline_key<E:std::fmt::Debug>(input:blake3::Hash,groups:&[Option<Vec<E>>])->blake3::Hash {
     let mut hash=blake3::Hasher::new();
     hash.update(input.as_bytes());
     hash.update(format!("{groups:?}").as_bytes());
     hash.finalize()
 }
-/// The bind groups of a path pipeline, as its identity states them: the path
-/// kernel's own entries, the material table, no group 2, the hit buffers.
-/// Greenlight's cache probe compiles this and compute_pipeline_key as written.
-pub(crate) fn path_groups<E>(path:Vec<E>,material:Vec<E>,hits:E)->Vec<Option<Vec<E>>> {
-    vec![Some(path),Some(material),None,Some(vec![hits])]
+pub(crate) fn camera_groups(material: Vec<wgpu::BindGroupLayoutEntry>, rays: bool, program_trace: bool, pages: u32, samples: u32) -> Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>> {
+    vec![Some(raster_global_entries()), Some(material), Some(camera_shadow_entries_for(rays, program_trace)),
+        Some(passes::decoupled::camera_geometry_entries_for(pages)), Some(passes::decoupled::camera_entries(samples))]
 }
-fn layout_identity(groups:&[Option<Vec<wgpu::BindGroupLayoutEntry>>])->blake3::Hash {
+
+/// The chosen executable and the resource interface of one driver pipeline.
+/// Setup has a shipped module; a scene can also select a generated module.
+pub(crate) struct ComputePipeline<'a> {
+    module: crate::slang_forward::ComputeProgram<'a>,
+    groups: Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>>,
+}
+
+impl<'a> ComputePipeline<'a> {
+    pub(crate) fn shipped(r: &'a Renderer, shader: &'static crate::native::Compiled,
+        groups: Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>>) -> Self {
+        Self { module: crate::slang_forward::ComputeProgram::shipped(r, shader), groups }
+    }
+
+    pub(crate) fn key(&self, lookup_only: bool) -> Result<blake3::Hash> {
+        Ok(compute_pipeline_key(self.module.input_key(lookup_only)?, &self.groups))
+    }
+
+    pub(crate) fn layout(&self, device: &wgpu::Device, label: &str,
+        shared: &[(usize, &wgpu::BindGroupLayout)]) -> wgpu::PipelineLayout {
+        build_compute_layout(device, label, &self.groups, shared)
+    }
+
+    pub(crate) fn build(&self, compiler: &Compiler, layout: &wgpu::PipelineLayout,
+        label: &str, private_cache: Option<&wgpu::PipelineCache>) -> Result<wgpu::ComputePipeline> {
+        let (module, entry) = self.module.build()?;
+        let pipeline = compiler.compute(&wgpu::ComputePipelineDescriptor {
+            label: Some(label), layout: Some(layout), module: &module, entry_point: Some(entry),
+            compilation_options: Default::default(), cache: private_cache.or(compiler.cache.as_ref()),
+        });
+        // Only a pipeline created in the shared driver cache warms its ledger.
+        if private_cache.is_none() {
+            compiler.remember(self.key(true).ok());
+        }
+        Ok(pipeline)
+    }
+}
+
+/// Build exactly the ordered group descriptors consumed by compute_pipeline_key.
+fn build_compute_layout(
+    device: &wgpu::Device, label: &str, groups: &[Option<Vec<wgpu::BindGroupLayoutEntry>>],
+    shared: &[(usize, &wgpu::BindGroupLayout)],
+) -> wgpu::PipelineLayout {
+    let layouts: Vec<_> = groups.iter().enumerate().map(|(index, entries)| {
+        entries.as_ref().map(|entries| {
+            if let Some((_, layout)) = shared.iter().find(|(slot, _)| *slot == index) { return (*layout).clone(); }
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
+        })
+    }).collect();
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label), bind_group_layouts: &layouts.iter().map(Option::as_ref).collect::<Vec<_>>(),
+        immediate_size: 0,
+    })
+}
+
+fn layout_identity(groups:&[Option<&[wgpu::BindGroupLayoutEntry]>])->blake3::Hash {
     blake3::hash(format!("{groups:?} immediate_size=0").as_bytes())
 }
 
@@ -1313,7 +1238,7 @@ pub(crate) struct CachedPipelines {
     >,
     pub(crate) camera_evaluations: Mutex<std::collections::HashMap<ProgramKernel,std::sync::Arc<OnceLock<wgpu::ComputePipeline>>>>,
     /// Module and override constants per drawn key (the variant backend seam).
-    pub(crate) shader: Box<dyn VariantShader>,
+    pub(crate) shader: Box<crate::slang_forward::SlangForward>,
     /// Decoupled slot merge (passes/decoupled.rs), built on first use.
     pub(crate) decoupled_merge: OnceLock<wgpu::ComputePipeline>,
     cluster_module: OnceLock<wgpu::ShaderModule>,
@@ -1386,7 +1311,7 @@ impl CachedPipelines {
     /// The pipeline for one drawn role, compiled once per registry. Different keys
     /// compile concurrently; the registry lock is held only to find the slot.
     pub(crate) fn geometry(&self, c: &Compiler, key: GeometryKey) -> Result<wgpu::RenderPipeline> {
-        try_init(&self.slot(key), || self.build_geometry(c, key)).cloned()
+        try_init(&self.slot(key), || self.build_role(c, key)).cloned()
     }
     fn slot(&self, key: GeometryKey) -> std::sync::Arc<OnceLock<wgpu::RenderPipeline>> {
         std::sync::Arc::clone(self.geometry.lock().unwrap().entry(key).or_default())
@@ -1394,7 +1319,6 @@ impl CachedPipelines {
     pub(crate) fn camera_slot(&self,key:ProgramKernel)->std::sync::Arc<OnceLock<wgpu::ComputePipeline>> {
         self.camera_evaluations.lock().unwrap().entry(key).or_default().clone()
     }
-    pub(crate) fn content_key(&self,key:GeometryKey)->Option<blake3::Hash> {self.geometry_content_key(key,true).ok()}
     fn geometry_content_key(&self,key:GeometryKey,lookup_only:bool)->Result<blake3::Hash> {
         let mut hash=blake3::Hasher::new();
         hash.update(self.shader.geometry_input_key(key,lookup_only)?.as_bytes());
@@ -1408,71 +1332,54 @@ impl CachedPipelines {
 
     pub(crate) fn kernel_content_key(&self,kernel:ProgramKernel)->Option<blake3::Hash> {self.compute_content_key(kernel,true).ok()}
     fn compute_content_key(&self,kernel:ProgramKernel,lookup_only:bool)->Result<blake3::Hash> {
-        let input=self.shader.kernel_input_key(kernel,lookup_only)?;
+        self.compute_pipeline(kernel).key(lookup_only)
+    }
+
+    fn compute_pipeline(&self, kernel: ProgramKernel) -> ComputePipeline<'_> {
+        ComputePipeline { module: self.shader.compute_program(kernel), groups: self.compute_groups(kernel) }
+    }
+
+    pub(crate) fn compute_groups(&self, kernel: ProgramKernel) -> Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>> {
         let hits=||vec![crate::rt::hit_buffers_entry(0,wgpu::ShaderStages::COMPUTE)];
         let probes=||crate::probes::read_entries(0,wgpu::ShaderStages::COMPUTE).to_vec();
-        let groups=match kernel {
-            ProgramKernel::Path {adaptive,..}|ProgramKernel::PathEnvironment {adaptive}=>path_groups(passes::path::layout_entries(adaptive),self.material_entries.clone(),crate::rt::hit_buffers_entry(0,wgpu::ShaderStages::COMPUTE)),
+        match kernel {
             ProgramKernel::Gi {..}=>vec![Some(crate::rt::gi_entries()),Some(self.material_entries.clone()),self.probes.then(probes),Some(crate::rt::gi_read_entries())],
             ProgramKernel::Reflections {..}=>vec![Some(crate::rt::reflections_hits_entries()),Some(self.material_entries.clone()),self.probes.then(probes),Some(crate::rt::reflection_read_entries())],
             ProgramKernel::Probes {..}=>vec![Some(crate::probes::update_entries()),Some(self.material_entries.clone()),Some(probes()),Some(hits())],
-            ProgramKernel::Decoupled {..}=>vec![Some(raster_global_entries()),Some(self.material_entries.clone()),Some(camera_shadow_entries_for(self.ray_shadows,self.program_trace)),Some(passes::decoupled::camera_geometry_entries_for(self.camera_pages)),Some(passes::decoupled::camera_entries(self.raster_samples))],
-        };
-        Ok(compute_pipeline_key(input,&groups))
+            ProgramKernel::Decoupled {..}=>camera_groups(self.material_entries.clone(), self.ray_shadows, self.program_trace, self.camera_pages, self.raster_samples),
+        }
     }
 
-    /// Install the drawn keys. Warm variants (in the persistent cache) compile inline;
-    /// cold ones draw with their shared superset until a background worker lands them.
+    pub(crate) fn compute_layout(&self, device: &wgpu::Device, kernel: ProgramKernel, label: &str) -> wgpu::PipelineLayout {
+        let groups = self.compute_groups(kernel);
+        if matches!(kernel, ProgramKernel::Decoupled { .. }) {
+            build_compute_layout(device, label, &groups, &[(0, &self.global_layout), (1, &self.mat_layout), (2, &self.shadow_layout)])
+        } else {
+            build_compute_layout(device, label, &groups, &[(1, &self.mat_layout)])
+        }
+    }
+
+    /// Compile the requested geometry pipelines in parallel before install returns.
     pub(crate) fn install_geometry(
-        self: &std::sync::Arc<Self>,
+        &self,
         r: &Renderer,
         keys: std::collections::HashSet<GeometryKey>,
-        mode: &VariantCompile,
-    ) -> Result<std::collections::HashMap<GeometryKey, Drawn>> {
-        let c = &r.compiler;
-        let warm =
-            |key: GeometryKey| self.slot(key).get().is_some() || c.is_known_input(self.content_key(key));
-        // The shipped generic needs no Slang compilation. Even one cold key
-        // starts behind it; compiling a scene-union fallback would block frame 1.
-        let plan: Vec<_> = keys.iter().map(|&key| {
-            let fallback = key.1.superset().and_then(|family| {
-                let defer=mode.defer(warm(key),self.shader.generic_shipped() || warm((key.0,family)));
-                defer.then_some((key.0, family))
-            });
-            (key, fallback)
-        }).collect();
-        let inline: std::collections::HashSet<_> = plan
-            .iter()
-            .map(|&(key, fallback)| fallback.unwrap_or(key))
-            .collect();
-        let inline:Vec<_>=inline.into_iter().collect();
+    ) -> Result<std::collections::HashMap<GeometryKey, wgpu::RenderPipeline>> {
+        let keys: Vec<_> = keys.into_iter().collect();
         let cursor=std::sync::atomic::AtomicUsize::new(0);
-        let compiled: std::collections::HashMap<_, _> = std::thread::scope(|scope| {
-            (0..inline.len().min(std::thread::available_parallelism().map_or(1,usize::from)))
+        Ok(std::thread::scope(|scope| {
+            (0..keys.len().min(std::thread::available_parallelism().map_or(1,usize::from)))
                 .map(|_|scope.spawn(|| {
                     let mut pipelines=Vec::new();
                     loop {
                         let index=cursor.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                        let Some(&key)=inline.get(index) else {break;};
-                        pipelines.push((key,self.geometry(c,key)?));
+                        let Some(&key)=keys.get(index) else {break;};
+                        pipelines.push((key,self.geometry(&r.compiler,key)?));
                     }
                     Ok(pipelines)
                 })).collect::<Vec<_>>().into_iter()
                 .map(join).collect::<Result<Vec<_>>>()
-        })?.into_iter().flatten().collect();
-        plan.into_iter()
-            .map(|(key, fallback)| {
-                let this=self.clone();
-                let drawn=c.install_variant(mode,self.slot(key),fallback.map(|f|compiled[&f].clone()),move |worker|this.build_geometry(worker,key))?;
-                Ok((key, drawn))
-            })
-            .collect()
-    }
-
-    fn build_geometry(&self, c: &Compiler, key: GeometryKey) -> Result<wgpu::RenderPipeline> {
-        let pipeline = self.build_role(c, key)?;
-        c.remember(self.content_key(key));
-        Ok(pipeline)
+        })?.into_iter().flatten().collect())
     }
 
     fn with_geometry_state<T>(&self,role:Role,consume:impl FnOnce(&wgpu::PipelineLayout,blake3::Hash,&str,&str,&str,u32,bool,&[Option<wgpu::ColorTargetState>])->T)->T {
@@ -1505,7 +1412,7 @@ impl CachedPipelines {
             Role::OpaqueDepth => (
                 depth,
                 "packed opaque depth",
-                if self.software_raster {"software_depth_vs"} else {"opaque_depth_vs"},
+                if self.software_raster {"software_depth_vs"} else {"opaque_single_depth_vs"},
                 if self.software_raster {"software_depth_fs"} else {""},
                 samples,
                 true,
@@ -1643,10 +1550,11 @@ impl CachedPipelines {
         })
     }
 
-    /// The path transport module and entry, with the scene's programs at hits.
-    pub(crate) fn program_kernel(&self, kernel: ProgramKernel) -> Result<(wgpu::ShaderModule, &'static str)> {
-        self.shader.program_kernel(kernel)
+    pub(crate) fn build_kernel(&self, compiler: &Compiler, kernel: ProgramKernel, layout: &wgpu::PipelineLayout,
+        label: &str, private_cache: Option<&wgpu::PipelineCache>) -> Result<wgpu::ComputePipeline> {
+        self.compute_pipeline(kernel).build(compiler, layout, label, private_cache)
     }
+
     /// The kernel an install draws for `kernel`. Kernels specialized to the scene's
     /// material features have a superset key that shades every material the same way
     /// and stores the scene's evaluation record;
@@ -1660,24 +1568,7 @@ impl CachedPipelines {
     /// prefer a remembered device superset before consulting artifact presence.
     /// Hit consumers retain a Drawn slot so multi-frame installs can promote
     /// this fallback after their exact pipeline compiles in the background.
-    /// Path renders first use a completed exact pipeline, then a warm engine or
-    /// covering pipeline, then stored exact or covering code. Stored code still
-    /// needs a driver pipeline; a ready covering pipeline must therefore outrank
-    /// exact code published by a detached worker whose driver build is unfinished.
-    /// Setup warms the engine. Inline installation explicitly requests the exact
-    /// kernel. With no ready or stored fallback the exact kernel compiles inline.
     pub(crate) fn drawn_kernel(&self, kernel: ProgramKernel, mode: &VariantCompile, compiler: &Compiler) -> ProgramKernel {
-        if matches!(kernel, ProgramKernel::Path { .. }) {
-            let engine = self.shader.path_engine(kernel).ok();
-            let warm = |kernel| compiler.is_known_input(self.kernel_content_key(kernel));
-            let stored = |kernel| self.shader.kernel_stored(kernel).unwrap_or(false);
-            return match mode {
-                VariantCompile::Inline => kernel,
-                VariantCompile::Setup | VariantCompile::SetupPlain | VariantCompile::Gated(_) => engine.unwrap_or(kernel),
-                VariantCompile::Background | VariantCompile::Fallback | VariantCompile::Page =>
-                    ready_path_kernel(kernel, engine, warm, stored),
-            };
-        }
         if matches!(mode, VariantCompile::Background | VariantCompile::Fallback | VariantCompile::Page | VariantCompile::Gated(_))
             && !compiler.is_known_input(self.kernel_content_key(kernel))
         {
@@ -1696,7 +1587,7 @@ impl CachedPipelines {
             _ => kernel,
         }
     }
-    /// Hit keys, path transport included, use the existing deferred compiler and
+    /// Hit keys use the existing deferred compiler and
     /// retained compute slots.
     /// A warm setup fallback must not permanently select the movie's evaluator.
     pub(crate) fn install_hit(
@@ -1712,88 +1603,13 @@ impl CachedPipelines {
         self: &std::sync::Arc<Self>, r: &Renderer, requested: ProgramKernel,
         mode: &VariantCompile, layout: wgpu::PipelineLayout, label: &'static str,
     ) -> Result<(Drawn<wgpu::ComputePipeline>, ProgramKernel)> {
-        if crate::specialization::enabled() && r.cache.is_some()
-            && matches!(mode, VariantCompile::Background | VariantCompile::Fallback | VariantCompile::Page)
-            && self.shader.path_engine(requested).is_ok()
-            && let Some(key) = (if matches!(mode, VariantCompile::Page) {
-                self.kernel_content_key(requested)
-            } else {
-                Some(self.compute_content_key(requested, false)?)
-            })
-        {
-            let path = r.disk_cache.path("specialization", 1, key);
-            if let Some(cache) = crate::specialization::load(&r.device, &path) {
-                let (module, entry) = self.program_kernel(requested)?;
-                let pipeline = r.compiler.compute(&wgpu::ComputePipelineDescriptor {
-                    label: Some(label), layout: Some(&layout), module: &module, entry_point: Some(entry),
-                    compilation_options: Default::default(), cache: Some(&cache),
-                });
-                return Ok((Drawn::inline(pipeline), requested));
-            }
-            let selected = self.drawn_kernel(requested, mode, &r.compiler);
-            if selected != requested && !matches!(mode, VariantCompile::Page) {
-                let ProgramKernel::Path {adaptive,..} = requested else {unreachable!()};
-                let ended = if let Some(ended) = crate::specialization::join(key, &path) {
-                    Some(ended)
-                } else {
-                    let source = self.shader.detached_request(requested)?;
-                    let groups = path_groups(passes::path::layout_entries(adaptive), self.material_entries.clone(), crate::rt::hit_buffers_entry(0,wgpu::ShaderStages::COMPUTE));
-                    crate::specialization::start(key, path.clone(), source, groups)?
-                };
-                if let Some(ended) = ended {
-                    let (module, entry) = self.program_kernel(selected)?;
-                    let engine = r.compiler.compute(&wgpu::ComputePipelineDescriptor {
-                        label: Some(label), layout: Some(&layout), module: &module, entry_point: Some(entry),
-                        compilation_options: Default::default(), cache: r.compiler.cache.as_ref(),
-                    });
-                    r.compiler.remember(self.kernel_content_key(selected));
-                    let pipelines = self.clone();
-                    let drawn = r.compiler.install_behind_engine(mode, self.camera_slot(requested), engine, move |compiler| {
-                        let cache = crate::specialization::wait(&compiler.device, &path, &ended)?;
-                        let (module, entry) = pipelines.program_kernel(requested)?;
-                        Ok(compiler.compute(&wgpu::ComputePipelineDescriptor {
-                            label: Some(label), layout: Some(&layout), module: &module, entry_point: Some(entry),
-                            compilation_options: Default::default(), cache: Some(&cache),
-                        }))
-                    });
-                    return Ok((drawn, selected));
-                }
-            }
-        }
         let selected = self.drawn_kernel(requested, mode, &r.compiler);
         #[cfg(test)]
         r.compiler.hit_selections.lock().unwrap().push((requested, selected));
-        let build = |compiler: &Compiler, kernel| -> Result<wgpu::ComputePipeline> {
-            let (module, entry) = self.program_kernel(kernel)?;
-            let pipeline = compiler.compute(&wgpu::ComputePipelineDescriptor {
-                label: Some(label), layout: Some(&layout), module: &module,
-                entry_point: Some(entry), compilation_options: Default::default(),
-                cache: compiler.cache.as_ref(),
-            });
-            compiler.remember(self.kernel_content_key(kernel));
-            Ok(pipeline)
-        };
-        let fallback = (selected != requested).then(|| build(&r.compiler, selected)).transpose()?;
+        let fallback = (selected != requested).then(|| self.build_kernel(&r.compiler, selected, &layout, label, None)).transpose()?;
         let pipelines = self.clone();
-        let own = move |compiler: &Compiler| -> Result<wgpu::ComputePipeline> {
-            let (module, entry) = pipelines.program_kernel(requested)?;
-            let pipeline = compiler.compute(&wgpu::ComputePipelineDescriptor {
-                label: Some(label), layout: Some(&layout), module: &module,
-                entry_point: Some(entry), compilation_options: Default::default(),
-                cache: compiler.cache.as_ref(),
-            });
-            compiler.remember(pipelines.kernel_content_key(requested));
-            Ok(pipeline)
-        };
-        // A render's kernel behind a ready path fallback always compiles, a still's
-        // too: otherwise repeats of the scene would stay at the engine's speed.
-        // Setup keeps the engine alone; it has no scene to come back to. A page keeps it too.
-        let behind_engine = selected != requested && !matches!(mode, VariantCompile::Page | VariantCompile::Setup | VariantCompile::SetupPlain)
-            && matches!(requested, ProgramKernel::Path {..});
-        let drawn = match fallback {
-            Some(engine) if behind_engine => r.compiler.install_behind_engine(mode, self.camera_slot(requested), engine, own),
-            fallback => r.compiler.install_variant(mode, self.camera_slot(requested), fallback, own)?,
-        };
+        let own = move |compiler: &Compiler| pipelines.build_kernel(compiler, requested, &layout, label, None);
+        let drawn = r.compiler.install_variant(mode, self.camera_slot(requested), fallback, own)?;
         Ok((drawn, selected))
     }
     /// The output layout and dispatch must use the same planned resolve, including
@@ -1970,24 +1786,11 @@ impl CachedPipelines {
             entries: &shadow_entries,
         });
         let fibre_capture_layout=d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("fibre capture inputs"),entries:&capture_entries});
-        let fibre_layout=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:Some("fibre transport capture"),bind_group_layouts:&[Some(&global_layout),Some(&mat_layout),Some(&fibre_capture_layout)],immediate_size:0});
-        // Depth and controls read only frame/object + material tables.
-        let depth_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("packed depth layout"),
-            bind_group_layouts: &if slang.program_trace {vec![Some(&global_layout),Some(&mat_layout),Some(&shadow_layout)]} else {vec![Some(&global_layout),Some(&mat_layout)]},
-            immediate_size: 0,
-        });
         let fragments_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("transparent fragments"),
             entries: &fragments_entries,
         });
         let fragments_geometry_layout=d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("transparent opacity geometry"),entries:&fragments_geometry_entries});
-        let fragments_pipeline_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("decoupled transparent fragments"),
-            bind_group_layouts: &if slang.program_trace {vec![Some(&global_layout),Some(&mat_layout),Some(&fragments_layout),Some(&fragments_geometry_layout),Some(&shadow_layout)]} else {vec![Some(&global_layout),Some(&mat_layout),Some(&fragments_layout),Some(&fragments_geometry_layout)]},
-            immediate_size: 0,
-        });
-
         let denoise=slang.denoise;
         let camera_pages=crate::passes::decoupled::evaluation_pages(&d.limits(),slang.aov_count);
         // The controls pass writes ambient, IDs, normals, motion (and denoising albedo);
@@ -2017,31 +1820,43 @@ impl CachedPipelines {
             label: Some("resolve and motion resources"),
             entries: &resolve_entries,
         });
-        let resolve_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("resolve and motion layout"),
-            bind_group_layouts: &[Some(&resolve_bind_layout), Some(&output_layout)],
-            immediate_size: 0,
-        });
-
-        let scene_groups=vec![Some(globals),Some(material_entries.clone())];
-        let mut depth_groups=scene_groups.clone();
-        if slang.program_trace {depth_groups.push(Some(shadow_entries.clone()));}
-        let mut fragment_groups=scene_groups.clone();
-        fragment_groups.extend([Some(fragments_entries),Some(fragments_geometry_entries)]);
-        if slang.program_trace {fragment_groups.push(Some(shadow_entries.clone()));}
-        let mut fibre_groups=scene_groups;
-        fibre_groups.push(Some(capture_entries));
+        // Pair each live group with the entries used to create it. Select group order
+        // once, before deriving either the driver layout or its persistent identity.
+        let layout = |label, groups: &[(&wgpu::BindGroupLayout, &Vec<wgpu::BindGroupLayoutEntry>)]| {
+            let handles: Vec<_> = groups.iter().map(|(group, _)| Some(*group)).collect();
+            let entries: Vec<_> = groups.iter().map(|(_, entries)| Some(entries.as_slice())).collect();
+            let handle = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label), bind_group_layouts: &handles, immediate_size: 0,
+            });
+            (handle, layout_identity(&entries))
+        };
+        let global = (&global_layout, &globals);
+        let material = (&mat_layout, &material_entries);
+        let shadow = (&shadow_layout, &shadow_entries);
+        let mut depth = vec![global, material];
+        let mut fragments = vec![global, material, (&fragments_layout, &fragments_entries),
+            (&fragments_geometry_layout, &fragments_geometry_entries)];
+        if slang.program_trace {
+            depth.push(shadow);
+            fragments.push(shadow);
+        }
+        let (depth_layout, depth_identity) = layout("packed depth layout", &depth);
+        let (fragments_pipeline_layout, fragments_identity) = layout("decoupled transparent fragments", &fragments);
+        let (fibre_layout, fibre_identity) = layout("fibre transport capture",
+            &[global, material, (&fibre_capture_layout, &capture_entries)]);
+        let (resolve_layout, resolve_identity) = layout("resolve and motion layout",
+            &[(&resolve_bind_layout, &resolve_entries), (&output_layout, &output_entries)]);
         Self {
             material_entries,
             probes: slang.probes,
             decoupled_merge: OnceLock::new(),
             raster_samples,
             denoise,
-            depth_identity: layout_identity(&depth_groups),
-            fragments_identity: layout_identity(&fragment_groups),
-            fibre_identity: layout_identity(&fibre_groups),
-            shadow_identity: layout_identity(&[Some(shadow_entries)]),
-            resolve_identity: layout_identity(&[Some(resolve_entries),Some(output_entries)]),
+            depth_identity,
+            fragments_identity,
+            fibre_identity,
+            shadow_identity: layout_identity(&[Some(&shadow_entries)]),
+            resolve_identity,
             ray_shadows,
             field_controls: slang.field_controls,
             software_raster: slang.software_raster,
@@ -2197,17 +2012,15 @@ pub(crate) fn material_entries_for(textures:u32,samplers:u32) -> Vec<wgpu::BindG
         wgpu::BindGroupLayoutEntry {binding,visibility: if binding == 3 {visibility | wgpu::ShaderStages::VERTEX} else {visibility},ty,count}
     }).collect()
 }
-/// Group 2: immutable emitter-sampling rows.
-pub(crate) fn shadow_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
-    vec![crate::shadows::sequence_entry()]
-}
 /// Stable camera resource table. Optional consumers bind empty records.
+#[cfg(test)]
 pub(crate) fn camera_shadow_entries(rays:bool)->Vec<wgpu::BindGroupLayoutEntry> {
     camera_shadow_entries_for(rays,false)
 }
 fn camera_shadow_entries_for(rays:bool,trace:bool)->Vec<wgpu::BindGroupLayoutEntry> {
     let stages=if trace {wgpu::ShaderStages::COMPUTE|wgpu::ShaderStages::FRAGMENT} else {wgpu::ShaderStages::COMPUTE};
-    let mut entries=shadow_entries();
+    // Keep the original native descriptor numbers with a vacant first slot.
+    let mut entries = vec![buffer_entry(0, stages, wgpu::BufferBindingType::Storage { read_only: true })];
 
     if rays {
         entries.extend(crate::rt::layout_entries(1,stages));
@@ -2459,12 +2272,15 @@ pub(crate) fn control_resolve_entries(samples: u32, denoise: bool) -> Vec<wgpu::
         });
     }
     entries.push(buffer_entry(10, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform));
+    for binding in [11, 12] {
+        entries.push(buffer_entry(binding, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }));
+    }
     if denoise {
         entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 11, visibility: wgpu::ShaderStages::COMPUTE, count: None,
+            binding: 13, visibility: wgpu::ShaderStages::COMPUTE, count: None,
             ty: BindingType::Texture { sample_type: Sample::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 },
         });
-        entries.push(buffer_entry(12, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }));
+        entries.push(buffer_entry(14, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }));
     }
     entries
 }
@@ -2506,30 +2322,8 @@ pub(crate) fn ray_globals<'a>(s: &'a InstalledScene, uniform: &'a wgpu::Buffer, 
 }
 
 #[cfg(test)]
-mod foreground_admission_tests {
+mod variant_worker_tests {
     use super::*;
-    #[test]
-    fn deferred_compilation_waits_for_foreground_preparation() {
-        let schedule = std::sync::Arc::new((Mutex::new(Schedule { foreground_preparations: 1, ..Default::default() }), std::sync::Condvar::new()));
-        let foreground = ForegroundPreparation(schedule.clone());
-        std::thread::scope(|scope| {
-            let (started_tx, started_rx) = std::sync::mpsc::channel();
-            let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
-            let schedule = &schedule;
-            let worker = scope.spawn(move || {
-                started_tx.send(()).unwrap();
-                let _permit = Permit::new(schedule, true);
-                admitted_tx.send(()).unwrap();
-            });
-            started_rx.recv().unwrap();
-            // Foreground work remains admitted; only optional compilation waits.
-            drop(Permit::new(schedule, false));
-            assert!(admitted_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
-            drop(foreground);
-            admitted_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            worker.join().unwrap();
-        });
-    }
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn panicked_variant_worker_fails_settle_instead_of_hanging() -> Result<()> {
@@ -2652,75 +2446,6 @@ mod registry_identity_tests {
         }
     }
     #[test]
-    fn a_path_kernel_names_one_prebuilt_engine_per_family() {
-        use crate::forward_variant::*;
-        let path = |features, boundaries| ProgramKernel::Path { adaptive: true, catchers: false, random_walk: false,
-            features, boundaries, emitter_profiles: false, media: None };
-        let engine = path(FEATURE_SPECIALIZED | FEATURE_COAT | FEATURE_TRANSMISSION, 1).path_engine().unwrap();
-        assert_eq!(path(FEATURE_SPECIALIZED, 1).path_engine(), Ok(engine), "the material mix does not select an engine");
-        assert_eq!(engine.path_engine(), Ok(engine), "an engine key is its own engine");
-        assert_ne!(path(FEATURE_SPECIALIZED, 0).path_engine(), Ok(engine), "boundary capacity is a family");
-        let ProgramKernel::Path { features, emitter_profiles, .. } = engine else { unreachable!() };
-        assert!(features & FEATURE_SPECIALIZED == 0 && emitter_profiles, "every capability, as Unspecialized states them");
-        assert!(crate::surface_native::PathEngine::ALL.contains(&crate::surface_native::PathEngine { adaptive: true, boundaries: 1 }));
-        // What a capability cannot express has no family: the scene compiles its own kernel.
-        assert!(path(FEATURE_SPECIALIZED, crate::surface_native::PathEngine::BOUNDARIES + 1).path_engine().is_err());
-        assert!(path(FEATURE_SPECIALIZED | FEATURE_IMPLICIT_GEOMETRY, 0).path_engine().is_err());
-        for kernel in [
-            ProgramKernel::Path { adaptive: true, catchers: true, random_walk: false, features: FEATURE_SPECIALIZED, boundaries: 0, emitter_profiles: false, media: None },
-            ProgramKernel::Path { adaptive: true, catchers: false, random_walk: true, features: FEATURE_SPECIALIZED, boundaries: 0, emitter_profiles: false, media: None },
-            ProgramKernel::Path { adaptive: true, catchers: false, random_walk: false, features: FEATURE_SPECIALIZED, boundaries: 0, emitter_profiles: false, media: Some(1) },
-            ProgramKernel::Gi { features: FEATURE_SPECIALIZED },
-        ] {
-            assert!(kernel.path_engine().is_err(), "{kernel:?}");
-        }
-    }
-    #[test]
-    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn mesh_edit_reuses_pipelines_across_field_policy() -> Result<()> {
-        let r = crate::test_renderer()?;
-        let root=std::path::Path::new(".");
-        let document=serde_json::json!({"version":2,"nodes":[
-            {"type":"mesh","geometry":{
-                "attributes":{"POSITION":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]}},
-                "indices":{"type":"u32","data":[0,1,2]}},
-                "materials":[{"inputs":{"base_color":[0.8,0.2,0.1]}}]},
-            {"type":"camera","translation":[0,0,4],"target":[0,0,0]},
-            {"type":"light","shape":"environment","color":[0.2,0.2,0.2]}
-        ]});
-        let mut scene=crate::test_scene(document,root)?;
-        scene.render.resolution=[64,36];
-        scene.render.background=vork_scene::v2::Background::Color([0.1,0.1,0.1]);
-        let intent=serde_json::from_value(serde_json::json!({"samples":1,"denoise":false}))?;
-        scene.render.settings=vork_scene::Profile::load("std/draft")?.resolve(&intent)?;
-        scene.render.settings.approximate_field_boundaries=false;
-        let options=||InstallOptions {variants:VariantCompile::Inline,..Default::default()};
-        let first=r.install_with_options(scene.clone(),&root,options())?;
-        r.compiler.settle()?;
-        let known=r.compiler.known.lock().unwrap().keys.clone();
-        let geometry_slots=first.pipelines.geometry.lock().unwrap().len();
-        let creation_start=crate::timing::creations(&r.device).len();
-        // A numeric edit changes scene data, never its shader specialization.
-        scene.render.background=vork_scene::v2::Background::Color([0.2,0.3,0.4]);
-        scene.render.settings.approximate_field_boundaries=true;
-        let edited=r.install_with_options(scene,&root,options())?;
-        r.compiler.settle()?;
-        assert!(std::sync::Arc::ptr_eq(&first.pipelines,&edited.pipelines),
-            "mesh edits must reuse the registry across the field policy");
-        assert_eq!(r.compiler.known.lock().unwrap().keys,known,"mesh edit admitted new variant keys");
-        assert_eq!(edited.pipelines.geometry.lock().unwrap().len(),geometry_slots,
-            "mesh edit allocated new geometry pipeline slots");
-        let creations=crate::timing::creations(&r.device);
-        let new=&creations[creation_start..];
-        // Display/instance pipelines can create fresh objects using the driver
-        // cache; they must not trigger fresh scene shader compilation.
-        eprintln!("mesh edit creation receipt: {:?}",new.iter().map(|c|(&c.kind,&c.label)).collect::<Vec<_>>());
-        assert!(new.iter().all(|c|c.kind!="Slang"),"mesh edit recompiled shader code");
-        r.errors.check()?;
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn first_opaque_gltf_insertion_reuses_scene_shaders() -> Result<()> {
         let r = crate::test_renderer()?;
@@ -2791,90 +2516,6 @@ mod registry_identity_tests {
         (crate::geometry::VertexLayout {points:false,deform:false,tangent:false,uv:[crate::constants::VERTEX_DEFAULT_UV;2],color:false,custom:attributes as u8,stored_custom:attributes as u8},Role::Controls(0))
     }
     #[test]
-    fn release_inline_preparation_keeps_exact_movie_variants() -> Result<()> {
-        use crate::forward_variant::FEATURE_SPECIALIZED;
-        let r=pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
-        let registry=std::sync::Arc::new(CachedPipelines::with_sources(
-            &r,RESOLVE,1,false,crate::slang_forward::SlangScene {no_shadow_containment:true,..Default::default()}));
-        for kernel in [ProgramKernel::Gi {features:FEATURE_SPECIALIZED},ProgramKernel::Reflections {features:FEATURE_SPECIALIZED}] {
-            let install=|mode:&VariantCompile|match kernel {
-                ProgramKernel::Gi {features}=>passes::ao::ray_pipeline(&r,&registry,features,false,mode),
-                ProgramKernel::Reflections {features}=>passes::reflections::pipeline(&r,&registry,features,false,mode),
-                _=>unreachable!(),
-            };
-            assert_eq!(registry.drawn_kernel(kernel,&VariantCompile::Setup,&r.compiler),kernel.superset().unwrap());
-            install(&VariantCompile::Setup)?;
-            assert!(registry.camera_slot(kernel).get().is_none(),"setup must not masquerade as exact coverage");
-            assert_eq!(registry.drawn_kernel(kernel,&VariantCompile::Inline,&r.compiler),kernel);
-            let exact=install(&VariantCompile::Inline)?;
-            assert!(exact.ready() && !exact.deferred());
-            assert!(registry.camera_slot(kernel).get().is_some());
-            assert_eq!(registry.drawn_kernel(kernel,&VariantCompile::Background,&r.compiler),kernel);
-            let created=r.compiler.created();
-            let movie=install(&VariantCompile::Background)?;
-            assert!(movie.ready() && !movie.deferred());
-            assert_eq!(r.compiler.created(),created,"movie recreated its prepared exact pipeline");
-        }
-        r.finish_shader_warmup()?;
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn background_compilation_reuses_requested_registry() -> Result<()> {
-        use crate::forward_variant::FEATURE_SPECIALIZED;
-        use crate::slang_forward::SlangScene;
-        let mut r = crate::test_renderer()?;
-        let root=std::env::temp_dir().join(format!("vork-background-identity-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
-        std::fs::create_dir(&root)?;
-        r.disk_cache=crate::disk_cache::Store::for_test(root.clone());
-        r.compiler=Compiler::new(&r.device,r.cache.as_ref(),Known::load(root.join("known.entry"),false),r.compiler.blob());
-        let scene=SlangScene {no_shadow_containment:true,..Default::default()};
-        let kernels=[ProgramKernel::Gi {features:FEATURE_SPECIALIZED},ProgramKernel::Reflections {features:FEATURE_SPECIALIZED}];
-        let geometry=std::collections::HashSet::new();
-        let install=|registry:&std::sync::Arc<CachedPipelines>,kernel,mode|match kernel {
-            ProgramKernel::Gi {features}=>passes::ao::ray_pipeline(&r,registry,features,false,mode),
-            ProgramKernel::Reflections {features}=>passes::reflections::pipeline(&r,registry,features,false,mode),
-            _=>unreachable!(),
-        };
-        // Setup has remembered only the plain hit families. Neither exact
-        // specialization is warm when the first scene registry is requested.
-        let setup=std::sync::Arc::new(CachedPipelines::with_sources(&r,RESOLVE,1,false,scene.clone()));
-        for kernel in kernels {install(&setup,kernel.plain_hit().unwrap(),&VariantCompile::Inline)?;}
-        let first=r.program_pipelines(RESOLVE,1,false,scene.clone(),&geometry,&kernels)?;
-        let foreground=r.compiler.foreground_preparation();
-        let mut drawn=Vec::new();
-        for kernel in kernels {
-            assert_eq!(first.drawn_kernel(kernel,&VariantCompile::Background,&r.compiler),kernel.plain_hit().unwrap());
-            let pipeline=install(&first,kernel,&VariantCompile::Background)?;
-            assert!(pipeline.deferred());
-            assert!(!pipeline.ready());
-            drawn.push(pipeline);
-        }
-        drop(foreground);
-        r.compiler.settle()?;
-        assert!(drawn.iter().all(Drawn::ready));
-        for kernel in kernels {
-            assert_eq!(first.drawn_kernel(kernel,&VariantCompile::Background,&r.compiler),kernel);
-        }
-        let created=r.compiler.created();
-        let second=r.program_pipelines(RESOLVE,1,false,scene,&geometry,&kernels)?;
-        assert!(std::sync::Arc::ptr_eq(&first,&second),"background warmth split the requested registry");
-        assert_eq!(r.program_pipelines.lock().unwrap().len(),1);
-        for kernel in kernels {
-            assert!(std::sync::Arc::ptr_eq(&first.camera_slot(kernel),&second.camera_slot(kernel)));
-            let pipeline=install(&second,kernel,&VariantCompile::Background)?;
-            assert!(pipeline.ready());
-            assert!(!pipeline.deferred());
-        }
-        r.compiler.settle()?;
-        assert_eq!(r.compiler.created(),created,"second install recreated an exact pipeline");
-        r.errors.check()?;
-        drop(r);
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-    #[test]
     fn check_only_does_not_capture_native_pipeline_inputs() -> Result<()> {
         use crate::slang_forward::SlangScene;
         let mut r=pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, true))?;
@@ -2888,7 +2529,7 @@ mod registry_identity_tests {
         let kernels=[ProgramKernel::Gi {features:0}];
         let registry=r.program_pipelines(RESOLVE,1,false,SlangScene {attributes,field_controls:true,..Default::default()},&keys,&kernels)?;
         registry.geometry(&r.compiler,key)?;
-        passes::ao::ray_pipeline(&r,&registry,0,false,&VariantCompile::Setup)?;
+        passes::ao::ray_pipeline(&r,&registry,0,&VariantCompile::Setup)?;
         r.compiler.settle()?;
         assert!(r.program_pipelines.lock().unwrap().is_empty(),"checks do not retain executable registries");
         assert!(identity_store_entries(&root).is_empty(),"check captured native inputs or compiled an artifact");
@@ -2897,111 +2538,6 @@ mod registry_identity_tests {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
-    #[test]
-    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn unconsumed_flags_reuse_registry_and_pipeline_slots() -> Result<()> {
-        use crate::slang_forward::SlangScene;
-        let mut r = crate::test_renderer()?;
-        let root=std::env::temp_dir().join(format!("vork-identity-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
-        std::fs::create_dir(&root)?;
-        r.disk_cache=crate::disk_cache::Store::for_test(root.clone());
-        r.compiler=Compiler::new(&r.device,r.cache.as_ref(),Known::load(root.join("known.entry"),false),r.compiler.blob());
-        let mut expected=Vec::new();
-        for attributes in [0,crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS as u32+1] {
-            let base=SlangScene {attributes,..Default::default()};
-            let key=identity_geometry(attributes);
-            let keys=std::collections::HashSet::from([key]);
-            let registry=r.program_pipelines(RESOLVE,1,false,base.clone(),&keys,&[])?;
-            registry.geometry(&r.compiler,key)?;
-            let remembered=registry.content_key(key).expect("compiled entry has a captured input receipt");
-            expected.push((attributes,remembered.to_hex().to_string()));
-            assert!(r.compiler.is_known(&remembered));
-            let start=crate::timing::creations(&r.device).len();
-            let pipeline_start=r.compiler.created();
-            for (boundary,probes) in [(true,false),(false,true),(true,true)] {
-                let edited=r.program_pipelines(RESOLVE,1,false,SlangScene {no_boundary_transactions:boundary,probes,..base.clone()},&keys,&[])?;
-                assert!(std::sync::Arc::ptr_eq(&registry,&edited),"irrelevant flags split the planned registry");
-                edited.geometry(&r.compiler,key)?;
-                assert_eq!(edited.content_key(key),Some(remembered));
-            }
-            let creations=crate::timing::creations(&r.device);
-            assert_eq!(r.compiler.created(),pipeline_start,"irrelevant flags created a pipeline");
-            assert!(creations[start..].iter().all(|c|c.kind=="shader module"),"irrelevant flags compiled code");
-            eprintln!("identity proof: attributes={attributes}, three non-consumed edits: zero pipelines and zero recompiles; remembered={remembered}");
-            let consumed=r.program_pipelines(RESOLVE,1,false,SlangScene {field_controls:true,..base},&keys,&[])?;
-            assert!(!std::sync::Arc::ptr_eq(&registry,&consumed),"a consumed define/layout must split the registry");
-            consumed.geometry(&r.compiler,key)?;
-            assert_ne!(consumed.content_key(key),Some(remembered));
-            assert!(r.compiler.created()>pipeline_start);
-        }
-        r.settle_pipelines()?;
-        std::fs::write(root.join("expected.json"),serde_json::to_vec(&expected)?)?;
-        r.errors.check()?;
-        drop(r);
-        let status=std::process::Command::new(std::env::current_exe()?)
-            .args(["--ignored","--exact","pipelines::registry_identity_tests::persistent_keys_reuse_unconsumed_flags","--nocapture","--test-threads=1"])
-            .env("VORK_IDENTITY_TEST_STORE",&root).status()?;
-        assert!(status.success(),"fresh-process reuse failed");
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-    #[test]
-    #[ignore="spawned by the registry test with its isolated persisted cache"]
-    fn persistent_keys_reuse_unconsumed_flags() -> Result<()> {
-        use crate::slang_forward::SlangScene;
-        let root=std::path::PathBuf::from(std::env::var_os("VORK_IDENTITY_TEST_STORE").expect("parent supplies persisted test store"));
-        let expected:Vec<(u32,String)>=serde_json::from_slice(&std::fs::read(root.join("expected.json"))?)?;
-        let mut r = crate::test_renderer()?;
-        r.disk_cache=crate::disk_cache::Store::for_test(root.clone());
-        r.compiler=Compiler::new(&r.device,r.cache.as_ref(),Known::load(root.join("known.entry"),true),r.compiler.blob());
-        let entries=identity_store_entries(&root);
-        let start=crate::timing::creations(&r.device).len();
-        for (attributes,expected) in expected {
-            let key=identity_geometry(attributes);
-            let keys=std::collections::HashSet::from([key]);
-            let registry=r.program_pipelines(RESOLVE,1,false,SlangScene {attributes,no_boundary_transactions:true,probes:true,..Default::default()},&keys,&[])?;
-            let remembered=registry.content_key(key).expect("persisted compiler receipt");
-            assert_eq!(remembered.to_hex().as_str(),expected);
-            assert!(r.compiler.is_known(&remembered),"fresh process missed remembered key");
-            registry.geometry(&r.compiler,key)?;
-        }
-        assert!(crate::timing::creations(&r.device)[start..].iter().all(|c|c.kind!="Slang" && c.kind!="SPIR-V optimization"));
-        assert_eq!(identity_store_entries(&root),entries,"non-consumed flags created cache entries");
-        eprintln!("identity proof: fresh process: zero recompiles, identical remembered keys and native cache entries");
-        r.errors.check()
-    }
-
-    #[test]
-    fn remembered_keys_cover_shader_inputs_and_descriptor_capacities() {
-        use crate::slang_forward::SlangScene;
-        let base=SlangScene::default();
-        let request=|scene:&SlangScene|scene.test_entry_inputs("scene_controls",("controls_fs","fragment"),None);
-        let (args,key)=request(&base);
-        assert!(args.iter().any(|arg|arg=="-DVORK_NO_IMPLICIT"));
-        assert!(args.iter().any(|arg|arg=="-DVORK_NO_CONNECTION_TRANSMISSION"));
-        assert!(args.iter().any(|arg|arg=="-DVORK_NO_GAUSSIANS"));
-        for (changed,define,present) in [
-            (SlangScene {aov_count:1,..base.clone()},"-DVORK_AOV_COUNT=1",true),
-            (SlangScene {field_controls:true,..base.clone()},"-DVORK_NO_IMPLICIT",false),
-            (SlangScene {software_raster:true,..base.clone()},"-DVORK_SOFTWARE_RASTER",true),
-            (SlangScene {connection_transmission:true,..base.clone()},"-DVORK_NO_CONNECTION_TRANSMISSION",false),
-            (SlangScene {no_points:true,..base.clone()},"-DVORK_NO_POINTS",true),
-            (SlangScene {gaussians:true,..base.clone()},"-DVORK_NO_GAUSSIANS",false),
-            (SlangScene {no_shadow_containment:true,..base.clone()},"-DVORK_NO_SHADOW_CONTAINMENT",true),
-            (SlangScene {program_trace:true,..base.clone()},"-DVORK_PROGRAM_TRACE",true),
-            (SlangScene {field_controls:true,approximate_field_boundaries:true,..base.clone()},"-DVORK_APPROXIMATE_FIELD_ADMISSION",true),
-        ] {
-            let (emitted,changed_key)=request(&changed);
-            assert_eq!(emitted.iter().any(|arg|arg==define),present,"{define}");
-            assert_ne!(key,changed_key,"emitted compiler input {define} must change identity");
-        }
-        assert_eq!(material_entries_for(0,0),material_entries_for(1,1));
-        assert_eq!(material_entries_for(1,1),material_entries_for(vork_slang::registry::MATERIAL_TEXTURE_CAPACITY,vork_slang::registry::MATERIAL_SAMPLER_CAPACITY));
-        for entries in [material_entries_for(vork_slang::registry::MATERIAL_TEXTURE_CAPACITY+1,1),material_entries_for(1,vork_slang::registry::MATERIAL_SAMPLER_CAPACITY+1)] {
-            assert_ne!(layout_identity(&[Some(material_entries_for(1,1))]),layout_identity(&[Some(entries)]));
-        }
-    }
-
 }
 
 #[cfg(test)]

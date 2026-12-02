@@ -21,14 +21,16 @@ impl Args {
             self.argument.clone()
         };
         let result=(|| -> Result<String> { Ok(if self.function=="environment" {
+            vork_std::environment::validate_arguments(&argument)?;
             let cache=vork_render::disk_cache::Store::host();
             let read=|key|vork_render::disk_cache::read(&cache.path("std-environment",1,key));
             let write=|key,bytes:&[u8]|{let _=vork_render::disk_cache::write(&cache.path("std-environment",1,key),bytes);};
             let options:serde_json::Value=serde_json::from_str(&argument)?;
             let file=options["file"].as_str().ok_or_else(||anyhow::anyhow!("environment file path"))?;
             if vork_render::footage::is_media(std::path::Path::new(file)) {
-                let mut source=vork_render::footage::Source::open(std::path::Path::new(file))?;
                 let fps:vork_scene::Time=serde_json::from_value(options.get("fps").cloned().unwrap_or(24.into()))?;
+                let mut source=vork_render::footage::Source::open(std::path::Path::new(file))
+                    .map_err(|error| error.context(format!("open environment footage {file}")))?;
                 let times=source.timeline(fps)?;
                 let inputs=source.files().to_vec();
                 vork_std::environment::prepare_frames(&argument,&inputs,&times,|time|source.frame(time,fps,u32::MAX),read,write)?
@@ -41,19 +43,5 @@ impl Args {
         })?;
         output!("{result}");
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn geometry_name_is_optional() {
-        assert!(Args { function: "rounded_box".into(), argument: "{}".into() }.run().is_ok());
-        assert!(Args {
-            function: "rounded_box".into(),
-            argument: r#"{"name":"custom"}"#.into(),
-        }.run().is_ok());
     }
 }

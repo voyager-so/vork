@@ -8,8 +8,8 @@
 //! pending list: with a status poll of every pending buffer on each commit and a wake-up on
 //! each completion, a clip of 46 command buffers a frame spent 0.12 ms a frame more recording than without them.
 use alloc::{
+    boxed::Box,
     collections::{BTreeSet, VecDeque},
-    string::String,
     sync::Arc,
 };
 use core::time::Duration;
@@ -123,11 +123,33 @@ impl Finished {
     }
 }
 
+#[derive(Default)]
+struct Failures {
+    first: Option<crate::DeviceError>,
+    observer: Option<Box<dyn Fn(&crate::DeviceError) + Send + Sync>>,
+}
+
+impl core::fmt::Debug for Failures {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.first.fmt(f)
+    }
+}
+
+impl Failures {
+    fn record(&mut self, error: crate::DeviceError) {
+        // Already committed buffers can still report a timeout after an OOM.
+        if let Some(observe) = &self.observer {
+            observe(&error);
+        }
+        self.first.get_or_insert(error);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct QueueCompletion {
     pending: Mutex<Pending<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
     // Callbacks own only this latch and the finished state below, never the pending buffers (no retain cycle).
-    failure: Arc<Mutex<Option<String>>>,
+    failure: Arc<Mutex<Failures>>,
     finished: Arc<(Mutex<Finished>, Condvar)>,
 }
 
@@ -136,28 +158,52 @@ pub(super) struct QueueCompletion {
 unsafe impl Send for QueueCompletion {}
 unsafe impl Sync for QueueCompletion {}
 
-fn failure(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<String> {
+fn failure(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<crate::DeviceError> {
     (buffer.status() == MTLCommandBufferStatus::Error).then(|| {
-        format!(
-            "Metal command buffer {:?} failed: {:?}",
-            buffer.label(),
-            buffer.error()
-        )
+        let error = buffer.error();
+        let detail = format!("Metal command buffer {:?} failed: {error:?}", buffer.label());
+        if let Some(error) = error.filter(|e| *e.domain() == *unsafe { objc2_metal::MTLCommandBufferErrorDomain }) {
+            return crate::DeviceError::MetalCommandBuffer(error.code() as i64, detail);
+        }
+        crate::DeviceError::LostWithReason(detail)
     })
 }
 
 impl QueueCompletion {
-    /// Commit `buffer` on the queue, the one way a native command buffer reaches it: tracked until it finishes,
-    /// committed, and the queue brought back within its budget of pending buffers
-    /// ([`crate::MAX_PENDING_NATIVE_BUFFERS`]) before the caller commits another. Returns the buffer's serial and
-    /// what keeping the budget found (a failed earlier buffer).
+    pub(super) fn observe_errors(&self, observe: impl Fn(&crate::DeviceError) + Send + Sync + 'static) {
+        let mut failures = self.failure.lock();
+        if let Some(first) = &failures.first {
+            observe(first);
+        }
+        failures.observer = Some(Box::new(observe));
+    }
+
+    /// Serialize the native commit with publication of a previous buffer's failure.
+    /// Drop the guard before waiting for handlers to report the completed prefix.
+    fn commit_if_healthy<T>(&self, commit: impl FnOnce() -> T) -> Result<T, crate::DeviceError> {
+        let failure = self.failure.lock();
+        match &failure.first {
+            Some(error) => Err(error.clone()),
+            None => Ok(commit()),
+        }
+    }
+
     pub(super) fn commit(
         &self,
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-    ) -> (u64, Result<(), crate::DeviceError>) {
-        let serial = self.track(buffer);
-        buffer.commit();
-        (serial, self.make_room(serial, crate::MAX_PENDING_NATIVE_BUFFERS as u64))
+        unsubmitted: Option<&atomic::AtomicUsize>,
+    ) -> Result<u64, crate::DeviceError> {
+        let serial = self.commit_if_healthy(|| {
+            let serial = self.track(buffer);
+            buffer.commit();
+            if let Some(count) = unsubmitted {
+                let previous = count.fetch_sub(1, atomic::Ordering::AcqRel);
+                debug_assert!(previous > 0);
+            }
+            serial
+        })?;
+        self.make_room(serial, crate::MAX_PENDING_NATIVE_BUFFERS as u64)?;
+        Ok(serial)
     }
 
     fn track(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> u64 {
@@ -175,8 +221,14 @@ impl QueueCompletion {
         let block = block2::RcBlock::new(
             move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 // Latch a failure before waiters can be woken for it: the poll they make reports the latch.
-                let failed = failure(unsafe { buffer.as_ref() }).map(|reason| {
-                    latch.lock().get_or_insert(reason);
+                let buffer = unsafe { buffer.as_ref() };
+                static TRACE_TIMES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE_TIMES.get_or_init(|| std::env::var_os("VORK_PATH_DISPATCH_TIMES").is_some()) {
+                    std::eprintln!("Metal buffer {serial} {:?} gpu_ms={:.3} error={:?}", buffer.label(),
+                        (buffer.GPUEndTime() - buffer.GPUStartTime()) * 1000., buffer.error());
+                }
+                let failed = failure(buffer).map(|reason| {
+                    latch.lock().record(reason);
                 });
                 let (state, wake) = &*finished;
                 let wake_waiters = state.lock().finish(serial, failed.is_some());
@@ -216,33 +268,33 @@ impl QueueCompletion {
         if serial > limit {
             self.wait_for(serial - limit, None);
         }
-        match self.failure.lock().as_ref() {
-            Some(reason) => Err(crate::DeviceError::LostWithReason(reason.clone())),
+        match self.failure.lock().first.as_ref() {
+            Some(error) => Err(error.clone()),
             None => Ok(()),
         }
     }
 
     pub(super) fn poll(&self) -> Result<u64, crate::DeviceError> {
-        if let Some(reason) = self.failure.lock().as_ref() {
-            return Err(crate::DeviceError::LostWithReason(reason.clone()));
+        if let Some(reason) = self.failure.lock().first.as_ref() {
+            return Err(reason.clone());
         }
         let result = self.pending.lock().poll(|buffer| {
             // Metal can expose terminal status before invoking the handler.
             // Check it here too, before retiring buffers or publishing a fence.
             if let Some(reason) = failure(buffer) {
-                return Err(crate::DeviceError::LostWithReason(reason));
+                return Err(reason);
             }
             Ok(buffer.status() == MTLCommandBufferStatus::Completed)
         });
-        if let Err(crate::DeviceError::LostWithReason(reason)) = &result {
-            self.failure.lock().get_or_insert_with(|| reason.clone());
+        if let Err(reason) = &result {
+            self.failure.lock().record(reason.clone());
         }
         // A commit on another thread may have retired a failed buffer, and counted it completed, between the
         // check above and the scan (`Pending::retire_through`: a failure is latched before its buffer is reported
         // finished, so the latch is set before any such retirement). The latch is read again after the completed
         // serial: no value at or past a failed buffer is returned as a success.
-        if let Some(reason) = self.failure.lock().as_ref() {
-            return Err(crate::DeviceError::LostWithReason(reason.clone()));
+        if let Some(reason) = self.failure.lock().first.as_ref() {
+            return Err(reason.clone());
         }
         result
     }
@@ -251,6 +303,35 @@ impl QueueCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_completion_reports_reach_the_observer_after_an_oom() {
+        let queue = QueueCompletion::default();
+        let oom = crate::DeviceError::MetalCommandBuffer(8, "out of memory".into());
+        queue.failure.lock().record(oom.clone());
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let observed = reports.clone();
+        queue.observe_errors(move |error| observed.lock().push(error.clone()));
+        let timeout = crate::DeviceError::MetalCommandBuffer(2, "timeout".into());
+        queue.failure.lock().record(timeout.clone());
+        assert_eq!(queue.poll(), Err(oom.clone()));
+        assert_eq!(*reports.lock(), [oom, timeout]);
+    }
+
+    #[test]
+    fn a_failure_between_commits_stops_the_rest_of_the_batch() {
+        let queue = QueueCompletion::default();
+        let mut committed = Vec::new();
+        let timeout = crate::DeviceError::MetalCommandBuffer(2, "driver detail".into());
+        let batch = (0..3).try_for_each(|index| {
+            queue.commit_if_healthy(|| committed.push(index))?;
+            queue.failure.lock().record(timeout.clone());
+            Ok(())
+        });
+        assert_eq!(batch, Err(timeout.clone()));
+        assert_eq!(committed, [0]);
+        assert_eq!(queue.poll(), Err(timeout));
+    }
 
     #[test]
     fn later_success_cannot_hide_earlier_error() {

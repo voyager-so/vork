@@ -46,15 +46,28 @@ def scene_at(path):
     return {'version': 2, 'nodes': [], **value}
 
 
+def file_cases():
+    yield from ((path, scene_at(path)) for path in cases())
+    for field, value, suffix in [
+        ('fill', {'material': {'program': {'file': 'resource.bin'}}}, ('material', 'program', 'file')),
+        ('stroke', {'material': {'inputs': {'file': {'image': {'file': 'resource.bin'}}}}}, ('material', 'inputs', 'file', 'image', 'file')),
+        ('content', [{'content': 'M', 'fill': {'material': {'program': {'file': 'resource.bin'}}}}], (0, 'fill', 'material', 'program', 'file')),
+        ('font', ['resource.bin'], (0,)),
+    ]:
+        for owner in (['nodes', 42], ['children', 42], []):
+            target = owner + (['glyphs', '0'] if field in ('fill', 'stroke') else []) + [field]
+            scene = {'version': 2, 'nodes': [], 'animation': [{'tracks': [{'path': target, 'keys': [[0, value]]}]}]}
+            yield ('animation', 0, 'tracks', 0, 'keys', 0, 1) + suffix, scene
+
+
 class ResourceSlots(unittest.TestCase):
     def test_all_schema_resource_slots_preserve_source_identity(self):
         with tempfile.TemporaryDirectory() as root:
             source = Path(root) / 'source'
             source.mkdir()
             ((source / 'resource.bin').resolve()).write_bytes(b'resource')
-            for path in cases():
+            for path, scene in file_cases():
                 with self.subTest(path=path):
-                    scene = scene_at(path)
                     original = copy.deepcopy(scene)
                     output = Path(write_scene(scene, str(Path(root) / 'export/scene.json'), str(source)))
                     saved = json.loads(output.read_text())
@@ -67,4 +80,4 @@ class ResourceSlots(unittest.TestCase):
 
 if __name__ == '__main__':
     # TypeScript consumes the same exhaustive cases, while using its own writer.
-    print(json.dumps([{'path': p, 'scene': scene_at(p)} for p in cases()]))
+    print(json.dumps([{'path': path, 'scene': scene} for path, scene in file_cases()]))

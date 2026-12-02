@@ -14,6 +14,7 @@ mod gpu_diagnostics;
 mod progress;
 mod interrupt;
 mod setup;
+mod supervise;
 mod help;
 mod std_command;
 mod session;
@@ -43,7 +44,10 @@ enum Command {
     /// Install the bundled vork skill for Claude Code and Codex.
     #[command(verbatim_doc_comment)]
     Skills(skills::Args),
-    /// Warm the init starter at the default profile in this machine's driver cache.
+    /// Check the GPU and tools, then warm the default-profile starter and shared shaders.
+    ///
+    /// Required checks and warmup failures exit nonzero. The default hardware
+    /// warmup can defer compilation at its time limit and still exit successfully.
     Setup {
         /// Also warm every bundled program/profile and built-in descriptor.
         #[arg(long)]
@@ -56,6 +60,9 @@ enum Command {
         verbose: bool,
         #[arg(long, hide = true)]
         warmup_worker: bool,
+        /// Warm only the selected built-in path stages.
+        #[arg(long, hide = true, conflicts_with_all = ["all", "skip_warmup"])]
+        path_stage: Vec<u32>,
         /// Hardware GPU index in PCI bus order, or cpu for software rendering; default the high-performance GPU. Also VORK_GPU.
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
@@ -113,7 +120,7 @@ enum Command {
         #[arg(long = "allow-loss")]
         allow_losses: Vec<String>,
     },
-    /// Render scene JSON to MP4, MOV, PNG/control directories, or multilayer EXR frames.
+    /// Render scene JSON to MP4, MOV, PNG stills or sequences, multilayer EXR frames, or audio-only WAV.
     Render {
         /// Scene JSON path.
         scene: PathBuf,
@@ -134,7 +141,7 @@ enum Command {
         /// PNG colour bits per component; default 8.
         #[arg(long, default_value = "8", value_name = "8|16")]
         png_depth: vork_render::PngDepth,
-        /// Select the still time in seconds; with video, directory/EXR outputs receive one still.
+        /// Select the still time in seconds for PNG, directory or EXR outputs. A world can also output the whole clip as video.
         #[arg(long, conflicts_with_all = ["frame_start", "frame_end"])]
         at: Option<vork_time::Clock>,
         /// First frame to render (absolute index, inclusive; default the clip's first frame, 0).
@@ -186,10 +193,6 @@ fn render_channels(outputs: Vec<String>, out: &[vork_scene::v2::OutputDestinatio
         .map_err(|e| anyhow::anyhow!(e).context(vork_render::failure::FailureKind::Usage))
 }
 fn main() -> std::process::ExitCode {
-    if let Some(result) = vork_render::specialization::worker_entry() {
-        return if let Err(error) = result { eprintln!("{error:#}"); std::process::ExitCode::FAILURE } else { std::process::ExitCode::SUCCESS };
-    }
-    vork_render::specialization::enable();
     if update_notice::worker_entry() { return std::process::ExitCode::SUCCESS; }
     // Reading, planning and dropping a scene still recurse. Give the entire command
     // an independent stack before it reads input, regardless of inherited limits.
@@ -207,13 +210,16 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) if output::broken_pipe(&error) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            eprintln!("Error: {}", output::diagnostic(&error, "--profile std/path"));
+            if error.is::<vork_render::failure::GpuLost>() { vork_render::shot::exit_gpu_lost(); }
             if vork_render::failure::suggests_setup(&error) { eprintln!("Run `vork setup` for this machine’s GPU and tools report."); }
             std::process::ExitCode::from(vork_render::failure::exit_code(&error))
         }
     }
 }
 fn run() -> Result<()> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if supervise::worker() { supervise::lifetime::bind()?; }
     let entry = std::time::SystemTime::now();
     let start = std::time::Instant::now();
     let Args { command } = match Args::try_parse() {
@@ -234,6 +240,9 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Skills(args) = &command {
         return args.run();
     }
+    if matches!(command, Command::Render { .. }) && !supervise::worker() {
+        return supervise::render();
+    }
     if matches!(command, Command::Render { diagnostics: true, .. }) {
         vork_slang::progress::line(format!(
             "cli_entry_unix_ns: {}; cli_parse_ms: {:.3}",
@@ -245,12 +254,14 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         vork_render::select_gpu(*index);
     }
     if let Command::PrepareReleaseShaders { scenes } = &command {
-        return vork_render::Renderer::prepare_release_shaders(scenes);
+        let settings = ["std/final", "std/path"].map(|name| vork_scene::Profile::load(name)?.resolve(&Default::default()));
+        let [raster, path] = settings;
+        return vork_render::Renderer::prepare_release_shaders(scenes, &[raster?, path?]);
     }
-    if let Command::Setup { all, skip_warmup, verbose, warmup_worker, gpu } = &command {
+    if let Command::Setup { all, skip_warmup, verbose, warmup_worker, gpu, path_stage } = &command {
         // Supervise required checks even when warming is skipped. Only time
         // spent warming shaders may expire successfully.
-        if !warmup_worker { return setup::bounded(*all, *skip_warmup, *verbose, *gpu); }
+        if !warmup_worker { return setup::bounded(*all, *skip_warmup, *verbose, *gpu, path_stage); }
         output!("vork {}", env!("VORK_VERSION"));
         output!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
         setup::stage("checking FFmpeg")?;
@@ -264,10 +275,11 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         }
         let progress = progress::Monitor::start("Setup: opening GPU and checking tools");
         setup::stage("opening GPU")?;
+        let _creation_events = supervise::events(false)?;
         let renderer=vork_render::Renderer::new().map_err(|error| {
             // Prefer concrete loader failures to the renderer's generic container hint.
             let error = match gpu_diagnostics::report() {
-                Some(problems) => anyhow::anyhow!("GPU initialization failed. {problems}"),
+                Some(problems) => error.context(format!("GPU initialization failed. {problems}")),
                 None => error,
             };
             eprintln!("GPU: {error:#}");
@@ -288,9 +300,12 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             return Ok(());
         }
         setup::stage("warming shaders")?;
+
         let warm_start = std::time::Instant::now();
         vork_slang::progress::phase("Setup: warming shaders and driver pipelines", 0);
-        if *all { renderer.warm_shaders()?; } else { renderer.warm_startup_shaders()?; }
+        if *all { renderer.warm_shaders()?; }
+        else if !path_stage.is_empty() { renderer.warm_path_stages(path_stage)?; }
+        else { renderer.warm_startup_shaders()?; }
         progress.finish();
         output!("Setup phases: device {:.3} s; tools {:.3} s; shaders/cache {:.3} s", device_s, tools_s, warm_start.elapsed().as_secs_f64());
         output!("Shader setup completed in {:.3} s",start.elapsed().as_secs_f64());
@@ -328,7 +343,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     let diagnostics = matches!(command, Command::Render { diagnostics: true, .. });
     // This command owns the process and its stderr: with --diagnostics every
     // shader compile and driver pipeline is queued there as it begins and ends.
-    let _creation_events = vork_slang::progress::events(diagnostics);
+    let _creation_events = supervise::events(diagnostics)?;
     let (rendered, out) = match command {
         Command::Render {
             scene: scene_path, outputs, out, exr_codec, png_depth, at, frame_start, frame_end,

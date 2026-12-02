@@ -467,6 +467,15 @@ unsafe impl Send for Queue {}
 unsafe impl Sync for Queue {}
 
 impl Queue {
+    /// Observe native errors as buffers complete, including later completions on an
+    /// invalidated queue. The observer must not call back into the queue.
+    pub fn observe_command_buffer_errors(
+        &self,
+        observe: impl Fn(&crate::DeviceError) + Send + Sync + 'static,
+    ) {
+        self.shared.completion.observe_errors(observe);
+    }
+
     pub unsafe fn queue_from_raw(
         raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         timestamp_period: f32,
@@ -482,7 +491,7 @@ impl Queue {
             blit.endEncoding();
             // The queue's first buffer: nothing is pending, so there is no budget to wait for and no earlier
             // failure to report.
-            let _ = completion.commit(&init);
+            let _ = completion.commit(&init, None);
         });
         Self {
             shared: Arc::new(QueueShared {
@@ -517,10 +526,17 @@ pub struct QueueShared {
     command_buffer_created_not_submitted: atomic::AtomicUsize,
 }
 
+struct MaterialFunction {
+    raw: Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>,
+    table_slots: usize,
+}
+
 pub struct Device {
     shared: Arc<AdapterShared>,
     features: wgt::Features,
     counters: Arc<wgt::HalCounters>,
+    pending_materials: device::PendingMaterials,
+    material_functions: Mutex<std::collections::HashMap<String, MaterialFunction>>,
     /// Pipelines this device has recorded in a binary archive: archive misses that compiled.
     archive_additions: core::sync::atomic::AtomicUsize,
 }
@@ -573,7 +589,6 @@ impl crate::Queue for Queue {
         signal_fence.maintain()?;
         // Every buffer goes through the queue's one commit, which keeps its budget of pending command buffers
         // (`crate::MAX_PENDING_NATIVE_BUFFERS`). The first failure it reports is this submission's.
-        let mut room = Ok(());
         autoreleasepool(|_| {
             let extra = command_buffers.is_empty().then(|| {
                 let raw = self.shared.raw.commandBufferWithUnretainedReferences().unwrap();
@@ -586,28 +601,22 @@ impl crate::Queue for Queue {
             }
             let mut serial = 0;
             for cmd in command_buffers {
-                let (committed, kept) = self.shared.completion.commit(&cmd.raw);
-                serial = committed;
-                room = core::mem::replace(&mut room, Ok(())).and(kept);
-                let previous = self.shared.command_buffer_created_not_submitted
-                    .fetch_sub(1, atomic::Ordering::AcqRel);
-                debug_assert!(previous > 0);
+                serial = self.shared.completion.commit(
+                    &cmd.raw, Some(&self.shared.command_buffer_created_not_submitted),
+                )?;
             }
             if let Some(raw) = extra {
-                let (committed, kept) = self.shared.completion.commit(&raw);
-                serial = committed;
-                room = core::mem::replace(&mut room, Ok(())).and(kept);
+                serial = self.shared.completion.commit(&raw, None)?;
             }
             signal_fence.pending_signals.push((signal_value, serial));
-        });
-        room
+            Ok(())
+        })
     }
     unsafe fn present(
         &self,
         _surface: &Surface,
         texture: SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
-        let mut room = Ok(());
         autoreleasepool(|_| {
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
@@ -620,14 +629,14 @@ impl crate::Queue for Queue {
             }
 
             // The queue's one commit, like every other native buffer: it counts against the pending budget.
-            room = self.shared.completion.commit(&command_buffer).1;
+            self.shared.completion.commit(&command_buffer, None)?;
 
             if texture.present_with_transaction {
                 command_buffer.waitUntilScheduled();
                 texture.drawable.present();
             }
-        });
-        Ok(room?)
+            Ok(())
+        })
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {
@@ -1015,6 +1024,8 @@ impl crate::DynRenderPipeline for RenderPipeline {}
 
 #[derive(Debug)]
 pub struct ComputePipeline {
+    material_slots: Vec<String>,
+    material_table: Option<Retained<ProtocolObject<dyn objc2_metal::MTLVisibleFunctionTable>>>,
     raw: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     cs_info: PipelineStageInfo,
 }
@@ -1183,10 +1194,10 @@ pub struct PipelineCache {
     /// The last serialization of `archive`; `None` until it has gained a pipeline.
     /// Read and written under `files`.
     saved: Mutex<Option<std::path::PathBuf>>,
-    /// A serialization of `archive` failed. It no longer holds what it was given, so
-    /// nothing it writes afterwards may replace data that held more.
-    failed: core::sync::atomic::AtomicBool,
-    /// Files backing the archives: the staged input and every serialization.
+    /// Metal may empty `archive` on a serialization error, so later serializations
+    /// must not replace the previously saved data with an incomplete archive.
+    serialization_failed: core::sync::atomic::AtomicBool,
+    /// Files backing the archives: the staged input and the current serialization.
     /// Metal reads entries lazily from an archive's current backing file and moves
     /// them on the next serialization, so these live as long as the cache.
     /// The lock also serializes additions and serialization. Shared with the
@@ -1252,8 +1263,11 @@ impl PipelineCache {
     /// everything in flight finishes. A pipeline the archive refuses here is
     /// only missing from the cache; it was created.
     fn record_deferred(&self, admission: &compile_admission::Admission) {
+        use core::sync::atomic::Ordering;
         let deferred = core::mem::take(&mut *self.deferred.lock());
-        admission.record(deferred.into_iter().map(|addition| addition.0));
+        if !self.serialization_failed.load(Ordering::Acquire) {
+            admission.record(deferred.into_iter().map(|addition| addition.0));
+        }
     }
 }
 

@@ -222,14 +222,13 @@ def preprocess_image(environment, directory, threshold=10, angle=None):
         return
     result = subprocess.run([os.environ.get('VORK_BIN', 'vork'), 'std', 'environment', '-'],
                             input=json.dumps(dict(file=str(directory/'world.hdr'), output=str(directory/'world-lighting.exr'),
-                                                  name=environment['name'], threshold=threshold, color_space='Linear Rec.709')),
+                                                  scene_dir=str(directory), name=environment['name'],
+                                                  threshold=threshold, color_space='Linear Rec.709')),
                             text=True, capture_output=True, check=True)
     fragment = json.loads(result.stdout)
     material = fragment['materials'][fragment['nodes'][0]['material']]
     for binding in material['inputs'].values():
-        image = dict(fragment['images'][binding['image']])
-        image['file'] = os.path.relpath(image['file'], directory)
-        binding['image'] = image
+        binding['image'] = dict(fragment['images'][binding['image']])
     environment['material'] = material
     for sun in fragment['nodes'][1:]:
         if angle is not None:

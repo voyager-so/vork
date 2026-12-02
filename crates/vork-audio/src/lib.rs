@@ -199,7 +199,6 @@ impl Source {
     }
 
     fn layout(revision: Arc<vork_media::MediaRevision>) -> Result<Option<(Self, Option<Stream>)>> {
-        let path = revision.original();
         if let Ok(reader) = Wav::open(revision.reader()?) {
             let spec = reader.spec;
             ensure!(
@@ -217,26 +216,8 @@ impl Source {
             return Ok(Some((source, Some(Stream::Wav(reader)))));
         }
         // The user's decoder is a separate executable, never linked or bundled.
-        let probe = revision
-            .probe(&[
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_type,channels,time_base,duration:stream_disposition=attached_pic:format=format_name",
-                "-of",
-                "json",
-            ])
-            .context("audio: install ffmpeg and ffprobe to decode this file")?;
-        ensure!(
-            probe.status.success(),
-            "audio: cannot probe {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&probe.stderr).trim()
-        );
-        let probe: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
-        revision.check_format(probe["format"]["format_name"].as_str().unwrap_or(""))?;
-        let streams = probe["streams"].as_array().context("audio: no streams")?;
-        let Some(audio) = streams.iter().find(|stream| stream["codec_type"] == "audio") else {
+        let streams = revision.streams().context("audio: install ffmpeg and ffprobe to decode this file")?;
+        let Some(audio) = &streams.audio else {
             return Ok(None);
         };
         let channels = audio["channels"].as_u64().context("audio: missing channel count")?;
@@ -245,9 +226,7 @@ impl Source {
             "audio: {channels} channels are not built yet; use mono or stereo"
         );
         let mut source = Self::new(revision.clone(), SAMPLE_RATE, channels as u32, None);
-        if let Some(video) = streams
-            .iter()
-            .find(|stream| stream["codec_type"] == "video")
+        if let Some(video) = streams.video.as_ref()
             .filter(|stream| stream["disposition"]["attached_pic"].as_u64() != Some(1))
         {
             let tick = |stream: &serde_json::Value| -> Result<f64> {
@@ -258,7 +237,7 @@ impl Source {
                 Ok(f64::from(num) / f64::from(den))
             };
             source.picture = Some(PictureTimeline {
-                origin: vork_media::first_picture_pts(&revision)? as f64 * tick(video)?,
+                origin: revision.first_picture_pts()? as f64 * tick(video)?,
                 duration: video["duration"].as_str().and_then(|duration| duration.parse::<f64>().ok())
                     .filter(|duration| duration.is_finite() && *duration > 0.),
                 tolerance: tick(audio)? + 1. / f64::from(SAMPLE_RATE),
@@ -597,10 +576,11 @@ pub fn loudness(frames: &[Frame]) -> Loudness {
 /// No temporal smoothing: the caller explicitly chooses the analysis window.
 pub fn spectrum(frames: &[Frame]) -> Result<Vec<f64>> {
     use rustfft::{FftPlanner, num_complex::Complex};
+    use vork_limits::{MAX_SPECTRUM_SAMPLES, MIN_SPECTRUM_SAMPLES};
     let n = frames.len();
     ensure!(
-        n >= 4 && n.is_power_of_two() && n <= 65536,
-        "audio spectrum: window must contain a power of two sample frames, 4..65536"
+        (MIN_SPECTRUM_SAMPLES..=MAX_SPECTRUM_SAMPLES).contains(&n) && n.is_power_of_two(),
+        "audio spectrum: window must contain a power of two sample frames, {MIN_SPECTRUM_SAMPLES}..{MAX_SPECTRUM_SAMPLES}"
     );
     let mut window_sum = 0.;
     let mut input: Vec<_> = frames

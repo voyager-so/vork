@@ -44,5 +44,6 @@ for name, b in s['buffers'].items():
         stride = 16 if file == 'state.bin' else {'vec3': 12, 'u32': 4}[b['type']]
         data = bytes(stride * b['count'])
     (a.out / file).write_bytes(data)
+shutil.copyfile(ROOT / 'scene.profile.json', a.out / 'scene.profile.json')
 (a.out / 'scene.json').write_text(json.dumps(s) + '\n')
 print(a.out / 'scene.json')

@@ -190,7 +190,6 @@ impl Clock {
         let (p, q) = (fps.numerator() as u128, fps.denominator() as u128);
         // Without duration expressions the packet duration comes from the rate
         // parser (bounded to 1001000), and H.264's 1/1200000 demuxer clock.
-        // That bound also keeps N*q exact in doubles for every u32 frame index.
         if !self.packet_clock {
             ensure!(
                 p <= 1_001_000 && q <= 1_001_000,
@@ -202,6 +201,20 @@ impl Clock {
                 "ffmpeg lacks setts duration for exact H.264 muxing at fps {fps}; install FFmpeg 5.1+ on PATH"
             );
         }
+        // setts evaluates N*q as binary64. Strip powers of two from q:
+        // up to 2^53 every integer is exact, then the first odd product
+        // above that limit cannot be represented. N starts at zero.
+        let odd_q = q >> q.trailing_zeros();
+        let first_inexact_frame = (((1u128 << 53) / odd_q) + 1) | 1;
+        ensure!(
+            u128::from(frames) <= first_inexact_frame,
+            "FFmpeg cannot represent exact packet timestamps for {frames} frames at fps {fps}; use at most {first_inexact_frame} frames or choose another rate"
+        );
+        // The muxer also needs the end tick (last DTS plus its duration).
+        ensure!(
+            u128::from(frames) * q <= i64::MAX as u128,
+            "FFmpeg cannot represent the duration of {frames} frames at fps {fps}; shorten the clip or choose another rate"
+        );
         // Older MOV/MP4 muxers fix the movie/edit clock at 1000 Hz. The entire
         // selected clip must fit it exactly, including single-frame clips.
         ensure!(
@@ -212,12 +225,13 @@ impl Clock {
     }
 
     fn apply(self, command: &mut Command, fps: Time) {
-        // One packet per input frame, with B frames disabled. FFmpeg's muxer
-        // has already selected the track timebase 1/p before running setts.
+        // One packet per input frame, with B frames disabled. Keep setts in
+        // the track clock 1/p: FFmpeg 5.1 uses that clock when writing filtered
+        // packets, even when setts advertises a different output timebase.
         let q = fps.denominator();
         let expression = if self.packet_clock {
             format!(
-                "setts=time_base={q}/{}:pts=N:dts=N:duration=1",
+                "setts=time_base=1/{}:pts=N*{q}:dts=N*{q}:duration={q}",
                 fps.numerator()
             )
         } else {
@@ -277,17 +291,19 @@ pub fn validate_video_clock_capabilities(probe: impl FnOnce() -> Result<String>)
 /// clock, so it cannot time a frame shorter than one microsecond exactly.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn validate_mux_rate(fps: Time) -> Result<()> {
+    use vork_limits::MAX_MP4_STREAM_COPY_FPS;
     ensure!(
-        (fps.numerator() as u128) <= fps.denominator() as u128 * 1_000_000,
-        "fps {fps} makes frames shorter than 1 microsecond, which FFmpeg's stream-copy MP4 mux cannot time exactly; use at most 1000000 fps"
+        (fps.numerator() as u128) <= fps.denominator() as u128 * MAX_MP4_STREAM_COPY_FPS,
+        "fps {fps} makes frames shorter than 1 microsecond, which FFmpeg's stream-copy MP4 mux cannot time exactly; use at most {MAX_MP4_STREAM_COPY_FPS} fps"
     );
     Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn mux_command(fps: Time, path: &Path) -> Result<Command> {
+pub(super) fn mux_command(fps: Time, frames: u64, path: &Path) -> Result<Command> {
     validate_mux_rate(fps)?;
     let clock = Clock::query()?;
+    clock.validate(fps, frames, path)?;
     let mut command = vork_inputs::tool_command("ffmpeg");
     command.args([
         "-v",

@@ -7,6 +7,11 @@ pub(crate) const REFERENCE: &str = include_str!("../../vork-scene/src/v2/referen
 
 const PROGRAM_INPUTS: &str = include_str!(concat!(env!("OUT_DIR"),"/program-inputs.txt"));
 
+fn program_input_lines() -> impl Iterator<Item = &'static str> {
+    static TEXT_INPUTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROGRAM_INPUTS.lines().chain(TEXT_INPUTS.get_or_init(vork_std::text_input_help).lines())
+}
+
 fn document(topic: &str) -> Option<&'static str> {
     Some(match topic {
         "check" => include_str!("../../../docs/help/check.md"),
@@ -62,7 +67,7 @@ fn field_lines(path: &str) -> Vec<&'static str> {
         "node"
     } else { path };
     let name = |line: &'static str| line.split_once(':').map(|(name, _)| name);
-    REFERENCE.lines().chain(PROGRAM_INPUTS.lines()).filter(|line| {
+    REFERENCE.lines().chain(program_input_lines()).filter(|line| {
         if let Some(kind) = kind_alias {
             if let Some((_, variant)) = name(line).unwrap_or("").split_once(" [type=") {
                 if variant != format!("\"{kind}\"]") { return false; }
@@ -105,7 +110,7 @@ fn unknown_field(path: &str) -> String {
     fn wire_path(name: &str) -> &str { name.split_once(' ').map_or(name, |(path, _)| path) }
     fn leaf(name: &str) -> &str { wire_path(name).rsplit('.').next().unwrap_or(name) }
     fn area(name: &str) -> &str { name.split('.').next().unwrap_or(name) }
-    let mut names: Vec<_> = REFERENCE.lines().chain(PROGRAM_INPUTS.lines())
+    let mut names: Vec<_> = REFERENCE.lines().chain(program_input_lines())
         .filter_map(|line| line.split_once(':').map(|(name, _)| name))
         .filter(|name| name.contains('.')).collect();
     let distance = vork_scene::diagnostics::distance;
@@ -171,7 +176,7 @@ fn serve(topic: Option<&str>, field: Option<&str>, all: bool) -> Result<()> {
         if all {
             write!(out, "{}", help_text(details)).map_err(crate::output::error)?;
             for line in topic_lines(topic) { writeln!(out, "{line}").map_err(crate::output::error)?; }
-            for line in PROGRAM_INPUTS.lines().filter(|line| line.starts_with(&format!("{topic}/"))) {
+            for line in program_input_lines().filter(|line| line.starts_with(&format!("{topic}/"))) {
                 writeln!(out, "{line}").map_err(crate::output::error)?;
             }
             if topic == "std" { write!(out, "{}", help_text(crate::std_command::HELP)).map_err(crate::output::error)?; }
@@ -183,6 +188,18 @@ fn serve(topic: Option<&str>, field: Option<&str>, all: bool) -> Result<()> {
         if !lines.is_empty() {
             for line in lines { writeln!(out, "{line}").map_err(crate::output::error)?; }
             return Ok(());
+        }
+        let hint = match topic {
+            "canvas" => Some("`vork help composition` or `vork help nodes`"),
+            "mask" => Some("`vork help field node.mask`"),
+            "clip" => Some("`vork help field node.clip-path`"),
+            "effect" => Some("`vork help field node.filter` or `vork help compositor`"),
+            "filter" => Some("`vork help field node.filter`"),
+            "blend" => Some("`vork help field node.mix-blend-mode`"),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            return Err(usage(format!("unknown help topic {topic:?}; use {hint}")));
         }
         let error = vork_scene::diagnostics::unknown("help topic", topic, constants::HELP_TOPICS.iter().copied());
         return Err(usage(format!("{error}; use `vork help` for the topic list")));

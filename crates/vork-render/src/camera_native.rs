@@ -2,7 +2,7 @@
 // One field list owns the upload struct and its Slang declaration.
 // Explicit padding aligns the trailing uint4 in both constant-buffer layouts.
 macro_rules! camera_config_fields {
-    ($consumer:ident) => { $consumer! { materials:u32=>uint, material:u32=>uint, samples:u32=>uint, direct:u32=>uint, diffusion:u32=>uint, aovs:u32=>uint, capacity:u32=>uint, words:u32=>uint, ray_shadows:u32=>uint, lit:u32=>uint, screen:u32=>uint, flags:u32=>uint, transparent:u32=>uint, transmittance_offset:u32=>uint, fibre_light_count:u32=>uint, band:u32=>uint, receiver_record_offset:u32=>uint, seed:u32=>uint, transport_parts:u32=>uint, transport_part:u32=>uint, packet_pixels:u32=>uint, packet_first_pixel:u32=>uint, packet_pad1:u32=>uint, packet_pad2:u32=>uint, boundaries:[u32;4]=>uint4 } };
+    ($consumer:ident) => { $consumer! { materials:u32=>uint, material:u32=>uint, samples:u32=>uint, direct:u32=>uint, diffusion:u32=>uint, aovs:u32=>uint, capacity:u32=>uint, words:u32=>uint, ray_shadows:u32=>uint, lit:u32=>uint, screen:u32=>uint, flags:u32=>uint, transparent:u32=>uint, transmittance_offset:u32=>uint, fibre_light_count:u32=>uint, band:u32=>uint, receiver_record_offset:u32=>uint, seed:u32=>uint, transport_parts:u32=>uint, transport_part:u32=>uint, packet_pixels:u32=>uint, packet_first_pixel:u32=>uint, evaluation_first:u32=>uint, evaluation_group_stride:u32=>uint, spatial_lights:u32=>uint, indirect_words:u32=>uint, band_end:u32=>uint, local_lights:u32=>uint, boundaries:[u32;4]=>uint4, packet_core_rows:[u32;4]=>uint4 } };
 }
 #[allow(unused_imports)] // Build-time generator expands the macro locally.
 pub(crate) use camera_config_fields;
@@ -126,11 +126,12 @@ pub fn entry_source(stage:&str)->String {
         "classify"=>"classify_evaluations(gid,lane,false);",
         "prefix"=>"if(all(gid==uint3(0u))) {prefix_evaluations();}",
         "scatter"=>"classify_evaluations(gid,lane,true);",
+        "combine_centroid"=>"shade_pixel<CameraPolicy,NoPrograms,CameraTransmittance,CameraDiffusion,3>(gid);",
         "combine"=>"if(camera_config.screen!=0u && camera_config.lit!=0u) {composite_pixel<CameraPolicy,NoPrograms,CameraTransmittance,3>(gid);} else {shade_pixel<CameraPolicy,NoPrograms,CameraTransmittance,CameraDiffusion,3>(gid);}",
         _=>panic!("unknown camera stage"),
     };
-    let threads=if matches!(stage,"evaluate"|"evaluate_opaque") {"64,1,1"} else {"8,8,1"};
+    let threads=if matches!(stage,"evaluate"|"evaluate_opaque") {"REG_CAMERA_BIN_GROUP_WIDTH,1,1"} else {"8,8,1"};
     let lane=if matches!(stage,"index"|"classify"|"scatter") {",uint lane:SV_GroupIndex"} else {""};
-    let stage=if stage=="evaluate_opaque" {"evaluate"} else {stage};
-    format!("import camera_config;\nimport surface;\nimport decoupled;\n[shader(\"compute\")][numthreads({threads})] void camera_{stage}(uint3 gid:SV_DispatchThreadID{lane}) {{{body}}}\n")
+    let stage=match stage {"evaluate_opaque"=>"evaluate","combine_centroid"=>"combine",_=>stage};
+    format!("import camera_config;\nimport vork_constants;\nimport surface;\nimport decoupled;\n[shader(\"compute\")][numthreads({threads})] void camera_{stage}(uint3 gid:SV_DispatchThreadID{lane}) {{{body}}}\n")
 }

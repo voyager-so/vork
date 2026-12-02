@@ -1,8 +1,11 @@
 import vork_constants;
+#if defined(VORK_METAL) && defined(VORK_STAGED_CAMERA)
+[[vk::binding(34,0)]] StructuredBuffer<uint> vork_table_args : register(t30);
+T metal_path_call<T>(uint slot,T value,StructuredBuffer<uint> resources) { __intrinsic_asm "vork_metal_call($0,$1,$2)"; }
+#endif
 __exported import vork_prelude;
 __exported import vork_visibility;
 __exported import vork_sampling;
-__exported import vork_light_falloff;
 [[vk::binding(0,0)]] ConstantBuffer<Frame> frame : register(b0);
 [[vk::binding(1,0)]] StructuredBuffer<Object> objects : register(t1);
 // Matrices in the WGSL convention (Slang row i = WGSL column i), so mul(v,m) = M*v.

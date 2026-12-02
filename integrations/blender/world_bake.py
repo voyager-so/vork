@@ -28,7 +28,7 @@ def validate(socket, seen=None):
         if inp.enabled: validate(inp, seen)
 
 
-def bake(world, directory, *, width=2048):
+def bake(world, directory, *, width=2048, filename='world-baked.exr', device=None):
     """Render only World radiance; source scene, World and render settings stay intact."""
     import bpy
     from pathlib import Path
@@ -52,7 +52,7 @@ def bake(world, directory, *, width=2048):
         camera.rotation_euler = (math.pi/2, 0, -math.pi/2)
         scene.render.engine = 'CYCLES'
         source = bpy.context.scene
-        scene.cycles.device = source.cycles.device
+        scene.cycles.device = device or source.cycles.device
         scene.cycles.samples = 1; scene.cycles.use_adaptive_sampling = False
         scene.cycles.use_denoising = False
         scene.render.resolution_x = width; scene.render.resolution_y = width//2
@@ -62,14 +62,17 @@ def bake(world, directory, *, width=2048):
         scene.render.use_compositing = False; scene.render.use_sequencer = False
         scene.render.image_settings.file_format = 'OPEN_EXR'
         scene.render.image_settings.color_depth = '32'
-        scene.render.filepath = str(Path(directory).resolve()/'world-baked.exr')
-        bpy.ops.render.render(scene=scene.name, write_still=True)
+        path = Path(directory).resolve()/filename
+        scene.render.filepath = str(path)
+        result = bpy.ops.render.render(scene=scene.name, write_still=True)
+        if 'FINISHED' not in result or not path.is_file():
+            raise UnsupportedWorld(f'World radiance bake did not write {filename}')
     finally:
         bpy.data.objects.remove(camera, do_unlink=True)
         bpy.data.cameras.remove(camera_data)
         bpy.data.scenes.remove(scene)
         bpy.data.worlds.remove(copied_world)
     node = dict(type='light', name='environment', shape='environment', color=[1,1,1], energy=1,
-                material={'program':'std/environment_image', 'inputs':{'image':{'image':{'file':'world-baked.exr','color_space':'Linear Rec.709'}}}})
+                material={'program':'std/environment_image', 'inputs':{'image':{'image':{'file':filename,'color_space':'Linear Rec.709'}}}})
     if materials: node['medium'] = 'world_medium'
     return WorldImport(None, node, 'environment', materials)

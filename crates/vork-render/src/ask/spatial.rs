@@ -71,7 +71,7 @@ impl CpuScene {
             .materials
             .get(material)
             .context("unknown mesh material")?;
-        if material.program == "std/openpbr" {
+        if material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
             return Ok(());
         }
         let (source, origin) =
@@ -166,7 +166,7 @@ impl CpuScene {
                     "not built yet: this answer needs the GPU program writing buffer {buffer:?}"
                 );
             }
-            let geometry = buffers::geometry_v2(&self.buffers, source, &[], 0, None)?;
+            let geometry = buffers::geometry_v2(&self.scene, name, &self.buffers, &[], 0, None)?;
             return Ok(corners(geometry.bounds).map(|p| p.to_array()).to_vec());
         }
         for name in source
@@ -534,11 +534,13 @@ impl CpuScene {
             .transpose()?
             .unwrap_or(-1.);
         let state = crate::camera_program::State {
+            node: pose.nodes[camera].node.name.as_str().into(),
             program,
+            standard_camera: material.program == "std/camera",
             words,
             offset: 0,
             focus,
-            time,
+            time: Some(time),
             evaluated: Default::default(),
         };
         let [width, height] = pose.render.resolution;

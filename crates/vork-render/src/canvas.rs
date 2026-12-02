@@ -15,6 +15,11 @@
 //! same animation plan, so an absent node draws nothing, children included, and a node's tracks run on its
 //! local time. A world (`composition: {space: "3d"}`) is drawn by the 3D renderer at its node's local time and
 //! placed as one picture (`canvas_world`).
+use crate::canvas_draw::Picture;
+use moda_engine::frame::publication::{PictureGraph, PictureHost, PicturePlans};
+use vork_limits::{EXR_FRAME_FIELD, OUTPUT_FRAME_DIGITS};
+use vork_scene::v2::canvas::DrawingRead;
+use moda_engine::external_texture::CaptureTexture;
 use crate::failure::{FailureKind, device, panicked, scene as scene_error, setup};
 use crate::shot::{self, Output, RenderedShot};
 use crate::Renderer;
@@ -52,6 +57,7 @@ impl<T> std::ops::Index<&TextUnit> for TextLevels<T> {
 #[derive(Clone, Default)]
 struct TextTracks {
     pieces: bool,
+    paint_boxes: bool,
     paint_units: [Option<Arc<std::collections::BTreeSet<(TextUnit, usize)>>>; 2],
     glyphs: bool,
 }
@@ -60,7 +66,8 @@ struct TextTracks {
 struct Item {
     name: String,
     visible: bool,
-    text: Option<TextItem>,
+    /// Dense index into the document's text and evaluated spec columns.
+    text: Option<usize>,
     /// How Moda draws the node.
     node: crate::canvas_draw::Node,
 }
@@ -141,6 +148,7 @@ struct TextItem {
     run_of: Arc<Vec<usize>>,
     code_points: usize,
     clip_source: bool,
+    separate_letters: Arc<[bool]>,
     units: Arc<TextLevels<Vec<Vec<usize>>>>,
     /// Per level, the piece each code point belongs to.
     piece_of: Arc<TextLevels<Vec<Option<usize>>>>,
@@ -155,11 +163,15 @@ struct TextItem {
     tracks: TextTracks,
     /// The text laid out: the one layout its box, lines, ink boxes and draws read.
     layout: Arc<Laid>,
-    degraded_paints: Vec<(PaintSource, String)>,
     /// The laid-out box (px): its width and the text's height.
     size: [f64; 2],
 }
 impl TextItem {
+    fn draw_kind(&self, size: [f64; 2]) -> crate::canvas_draw::Kind {
+        let programmed = self.fill.iter().chain(&self.stroke).any(|p| matches!(p, PaintSource::Program(_)));
+        crate::canvas_draw::Kind::Text { size, programmed }
+    }
+
     /// Boundaries follow authored runs and independently keyed paint units.
     fn paint_ranges(&self, stroke: bool) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         let keyed = self.tracks.paint_units[usize::from(stroke)].as_deref();
@@ -238,21 +250,43 @@ enum UnitPaint {
     Css(Arc<crate::animation::style::StyleValue>, f32),
     Numeric([f32;4], f32, bool),
 }
+
+fn blend_unit_paint(rest: &PaintSource, layers: &[UnitPaint], targets: &[Option<PaintSource>], bounds: [f64; 4]) -> Result<PaintSource> {
+    let mut paint = rest.clone();
+    for (layer, target) in layers.iter().zip(targets) {
+        paint = match layer {
+            UnitPaint::Css(_, weight) =>
+                crate::canvas_draw::blend_paint(&paint, target.as_ref().unwrap(), *weight, bounds)?,
+            UnitPaint::Numeric(value, weight, additive) => {
+                let mut color = paint.colour().unwrap_or([0.; 4]);
+                crate::animation::blend(&mut color, value, *weight, *additive, crate::animation::BlendKind::Add);
+                PaintSource::Color(color.map(|c| c.clamp(0., 1.)))
+            }
+        };
+    }
+    Ok(paint)
+}
+
 impl Default for UnitValue {
     fn default() -> Self {
         Self { translation: [0.; 3], rotation: [0., 0., 0., 1.], scale: [1.; 3], opacity: 1., fill: Vec::new(), stroke: Vec::new(), origin: None }
     }
 }
-/// One batch Moda draws: a text node's item, which of the node's batches it is, its spec at an instant and its
-/// model matrix (canvas px, where Moda's frame walk places the node), and the layout it draws.
+/// One batch Moda draws, with its spec, model matrix in canvas pixels, and layout.
 #[derive(Clone)]
 struct Draw {
-    item: usize,
-    sub: usize,
     spec: Arc<moda_text::ops::TextNodeSpec>,
+    bitmap_brush: Option<Arc<BitmapBrushRecipe>>,
     model: [f32; 16],
     layout: Arc<Laid>,
 }
+
+struct BitmapBrushRecipe {
+    size: [f64; 2],
+    paints: Vec<Arc<moda_scene::value::Value>>,
+}
+
+type BitmapBrushRecipes = Vec<(Arc<moda_text::ops::BitmapBrushes>, Arc<BitmapBrushRecipe>)>;
 
 /// A plan can outlive the next evaluated frame. It holds one shared directory of text rows.
 /// Updating an item detaches its directory page and batch vector while earlier plans keep theirs.
@@ -302,7 +336,7 @@ impl std::ops::IndexMut<usize> for TextDrawRows {
 /// A canvas document: its text laid out, its fonts loaded, its tracks compiled.
 pub(crate) struct Document {
     prepared: Arc<Prepared>,
-    styles: RefCell<Vec<Option<StyledItem>>>,
+    styles: RefCell<Vec<Option<Box<StyledItem>>>>,
     warned_evaluation: RefCell<Option<crate::warnings::Checkpoint>>,
     fonts: Fonts,
     /// The tracks' samples, reused from frame to frame.
@@ -329,7 +363,12 @@ pub(crate) struct Document {
     changes: std::cell::Cell<[u64; 5]>,
 }
 /// Visit the sampled paints, including images selected by path, run and glyph tracks.
-fn visit_image_paints(node: &crate::canvas_draw::Node, values: &crate::canvas_draw::Values, mut image: impl FnMut(&str)) {
+fn visit_image_paints(node: &crate::canvas_draw::Node, values: &crate::canvas_draw::Values, draws: &[Draw], mut image: impl FnMut(&str)) {
+    for draw in draws {
+        if let Some(program) = &draw.spec.program {
+            for (src, _) in &program.fixed_fills.images { image(src); }
+        }
+    }
     let mut paint = |value: &moda_scene::value::Value| {
         if value["type"] == "image" && let Some(src) = value["src"].as_str() { image(src); }
     };
@@ -394,11 +433,17 @@ impl SoundPaints {
         if names[slot].is_none() || !samples.changed().is_empty() {
             let mut values = doc.unevaluated(item);
             let mut node = None;
-            doc.evaluate_item(&samples, item, true, true, &mut doc.styles.borrow_mut(),
-                &mut doc.text_specs.borrow_mut(), &mut node, &mut values, &mut Vec::new())?;
+            let mut draws = Vec::new();
+            let mut styles = doc.styles.borrow_mut();
+            let mut specs = doc.text_specs.borrow_mut();
+            let units = doc.evaluate_item(&samples, item, true, &mut styles, &specs, &mut node, &mut values)?;
+            if doc.rest[item].text && !values.transform.scale[..2].contains(&0.) {
+                let style = styles[item].as_deref().filter(|_| node.is_some());
+                doc.prepare_text(item, units, style, &mut node, &mut specs, &mut values, &mut draws)?;
+            }
             let mut movies = BTreeSet::new();
             let node = node.as_deref().unwrap_or(&doc.items[item].node);
-            visit_image_paints(node, &values, |name| { movies.insert(name.to_owned()); });
+            visit_image_paints(node, &values, &draws, |name| { movies.insert(name.to_owned()); });
             names[slot] = Some(movies);
         }
         Ok(end)
@@ -422,6 +467,9 @@ pub(crate) struct BoundsBatch {
 impl MeasuredBounds {
     fn answer(&self, doc: &Document, item: usize, read: &str) -> Result<serde_json::Value> {
         if let Some(effect) = self.effect[item] {
+            if doc.worlds.iter().any(|part| part.item == effect && part.is_group()) {
+                bail!("ask: {read} of {:?} depends on the compositor on {:?}; its output has no per-node bounds", doc.items[item].name, doc.items[effect].name);
+            }
             bail!("ask: bounds depend on mask, clip or filter on {:?}; remove it to measure the geometry", doc.items[effect].name);
         }
         let Some([x, y, right, bottom]) = self.boxes[item] else {
@@ -450,12 +498,14 @@ pub(crate) struct Prepared {
     /// (`images.X.time`): every frame carries their instants (`Frame::images`).
     graph_images: Vec<(String, Option<vork_time::Clock>)>,
     paints: Arc<crate::canvas_program::Paints>,
+    paint_spaces: Vec<v2::WorkingColorSpace>,
     images: v2::Table<v2::Image>,
     base: PathBuf,
     font_lists: Vec<Vec<PathBuf>>,
     /// What a restyling track starts from, for each item one names (`restyled_field`); `None` for every other
     /// item. By item.
     authored: Vec<Option<Box<Authored>>>,
+    texts: Vec<TextItem>,
     items: Vec<Item>,
     /// Each item's rest values, by item.
     rest: Vec<Rest>,
@@ -465,8 +515,8 @@ pub(crate) struct Prepared {
     plan: crate::animation::Plan,
     /// The output page Moda draws on: its size, the viewBox placement and the background.
     page: crate::canvas_draw::Page,
-    /// The worlds in the canvas: each one's item and its scene, drawn at `size` px.
-    worlds: Vec<WorldPart>,
+    /// The composited groups and worlds drawn as pictures in this canvas.
+    worlds: Vec<PicturePart>,
     /// Each track's kind, by flat track index (every track of a canvas is authored, so that is `Plan::sampled`
     /// order); `None` for a control track (a layer's weight).
     kinds: Vec<Option<ChangeKind>>,
@@ -481,14 +531,37 @@ pub(crate) struct Prepared {
     /// The tracks of the page's background: the tracks that target no item and still draw.
     page_tracks: Vec<u32>,
 }
+impl Prepared {
+    fn evaluation_text<'a>(&'a self, i: usize, specs: &'a mut [Option<TextSpecs>]) -> Option<(&'a TextItem, &'a mut Option<TextSpecs>)> {
+        let slot = self.items[i].text?;
+        Some((&self.texts[slot], &mut specs[slot]))
+    }
+
+    fn text_item(&self, item: &Item) -> Option<&TextItem> {
+        item.text.map(|slot| &self.texts[slot])
+    }
+}
 impl std::ops::Deref for Document {
     type Target = Prepared;
     fn deref(&self) -> &Prepared { &self.prepared }
 }
-/// A world inside the canvas.
-pub(crate) struct WorldPart {
+/// A node's child scene and the item that places its picture in the parent.
+struct PicturePart {
     item: usize,
-    pub scene: Scene,
+    source: PictureSource,
+}
+enum PictureSource {
+    Group(v2::Composition),
+    World(Scene),
+}
+impl PicturePart {
+    fn group_working(&self) -> Option<v2::WorkingColorSpace> {
+        match &self.source {
+            PictureSource::Group(group) => Some(group.working_space()),
+            PictureSource::World(_) => None,
+        }
+    }
+    fn is_group(&self) -> bool { matches!(self.source, PictureSource::Group(_)) }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StyleField {
@@ -557,12 +630,15 @@ struct StyledItem {
 }
 #[derive(Clone)]
 struct TextSpecs {
+    layout: Arc<Laid>,
+    size: [f64; 2],
     paint_revisions: TextPaintRevisions,
     revision: u64,
     content_revision: u64,
     style_revision: Option<u64>,
     units: UnitValues,
     specs: Vec<Arc<moda_text::ops::TextNodeSpec>>,
+    bitmap_brushes: BitmapBrushRecipes,
     composition: Vec<crate::canvas_draw::TextPart>,
     clip: Option<Arc<moda_text::ops::TextNodeSpec>>,
 }
@@ -582,12 +658,26 @@ struct Layouts {
 }
 /// One instant of a canvas, as asked for. Its values are the document's evaluated table (`Evaluated`), which
 /// stands at this instant until the next frame is evaluated.
+struct PublishedGroups {
+    captures: Vec<moda_engine::external_texture::SharedCapture>,
+    errors: wgpu::Buffer,
+    paints: Option<FramePaintErrors>,
+}
+
+impl PublishedGroups {
+    fn enter(&self) -> Vec<moda_engine::external_texture::CaptureTexture> {
+        self.captures.iter().map(|capture| capture.enter()).collect()
+    }
+}
+
 struct Frame {
+    groups: Option<PublishedGroups>,
     paint_words: Arc<[u32]>,
+    paint_images: Arc<crate::canvas_images::FrameImages>,
     /// The instant asked for, exactly: an authored view's `ctx.time`, and what its animated inputs are sampled
     /// at, so a view's keys fall on the same side of a boundary as the canvas's own.
     request: vork_time::Request,
-    /// World clocks advance even when their surrounding canvas is unchanged.
+    /// Each picture reads its node's local clock even when its parent is unchanged.
     worlds: Vec<Option<vork_time::Request>>,
     /// The instant each image of the canvas's image graph shows (`Document::graph_images`): scene time, or the
     /// image's own fixed or keyed time.
@@ -599,12 +689,17 @@ struct FrameState {
     background: Paint,
     nodes: Vec<Option<Arc<crate::canvas_draw::Node>>>,
     values: Vec<crate::canvas_draw::Values>,
-    /// Each item's text batches, in the order it draws them (`Draw::sub`); empty for an item that draws none.
+    /// Each item's text batches in draw order, with an empty row for an item that draws none.
     draws: TextDrawRows,
     /// Which nodes draw at all: visible, present on their clocks, and so is every ancestor.
     shown: Vec<bool>,
-    /// Of those, the ones no zero scale at or above them collapses: a text node's batches are built only then.
+    /// Items named as sources, omitted from their storage parent's children.
+    referenced: Vec<bool>,
+    /// Items with a live painted or referenced occurrence.
     drawing: Vec<bool>,
+    /// Painted items that can request their own movie or sequence publication.
+    media_reads: Vec<bool>,
+    scopes: Arc<[ScopeInputs]>,
 }
 impl FrameState {
     /// Every text batch, in item order.
@@ -728,7 +823,7 @@ fn paint(here: &str, value: &str) -> Result<Paint> {
 /// A paint as the CSS colour Moda reads, quantised to 8 bits a channel.
 fn css(paint: [f32; 4]) -> String {
     let [r, g, b, a] = paint.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
-    format!("rgba({r}, {g}, {b}, {})", f32::from(a) / 255.)
+    format!("rgba({r}, {g}, {b}, {})", f64::from(a) / 255.)
 }
 fn quantised(paint: Paint) -> Option<[u8; 4]> {
     paint.filter(|p| p[3] > 0.).map(|p| p.map(|c| (c.clamp(0., 1.) * 255.).round() as u8))
@@ -738,7 +833,7 @@ fn quantised(paint: Paint) -> Option<[u8; 4]> {
 /// paragraph; each stretch of one run a span with the node's CSS properties and the run's own. When tracks
 /// address the node's glyphs, every letter is its own glyph: ligatures are off (`liga`, `clig`, `dlig` and
 /// `hlig` 0, after the authored features), so a ligature spanning addressed glyphs draws as its letters.
-fn html(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: bool) -> Result<String> {
+fn html(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: &[bool]) -> Result<String> {
     Ok(text_markup(kind, family, separate_letters, false)?.0)
 }
 /// What lays a text node out, and its runs' colours.
@@ -750,7 +845,7 @@ struct TextHtml {
     /// The paints: each run's colour as Moda draws that `color`, then the empty line's (the node's own).
     colors: Vec<[f32; 4]>,
 }
-fn text_html(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: bool) -> Result<TextHtml> {
+fn text_html(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: &[bool]) -> Result<TextHtml> {
     let (layout, colors) = text_markup(kind, family, separate_letters, true)?;
     Ok(TextHtml { layout, colors })
 }
@@ -772,11 +867,11 @@ fn text_colors(kind: &NodeKind) -> Result<Vec<[f32; 4]>> {
 }
 /// A text node's HTML and its runs' colours. `named`: each run names its paint (the layout's HTML); else each
 /// run's `color` is its flat fill (the HTML as drawn, which the degraded tier rasters).
-fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: bool, named: bool) -> Result<(String, Vec<[f32; 4]>)> {
+fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> String, separate_letters: &[bool], named: bool) -> Result<(String, Vec<[f32; 4]>)> {
     let NodeKind::Text { content, font_size, font_weight, font_style, font_variation_settings, font_feature_settings, letter_spacing,
         line_height, text_align, direction, white_space, fill, .. } = kind else { unreachable!() };
     let runs = content.runs();
-    let style = |run: &v2::Run, paint: Option<usize>| -> Result<(String, String)> {
+    let style = |index: usize, run: &v2::Run, paint: Option<usize>| -> Result<(String, String)> {
         let mut style = format!("font-family: '{}'; font-size: {}px; font-weight: {}; font-style: {}; letter-spacing: {}px", family(run.font.as_ref()),
             run.font_size.unwrap_or(*font_size), run.font_weight.unwrap_or(*font_weight).value(),
             match run.font_style.unwrap_or(*font_style) { v2::FontStyle::Normal => "normal", v2::FontStyle::Italic => "italic", v2::FontStyle::Oblique => "oblique" },
@@ -789,7 +884,7 @@ fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> Strin
         let features = run.font_feature_settings.as_ref().unwrap_or(font_feature_settings);
         if variations != "normal" { style.push_str(&format!("; font-variation-settings: {variations}")); }
         const NO_LIGATURES: &str = "\"liga\" 0, \"clig\" 0, \"dlig\" 0, \"hlig\" 0";
-        match (features != "normal", separate_letters) {
+        match (features != "normal", separate_letters.get(index) == Some(&true)) {
             (true, true) => style.push_str(&format!("; font-feature-settings: {features}, {NO_LIGATURES}")),
             (true, false) => style.push_str(&format!("; font-feature-settings: {features}")),
             (false, true) => style.push_str(&format!("; font-feature-settings: {NO_LIGATURES}")),
@@ -804,7 +899,7 @@ fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> Strin
     };
     // Each run's style and colour as drawn, then the empty line's (the node's own).
     let styled = runs.iter().chain([&v2::Run::default()]).enumerate()
-        .map(|(paint, run)| style(run, named.then_some(paint))).collect::<Result<Vec<_>>>()?;
+        .map(|(paint, run)| style(paint, run, named.then_some(paint))).collect::<Result<Vec<_>>>()?;
     let colors: Vec<[f32; 4]> = styled.iter().map(|(_, fill)| moda_text::vector::run_color(fill)).collect();
     let styles: Vec<String> = styled.into_iter().map(|(style, _)| style).collect();
     let span = |run: usize, text: &str| format!("<span style=\"{}\">{}</span>", styles[run], vork_std::moda::escape_html(text));
@@ -812,6 +907,10 @@ fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> Strin
     let laid = v2::laid_out_runs(content, *white_space);
     let html = laid.split(|(c, _)| *c == '\n')
         .map(|line| {
+            if line.is_empty() {
+                // The paragraph supplies the font metrics when there are no runs.
+                return format!("<p style=\"{block}; {}\"></p>", styles[runs.len()]);
+            }
             let mut spans = String::new();
             let mut start = 0;
             while start < line.len() {
@@ -819,10 +918,6 @@ fn text_markup(kind: &NodeKind, family: &dyn Fn(Option<&v2::FontFiles>) -> Strin
                 let end = line[start..].iter().position(|(_, r)| *r != run).map_or(line.len(), |n| start + n);
                 spans.push_str(&span(run, &line[start..end].iter().map(|(c, _)| *c).collect::<String>()));
                 start = end;
-            }
-            if line.is_empty() {
-                // An empty line keeps the height of the node's text.
-                spans = format!("<span style=\"{}\"></span>", styles[runs.len()]);
             }
             format!("<p style=\"{block}\">{spans}</p>")
         })
@@ -847,25 +942,44 @@ fn line_code_points(layout: &[Vec<usize>], plain: &[char]) -> Vec<Vec<usize>> {
     if let Some(last) = lines.last_mut() { last.extend((next..plain.len()).filter(|&i| plain[i] != '\n')); }
     lines
 }
-fn union(a: Option<[f64; 4]>, b: [f64; 4]) -> [f64; 4] {
+fn text_binding(source: &PaintSource, context: &moda_text::ops::TextProgram) -> Option<moda_scene::paint::PathProgram> {
+    match source { PaintSource::Program(b) => Some(moda_scene::paint::PathProgram { clock: context.clock, site: context.site, ..*b }), _ => None }
+}
+
+pub(super) fn union(a: Option<[f64; 4]>, b: [f64; 4]) -> [f64; 4] {
     match a { None => b, Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }
+}
+
+fn separate_text_runs(kind: &NodeKind, tracks: &TextTracks, media: &crate::canvas_draw::Media) -> Arc<[bool]> {
+    if !tracks.glyphs && media.paints.separate_glyphs.is_empty() { return Arc::default(); }
+    let NodeKind::Text { fill, stroke, stroke_width, content, .. } = kind else { return Arc::default() };
+    let indexed = |p: &v2::Paint| matches!(p, v2::Paint::Material(m) if media.paints.separate_glyphs.contains(&m.material));
+    // Existing glyph tracks address the node in its unligated layout.
+    let runs = content.runs();
+    let mut separate = vec![tracks.glyphs; runs.len()];
+    for (flag, run) in separate.iter_mut().zip(runs.iter()) {
+        *flag |= indexed(run.fill.as_ref().unwrap_or(fill))
+            || (*stroke_width > 0. && indexed(run.stroke.as_ref().unwrap_or(stroke)));
+    }
+    separate.into()
 }
 
 fn build_text(
     node: &v2::Node, images: &v2::Table<v2::Image>, base: &Path,
     lists: &[Vec<PathBuf>], fonts: &Fonts,
-    tracks: TextTracks,
+    tracks: TextTracks, shaping: Option<Arc<[bool]>>,
     styles: &StyleFields, media: &crate::canvas_draw::Media,
 ) -> Result<Option<TextItem>> {
     v2::Scene::validate_text(node, images)?;
     let files = |font: &v2::FontFiles| -> Vec<PathBuf> {font.files().iter().map(|file|base.join(file)).collect()};
     Ok(match &node.kind {
-                NodeKind::Text { font, content, width, white_space, stroke_width, fill, .. } => {
+                NodeKind::Text { font, content, width, white_space, stroke_width, .. } => {
+                    let separate_letters = shaping.unwrap_or_else(|| separate_text_runs(&node.kind, &tracks, media));
                     let family = |run_font: Option<&v2::FontFiles>| {
                         let list = files(run_font.unwrap_or(font));
                         vork_std::moda::family(lists.iter().position(|l| *l == list).expect("collected font list"))
                     };
-                    let TextHtml { layout: layout_html, colors } = text_html(&node.kind, &family, tracks.glyphs)?;
+                    let TextHtml { layout: layout_html, colors } = text_html(&node.kind, &family, &separate_letters)?;
                     let layout_html: Arc<str> = layout_html.into();
                     let here = format!("node {:?}", node.name);
                     let laid = v2::laid_out_runs(content, *white_space);
@@ -879,18 +993,20 @@ fn build_text(
                     spec.run_colors = Arc::new(colors);
                     // The degraded tier lays out and rasters the HTML as drawn, colours and all: it is made only for
                     // text that tier draws, and there the spec holds it.
-                    let drawn = || self::html(&node.kind, &family, tracks.glyphs);
-                    let accepted = fonts.lay_out(&spec, layout_html, &here, &drawn)?;
+                    let drawn = || self::html(&node.kind, &family, &separate_letters);
+                    let accepted = fonts.lay_out(&spec, layout_html.clone(), &here, &drawn)?;
                     let is_degraded = accepted.vector.is_none();
                     if is_degraded { spec.html = drawn()?.into(); }
                     // Without a width the box is the widest line, so text-align places lines within it.
                     if width.is_none() { spec.width = Some(accepted.width); }
                     let plain: Vec<char> = plain_text.chars().collect();
+                    let boundaries: Vec<_> = plain_text.char_indices().map(|(i, _)| i).chain([plain_text.len()]).collect();
                     let units = TextLevels(LEVELS.map(|unit| {
                         if unit == TextUnit::Lines { return line_code_points(&accepted.lines, &plain); }
                         v2::unit_ranges(&plain_text, unit).into_iter().map(|range| {
-                            let start = plain_text[..range.start].chars().count();
-                            (start..start + plain_text[range].chars().count()).collect::<Vec<_>>()
+                            let start = boundaries.binary_search(&range.start).expect("unit start");
+                            let end = boundaries.binary_search(&range.end).expect("unit end");
+                            (start..end).collect::<Vec<_>>()
                         }).collect()
                     }));
                     let piece_of = TextLevels(LEVELS.map(|unit| {
@@ -905,41 +1021,12 @@ fn build_text(
                     // The box Moda's frame walk bounds the node by: its width, and the text's height.
                     let size = [spec.width.unwrap_or(0.), height];
                     let (fills, strokes) = text_paints(node, images, base, styles, media, size, &run_of)?;
-                    // A paint as `text_paints` resolves it, for the degraded tier's coverage below.
-                    let bounds = Some([0., 0., size[0], size[1]]);
-                    let resolve = |field: StyleField, value:Option<&v2::Paint>, node_value:&v2::Paint| -> Result<PaintSource> {
-                        if value.is_none() {
-                            if let Some(crate::animation::style::StyleValue::Paint(paint))=styles.get(field).map(|v|v.as_ref()) {
-                                return crate::canvas_draw::resolve_animated_paint(images,base,bounds.unwrap(),paint,media);
-                            }
-                        }
-                        crate::canvas_draw::resolve_paint(images,base,value.unwrap_or(node_value),bounds,&format!("{here}: {}", field.name()),media)
-                    };
-                    let mut degraded_paints = Vec::new();
-                    if is_degraded && fills.iter().any(|p| matches!(p, PaintSource::Moda(_))) {
-                        for source in &fills {
-                            if matches!(source, PaintSource::None) || degraded_paints.iter().any(|(p, _)| p == source) { continue; }
-                            let mut coverage = node.kind.clone();
-                            if let NodeKind::Text { content, fill: coverage_fill, .. } = &mut coverage {
-                                let selected = |value: Option<&v2::Paint>| -> Result<v2::Paint> {
-                                    Ok(if resolve(StyleField::Fill,value,fill)? == *source {
-                                        v2::Paint::Css("white".into())
-                                    } else { v2::Paint::NONE })
-                                };
-                                if let v2::Content::Runs(runs) = content {
-                                    for run in runs { run.fill = Some(selected(run.fill.as_ref())?); }
-                                }
-                                *coverage_fill = selected(None)?;
-                            }
-                            degraded_paints.push((source.clone(), self::html(&coverage, &family, false)?));
-                        }
-                    }
                     let pieces_keyed = tracks.pieces;
                     if is_degraded {
                         ensure!(!pieces_keyed, "{here}: glyph, word and line tracks on right-to-left or complex-script text are not built yet");
                         ensure!(strokes.iter().all(|s| matches!(s, PaintSource::None)), "{here}: stroke on right-to-left or complex-script text is not built yet");
                     }
-                    let (boxes, centre) = if pieces_keyed && !is_degraded {
+                    let (boxes, centre) = if (pieces_keyed || tracks.paint_boxes || fills.iter().chain(strokes.iter()).any(|p| matches!(p, PaintSource::Program(_)))) && !is_degraded {
                         let cp_boxes = accepted.vector.as_ref().map_or_else(Vec::new, |vector| vector.code_point_boxes(plain.len()));
                         let boxes = TextLevels(LEVELS.map(|unit| units[&unit].iter().map(|cps|
                             cps.iter().filter_map(|&cp| cp_boxes[cp]).fold(None, |a, b| Some(union(a, b)))
@@ -950,8 +1037,8 @@ fn build_text(
                         (TextLevels(Default::default()), DVec2::ZERO)
                     };
                     Some(TextItem {
-                        spec, run_of: Arc::new(run_of), code_points: plain.len(), clip_source: false, units: Arc::new(units), piece_of: Arc::new(piece_of), boxes: Arc::new(boxes), centre, fill: fills, stroke: strokes, stroke_width: f64::from(*stroke_width),
-                        tracks, layout: accepted, degraded_paints, size,
+                        spec, run_of: Arc::new(run_of), code_points: plain.len(), clip_source: false, separate_letters, units: Arc::new(units), piece_of: Arc::new(piece_of), boxes: Arc::new(boxes), centre, fill: fills, stroke: strokes, stroke_width: f64::from(*stroke_width),
+                        tracks, layout: accepted, size,
                     })
                 }
                 NodeKind::Node {} | NodeKind::Path { .. } => None,
@@ -976,13 +1063,30 @@ fn text_paints(node: &v2::Node, images: &v2::Table<v2::Image>, base: &Path,
         }
         crate::canvas_draw::resolve_paint(images,base,value.unwrap_or(node_value),bounds,&format!("{here}: {}", field.name()),media)
     };
-    let paints = |field: StyleField, node_value: &v2::Paint, run_value: &dyn Fn(&v2::Run) -> Option<v2::Paint>| -> Result<Vec<PaintSource>> {
-        let per_run = runs.iter().map(|run| resolve(field,run_value(run).as_ref(),node_value)).collect::<Result<Vec<_>>>()?;
-        resolve(field,None,node_value)?;
-        Ok(run_of.iter().map(|&run|per_run[run].clone()).collect())
+    let paints = |field: StyleField, node_value: &v2::Paint,
+        run_value: for<'a> fn(&'a v2::Run) -> Option<&'a v2::Paint>| -> Result<Vec<PaintSource>> {
+        let default = resolve(field, None, node_value)?;
+        let mut css_paints = HashMap::new();
+        if let v2::Paint::Css(css) = node_value {
+            if styles.get(field).is_none() { css_paints.insert(css, default.clone()); }
+        }
+        let per_run = runs.iter().map(|run| {
+            match run_value(run) {
+                None => Ok(default.clone()),
+                Some(value @ v2::Paint::Css(css)) => match css_paints.entry(css) {
+                    std::collections::hash_map::Entry::Occupied(paint) => Ok(paint.get().clone()),
+                    std::collections::hash_map::Entry::Vacant(slot) =>
+                        Ok(slot.insert(resolve(field, Some(value), node_value)?).clone()),
+                },
+                value => resolve(field, value, node_value),
+            }
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(run_of.iter().map(|&run| per_run[run].clone()).collect())
     };
-    let fills = paints(StyleField::Fill, fill, &|run| run.fill.clone())?;
-    let strokes = if *stroke_width > 0. { paints(StyleField::Stroke, stroke, &|run| run.stroke.clone())? } else { vec![PaintSource::None; run_of.len()] };
+    let fills = paints(StyleField::Fill, fill, |run| run.fill.as_ref())?;
+    let strokes = if *stroke_width > 0. {
+        paints(StyleField::Stroke, stroke, |run| run.stroke.as_ref())?
+    } else { vec![PaintSource::None; run_of.len()] };
     Ok((fills, strokes))
 }
 
@@ -1000,116 +1104,24 @@ fn repainted_text(node: &v2::Node, kept: &TextItem, images: &v2::Table<v2::Image
     Ok(TextItem {
         spec, fill, stroke,
         run_of: kept.run_of.clone(), units: kept.units.clone(), piece_of: kept.piece_of.clone(), boxes: kept.boxes.clone(), layout: kept.layout.clone(),
-        code_points: kept.code_points, clip_source: kept.clip_source, centre: kept.centre, stroke_width: kept.stroke_width,
-        tracks: kept.tracks.clone(), degraded_paints: kept.degraded_paints.clone(), size: kept.size,
+        separate_letters: kept.separate_letters.clone(), code_points: kept.code_points, clip_source: kept.clip_source, centre: kept.centre, stroke_width: kept.stroke_width,
+        tracks: kept.tracks.clone(), size: kept.size,
     })
 }
 
-fn canvas_tracks(scene: &Scene) -> Result<Vec<(&v2::Track, TrackTarget)>> {
-    let mut tracks = Vec::new();
-    for (layer, targets) in scene.animation.iter().zip(scene.track_targets()?) {
-        tracks.extend(layer.tracks.iter().flatten().zip(targets));
-    }
-    for owned in scene.node_owned_layers()? {
-        tracks.extend(owned.layer.tracks.iter().flatten().zip(owned.targets));
-    }
-    Ok(tracks)
-}
-
-/// A canvas scene's font lists, one family each: every selected text node's and run's, authored or keyed.
-fn font_lists(scene: &Scene, base: &Path, tracks: &[(&v2::Track, TrackTarget)],
-              includes: &impl Fn(&str) -> bool) -> Result<Vec<Vec<PathBuf>>> {
-    fn insert(lists: &mut Vec<Vec<PathBuf>>, base: &Path, font: &v2::FontFiles) {
-        let list: Vec<_> = font.files().iter().map(|file| base.join(file)).collect();
-        if !lists.contains(&list) { lists.push(list); }
-    }
-    fn collect(nodes: &[v2::Node], base: &Path, includes: &impl Fn(&str) -> bool, lists: &mut Vec<Vec<PathBuf>>) {
-        for node in nodes {
-            if let NodeKind::Text { font, content, .. } = &node.kind
-                && includes(&node.name)
-            {
-                insert(lists, base, font);
-                for run in content.runs().iter() {
-                    if let Some(font) = &run.font { insert(lists, base, font); }
-                }
-            }
-            collect(&node.children, base, includes, lists);
-        }
-    }
-    let mut lists = Vec::new();
-    collect(&scene.nodes, base, includes, &mut lists);
-    for (track, target) in tracks {
-        if let (TrackTarget::Node { node, property: v2::NodeProperty::Style(property) }, v2::Values::Inline(values)) =
-            (target, &track.values)
-            && includes(node)
-        {
-            match property.name() {
-                "font" => for value in values {
-                    insert(&mut lists, base, &serde_json::from_value(value.clone())?);
-                },
-                "content" => for value in values {
-                    let content: v2::Content = serde_json::from_value(value.clone())?;
-                    for run in content.runs().iter() {
-                        if let Some(font) = &run.font { insert(&mut lists, base, font); }
-                    }
-                },
-                _ => {}
-            }
-        }
-    }
-    Ok(lists)
-}
-
 /// The files a canvas reads that the scene's other sources do not list: its font files and the files of the
-/// images its paints name, authored or keyed. A self-contained movie has one pinned file. A session declines a frame sequence or
-/// rendered image, or tracks that do not resolve, so it reads those inputs again
-/// for every render. An image no paint names is not read and is not a source.
-pub(crate) fn sources(scene: &Scene, base: &Path, files: &mut BTreeSet<PathBuf>, optional_stills: &mut BTreeSet<PathBuf>, for_export: bool, opened: &crate::footage::Opened) -> bool {
+/// images its paints name, authored or keyed. Record a numbered pattern as a dependency on the
+/// sequence reader. Its observation supplies the ordered members and their rate.
+pub(crate) fn sources(scene: &Scene, base: &Path, inputs: &mut crate::InputSources, opened: &crate::footage::Opened) -> bool {
     let mut complete = true;
-    // Nodes inside nested worlds' canvases are read too: more files than this document's own, never fewer.
-    match canvas_tracks(scene).and_then(|tracks| font_lists(scene, base, &tracks, &|_| true)) {
-        Ok(lists) => files.extend(lists.into_iter().flatten()),
-        Err(_) => complete = false,
-    }
-    let mut painted: BTreeSet<&str> = BTreeSet::new();
-    fn authored<'a>(nodes: &'a [v2::Node], painted: &mut BTreeSet<&'a str>) {
-        for node in nodes {
-            let paints: Vec<&v2::Paint> = match &node.kind {
-                NodeKind::Path { fill, stroke, .. } => vec![fill, stroke],
-                NodeKind::Text { fill, stroke, content, .. } => {
-                    let mut paints = vec![fill, stroke];
-                    if let v2::Content::Runs(runs) = content {
-                        paints.extend(runs.iter().flat_map(|run| run.fill.iter().chain(&run.stroke)));
-                    }
-                    paints
-                }
-                _ => Vec::new(),
-            };
-            for paint in paints {
-                if let v2::Paint::Image(binding) = paint { painted.insert(&binding.image); }
-            }
-            authored(&node.children, painted);
-        }
-    }
-    authored(&scene.nodes, &mut painted);
-    // A keyed paint or keyed text content names its image inside a track value: every `image` name in any
-    // track value counts, which lists more than the paints' own and never fewer.
-    fn keyed<'a>(value: &'a serde_json::Value, painted: &mut BTreeSet<&'a str>) {
-        match value {
-            serde_json::Value::Object(fields) => {
-                if let Some(name) = fields.get("image").and_then(serde_json::Value::as_str) { painted.insert(name); }
-                for value in fields.values() { keyed(value, painted); }
-            }
-            serde_json::Value::Array(values) => for value in values { keyed(value, painted); },
+    let reads = scene.paint_reads();
+    complete &= reads.check().is_ok();
+    let mut painted = BTreeSet::new();
+    for read in reads.all() {
+        match &read.input {
+            v2::PaintInput::Font(font) => inputs.paths.extend(font.files().iter().map(|file| base.join(file))),
+            v2::PaintInput::Image(name) | v2::PaintInput::MaterialImage { image: name, .. } => { painted.insert(name); }
             _ => {}
-        }
-    }
-    let owned = scene.node_owned_layers();
-    if owned.is_err() { complete = false; }
-    let owned = owned.unwrap_or_default();
-    for tracks in scene.animation.iter().map(|layer| &layer.tracks).chain(owned.iter().map(|owned| &owned.layer.tracks)) {
-        for track in tracks.iter().flatten() {
-            if let v2::Values::Inline(values) = &track.values { for value in values { keyed(value, &mut painted); } }
         }
     }
     for name in painted {
@@ -1118,20 +1130,15 @@ pub(crate) fn sources(scene: &Scene, base: &Path, files: &mut BTreeSet<PathBuf>,
         if image.render.is_some() { complete = false; }
         let Some(file) = image.file.as_deref() else { continue };
         let path = base.join(file);
-        if !for_export && crate::footage::is_sequence(&path) {
-            complete = false;
-        } else if crate::footage::is_sequence(&path) {
-            match crate::footage::sequence(&path) {
-                Ok(sequence) => files.extend(sequence),
-                Err(_) => complete = false,
-            }
+        if crate::footage::is_sequence(&path) {
+            inputs.painted_sequences.insert(path);
         } else {
             if crate::footage::is_media(&path) {
                 if opened.revision(&path).is_err() { complete = false; }
             } else {
-                optional_stills.insert(path.clone());
+                inputs.optional_stills.insert(path.clone());
             }
-            files.insert(path);
+            inputs.paths.insert(path);
         }
     }
     complete
@@ -1165,14 +1172,39 @@ impl Document {
         let whole = scene;
         let outer = scene.without_compositions()?;
         let scene: &Scene = &outer;
-        let tracks = canvas_tracks(scene)?;
-        let lists = font_lists(scene, base, &tracks, &includes)?;
+        let tracks = scene.resolved_tracks()?;
+        let reads = scene.paint_reads();
+        reads.check()?;
+        let mut lists = Vec::new();
+        let mut font_references = BTreeMap::new();
+        for read in reads.all().iter().filter(|read| includes(&read.node)) {
+            let v2::PaintInput::Font(font) = &read.input else { continue };
+            let field = match (read.target.is_some(), read.role == v2::PaintRole::RunFont) {
+                (false, false) => "font",
+                (false, true) => "content.font",
+                (true, false) => "animation.font",
+                (true, true) => "animation.content.font",
+            };
+            let list: Vec<_> = font.files().iter().map(|file| {
+                let path = base.join(file);
+                font_references.entry(path.clone()).or_insert((file, &read.node, field));
+                path
+            }).collect();
+            if !lists.contains(&list) { lists.push(list); }
+        }
         let fonts = if let Some((old, _)) = previous.filter(|(old, _)| old.font_lists == lists && old.fonts.host.uses_current_font_inputs()) {
             old.fonts.clone()
         } else {
             let faces = vork_std::moda::read(&lists, |path| {
                 let source = opened.files.source(path);
-                let bytes = source.read();
+                let fix = "restore a readable .ttf or .otf file or correct its path";
+                let bytes = source.read().map_err(|error| crate::source_error(error.into(),
+                    || {
+                        let (file, node, field) = &font_references[path];
+                        let reference = v2::diagnostics::file_reference(&format!("node {node:?}.{field}"), file, &source.name);
+                        format!("{reference}: {fix}")
+                    },
+                    |error| error.context(format!("font {}: {fix}", source.name.display()))));
                 (source.name, bytes)
             })?;
             let host = Arc::new(vork_std::moda::host(&faces)?);
@@ -1188,11 +1220,13 @@ impl Document {
                 let keyed = fields.paint_units[usize::from(*property == UnitProperty::Stroke)].get_or_insert_with(Default::default);
                 Arc::make_mut(keyed).insert((*unit, *index));
             }
-            fields.glyphs |= *unit == TextUnit::Glyphs;
+            if *unit == TextUnit::Glyphs {
+                fields.glyphs = true;
+            }
 
         }
         let previous_media = previous.map(|(doc, files)| (doc.media.borrow(), files));
-        let mut media = crate::canvas_draw::Media::with_readers(scene, base, wanted, opened,
+        let (mut media, materials) = crate::canvas_draw::Media::with_readers(scene, base, wanted, opened,
             previous_media.as_ref().map(|(readers, files)| (&**readers, *files)))?;
         // The scene's nodes in paint order, each where the scene holds it, with its parent's item: a walk with
         // its own stack, so the tree's depth costs no call stack.
@@ -1210,23 +1244,18 @@ impl Document {
         }
         let mut plan = crate::animation::Plan::compile_in(scene, base, None, opened)?;
         plan.mark_canvas_nodes(&mut flat)?;
-        let mut materials = BTreeSet::new();
-        for SceneNode { node, .. } in &flat {
-            if includes(&node.name) && let NodeKind::Path { fill, stroke, .. } = &node.kind {
-                for p in [fill, stroke] {
-                    if let v2::Paint::Material(p) = p { materials.insert(p.material.clone()); }
-                }
-            }
-        }
-        for (track, target) in &tracks {
-            if let TrackTarget::Node { node, property: v2::NodeProperty::Fill | v2::NodeProperty::Stroke } = target
-                && includes(node) && let v2::Values::Inline(values) = &track.values {
-                materials.extend(values.iter().filter_map(|v| v.get("material")?.as_str().map(str::to_owned)));
+        for read in reads.all() {
+            if matches!(read.input, v2::PaintInput::Material(_)) && read.target.is_some()
+                && matches!(read.role, v2::PaintRole::Fill | v2::PaintRole::Stroke) && includes(&read.node) {
+                keyed.entry(&read.node).or_default().paint_boxes = true;
             }
         }
         let paints = Arc::new(crate::canvas_program::Paints::install(scene, base, materials, &mut plan)?);
+        media.bind_materials(scene,base,opened,&paints.image_names)?;
         media.paints = paints.clone();
         let mut items = Vec::with_capacity(flat.len());
+        let mut texts = Vec::new();
+        let mut path_count = 0;
         // The fields each node's tracks restyle.
         let mut restyled: HashMap<&str, Vec<StyleField>> = HashMap::new();
         for (node, field) in tracks.iter().filter_map(|(_, target)| restyled_field(target)) {
@@ -1237,15 +1266,17 @@ impl Document {
         let mut references = Vec::with_capacity(flat.len());
         let mut worlds = Vec::new();
         let mut rest: Vec<Rest> = Vec::with_capacity(flat.len());
+        let mut paths = crate::canvas_draw::Paths::default();
         for &SceneNode { node, parent } in &flat {
             let selected = includes(&node.name);
             let text = if selected {
-                build_text(node, &scene.images, base, &lists, &fonts, keyed.get(node.name.as_str()).cloned().unwrap_or_default(), &StyleFields::default(), &media)?
+                build_text(node, &scene.images, base, &lists, &fonts, keyed.get(node.name.as_str()).cloned().unwrap_or_default(), None, &StyleFields::default(), &media)?
             } else { None };
             // A stroke-width track restyles a text node only.
             let fields: Vec<StyleField> = restyled.get(node.name.as_str()).into_iter().flatten().copied()
                 .filter(|field| *field != StyleField::StrokeWidth || text.is_some()).collect();
-            authored.push(if !selected || fields.is_empty() { None } else {
+            let piece_shaping = !paints.individual_units.is_empty() && text.as_ref().is_some_and(|t| t.tracks.paint_units.iter().any(Option::is_some));
+            authored.push(if !selected || (fields.is_empty() && !piece_shaping) { None } else {
                 let mut source_node=node.without_children();
                 source_node.animation.clear();
                 let fields = fields.into_iter().map(|field| {
@@ -1253,20 +1284,24 @@ impl Document {
                 }).collect::<Result<_, _>>()?;
                 Some(Box::new(Authored { node: source_node, fields }))
             });
-            let world = node.composition.as_ref().is_some_and(|c| c.space == v2::Space::World);
+            let boundary = node.composition.as_ref().filter(|c| c.space == v2::Space::World || !c.compositor.is_empty());
             let kind = match (&node.kind, &text) {
-                (_, Some(text)) => crate::canvas_draw::Kind::Text { size: text.size },
-                _ if world && wanted.is_none() => {
+                (_, Some(text)) => text.draw_kind(text.size),
+                _ if wanted.is_none() && boundary.is_some_and(|c| c.space == v2::Space::Canvas) => {
+                    worlds.push(PicturePart { item: items.len(), source: PictureSource::Group(boundary.unwrap().clone()) });
+                    crate::canvas_draw::Kind::World { bounds: [0., 0., f64::from(w), f64::from(h)] }
+                }
+                _ if boundary.is_some() && wanted.is_none() => {
                     // The world's picture fills the canvas's box, at the output's pixel density.
                     let [x, y, vw, vh] = whole.canvas_view_box().map(f64::from);
                     let px = [(vw * scale[0]).round().max(1.) as u32, (vh * scale[1]).round().max(1.) as u32];
-                    worlds.push(WorldPart { item: items.len(), scene: whole.world_part(&node.name, px)? });
+                    worlds.push(PicturePart { item: items.len(), source: PictureSource::World(whole.world_part(&node.name, px)?) });
                     crate::canvas_draw::Kind::World { bounds: [x, y, x + vw, y + vh] }
                 }
                 (NodeKind::Path { .. }, _) if selected => {
-                    let mut path = crate::canvas_draw::path_item(&scene.images, base, node, &media)?;
-                    path.paint_clock = paints.clock_slot(&plan, items.len())?;
-                    crate::canvas_draw::Kind::Path(Arc::new(path))
+                    path_count += 1;
+                    let clock = paints.clock_slot(&plan, items.len())?;
+                    crate::canvas_draw::Kind::Path(paths.intern(&scene.images, base, node, &media, clock)?)
                 }
                 _ => crate::canvas_draw::Kind::Group,
             };
@@ -1277,7 +1312,11 @@ impl Document {
             let draw = crate::canvas_draw::Node { parent, clip_path: None, mask: None, mask_type: node.mask_type, blend: node.mix_blend_mode, isolation: node.isolation, filter, kind };
             rest.push(Rest { parent, transform: node.transform.clone(), opacity: node.opacity, text: text.is_some(),
                 path: match &draw.kind { crate::canvas_draw::Kind::Path(path) => Some(path.values), _ => None } });
-            items.push(Item { name: node.name.clone(), visible: node.visibility.visible, text, node: draw });
+            items.push(Item { name: node.name.clone(), visible: node.visibility.visible, text: text.map(|text| {
+                let slot = texts.len();
+                texts.push(text);
+                slot
+            }), node: draw });
             references.push((node.clip_path.clone(), node.mask.clone()));
         }
         let by_name: HashMap<String, usize> = items.iter().enumerate().filter(|(_, item)| !item.name.is_empty()).map(|(i, item)| (item.name.clone(), i)).collect();
@@ -1299,7 +1338,7 @@ impl Document {
             pending.extend(children.of(source).iter().copied());
         }
         for (source, _) in clip_sources.into_iter().enumerate().filter(|(_,used)| *used) {
-            if let Some(text) = &mut items[source].text { text.clip_source = true; }
+            if let Some(slot) = items[source].text { texts[slot].clip_source = true; }
         }
         // Static line counts are authoritative only if no track can change layout.
         // Animated layouts are checked against the sampled pieces in frame().
@@ -1308,7 +1347,7 @@ impl Document {
         for (track, target) in &tracks {
             let TrackTarget::Text { node, unit: TextUnit::Lines, index, .. } = target else { continue };
             if dynamic_lines.contains(node.as_str()) { continue; }
-            let Some(text) = by_name.get(node).and_then(|&i| items[i].text.as_ref()) else { continue };
+            let Some(text) = by_name.get(node).and_then(|&i| items[i].text.map(|slot| &texts[slot])) else { continue };
             let count = text.units[&TextUnit::Lines].len();
             ensure!(*index < count, "track {}: node {node:?} has {count} lines; index {index} is past the end", v2::display_path(&track.path));
         }
@@ -1377,19 +1416,28 @@ impl Document {
             _ => None,
         };
         let working = composition.working_space();
-        let page = crate::canvas_draw::Page { size: [w, h], scale, offset, background, working: crate::canvas_draw::working_color(working) };
-        let text_specs = RefCell::new((0..items.len()).map(|_| None).collect());
+        let page = crate::canvas_draw::Page {
+            keyed: (path_count >= crate::canvas_draw::MIN_PACKED_PATHS).then(|| Arc::new(
+                track_items.iter().flatten().copied().filter(|&i| rest[i].path.is_some()).collect())),
+            #[cfg(any(test, feature = "packing-oracle"))]
+            packing: crate::canvas_draw::packing_enabled(),
+            size: [w, h], scale, offset, background, working: crate::canvas_draw::working_color(working) };
+        let text_specs = RefCell::new((0..texts.len()).map(|_| None).collect());
         let styles = RefCell::new((0..items.len()).map(|_| None).collect());
         // The precision rule: the canvas holds a world, it authors a view or an image graph, or it blends in
         // linear light.
-        let float = !worlds.is_empty() || composition.view.is_some() || !composition.compositor.is_empty() || working.is_linear();
+        let float = worlds.iter().any(|part| !part.is_group()) || composition.view.is_some() || !composition.compositor.is_empty() || working.is_linear();
         let graph_images = whole.compositor_image_reads(whole.compositor()).into_iter()
             .filter_map(|name| whole.images.get(&name).map(|image| image.time.clone()).map(|time| (name, time))).collect();
+        let mut paint_spaces = vec![working];
+        for space in worlds.iter().filter_map(PicturePart::group_working) {
+            if !paint_spaces.contains(&space) { paint_spaces.push(space); }
+        }
         let prepared = Arc::new(Prepared {
             opened: opened.clone(),
-            view: (float || working != v2::WorkingColorSpace::Srgb).then(|| whole.clone()),
-            float, working, graph_images, paints, images: scene.images.clone(), base: base.into(),
-            font_lists: lists, authored, items, rest,
+            view: (float || !worlds.is_empty() || working != v2::WorkingColorSpace::Srgb).then(|| whole.clone()),
+            float, working, graph_images, paints, paint_spaces, images: scene.images.clone(), base: base.into(),
+            font_lists: lists, authored, items, texts, rest,
             children, by_name, plan, page, worlds, kinds, track_items, track_parts,
             item_tracks_first, item_tracks, page_tracks,
         });
@@ -1411,12 +1459,14 @@ impl Document {
     fn authored(&self, i: usize) -> Result<&Authored> {
         self.authored[i].as_deref().with_context(|| format!("internal: node {:?} is restyled by a track and was not kept as authored", self.items[i].name))
     }
-    /// Read static images once into Moda's asset store.
+    /// Publish static images and any direct footage frames this installation holds.
     pub(crate) fn install_images(&self) -> Result<()> {
+        let media = self.media.borrow();
+        media.restore_frames();
         let nodes: Vec<&crate::canvas_draw::Node> = self.items.iter().map(|item| &item.node).collect();
-        let paints: Vec<_> = self.items.iter().filter_map(|item| item.text.as_ref())
+        let paints: Vec<_> = self.texts.iter()
             .flat_map(|text| text.fill.iter().chain(&text.stroke)).collect();
-        crate::canvas_draw::install_images(&self.media.borrow().files, &nodes, &paints)
+        crate::canvas_draw::install_images(&media.files, &media.publications, &nodes, &paints)
     }
     /// Whether the canvas keeps a float picture (RGBA16F) instead of the 8-bit one a browser's canvas keeps:
     /// only when something in it needs the precision. It holds a world, whose viewed picture arrives floating
@@ -1438,28 +1488,41 @@ impl Document {
     /// (`Pictures::reader_stage`). `errors`: the shader diagnostics of the frame the picture is drawn for, where its graph and its
     /// view record a result they cannot use; that frame refuses it where it is collected. Without them each
     /// one's own error word is read back here, which waits for the GPU.
+    #[cfg(test)]
     pub(crate) fn draw(&self, engine: &crate::canvas_draw::Engine, worlds: &Pictures, renderer: &Renderer, request: &vork_time::Request,
         errors: Option<&wgpu::Buffer>) -> Result<wgpu::Texture> {
+        let (picture, receipt) = self.draw_for_world(engine, worlds, renderer, request, errors)?;
+        if let Some(receipt) = receipt {
+            let (tx, rx) = std::sync::mpsc::channel();
+            receipt.readback.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
+            renderer.wait(None)?;
+            rx.recv()??;
+            receipt.collect()?;
+        }
+        Ok(picture)
+    }
+
+    pub(crate) fn draw_for_world(&self, engine: &crate::canvas_draw::Engine, worlds: &Pictures, renderer: &Renderer,
+        request: &vork_time::Request, errors: Option<&wgpu::Buffer>) -> Result<(wgpu::Texture, Option<FramePaintErrors>)> {
+        let mut reads = Vec::new();
+        let picture = self.draw_picture(engine, worlds, renderer, request, errors, &mut reads)?;
+        // A later shutter sample can overwrite these words before the world's
+        // encoder submits. Snapshot on the producer queue; collect on its frame.
+        let receipt = FramePaintErrors::snapshot(renderer, reads);
+        Ok((picture, receipt))
+    }
+
+    fn draw_picture(&self, engine: &crate::canvas_draw::Engine, worlds: &Pictures, renderer: &Renderer,
+        request: &vork_time::Request, errors: Option<&wgpu::Buffer>, paints: &mut Vec<PaintRead>) -> Result<wgpu::Texture> {
         let frame = self.frame(request)?;
-        let (drawn, _) = worlds.draw(renderer, self, &frame, None, engine, errors, None, || {})?;
-        if let Some(e) = &worlds.paint_errors { e.check(e.word.read(renderer)?)?; }
-        if let (Some(graph), None) = (&worlds.graph, errors) { graph.check(renderer)?; }
+        let (drawn, _) = worlds.draw(renderer, self, &frame, None, engine, errors, Some(paints), None, || {})?;
+        if let Some(e) = &worlds.paint_errors { paints.push(e.read.clone()); }
+        if errors.is_none() {
+            if let Some(word) = &worlds.group_errors { word.check(renderer)?; }
+            else if let Some(graph) = &worlds.graph { graph.check(renderer)?; }
+        }
         let Some(view) = &worlds.view else { return Ok(drawn) };
-        // Each draw's viewed picture is a texture of its own: its readers are recorded in commands submitted
-        // later (a world's shutter samples, a frame's finish), after further draws.
-        let viewed = crate::gpu_memory::texture(&renderer.device, &wgpu::TextureDescriptor {
-            label: Some("canvas viewed picture"), size: drawn.size(), mip_level_count: 1, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: view.format(renderer),
-            // COPY_SRC: tests read the picture back.
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
-        });
-        let mut encoder = renderer.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("canvas view") });
-        view.encode(renderer, &mut encoder, &drawn, &viewed, &frame.request, errors)?;
-        #[cfg(feature = "frame-profile")]
-        crate::frame_profile::count("queue_submissions", 1);
-        renderer.queue.submit([encoder.finish()]);
-        if errors.is_none() { view.check(renderer)?; }
-        Ok(viewed)
+        view_picture(renderer, view, &drawn, &frame.request, &frame.request, errors)
     }
 
     /// Frames evaluated so far, by what changed since the frame before.
@@ -1524,7 +1587,7 @@ impl Document {
                         .as_ref()
                         .and(styles[i].as_ref())
                         .and_then(|style| style.text.as_deref())
-                        .or(self.items[i].text.as_ref())
+                        .or(self.text_item(&self.items[i]))
                         .with_context(|| format!("ask: {name:?} must be text"))?;
                     if !state.shown[i] {
                         return Ok(Value::Null);
@@ -1557,25 +1620,25 @@ impl Document {
                     // capture allocation or mask box cannot answer geometric bounds.
                     let mut ancestors = vec![None; self.items.len()];
                     let mut subtree = vec![None; self.items.len()];
+                    for part in &self.worlds {
+                        if part.is_group() && state.drawing[part.item] { subtree[part.item] = Some(part.item); }
+                    }
                     for (j, item) in self.items.iter().enumerate() {
                         let node = state.nodes[j].as_deref().unwrap_or(&item.node);
-                        if state.shown[j] && (node.clip_path.is_some() || node.mask.is_some()
+                        if state.drawing[j] && (node.clip_path.is_some() || node.mask.is_some()
                             || !node.filter.0.is_empty()) {
                             subtree[j] = Some(j);
                         }
-                        ancestors[j] = self.rest[j].parent.and_then(|p| ancestors[p]).or(subtree[j]);
+                        ancestors[j] = self.rest[j].parent.filter(|_| !state.referenced[j]).and_then(|p| ancestors[p]).or(subtree[j]);
                     }
                     // Preorder indices preserve the first offending node in the original walk.
                     for j in (0..subtree.len()).rev() {
-                        if let (Some(p), Some(child)) = (self.rest[j].parent, subtree[j]) {
+                        if let (Some(p), Some(child)) = (self.rest[j].parent.filter(|_| !state.referenced[j]), subtree[j]) {
                             subtree[p] = Some(subtree[p].map_or(child, |v| v.min(child)));
                         }
                     }
-                    for (first, ancestor) in subtree.iter_mut().zip(ancestors) {
-                        *first = ancestor.or(*first);
-                    }
-                    if let Some(j) = subtree[i] {
-                        bail!("ask: bounds depend on mask, clip or filter on {:?}; remove it to measure the geometry", self.items[j].name);
+                    for ((first, ancestor), drawing) in subtree.iter_mut().zip(ancestors).zip(&state.drawing) {
+                        *first = if *drawing { ancestor.or(*first) } else { None };
                     }
                     effect = subtree;
                 }
@@ -1593,9 +1656,9 @@ impl Document {
             .map(|(i, (world, time))| {
                 time.as_ref()?;
                 let src = format!("{}gpu/ask/{i}", moda_engine::effects::PIXEL_SINK_SRC_PREFIX);
-                let size = world.scene.render.resolution;
+                let size = match &world.source { PictureSource::Group(_) => self.page.size, PictureSource::World(scene) => scene.render.resolution };
                 captures.push((src.clone(), size, 0));
-                Some((src, size))
+                Some(Picture { src, size })
             })
             .collect::<Vec<_>>();
         if !captures.is_empty() {
@@ -1635,9 +1698,9 @@ impl Document {
         let collect = |items: &[usize], drawing_only: bool| {
             let mut paints = std::collections::HashSet::new();
             for &i in items {
-                if state.shown[i] && (!drawing_only || state.drawing[i]) {
+                if state.shown[i] && (!drawing_only || state.media_reads[i]) {
                     let node = state.nodes[i].as_deref().unwrap_or(&self.items[i].node);
-                    visit_image_paints(node, &state.values[i], |src| { paints.insert(src.to_owned()); });
+                    visit_image_paints(node, &state.values[i], state.draws.get(i), |src| { paints.insert(src.to_owned()); });
                 }
             }
             paints
@@ -1650,7 +1713,34 @@ impl Document {
             let masks = collect(retained.as_ref().expect("accepted rows").mask_paint_items(), false);
             paints.retain(|src| masks.contains(src));
         }
-        media.update(&self.plan, &self.samples.borrow(), &request.exact()?, publication, |src| paints.contains(src))
+        let appeared = media.update(&self.plan, &self.samples.borrow(), &request.exact()?, publication, |src| paints.contains(src))?;
+        // Resolving a media slot moves its bitmap's input to a new ordinal.
+        // Only rows which captured that slot need their source texels again.
+        let refreshed: Vec<_> = media.reader_items().iter().copied().filter(|&i| {
+            state.draws.get(i).iter().filter_map(|d| d.spec.program.as_ref()).any(|p|
+                p.fixed_fills.images.iter().any(|(src, ordinal)| media.frame_for_src(src) != *ordinal))
+        }).collect();
+        drop(evaluated);
+        drop(media);
+        if refreshed.is_empty() { return Ok(appeared); }
+        let mut evaluated = self.evaluated.borrow_mut();
+        let state = &mut evaluated.as_mut().unwrap().state;
+        let mut specs = self.text_specs.borrow_mut();
+        let mut styles = self.styles.borrow_mut();
+        for i in refreshed {
+            let mut text = self.evaluation_text(i, &mut specs);
+            if let Some(spec) = text.as_mut().and_then(|(_, slot)| slot.as_mut()) { spec.style_revision = None; }
+            let mut draws = Vec::new();
+            let units = self.evaluate_item(&self.samples.borrow(), i, state.shown[i], &mut styles, &specs,
+                &mut state.nodes[i], &mut state.values[i])?;
+            if state.drawing[i] {
+                let style = styles[i].as_deref().filter(|_| state.nodes[i].is_some());
+                self.prepare_text(i, units, style, &mut state.nodes[i], &mut specs, &mut state.values[i], &mut draws)?;
+            }
+            state.draws.replace(i, &mut draws);
+        }
+        self.text.borrow_mut().take();
+        Ok(true)
     }
 
     /// Write what a frame evaluated into the installed scene, from the evaluated table: the frame's values are in
@@ -1743,6 +1833,7 @@ impl Document {
         counts[change.map_or(0, |kind| kind as usize + 1)] += 1;
         self.changes.set(counts);
         let scene_instant = self.plan.sampled_scene(samples, request)?;
+        let paint_images = self.media.borrow_mut().material_slots(&self.plan, samples, scene_instant, &self.paint_spaces)?;
         let paint_words = self.paints.sample(&self.plan, samples, scene_instant)?;
         // The image graph's images follow scene time (a movie shown under a node's clock is not also one of
         // them: `validate_media_clocks`), as a world's compositor images do.
@@ -1751,15 +1842,12 @@ impl Document {
             Ok((name.clone(), self.plan.image_time_exact(samples, scene_instant, name, base)?))
         }).collect::<Result<Vec<_>>>()?;
         // World clocks advance even when the canvas around them stands.
-        let worlds = |shown: &[bool]| -> Vec<Option<vork_time::Request>> {
-            self.worlds.iter().map(|world| shown[world.item]
-                .then(|| self.plan.local_instant(samples, world.item, scene_instant)).flatten().map(vork_time::Request::Exact)).collect()
-        };
+        let worlds = || self.worlds.iter().map(|part| {
+            self.plan.local_instant(samples, part.item, scene_instant).map(vork_time::Request::Exact)
+        }).collect();
         if same {
             // The table stands, and the scene is owed nothing new.
-            let evaluated = self.evaluated.borrow();
-            let state = &evaluated.as_ref().expect("the state that stands").state;
-            return Ok((Frame { paint_words, request: request.clone(), worlds: worlds(&state.shown), images }, Changed::Nothing));
+            return Ok((Frame { groups: None, paint_words, paint_images, request: request.clone(), worlds: worlds(), images }, Changed::Nothing));
         }
         // Do not publish a partially evaluated state after an error.
         let previous = self.evaluated.borrow_mut().take();
@@ -1774,10 +1862,10 @@ impl Document {
                 if let Some(same_draws) = self.evaluate_changed(samples, &mut old.state, &mut items, &mut styled, &mut specs)? {
                     #[cfg(debug_assertions)]
                     self.assert_whole(samples, &old.state, &old.present, &mut styled, &mut specs)?;
-                    let worlds = worlds(&old.state.shown);
+                    let worlds = worlds();
                     if !same_draws { self.text.borrow_mut().take(); }
                     *self.evaluated.borrow_mut() = Some(old);
-                    return Ok((Frame { paint_words, request: request.clone(), worlds, images }, Changed::Items(items, bound)));
+                    return Ok((Frame { groups: None, paint_words, paint_images, request: request.clone(), worlds, images }, Changed::Items(items, bound)));
                 }
                 // A scale reached or left zero: which nodes draw changed after all, and every item is evaluated.
                 crate::canvas_host_memory::require_serial_growth()?;
@@ -1794,24 +1882,33 @@ impl Document {
         let _nodes_profile = moda_engine::prof::span("canvas.evaluate.nodes");
         let count = self.items.len();
         let mut state = FrameState { background, nodes: Vec::with_capacity(count), values: Vec::with_capacity(count), draws: TextDrawRows::new(count),
-            shown, drawing: Vec::with_capacity(count) };
+            shown, drawing: Vec::new(), media_reads: Vec::new(), scopes: Default::default(), referenced: vec![false; count] };
+        let mut text_items = Vec::new();
         for i in 0..count {
-            // Items are parents first.
-            let parent_drawing = self.rest[i].parent.is_none_or(|p| state.drawing[p]);
             state.nodes.push(None);
             state.values.push(self.unevaluated(i));
-            let mut draws = Vec::new();
-            let drawing = self.evaluate_item(samples, i, state.shown[i], parent_drawing, &mut styled, &mut specs,
-                &mut state.nodes[i], &mut state.values[i], &mut draws)?;
-            if !draws.is_empty() { state.draws.replace(i, &mut draws); }
-            state.drawing.push(drawing);
+            let units = self.evaluate_item(samples, i, state.shown[i], &mut styled, &specs,
+                &mut state.nodes[i], &mut state.values[i])?;
+            if self.rest[i].text && state.shown[i] { text_items.push((i, units)); }
         }
-        self.check_references(&state.nodes)?;
-        let worlds = worlds(&state.shown);
+        for (i, item) in self.items.iter().enumerate() {
+            let node = state.nodes[i].as_deref().unwrap_or(&item.node);
+            for source in [node.clip_path, node.mask].into_iter().flatten() { state.referenced[source] = true; }
+        }
+        self.check_references(&state)?;
+        self.drawing_occurrences(&mut state)?;
+        for (i, units) in text_items {
+            if !state.drawing[i] { continue; }
+            let mut draws = Vec::new();
+            let style = styled[i].as_deref().filter(|_| state.nodes[i].is_some());
+            self.prepare_text(i, units, style, &mut state.nodes[i], &mut specs, &mut state.values[i], &mut draws)?;
+            state.draws.replace(i, &mut draws);
+        }
+        let worlds = worlds();
         // Every item was evaluated: the text builder is owed its batches.
         self.text.borrow_mut().take();
         *self.evaluated.borrow_mut() = Some(Evaluated { present, state });
-        Ok((Frame { paint_words, request: request.clone(), worlds, images }, Changed::Every))
+        Ok((Frame { groups: None, paint_words, paint_images, request: request.clone(), worlds, images }, Changed::Every))
     }
 
     /// The values an item's slot holds before its first evaluation writes them.
@@ -1886,12 +1983,11 @@ impl Document {
 
     /// Bring `state` to this sample by evaluating `items` alone, parents before children: each one's node and values
     /// are written in place, its text batches replace the ones the state held when they differ, and no other item
-    /// is visited. An item reads whether its
-    /// parent draws from the state, so a changed parent is brought to this sample before its changed child. Returns whether the state still draws the text
-    /// batches it drew; `None` when an item's scale reached or left zero, which changes what draws below it: the
-    /// caller evaluates every item.
+    /// is visited. The occurrence set stands while placement stays nonsingular.
+    /// Check every scale change before preparing content, since a matte and its
+    /// reader can occur in either order in the sampled table.
     fn evaluate_changed(&self, samples: &crate::animation::Samples, state: &mut FrameState, items: &mut [(usize, u8)],
-        styled: &mut [Option<StyledItem>], specs: &mut [Option<TextSpecs>]) -> Result<Option<bool>> {
+        styled: &mut [Option<Box<StyledItem>>], specs: &mut [Option<TextSpecs>]) -> Result<Option<bool>> {
         let zero = |t: &v2::Transform| t.scale[0] == 0. || t.scale[1] == 0.;
         let mut draws: Vec<Draw> = Vec::new();
         let mut same_draws = true;
@@ -1904,7 +2000,10 @@ impl Document {
         let shown = &state.shown;
         let holds = moda_scene::rows::visit_changed(&mut state.values, items, |edit| edit.0, |v, edit| {
             let (i, what) = *edit;
-            if what & (change::REST | change::FILTER) != 0 || !shown[i] { return true; }
+            // A combined style/scale edit still needs its scale classified here.
+            // The whole-row writer below will sample the remaining fields.
+            let what = if what & (change::REST | change::FILTER) != 0 { what & change::SCALE } else { what };
+            if what == 0 || !shown[i] { return true; }
             let was_zero = zero(&v.transform);
             let mut transform = rest[i].transform.clone();
             let mut opacity = rest[i].opacity;
@@ -1934,14 +2033,19 @@ impl Document {
         for &(i, what) in items.iter() {
             if what & (change::REST | change::FILTER) == 0 { continue; }
             draws.clear();
-            let parent_drawing = self.rest[i].parent.is_none_or(|p| state.drawing[p]);
+            let old_node = state.nodes[i].as_deref().unwrap_or(&self.items[i].node);
+            let references = (old_node.clip_path, old_node.mask);
             let was_zero = zero(&state.values[i].transform);
             #[cfg(debug_assertions)]
             let (old_node, old) = (state.nodes[i].clone(), state.values[i].clone());
-            // The item's values are written where the state holds them.
-            let drawing = self.evaluate_item(samples, i, state.shown[i], parent_drawing, styled, specs,
-                &mut state.nodes[i], &mut state.values[i], &mut draws)?;
-            if zero(&state.values[i].transform) != was_zero { return Ok(None); }
+            let units = self.evaluate_item(samples, i, state.shown[i], styled, specs,
+                &mut state.nodes[i], &mut state.values[i])?;
+            let node = state.nodes[i].as_deref().unwrap_or(&self.items[i].node);
+            if zero(&state.values[i].transform) != was_zero || references != (node.clip_path, node.mask) { return Ok(None); }
+            if self.rest[i].text && state.drawing[i] {
+                let style = styled[i].as_deref().filter(|_| state.nodes[i].is_some());
+                self.prepare_text(i, units, style, &mut state.nodes[i], specs, &mut state.values[i], &mut draws)?;
+            }
             // The tracks' account names what of the item changed: the scene writes the named parts alone.
             #[cfg(debug_assertions)]
             {
@@ -1954,11 +2058,11 @@ impl Document {
                 };
                 let rest = !same_node || old.style_revision != values.style_revision || old.visible != values.visible || old.path != values.path
                     || old.texts != values.texts || old.text_revision != values.text_revision || old.text_paint_revisions != values.text_paint_revisions || old.text_composition != values.text_composition;
-                debug_assert!(drawing == state.drawing[i] && (old.transform == values.transform || what & change::TRANSFORM != 0)
+                debug_assert!((old.transform == values.transform || what & change::TRANSFORM != 0)
                     && (old.opacity == values.opacity || what & change::OPACITY != 0) && (!rest || what & (change::REST | change::FILTER) != 0),
                     "item {:?} changed in a way its changed tracks do not name (named {what:#b})", self.items[i].name);
             }
-            let _ = (what, drawing);
+            let _ = what;
             // Only a text node has batches.
             let same = !self.rest[i].text || (state.draws[i].len() == draws.len() && state.draws[i].iter().zip(&draws)
                 .all(|(a, b)| Arc::ptr_eq(&a.spec, &b.spec) && Arc::ptr_eq(&a.layout, &b.layout)));
@@ -1979,49 +2083,44 @@ impl Document {
     /// batches, and differs here.
     #[cfg(debug_assertions)]
     fn assert_whole(&self, samples: &crate::animation::Samples, state: &FrameState, present: &[bool],
-        styled: &mut [Option<StyledItem>], specs: &mut [Option<TextSpecs>]) -> Result<()> {
+        styled: &mut [Option<Box<StyledItem>>], specs: &mut [Option<TextSpecs>]) -> Result<()> {
         debug_assert!(!self.plan.has_clocks() || (present.len() == samples.clocks.len()
             && present.iter().zip(&samples.clocks).all(|(a, b)| *a == b.is_some())), "a node arrived or left on its clock");
         debug_assert!(state.background == self.background(samples), "the background changed");
         let shown = self.shown(samples);
         debug_assert!(shown == state.shown, "which nodes draw changed");
-        let mut all_drawing: Vec<bool> = Vec::with_capacity(self.items.len());
         let mut draws: Vec<Draw> = Vec::new();
         for i in 0..self.items.len() {
             draws.clear();
-            let parent_drawing = self.rest[i].parent.is_none_or(|p| all_drawing[p]);
             let (mut node, mut values) = (None, self.unevaluated(i));
             // A world's picture is given by a plan and kept in the table; no evaluation makes or changes it.
             values.world = state.values[i].world.clone();
-            let drawing = self.evaluate_item(samples, i, shown[i], parent_drawing, styled, specs, &mut node, &mut values, &mut draws)?;
-            all_drawing.push(drawing);
+            let units = self.evaluate_item(samples, i, shown[i], styled, specs, &mut node, &mut values)?;
+            if self.rest[i].text && state.drawing[i] {
+                let style = styled[i].as_deref().filter(|_| node.is_some());
+                self.prepare_text(i, units, style, &mut node, specs, &mut values, &mut draws)?;
+            }
             let same_node = match (&state.nodes[i], &node) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             };
             let same_draws = draws.len() == state.draws[i].len() && draws.iter().zip(&state.draws[i])
-                .all(|(a, b)| a.item == b.item && a.sub == b.sub && Arc::ptr_eq(&a.spec, &b.spec) && Arc::ptr_eq(&a.layout, &b.layout));
-            debug_assert!(same_node && same_draws && values == state.values[i] && drawing == state.drawing[i],
+                .all(|(a, b)| Arc::ptr_eq(&a.spec, &b.spec) && Arc::ptr_eq(&a.layout, &b.layout));
+            debug_assert!(same_node && same_draws && values == state.values[i],
                 "item {:?} differs from its evaluation at this sample: no changed track names it", self.items[i].name);
         }
         Ok(())
     }
 
-    /// One item at this sample, written where the caller holds it: `node` (its node when style tracks restyle
-    /// it), `values` (its animated values) and, appended to `draws`, its text batches. Returns whether it draws
-    /// (its scale and every ancestor's is not zero). The item's own tracks blend from its rest values in track
-    /// order. It reads no other item's values: `shown` (whether the node draws at all) and `parent_drawing` are
-    /// the caller's, from the evaluated state. Every frame evaluates an item through this function: every item on
-    /// the first frame and when which nodes draw changed, else the items the changed tracks name. Nothing is
-    /// built for what an item does not have: an item that only moves reads its rest values and its tracks, and
-    /// writes its transform and opacity.
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_item(&self, samples: &crate::animation::Samples, i: usize, shown: bool, parent_drawing: bool,
-        styled: &mut [Option<StyledItem>], specs: &mut [Option<TextSpecs>],
-        node: &mut Option<Arc<crate::canvas_draw::Node>>, values: &mut crate::canvas_draw::Values, draws: &mut Vec<Draw>) -> Result<bool> {
+    /// Sample local fields before deciding which drawing occurrences need content.
+    fn evaluate_item(&self, samples: &crate::animation::Samples, i: usize, shown: bool,
+        styled: &mut [Option<Box<StyledItem>>], specs: &[Option<TextSpecs>],
+        node: &mut Option<Arc<crate::canvas_draw::Node>>, values: &mut crate::canvas_draw::Values) -> Result<Option<UnitValues>> {
         let item = &self.items[i];
         let at_rest = &self.rest[i];
+        let cached = item.text.and_then(|slot| specs[slot].as_ref());
+        let rest_text = self.text_item(item);
         let mut transform = at_rest.transform.clone();
         let mut opacity = at_rest.opacity;
         let mut path = at_rest.path;
@@ -2117,8 +2216,6 @@ impl Document {
                 _ => {}
             }
         }
-        // Only a text node has kept batches.
-        let text_revision = |specs: &[Option<TextSpecs>]| if at_rest.text { specs[i].as_ref().map_or(0, |c| c.content_revision) } else { 0 };
         // A node that does not draw (hidden, or absent on its clock: §8 rule 1) has no picture.
         if !shown {
             if node.is_some() { *node = None; }
@@ -2129,9 +2226,9 @@ impl Document {
             values.path = None;
             values.texts = 0;
             values.text_composition.clear();
-            values.text_revision = text_revision(&*specs);
-            values.text_paint_revisions = specs[i].as_ref().map_or_else(Default::default, |c| c.paint_revisions.clone());
-            return Ok(false);
+            values.text_revision = cached.map_or(0, |c| c.content_revision);
+            values.text_paint_revisions = cached.map_or_else(Default::default, |c| c.paint_revisions.clone());
+            return Ok(None);
         }
         // Style tracks restyle the node: it is parsed again when a content field differs from the one kept.
         let restyled = fields.is_some();
@@ -2154,14 +2251,16 @@ impl Document {
                 // The kept text when only its paints differ: the fields other than fill and stroke are the ones it
                 // was made from, and Moda's vector lane draws it (the degraded tier rasters its colours).
                 let kept=styled[i].as_ref().filter(|_|node.is_some()).and_then(|old| {
-                    old.text.clone().filter(|text| !text.degraded() && old.fields.content(false).eq(fields.content(false)))
+                    old.text.clone().filter(|text| !text.degraded()
+                        && text.separate_letters == separate_text_runs(&node.as_ref().unwrap().kind, &text.tracks, &self.media.borrow())
+                        && old.fields.content(false).eq(fields.content(false)))
                 });
                 let mut text=match (&node,kept) {
                     (Some(node),Some(kept))=>Some(Arc::new(repainted_text(node,&kept,&self.images,&self.base,&fields,&self.media.borrow())?)),
-                    (Some(node),None)=>build_text(node,&self.images,&self.base,&self.font_lists,&self.fonts,item.text.as_ref().map_or_else(TextTracks::default, |text| text.tracks.clone()),&fields,&self.media.borrow())?.map(Arc::new),
+                    (Some(node),None)=>build_text(node,&self.images,&self.base,&self.font_lists,&self.fonts,rest_text.map_or_else(TextTracks::default, |text| text.tracks.clone()),None,&fields,&self.media.borrow())?.map(Arc::new),
                     (None,_)=>styled[i].as_ref().and_then(|old|old.text.clone()),
                 };
-                if let Some(text)=&mut text {Arc::make_mut(text).clip_source=item.text.as_ref().is_some_and(|t|t.clip_source);}
+                if let Some(text)=&mut text {Arc::make_mut(text).clip_source=rest_text.is_some_and(|t|t.clip_source);}
                 let mut draw=styled[i].as_ref().filter(|_|!content_changed).map_or_else(||item.node.clone(),|old|(*old.draw).clone());
                 if let Some(sample) = &node {
                     draw.mask_type = sample.mask_type;
@@ -2181,15 +2280,15 @@ impl Document {
                 let reference=|field:StyleField,rest:Option<usize>| fields.get(field).map_or(rest,|value|value.json().as_str().and_then(|name|self.by_name.get(name).copied()));
                 draw.clip_path=reference(REFERENCE_FIELDS.clip_path,item.node.clip_path);
                 draw.mask=reference(REFERENCE_FIELDS.mask,item.node.mask);
-                if let Some(text)=&text {draw.kind=crate::canvas_draw::Kind::Text{size:text.size};}
+                if let Some(text)=&text {draw.kind=text.draw_kind(text.size);}
                 draw.filter=if let Some(crate::animation::style::StyleValue::Filter(filter))=fields.get(REFERENCE_FIELDS.filter).map(|v|v.as_ref()) {filter.clone()} else {item.node.filter.clone()};
                 let revision=styled[i].as_ref().map_or(1,|c|c.revision+1);
                 if content_changed && self.media.borrow().publish_assets {
                     let text_paints: Vec<_> = text.iter().flat_map(|t| t.fill.iter().chain(&t.stroke)).collect();
-                    crate::canvas_draw::install_images(&self.media.borrow().files, &[&draw], &text_paints)?;
+                    crate::canvas_draw::install_images(&self.media.borrow().files, &self.media.borrow().publications, &[&draw], &text_paints)?;
                 }
                 let text_revision=styled[i].as_ref().map_or(0,|old|old.text_revision)+u64::from(content_changed && text.is_some());
-                styled[i]=Some(StyledItem{fields,draw:Arc::new(draw),text,revision,text_revision});
+                styled[i]=Some(Box::new(StyledItem{fields,draw:Arc::new(draw),text,revision,text_revision}));
             }
             // The restyled path's values, with the four keyed numbers the tracks blended.
             if let crate::canvas_draw::Kind::Path(p)=&styled[i].as_ref().unwrap().draw.kind {
@@ -2200,164 +2299,238 @@ impl Document {
                 }
             }
         }
-        let style = if restyled { styled[i].as_ref() } else { None };
+        let style = if restyled { styled[i].as_deref() } else { None };
         let q = Quat::from_array(transform.resolved_rotation()).normalize();
         ensure!(transform.translation[2] == 0. && transform.scale[2] == 1., "node {:?}: translation z and scale z are not built in a 2D canvas; key x and y", item.name);
         ensure!(q.x.abs() < 1e-5 && q.y.abs() < 1e-5, "node {:?}: a rotation off the canvas's Z axis is not built in a 2D canvas", item.name);
-        let mut texts = 0;
-        let drawing = transform.scale[0] != 0. && transform.scale[1] != 0. && parent_drawing;
-        let text = if at_rest.text { style.and_then(|s| s.text.as_deref()).or(item.text.as_ref()) } else { None };
-        if let Some(text) = text {
-            if drawing {
-                // The text node consumes its own samples, cached-spec hits included.
-                let keyed = units.unwrap_or_default();
-                for ((unit,index),_) in &keyed.0 {
-                    let count=text.units[unit].len();
-                    ensure!(*index<count,"node {:?}: {} has {count} pieces at this time; index {index} is past the end",item.name,unit.segment());
-                }
-                let slot = &mut specs[i];
-                let style_revision = style.map_or(0, |s| s.text_revision);
-                if slot.as_ref().is_none_or(|c| c.units != keyed || c.style_revision != Some(style_revision)) {
-                    let (text_specs, mut composition) = if text.degraded() && !text.degraded_paints.is_empty() {
-                        let text_specs = text.degraded_paints.iter().map(|(_, html)| {
-                            let mut spec = text.spec.clone(); spec.html = html.clone().into(); spec
-                        }).collect();
-                        let parts = text.degraded_paints.iter().enumerate().map(|(sub, (paint, _))|
-                            crate::canvas_draw::TextPart::Paint { sub, paint: paint.json().unwrap(), size: text.size, bounds: [0., 0., text.size[0], text.size[1]] }).collect();
-                        (text_specs, parts)
-                    } else if text.degraded() { (vec![text.spec.clone()], Vec::new()) } else { self.batches(&item.name, text, &keyed)? };
-                    fn coverage_bounds(parts: &mut [crate::canvas_draw::TextPart], specs: &[moda_text::ops::TextNodeSpec],
-                        fonts: &Fonts, item: usize, layout: &Arc<Laid>) -> Result<()> {
-                        for part in parts {
-                            match part {
-                                crate::canvas_draw::TextPart::Paint { sub, bounds, .. } => {
-                                    let draw = Draw { item, sub: *sub, spec: Arc::new(specs[*sub].clone()),
-                                        model: glam::Mat4::IDENTITY.to_cols_array(), layout: layout.clone() };
-                                    if let Some(batch) = fonts.build(&draw, 0., [f32::MIN, f32::MIN, f32::MAX, f32::MAX], 1.)? {
-                                        if let Some(b) = batch.local_bounds() { *bounds = b; }
-                                    }
-                                }
-                                crate::canvas_draw::TextPart::Group { children, .. } => coverage_bounds(children, specs, fonts, item, layout)?,
-                                _ => {}
-                            }
-                        }
-                        Ok(())
-                    }
-                    coverage_bounds(&mut composition, &text_specs, &self.fonts, i, &text.layout)?;
-                    let revision = slot.as_ref().map_or(1, |cached| cached.revision + 1);
-                    let clip = if text.clip_source {
-                        let mut geometry = text.clone();
-                        geometry.fill = vec![PaintSource::Color([1.; 4]); text.code_points];
-                        geometry.stroke = vec![PaintSource::None; text.code_points];
-                        geometry.tracks.paint_units = Default::default();
-                        geometry.spec.fill_override = Some("white".into());
-                        let clip_units = UnitValues(keyed.0.iter().map(|(key, value)| {
-                            let mut value = value.clone();
-                            value.opacity = 1.; value.fill.clear(); value.stroke.clear();
-                            (*key, value)
-                        }).collect());
-                        Some(Arc::new(self.batches(&item.name, &geometry, &clip_units)?.0.remove(0)))
-                    } else { None };
-                    let same_geometry = !text.degraded() && slot.as_ref().is_some_and(|old|
-                        old.specs.len() == text_specs.len()
-                        && old.specs.iter().zip(&text_specs).all(|(a,b)| a.same_paint_geometry(b))
-                        && match (&old.clip, &clip) { (None,None) => true, (Some(a),Some(b)) => a == b, _ => false });
-                    let content_revision = slot.as_ref().map_or(1, |old| old.content_revision + u64::from(!same_geometry));
-                    let paint_revisions = text_specs.iter().chain(clip.as_deref()).enumerate().map(|(sub, spec)| {
-                        let Some(old) = slot.as_ref() else { return revision; };
-                        let previous = old.specs.get(sub).or_else(|| (sub == old.specs.len()).then_some(old.clip.as_ref()).flatten());
-                        if previous.is_some_and(|p| p.as_ref() == spec) { old.paint_revisions[sub] } else { revision }
-                    }).collect();
-                    *slot = Some(TextSpecs { paint_revisions, revision, content_revision, style_revision: Some(style_revision), units: keyed, composition, clip, specs: text_specs.into_iter().map(Arc::new).collect() });
-                }
-                let cached = slot.as_ref().unwrap();
-                for (sub, spec) in cached.specs.iter().enumerate() {
-                    draws.push(Draw { item: i, sub, spec: spec.clone(), model: glam::Mat4::IDENTITY.to_cols_array(), layout: text.layout.clone() });
-                    texts += 1;
-                }
-                if let Some(clip) = &cached.clip {
-                    draws.push(Draw { item: i, sub: texts, spec: clip.clone(),
-                        model: glam::Mat4::IDENTITY.to_cols_array(), layout: text.layout.clone() });
-                }
-            }
-        }
         if node.is_some() || style.is_some() { *node = style.map(|s| s.draw.clone()); }
         values.style_revision = style.map_or(0, |s| s.revision);
         values.transform = transform;
         values.visible = true;
         values.opacity = opacity;
         values.path = path;
-        values.texts = texts;
-        values.text_revision = text_revision(&*specs);
-        let batches = specs[i].as_ref().filter(|_| drawing);
-        values.text_paint_revisions = batches.map_or_else(Default::default, |c| c.paint_revisions.clone());
-        match batches {
-            Some(cached) => values.text_composition.clone_from(&cached.composition),
-            None => values.text_composition.clear(),
+        values.texts = 0;
+        values.text_revision = cached.map_or(0, |c| c.content_revision);
+        values.text_composition.clear();
+        values.text_paint_revisions.clear();
+        Ok(units)
+    }
+
+    fn prepare_text(&self, i: usize, units: Option<UnitValues>, style: Option<&StyledItem>, node: &mut Option<Arc<crate::canvas_draw::Node>>,
+        specs: &mut [Option<TextSpecs>], values: &mut crate::canvas_draw::Values, draws: &mut Vec<Draw>) -> Result<()> {
+        let item = &self.items[i];
+        let (original, slot) = self.evaluation_text(i, specs).context("missing text layout")?;
+        let text = style.and_then(|s| s.text.as_deref()).unwrap_or(original);
+        let mut texts = 0;
+        // The text node consumes its own samples, cached-spec hits included.
+        let keyed = units.unwrap_or_default();
+        let style_revision = style.map_or(0, |s| s.text_revision);
+        if slot.as_ref().is_none_or(|c| c.units != keyed || c.style_revision != Some(style_revision)) {
+            let shaped = self.keyed_text_shape(i, text, &keyed, style)?;
+            let text = shaped.as_ref().unwrap_or(text);
+            for ((unit,index),_) in &keyed.0 {
+                let count=text.units[unit].len();
+                ensure!(*index<count,"node {:?}: {} has {count} pieces at this time; index {index} is past the end",item.name,unit.segment());
+            }
+            let mut bitmap_brushes = Vec::new();
+            let (text_specs, mut composition) = if text.degraded() {
+                let mut spec = text.spec.clone();
+                spec.program = self.text_program(i, text, &text.fill, &text.stroke, &mut bitmap_brushes)?.map(Arc::new);
+                (vec![spec], Vec::new())
+            } else { self.batches(i, &item.name, text, &keyed, &mut bitmap_brushes)? };
+            fn coverage_bounds(parts: &mut [crate::canvas_draw::TextPart], specs: &[moda_text::ops::TextNodeSpec],
+                fonts: &Fonts, layout: &Arc<Laid>) -> Result<()> {
+                for part in parts {
+                    match part {
+                        crate::canvas_draw::TextPart::Paint { sub, bounds, .. } => {
+                            let draw = Draw { spec: Arc::new(specs[*sub].clone()), bitmap_brush: None,
+                                model: glam::Mat4::IDENTITY.to_cols_array(), layout: layout.clone() };
+                            if let Some(batch) = fonts.build(&draw, 0., [f32::MIN, f32::MIN, f32::MAX, f32::MAX], 1., None)? {
+                                if let Some(b) = batch.local_bounds() { *bounds = b; }
+                            }
+                        }
+                        crate::canvas_draw::TextPart::Group { children, .. } => coverage_bounds(children, specs, fonts, layout)?,
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            coverage_bounds(&mut composition, &text_specs, &self.fonts, &text.layout)?;
+            let revision = slot.as_ref().map_or(1, |cached| cached.revision + 1);
+            let clip = if text.clip_source {
+                let mut geometry = text.clone();
+                geometry.fill = vec![PaintSource::Color([1.; 4]); text.code_points];
+                geometry.stroke = vec![PaintSource::None; text.code_points];
+                geometry.tracks.paint_units = Default::default();
+                geometry.spec.fill_override = Some("white".into());
+                let clip_units = UnitValues(keyed.0.iter().map(|(key, value)| {
+                    let mut value = value.clone();
+                    value.opacity = 1.; value.fill.clear(); value.stroke.clear();
+                    (*key, value)
+                }).collect());
+                Some(Arc::new(self.batches(i, &item.name, &geometry, &clip_units, &mut bitmap_brushes)?.0.remove(0)))
+            } else { None };
+            let same_geometry = !text.degraded() && slot.as_ref().is_some_and(|old|
+                old.specs.len() == text_specs.len()
+                && old.specs.iter().zip(&text_specs).all(|(a,b)| a.same_paint_geometry(b))
+                && match (&old.clip, &clip) { (None,None) => true, (Some(a),Some(b)) => a == b, _ => false });
+            let content_revision = slot.as_ref().map_or(1, |old| old.content_revision + u64::from(!same_geometry));
+            let paint_revisions = text_specs.iter().chain(clip.as_deref()).enumerate().map(|(sub, spec)| {
+                let Some(old) = slot.as_ref() else { return revision; };
+                let previous = old.specs.get(sub).or_else(|| (sub == old.specs.len()).then_some(old.clip.as_ref()).flatten());
+                if previous.is_some_and(|p| p.as_ref() == spec) { old.paint_revisions[sub] } else { revision }
+            }).collect();
+            *slot = Some(TextSpecs { layout: text.layout.clone(), size: text.size, paint_revisions, revision, content_revision, style_revision: Some(style_revision), units: keyed, composition, clip, bitmap_brushes, specs: text_specs.into_iter().map(Arc::new).collect() });
         }
-        Ok(drawing)
+        let cached = slot.as_ref().unwrap();
+        for spec in &cached.specs {
+            let bitmap_brush = spec.program.as_ref().and_then(|program| cached.bitmap_brushes.iter()
+                .find(|(brushes, _)| Arc::ptr_eq(brushes, &program.fixed_fills)).map(|(_, recipe)| recipe.clone()));
+            draws.push(Draw { spec: spec.clone(), bitmap_brush,
+                model: glam::Mat4::IDENTITY.to_cols_array(), layout: cached.layout.clone() });
+            texts += 1;
+        }
+        if let Some(clip) = &cached.clip {
+            draws.push(Draw { spec: clip.clone(), bitmap_brush: None,
+                model: glam::Mat4::IDENTITY.to_cols_array(), layout: cached.layout.clone() });
+        }
+        let drawn = crate::canvas_draw::Kind::Text { size: cached.size, programmed: cached.specs.iter().any(|s| s.program.is_some()) };
+        if node.as_deref().unwrap_or(&item.node).kind != drawn {
+            let mut placed = node.as_deref().unwrap_or(&item.node).clone();
+            placed.kind = drawn;
+            *node = Some(Arc::new(placed));
+        }
+        values.texts = texts;
+        values.text_revision = cached.content_revision;
+        values.text_paint_revisions.clone_from(&cached.paint_revisions);
+        values.text_composition.clone_from(&cached.composition);
+        Ok(())
+    }
+
+    /// Follow placement children and named source occurrences on the sampled
+    /// canvas. A named source begins in its reader's coordinates. A picture
+    /// scope can stop at a publication while still following its clip and mask.
+    fn walk_paint(&self, state: &FrameState, roots: impl Iterator<Item=usize>,
+        visited: &mut [[usize; 2]], scope: usize, mut visit: impl FnMut(usize, bool, DrawingRead) -> bool) {
+        let mut pending: Vec<_> = roots.filter(|&i| !state.referenced[i]).map(|i| (i, DrawingRead::Pixels)).collect();
+        while let Some((i, read)) = pending.pop() {
+            let mark = &mut visited[i][usize::from(read == DrawingRead::Pixels)];
+            if *mark == scope { continue; }
+            *mark = scope;
+            let v = &state.values[i];
+            let draws = v.visible && !v.transform.scale[..2].contains(&0.);
+            let children = visit(i, draws, read);
+            if !draws { continue; }
+            let node = state.nodes[i].as_deref().unwrap_or(&self.items[i].node);
+            pending.extend(read.edges(self.children.of(i).iter().copied().filter(|&j| children && !state.referenced[j]), node.clip_path, node.mask));
+        }
     }
 
     /// A clip-path or mask a style track names must not lead back to its own node.
-    fn check_references(&self, nodes: &[Option<Arc<crate::canvas_draw::Node>>]) -> Result<()> {
-        if !nodes.iter().enumerate().any(|(i,n)|n.as_ref().is_some_and(|n|n.clip_path!=self.items[i].node.clip_path || n.mask!=self.items[i].node.mask)) { return Ok(()); }
-        let mut states=vec![0u8;self.items.len()];
-        // Each installed child/reference edge is visited once. Scanning
-        // the document for each node made this cycle check quadratic.
-        let mut pending = Vec::new();
-        for root in 0..self.items.len() {
-            if states[root] == 2 { continue; }
-            pending.push((root, false));
-            while let Some((i, exit)) = pending.pop() {
-                if exit { states[i] = 2; continue; }
-                ensure!(states[i] != 1, "clip-path/mask dependency cycle at node {:?}", self.items[i].name);
-                if states[i] == 2 { continue; }
-                states[i] = 1;
-                pending.push((i, true));
-                pending.extend(self.children.of(i).iter().rev().map(|&child| (child, false)));
-                let node = nodes[i].as_deref().unwrap_or(&self.items[i].node);
-                pending.extend([node.mask, node.clip_path].into_iter().flatten().map(|target| (target, false)));
-            }
+    fn check_references(&self, state: &FrameState) -> Result<()> {
+        if !state.referenced.iter().any(|&used| used) { return Ok(()); }
+        if let Some(i) = v2::canvas::drawing_cycle(0..self.items.len(), std::convert::identity, |i, read, edges| {
+            let node = state.nodes[i].as_deref().unwrap_or(&self.items[i].node);
+            edges.extend(read.edges(self.children.of(i).iter().copied().filter(|&child| !state.referenced[child]), node.clip_path, node.mask));
+        }) {
+            bail!("clip-path/mask dependency cycle at node {:?}", self.items[i].name);
         }
         Ok(())
     }
 
+    fn unit_paints<'a>(&self, text: &'a TextItem, units: &UnitValues) -> Result<(std::borrow::Cow<'a, [PaintSource]>, std::borrow::Cow<'a, [PaintSource]>)> {
+        use std::borrow::Cow;
+        #[derive(PartialEq, Eq, Hash)]
+        enum RestPaint {
+            Color([u32; 4]),
+            Other,
+            Moda(*const moda_scene::value::Value),
+        }
+
+        let bounds = [0., 0., text.size[0], text.size[1]];
+        let column = |rest: &'a [PaintSource], layers: fn(&UnitValue) -> &[UnitPaint]| -> Result<Cow<'a, [PaintSource]>> {
+            let mut sampled = Cow::Borrowed(rest);
+            // Inner overrides win. Each override starts from the authored run paint.
+            for level in LEVELS.into_iter().rev() {
+                for ((_, index), unit) in units.0.iter().filter(|((unit, _), _)| *unit == level) {
+                    let Some(code_points) = text.units[&level].get(*index) else { continue };
+                    let layers = layers(unit);
+                    if layers.is_empty() { continue; }
+                    let media = self.media.borrow();
+                    let targets = layers.iter().map(|layer| match layer {
+                        UnitPaint::Css(value, _) => {
+                            let crate::animation::style::StyleValue::Paint(value) = value.as_ref() else { unreachable!() };
+                            crate::canvas_draw::resolve_animated_paint(&self.images, &self.base, bounds, value, &media).map(Some)
+                        }
+                        UnitPaint::Numeric(..) => Ok(None),
+                    }).collect::<Result<Vec<_>>>()?;
+                    let mut mixed = HashMap::new();
+                    for &cp in code_points {
+                        let original = &rest[cp];
+                        let key = match original {
+                            PaintSource::Color(color) => RestPaint::Color(color.map(f32::to_bits)),
+                            PaintSource::Moda(paint) => RestPaint::Moda(Arc::as_ptr(paint)),
+                            PaintSource::None => RestPaint::Other,
+                            // Discrete paint blending can preserve the specific program.
+                            PaintSource::Program(_) => {
+                                sampled.to_mut()[cp] = blend_unit_paint(original, layers, &targets, bounds)?;
+                                continue;
+                            }
+                        };
+                        let paint = match mixed.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) =>
+                                entry.insert(blend_unit_paint(original, layers, &targets, bounds)?),
+                        };
+                        sampled.to_mut()[cp] = paint.clone();
+                    }
+                }
+            }
+            Ok(sampled)
+        };
+        let fills = column(&text.fill, |unit| &unit.fill)?;
+        let strokes = if text.stroke_width > 0. {
+            column(&text.stroke, |unit| &unit.stroke)?
+        } else { Cow::Borrowed(text.stroke.as_slice()) };
+        Ok((fills, strokes))
+    }
+
+    /// Shape only runs whose effective paint at this sample addresses a grapheme.
+    fn keyed_text_shape(&self, i: usize, text: &TextItem, units: &UnitValues, style: Option<&StyledItem>) -> Result<Option<TextItem>> {
+        if self.paints.individual_units.is_empty() || text.tracks.paint_units.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let mut node = self.authored(i)?.node.clone();
+        let defaults = StyleFields::default();
+        let fields = style.map_or(&defaults, |s| &s.fields);
+        for (field, value) in fields.content(true) {
+            node.set_field(field.name(), &value.json())?;
+        }
+        let (fills, strokes) = self.unit_paints(text, units)?;
+        let indexed = |p: &PaintSource| matches!(p, PaintSource::Program(p) if self.paints.individual_units.contains(&p.unit));
+        let NodeKind::Text { content, white_space, .. } = &node.kind else { unreachable!() };
+        let mut split = vec![text.tracks.glyphs; content.runs().len()];
+        let laid = v2::laid_out_runs(content, *white_space);
+        for (((ch, run), fill), stroke) in laid.into_iter().zip(fills.iter()).zip(strokes.iter()) {
+            if ch.is_whitespace() { continue; }
+            split[run] |= indexed(fill) || indexed(stroke);
+        }
+        if split.as_slice() == &*text.separate_letters { return Ok(None); }
+        let mut shaped = build_text(&node, &self.images, &self.base, &self.font_lists, &self.fonts,
+            text.tracks.clone(), Some(split.into()), fields, &self.media.borrow())?;
+        if let Some(shaped) = &mut shaped { shaped.clip_source = text.clip_source; }
+        Ok(shaped)
+    }
+
     /// One text node's Moda specs at an instant. Every code point's transform is its glyph's, then its word's,
-    /// then its line's, each about its own origin; its opacity their product; its fill and stroke the innermost
+    /// then its line's, each about its own origin; its fill and stroke the innermost
     /// piece's that keys them, else its own. Text in one fill (its runs' colours) and one stroke on every code point (or none) is one
     /// spec; otherwise each stroke colour is a spec drawing only the outlines of its code points, and each fill
     /// colour a spec drawing only the fill of its code points, fills first.
-    fn batches(&self, name: &str, text: &TextItem, units: &UnitValues) -> Result<(Vec<moda_text::ops::TextNodeSpec>, Vec<crate::canvas_draw::TextPart>)> {
+    fn batches(&self, i: usize, name: &str, text: &TextItem, units: &UnitValues, bitmap_brushes: &mut BitmapBrushRecipes) -> Result<(Vec<moda_text::ops::TextNodeSpec>, Vec<crate::canvas_draw::TextPart>)> {
         let n = text.code_points;
         let mut base = text.spec.clone();
-        let paint_bounds=[0.,0.,text.size[0],text.size[1]];
-        let apply_paints=|layers:&[UnitPaint],mut paint:PaintSource|->Result<PaintSource> {
-            for layer in layers {
-                paint=match layer {
-                    UnitPaint::Css(value,weight)=>{
-                        let crate::animation::style::StyleValue::Paint(value)=value.as_ref() else {unreachable!()};
-                        crate::canvas_draw::blend_paint(&paint,&crate::canvas_draw::resolve_animated_paint(&self.images,&self.base,paint_bounds,value,&self.media.borrow())?,*weight,paint_bounds)?
-                    },
-                    UnitPaint::Numeric(value,weight,additive)=>{
-                        let mut color=paint.colour().unwrap_or([0.;4]);
-                        crate::animation::blend(&mut color,value,*weight,*additive,crate::animation::BlendKind::Add);
-                        PaintSource::Color(color.map(|c|c.clamp(0.,1.)))
-                    }
-                };
-            }
-            Ok(paint)
-        };
-        let mut unit_paints = Vec::with_capacity(units.0.len());
-        for ((unit, index), value) in &units.0 {
-            let (unit, index) = (*unit, *index);
-            let first=text.units[&unit].get(index).and_then(|cps|cps.first()).copied();
-            let paint=|layers:&[UnitPaint],rest:&[PaintSource]|->Result<Option<PaintSource>> {
-                if layers.is_empty(){Ok(None)}else{apply_paints(layers,first.map_or(PaintSource::None,|cp|rest[cp].clone())).map(Some)}
-            };
-            unit_paints.push((paint(&value.fill,&text.fill)?,paint(&value.stroke,&text.stroke)?));
-        }
-        let mut fills = text.fill.clone();
-        let mut strokes = text.stroke.clone();
+        let (fills, strokes) = self.unit_paints(text, units)?;
         if text.tracks.pieces {
             let mut xforms = Vec::with_capacity(n);
             for cp in 0..n {
@@ -2375,11 +2548,6 @@ impl Document {
                     b = l * (b - pivot) + pivot + DVec2::new(f64::from(value.translation[0]), f64::from(value.translation[1]));
                     opacity *= value.opacity.clamp(0., 1.);
                 }
-                for level in LEVELS.into_iter().rev() {
-                    let Some((fill,stroke)) = text.piece_of[&level][cp].and_then(|index| units.position(&(level, index)).ok().map(|slot| &unit_paints[slot])) else {continue};
-                    if let Some(fill)=fill {fills[cp]=fill.clone();}
-                    if let Some(stroke)=stroke {strokes[cp]=stroke.clone();}
-                }
                 // Moda maps each glyph p to lin·(p − W) + W + off, W the centre of all the node's ink.
                 let off = b + (m - DMat2::IDENTITY) * text.centre;
                 xforms.push(moda_text::vector::ops::GlyphXform {
@@ -2391,26 +2559,41 @@ impl Document {
             base.unit_transforms = (xforms).into();
             if n > 0 { base.unit_groups = (vec![0; n]).into(); }
         }
-        if text.stroke_width <= 0. { strokes.iter_mut().for_each(|s| *s = PaintSource::None); }
-        if self.media.borrow().publish_assets { crate::canvas_draw::install_images(&self.media.borrow().files, &[],&fills.iter().chain(&strokes).collect::<Vec<_>>())?; }
-        if fills.iter().chain(&strokes).any(|p| matches!(p, PaintSource::Moda(_))) {
-            return Ok(self.painted_batches(text, units, base, fills, strokes));
+
+        if self.media.borrow().publish_assets && fills.iter().chain(strokes.iter()).any(|p| matches!(p, PaintSource::Moda(_))) {
+            crate::canvas_draw::install_images(&self.media.borrow().files, &self.media.borrow().publications, &[], &fills.iter().chain(strokes.iter()).collect::<Vec<_>>())?;
         }
-        let fills: Vec<_> = fills.iter().map(PaintSource::colour).collect();
-        let strokes: Vec<_> = strokes.iter().map(PaintSource::colour).collect();
-        // Keep every previously supported frame on its original batch path. Only the formerly
-        // refused fill/stroke overlap needs unit pictures, composed by Moda's opacity groups.
-        let compose = base.unit_transforms.iter().enumerate().any(|(cp, xform)| {
-            xform.opacity > 0. && xform.opacity < 1.
-                && quantised(fills[cp]).is_some() && quantised(strokes[cp]).is_some()
+        let program = self.text_program(i, text, &fills, &strokes, bitmap_brushes)?;
+        if fills.iter().chain(strokes.iter()).any(|p| matches!(p, PaintSource::Moda(_))) {
+            return self.painted_batches(text, units, base, &fills, &strokes, program.as_ref(), bitmap_brushes);
+        }
+        let shape_colour = |p: &PaintSource| if matches!(p, PaintSource::Program(_)) { Some([1.; 4]) } else { p.colour() };
+        // A word or line's glyphs can overlap after spacing, shaping or animation.
+        // Its shared fade applies to their picture after they have composed.
+        let shared_fade = units.0.iter().any(|((level, index), value)| {
+            *level != TextUnit::Glyphs && value.opacity > 0. && value.opacity < 1.
+                && text.units[level][*index].len() > 1
         });
-        let finish = |specs| {
+        let compose = shared_fade || base.unit_transforms.iter().enumerate().any(|(cp, xform)| {
+            xform.opacity == 0. && program.is_some() || xform.opacity > 0. && xform.opacity < 1.
+                && quantised(shape_colour(&fills[cp])).is_some() && quantised(shape_colour(&strokes[cp])).is_some()
+        });
+        let finish = |mut specs: Vec<moda_text::ops::TextNodeSpec>| {
+            if let Some(program) = &program {
+                for spec in &mut specs {
+                    let first = spec.unit_range.as_ref().map_or(0, |r| r.start);
+                    let mut p = program.clone();
+                    if spec.fill_override.is_some() { p.default_fill = text_binding(&fills[first], program); }
+                    if spec.stroke_color.is_some() { p.stroke = text_binding(&strokes[first], program); }
+                    spec.program = Some(Arc::new(p));
+                }
+            }
             if compose { self.compose_units(text, units, specs, &[]) } else { (specs, Vec::new()) }
         };
         let rgba = |q: [u8; 4]| q.map(|c| f32::from(c) / 255.);
         let stroke_keyed = text.tracks.paint_units[1].is_some() && text.stroke_width > 0.;
-        if text.tracks.paint_units[0].is_none() && !stroke_keyed && (strokes.iter().all(Option::is_none) || text.paint_ranges(true).nth(1).is_none()) {
-            if let Some(colour) = strokes.first().copied().and_then(quantised) {
+        if text.tracks.paint_units[0].is_none() && !stroke_keyed && (strokes.iter().all(|p| shape_colour(p).is_none()) || text.paint_ranges(true).nth(1).is_none()) {
+            if let Some(colour) = strokes.first().and_then(|p| quantised(shape_colour(p))) {
                 base.stroke_color = Some(css(rgba(colour)));
                 base.stroke_width = Some(text.stroke_width);
             }
@@ -2423,7 +2606,7 @@ impl Document {
         if text.tracks.paint_units[0].is_some() {
             for range in text.paint_ranges(false) {
                 let mut spec = base.clone();
-                spec.fill_override = Some(css(rgba(quantised(fills[range.start]).unwrap_or([0; 4]))));
+                spec.fill_override = Some(css(rgba(quantised(shape_colour(&fills[range.start])).unwrap_or([0; 4]))));
                 spec.unit_range = Some(range);
                 specs.push(spec);
             }
@@ -2432,7 +2615,7 @@ impl Document {
         }
         let no_fill = Arc::new(vec![0.; n]);
         for range in text.paint_ranges(true) {
-            let colour = quantised(strokes[range.start]);
+            let colour = quantised(shape_colour(&strokes[range.start]));
             if colour.is_none() && !stroke_keyed { continue; }
             let mut spec = base.clone();
             spec.stroke_color = Some(css(rgba(colour.unwrap_or([0; 4]))));
@@ -2444,20 +2627,97 @@ impl Document {
         Ok(finish(specs))
     }
 
+    fn text_program(&self, i: usize, text: &TextItem, fills: &[PaintSource], strokes: &[PaintSource],
+        bitmap_brushes: &mut BitmapBrushRecipes) -> Result<Option<moda_text::ops::TextProgram>> {
+        let fixed = text.degraded() && fills.iter().any(|p| matches!(p, PaintSource::Moda(_)));
+        let fixed_emoji = text.layout.vector.as_ref().is_some_and(|v| v.has_emojis())
+            && fills.iter().any(|p| matches!(p, PaintSource::Moda(_)));
+        if !fixed && !fixed_emoji && !fills.iter().chain(strokes).any(|p| matches!(p, PaintSource::Program(_))) { return Ok(None); }
+        let mut fixed_fills = moda_text::ops::BitmapBrushes::default();
+        let mut fixed_paints = Vec::new();
+        if fixed {
+            let media = self.media.borrow();
+            let images = media.bitmap_images(self.working());
+            let mut by_paint = HashMap::new();
+            fixed_fills.by_run.resize(text.spec.run_colors.len(), None);
+            for range in text.paint_ranges(false) {
+                if let PaintSource::Moda(paint) = &fills[range.start] {
+                    let key = serde_json::to_vec(paint.as_ref())?;
+                    let slot = match by_paint.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            if let Some(src) = paint["src"].as_str() {
+                                fixed_fills.images.push((src.to_owned(), media.frame_for_src(src)));
+                            }
+                            let slot = fixed_fills.descriptors.len();
+                            if media.publish_assets {
+                                crate::canvas_draw::bitmap_brush(&mut fixed_fills, paint, text.size, &images)?;
+                                fixed_paints.push(paint.clone());
+                            }
+                            *entry.insert(slot)
+                        }
+                    };
+                    if media.publish_assets { fixed_fills.by_run[text.run_of[range.start]] = Some(slot); }
+                }
+            }
+        }
+        let site = u32::try_from(i)?;
+        let clock = self.paints.clock_slot(&self.plan, i)?;
+        let binding = |p: &PaintSource| match p { PaintSource::Program(p) => Some(moda_scene::paint::PathProgram {site, clock, ..*p}), _ => None };
+        let mut runs = vec![None; text.spec.run_colors.len()];
+        let glyph_pieces = &text.units[&TextUnit::Glyphs];
+        let mut glyphs = vec![moda_text::ops::GlyphPaintContext::default(); text.code_points];
+        let mut in_line = vec![0; text.units[&TextUnit::Lines].len()];
+        let fallback = text.layout.vector.as_ref().filter(|_| text.boxes[&TextUnit::Glyphs].is_empty())
+            .map(|v| v.code_point_boxes(text.code_points));
+        for (glyph, cps) in glyph_pieces.iter().enumerate() {
+            let Some(&first) = cps.first() else { continue };
+            let line = text.piece_of[&TextUnit::Lines][first];
+            let ordinal = line.map_or(0, |line| { let n = in_line[line]; in_line[line] += 1; n });
+            let ink = text.boxes[&TextUnit::Glyphs].get(glyph).copied().flatten().or_else(||
+                fallback.as_ref().and_then(|b| cps.iter().filter_map(|&cp| b[cp]).fold(None, |a,b| Some(union(a,b))))).unwrap_or_default();
+            for &cp in cps {
+                let run = text.run_of[cp];
+                runs[run] = binding(&fills[cp]);
+                glyphs[cp] = moda_text::ops::GlyphPaintContext { ink: ink.map(|x| x as f32),
+                    indices: [glyph as u32, glyph_pieces.len() as u32, line.unwrap_or(0) as u32, ordinal], run: run as u32 };
+            }
+        }
+        let fixed_fills = Arc::new(fixed_fills);
+        if !fixed_fills.images.is_empty() && !fixed_paints.is_empty() {
+            bitmap_brushes.push((fixed_fills.clone(), Arc::new(BitmapBrushRecipe { size: text.size, paints: fixed_paints })));
+        }
+        Ok(Some(moda_text::ops::TextProgram { fills: runs, fixed_fills, default_fill: None, stroke: None,
+            site, clock, line_units: self.paints.line_units.clone(), spatial_units: self.paints.spatial_units.clone(), individual_units: self.paints.individual_units.clone(), size: text.size.map(|x| x as f32), glyphs: Arc::new(glyphs) }))
+    }
+
     /// Paint each distinct run/glyph coverage with the same paint the path renderer consumes.
     fn painted_batches(&self, text: &TextItem, units: &UnitValues,
-        mut base: moda_text::ops::TextNodeSpec, fills: Vec<PaintSource>, strokes: Vec<PaintSource>)
-        -> (Vec<moda_text::ops::TextNodeSpec>, Vec<crate::canvas_draw::TextPart>) {
+        mut base: moda_text::ops::TextNodeSpec, fills: &[PaintSource], strokes: &[PaintSource], program: Option<&moda_text::ops::TextProgram>,
+        bitmap_brushes: &mut BitmapBrushRecipes)
+        -> Result<(Vec<moda_text::ops::TextNodeSpec>, Vec<crate::canvas_draw::TextPart>)> {
         let n = text.code_points;
         if base.unit_transforms.is_empty() {
             base.unit_transforms = Arc::new(vec![moda_text::vector::ops::GlyphXform::IDENTITY; n]);
         }
         let mut specs = Vec::new();
         let mut paints = Vec::new();
+        let mut emoji_brushes = HashMap::new();
+        let mut intrinsic_fill = vec![false; n];
+        if let Some(layout) = &text.layout.vector {
+            for range in layout.intrinsic_ranges() { intrinsic_fill[range.start..range.end.min(n)].fill(true); }
+        }
         for (stroke, sources) in [(false, fills), (true, strokes)] {
             let keyed = text.tracks.paint_units[usize::from(stroke)].is_some() && (!stroke || text.stroke_width > 0.);
             let coverage = Arc::new(vec![if stroke { 0. } else { 1. }; n]);
-            for range in text.paint_ranges(stroke) {
+            for painted in text.paint_ranges(stroke) {
+              let split = !stroke && matches!(sources[painted.start], PaintSource::Moda(_));
+              let mut start = painted.start;
+              while start < painted.end {
+                let intrinsic = split && intrinsic_fill[start];
+                let end = if split { (start+1..painted.end).find(|&cp| intrinsic_fill[cp]!=intrinsic).unwrap_or(painted.end) } else { painted.end };
+                let range = start..end;
+                start = end;
                 let source = &sources[range.start];
                 if matches!(source, PaintSource::None) && !keyed { continue; }
                 let mut spec = base.clone();
@@ -2466,11 +2726,52 @@ impl Document {
                 spec.stroke_color = stroke.then(|| "white".into());
                 spec.stroke_width = stroke.then_some(text.stroke_width);
                 spec.unit_range = Some(range);
-                paints.push(source.json().or_else(|| PaintSource::Color([0.; 4]).json()));
+                if let Some(p) = program.filter(|_| matches!(source, PaintSource::Program(_))) {
+                    let mut p = p.clone();
+                    let binding = text_binding(source, &p);
+                    p.fills.clear();
+                    if stroke { p.stroke = binding; } else { p.default_fill = binding; }
+                    spec.program = Some(Arc::new(p));
+                    paints.push(None);
+                } else if intrinsic {
+                    let PaintSource::Moda(value) = source else { unreachable!() };
+                    let mut p = program.context("missing intrinsic glyph paint context")?.clone();
+                    let media = self.media.borrow();
+                    let entry = emoji_brushes.entry(serde_json::to_vec(value.as_ref())?);
+                    p.fixed_fills = match entry {
+                        std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let mut brush = moda_text::ops::BitmapBrushes::default();
+                            if let Some(src) = value["src"].as_str() {
+                                brush.images.push((src.to_owned(),media.frame_for_src(src)));
+                            }
+                            if media.publish_assets {
+                                let images = media.bitmap_images(self.working());
+                                crate::canvas_draw::bitmap_brush(&mut brush, value, text.size, &images)?;
+                            }
+                            let brush = Arc::new(brush);
+                            if media.publish_assets && !brush.images.is_empty() {
+                                let recipe = BitmapBrushRecipe { size: text.size, paints: vec![value.clone()] };
+                                bitmap_brushes.push((brush.clone(), Arc::new(recipe)));
+                            }
+                            e.insert(brush).clone()
+                        }
+                    };
+                    spec.program = Some(Arc::new(p));
+                    paints.push(None);
+                } else if let PaintSource::Color(color) = source {
+                    // A neighbouring image or gradient does not change how a solid glyph is sampled.
+                    if stroke { spec.stroke_color = Some(css(*color)); }
+                    else { spec.fill_override = Some(css(*color)); }
+                    paints.push(None);
+                } else {
+                    paints.push(source.json().or_else(|| PaintSource::Color([0.; 4]).json()));
+                }
                 specs.push(spec);
+              }
             }
         }
-        self.compose_units(text, units, specs, &paints)
+        Ok(self.compose_units(text, units, specs, &paints))
     }
 
     /// Keep independently faded unit pictures separate; range batches share their full layout.
@@ -2480,18 +2781,21 @@ impl Document {
         mut specs: Vec<moda_text::ops::TextNodeSpec>, paints: &[Option<moda_scene::value::Value>]) -> (Vec<moda_text::ops::TextNodeSpec>, Vec<crate::canvas_draw::TextPart>) {
         use crate::canvas_draw::TextPart;
         // All paint ranges share the same transforms. Lift fractional opacity
-        // into the groups once, preserving the zero-opacity glyphs.
+        // into the groups once. A programmed glyph at zero opacity still evaluates
+        // over its ink before the transparent group is composited.
+        let programmed = specs.iter().any(|s| s.program.is_some());
+        let grouped = |opacity: f32| opacity < 1. && (opacity > 0. || programmed);
         if let Some(first) = specs.first() {
             let mut transforms = first.unit_transforms.clone();
-            if transforms.iter().any(|x| x.opacity > 0. && x.opacity < 1.) {
-                for x in Arc::make_mut(&mut transforms) { if x.opacity > 0. { x.opacity = 1.; } }
+            if transforms.iter().any(|x| grouped(x.opacity)) {
+                for x in Arc::make_mut(&mut transforms) { if grouped(x.opacity) { x.opacity = 1.; } }
                 for spec in &mut specs { spec.unit_transforms = transforms.clone(); }
             }
         }
         let paths: Vec<Vec<_>> = (0..text.code_points).map(|cp| LEVELS.into_iter().rev().filter_map(|level| {
             let index = text.piece_of[&level][cp]?;
             let opacity = units.get(&(level, index))?.opacity.clamp(0., 1.);
-            (opacity > 0. && opacity < 1.).then_some((level, index, opacity))
+            grouped(opacity).then_some((level, index, opacity))
         }).collect()).collect();
         fn emit(paths: &[Vec<(TextUnit, usize, f32)>], range: std::ops::Range<usize>, depth: usize,
             specs: &[moda_text::ops::TextNodeSpec], paints: &[Option<moda_scene::value::Value>], size: [f64; 2], out: &mut Vec<moda_text::ops::TextNodeSpec>) -> Vec<TextPart> {
@@ -2504,15 +2808,12 @@ impl Document {
                     parts.push(TextPart::Group { opacity, children: emit(paths, start..end, depth + 1, specs, paints, size, out) });
                 } else {
                     for (index, spec) in specs.iter().enumerate() {
-                        let mut spec = spec.clone();
                         let range = spec.unit_range.as_ref().map_or(start..end, |r| r.start.max(start)..r.end.min(end));
                         if range.is_empty() { continue; }
+                        let mut spec = spec.clone();
                         spec.unit_range = Some(range.clone());
                         if spec.unit_transforms[range].iter().any(|x| x.opacity > 0.) {
-                            parts.push(match paints.get(index).and_then(Option::as_ref) {
-                                Some(paint) => TextPart::Paint { sub: out.len(), paint: paint.clone(), size, bounds: [0., 0., size[0], size[1]] },
-                                None => TextPart::Batch(out.len()),
-                            });
+                            parts.push(TextPart::from_paint(out.len(), paints.get(index).cloned().flatten(), size));
                             out.push(spec);
                         }
                     }
@@ -2529,13 +2830,13 @@ impl Document {
     /// Bring the installed scene to the evaluated table and plan it through Moda's retained geometry caches. Text
     /// batches keep their geometry until their content or AA/raster scale changes; Moda places them anew.
     /// `worlds` are the pictures of the canvas's worlds at the frame the table stands at.
-    fn plan(&self, worlds: &[Option<(String, [u32; 2])>]) -> Result<crate::canvas_draw::Plan> {
+    fn plan(&self, worlds: &[Option<Picture>]) -> Result<crate::canvas_draw::Plan> {
         let mut plan = self.plan_for_draw(worlds, crate::canvas_draw::PlanUse::Snapshot)?;
         plan.materialize(self.retained.borrow_mut().as_mut().context("canvas scene")?)?;
         Ok(plan)
     }
 
-    fn plan_for_draw(&self, worlds: &[Option<(String, [u32; 2])>], usage: crate::canvas_draw::PlanUse) -> Result<crate::canvas_draw::Plan> {
+    fn plan_for_draw(&self, worlds: &[Option<Picture>], usage: crate::canvas_draw::PlanUse) -> Result<crate::canvas_draw::Plan> {
         let mut evaluated = self.evaluated.borrow_mut();
         let evaluated = evaluated.as_mut().context("internal: a canvas planned before a frame was evaluated")?;
         self.bring(&mut evaluated.state, worlds, usage)
@@ -2552,7 +2853,7 @@ impl Document {
     }
 
     /// Give the scene its worlds' pictures, bring it whole to `state` if it is owed that, and plan it.
-    fn bring(&self, state: &mut FrameState, worlds: &[Option<(String, [u32; 2])>], usage: crate::canvas_draw::PlanUse) -> Result<crate::canvas_draw::Plan> {
+    fn bring(&self, state: &mut FrameState, worlds: &[Option<Picture>], usage: crate::canvas_draw::PlanUse) -> Result<crate::canvas_draw::Plan> {
         let _profile = moda_engine::prof::span("canvas.plan");
         let update_profile = moda_engine::prof::span("canvas.plan.update");
         let mut page=self.page.clone();page.background=state.background;
@@ -2587,27 +2888,134 @@ impl Document {
         }
         drop(update_profile);
         // A frame that changed no text batch draws the ones planned: their models come from the plan.
-        let text = match text {
-            Some(text) => text,
-            None => {
-                let fonts = self.fonts.clone();
-                let draws = state.draws.clone();
-                let text = std::rc::Rc::new(move |item: usize, sub: usize, model: [f32; 16], z: f64, clip: [f32; 4], scale: f64, opacity: f64, kept: Option<&moda_text_draw::TextQuadBatch>| {
-                    let mut placed = draws.get(item).get(sub).context("a text batch the frame did not plan")?.clone();
-                    placed.model = model;
-                    Arc::make_mut(&mut placed.spec).opacity = opacity;
-                    match kept {
-                        Some(kept) => fonts.repaint(&placed, kept),
-                        None => fonts.build(&placed, z, clip, scale),
-                    }
-                });
-                text as crate::canvas_draw::CanvasTextBuilder
-            }
-        };
+        let text = text.unwrap_or_else(|| self.frame_text(state, &page, self.working()));
         let result = crate::canvas_draw::plan_for_draw(retained.as_mut().unwrap(), &page, text.clone(), usage)?;
         *self.text.borrow_mut() = Some(text);
         self.stale.set(false);
         Ok(result)
+    }
+
+    /// Record the group's children on the local grid, resolving reference edges
+    /// in the complete sampled item table. Placement belongs to the enclosing scope.
+    fn capture_plan(&self, item: usize, group: &mut Group, rows: &[usize], pictures: &BTreeMap<usize, Picture>) -> Result<crate::canvas_draw::Plan> {
+        let mut evaluated = self.evaluated.borrow_mut();
+        let state = &mut evaluated.as_mut().context("group capture before evaluation")?.state;
+        let node = |i: usize| state.nodes[i].as_deref().unwrap_or(&self.items[i].node);
+        // A nested picture is the only sampled column with a scope-local value.
+        let old: Vec<_> = pictures.iter().map(|(&p, picture)| {
+            let i = self.worlds[p].item;
+            (i, state.values[i].world.replace(picture.clone()))
+        }).collect();
+        let updated = crate::canvas_draw::Retained::update_scope(&mut group.retained, &group.page, node,
+            &state.values, rows, self.children.of(item), |i| self.children.of(i), &state.referenced);
+        for (i, previous) in old { state.values[i].world = previous; }
+        updated?;
+        let retained = group.retained.as_mut().unwrap();
+        let text = self.frame_text(state, &group.page, group.working);
+        crate::canvas_draw::plan_for_draw(retained, &group.page, text, crate::canvas_draw::PlanUse::Snapshot)
+    }
+
+    /// One sampled occurrence graph supplies content demand and the rows and
+    /// input slots of each drawing scope. A named source enters at its reader.
+    /// Sparse edits reuse the graph until an occurrence or reference changes.
+    fn drawing_occurrences(&self, state: &mut FrameState) -> Result<()> {
+        let count = self.items.len();
+        let root = self.worlds.len();
+        let mut parts = vec![None; count];
+        for (p, part) in self.worlds.iter().enumerate() { parts[part.item] = Some(p); }
+        let roots = (0..count).filter(|&i| self.rest[i].parent.is_none()).collect::<Vec<_>>();
+        let mut scopes: Vec<ScopeInputs> = (0..=root).map(|_| Default::default()).collect();
+        let mut drawing = vec![false; count];
+        let has_media = !self.media.borrow().is_empty();
+        let mut media_reads = if has_media { vec![false; count] } else { Vec::new() };
+        let mut visited = vec![[usize::MAX; 2]; count];
+        let mut pending = vec![root];
+        while let Some(scope) = pending.pop() {
+            let inputs = &mut scopes[scope];
+            if std::mem::replace(&mut inputs.live, true) { continue; }
+            let part = self.worlds.get(scope);
+            let children = part.map_or(roots.as_slice(), |p| self.children.of(p.item));
+            let other_preparation = part.is_some_and(|part| matches!(&part.source, PictureSource::Group(group)
+                if (group.working_space() == v2::WorkingColorSpace::Srgb) != self.page.working.is_none()));
+            let mut clip_picture = None;
+            self.walk_paint(state, children.iter().copied(), &mut visited, scope, |i, draws, read| {
+                if part.is_some() { inputs.rows.push(i); }
+                if !draws { return false; }
+                drawing[i] = true;
+                if read == DrawingRead::Geometry {
+                    if parts[i].is_some_and(|p| self.worlds[p].is_group()) { clip_picture = Some(i); }
+                    return true;
+                }
+                if has_media { media_reads[i] = true; }
+                if other_preparation { inputs.raster_rows.push(i); }
+                if let Some(p) = parts[i] {
+                    inputs.pictures.push(p);
+                    pending.push(p);
+                    return false;
+                }
+                true
+            });
+            if let Some(i) = clip_picture {
+                bail!("clip-path reads group compositor {:?}; use a vector shape or an alpha mask", self.items[i].name);
+            }
+            inputs.rows.sort_unstable();
+            inputs.rows.dedup();
+            inputs.pictures.sort_unstable();
+        }
+        if has_media {
+            // A named matte can draw in the consumer's coordinates even when its
+            // authored placement is collapsed. In that case it can use another
+            // reader's publication, but it cannot request one on its own.
+            let mut collapsed = vec![false; count];
+            for (i, reads) in media_reads.iter_mut().enumerate() {
+                let scale = state.values[i].transform.scale;
+                collapsed[i] = scale[..2].contains(&0.)
+                    || self.rest[i].parent.is_some_and(|parent| collapsed[parent]);
+                *reads &= !collapsed[i];
+            }
+        }
+        state.drawing = drawing;
+        state.media_reads = media_reads;
+        state.scopes = scopes.into();
+        Ok(())
+    }
+
+    fn frame_text(&self, state: &FrameState, page: &crate::canvas_draw::Page, space: v2::WorkingColorSpace) -> crate::canvas_draw::CanvasTextBuilder {
+        let working = page.working.map(|color| color.from_srgb);
+        let fonts = self.fonts.clone();
+        let draws = state.draws.clone();
+        let images = (space != self.working()).then(|| self.media.borrow().bitmap_images(space));
+        let bitmaps = RefCell::new(BitmapBrushRecipes::new());
+        let text = std::rc::Rc::new(move |item: usize, sub: usize, model: [f32; 16], z: f64, clip: [f32; 4], scale: f64, opacity: f64, kept: Option<&moda_text_draw::TextQuadBatch>| {
+            let mut placed = draws.get(item).get(sub).context("a text batch the frame did not plan")?.clone();
+            placed.model = model;
+            let spec = Arc::make_mut(&mut placed.spec);
+            spec.opacity = opacity;
+            if let (Some(images), Some(recipe), Some(program)) = (&images, &placed.bitmap_brush, spec.program.as_mut()) {
+                let program = Arc::make_mut(program);
+                let mut bitmaps = bitmaps.borrow_mut();
+                program.fixed_fills = if let Some((brushes, _)) = bitmaps.iter().find(|(_, old)| Arc::ptr_eq(old, recipe)) {
+                    brushes.clone()
+                } else {
+                    let mut brushes = moda_text::ops::BitmapBrushes {
+                        images: program.fixed_fills.images.clone(),
+                        by_run: program.fixed_fills.by_run.clone(),
+                        ..Default::default()
+                    };
+                    for paint in &recipe.paints {
+                        crate::canvas_draw::bitmap_brush(&mut brushes, paint, recipe.size, images)?;
+                    }
+                    let brushes = Arc::new(brushes);
+                    bitmaps.push((brushes.clone(), recipe.clone()));
+                    brushes
+                };
+            }
+            match kept {
+                Some(kept) => fonts.repaint(&placed, kept),
+                None => fonts.build(&placed, z, clip, scale, working),
+            }
+        });
+        text
     }
 
     /// A test's copy of the evaluated table at `request`.
@@ -2622,7 +3030,7 @@ impl Document {
     /// Plan a test's snapshot. The document's own table when the snapshot is this document's latest and unedited; else the
     /// scene is brought whole to the snapshot's state, and is then owed the whole table again.
     #[cfg(test)]
-    fn plan_snapshot(&self, snapshot: &Snapshot, worlds: &[Option<(String, [u32; 2])>]) -> Result<crate::canvas_draw::Plan> {
+    fn plan_snapshot(&self, snapshot: &Snapshot, worlds: &[Option<Picture>]) -> Result<crate::canvas_draw::Plan> {
         if !snapshot.edited && snapshot.document == self.id && snapshot.serial == self.snapshots.get() { return self.plan(worlds); }
         let mut state = snapshot.state.clone();
         self.stale.set(true);
@@ -2698,7 +3106,11 @@ impl Fonts {
         if draw.layout.vector.as_ref().is_none_or(|layout| layout.has_emojis()) || kept.degraded.is_some() || !kept.ops.is_empty()
             || !draw.spec.effects.is_empty() || draw.spec.gradient.is_some() { return Ok(None); }
         let Some(vector) = &kept.vector else { return Ok(None) };
-        if !vector.emojis.is_empty() { return Ok(None); }
+        // Static solid records omit the source-cluster lookup. Build those records
+        // when the first programmable paint is installed on this layout.
+        if !vector.emojis.is_empty() || (draw.spec.program.is_some() && vector.program.is_none()) {
+            return Ok(None);
+        }
         let stroke = draw.spec.stroke_color.as_deref().map(|css|
             moda_text::color::css_color_to_normalized_rgba(css).unwrap_or([0., 0., 0., 1.]).map(|c| c as f32));
         let fill = draw.spec.fill_override.as_deref().filter(|s| !s.is_empty()).map(|css|
@@ -2708,7 +3120,9 @@ impl Fonts {
         if vector.ops.iter().any(|op| op.stroke_px == 0. && op.paint.is_none()
             && (fill.is_none() || op.pipeline != moda_text::vector::VectorOpPipeline::Analytic)) { return Ok(None); }
         let mut batch = kept.clone();
-        for op in &mut batch.vector.as_mut().unwrap().ops {
+        let vector = batch.vector.as_mut().unwrap();
+        vector.program = draw.spec.program.clone();
+        for op in &mut vector.ops {
             if op.stroke_px > 0. {
                 let Some(color) = stroke else { return Ok(None) };
                 op.color = color;
@@ -2725,11 +3139,12 @@ impl Fonts {
     }
 
     /// Moda's batch for one draw of its layout: its vector lane's, or, for text its degraded tier draws, its raster.
-    fn build(&self, draw: &Draw, z: f64, clip: [f32; 4], scale: f64) -> Result<Option<Arc<moda_text_draw::TextQuadBatch>>> {
+    fn build(&self, draw: &Draw, z: f64, clip: [f32; 4], scale: f64,
+        working: Option<moda_engine::working_color::Conversion>) -> Result<Option<Arc<moda_text_draw::TextQuadBatch>>> {
         let outcome = match &draw.layout.vector {
             None => {
                 let engine = self.host.canvas_engine();
-                moda_text_draw::build_degraded_batch(engine, &draw.spec, draw.model, z, clip, scale)
+                moda_text_draw::build_degraded_batch(engine, &draw.spec, draw.model, z, clip, scale, working)
                     .with_context(|| format!("node {:?}: Moda's degraded text lane", draw.spec.node_id))?
             }
             Some(layout) => match moda_text_draw::build_vector_batch(layout, &self.store, &self.host, &draw.spec, draw.model, z, clip, scale)? {
@@ -2770,13 +3185,14 @@ impl std::ops::DerefMut for OutputCommand {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.encoder }
 }
 impl OutputCommand {
-    fn submit(self, queue: &wgpu::Queue) -> wgpu::SubmissionIndex {
+    fn submit(self, renderer: &Renderer) -> Result<wgpu::SubmissionIndex> {
         let output = self.encoder.finish();
         let _profile = moda_engine::prof::span("canvas.output.submit");
-        match self.prefix {
+        renderer.errors.check()?;
+        Ok(match self.prefix {
             Some(prefix) => prefix.submit(output),
-            None => queue.submit([output]),
-        }
+            None => renderer.queue.submit([output]),
+        })
     }
 }
 
@@ -2795,6 +3211,8 @@ struct Target {
     /// Creates `finish` pipelines through the persistent pipeline cache.
     compiler: crate::pipelines::Compiler,
     stride: u32,
+    /// One host allocation for PNG packing, also available to later renders of this target.
+    png_pixels: RefCell<Option<Arc<crate::png_output::CanvasPixels>>>,
     pictures: Pictures,
     /// The view stages this canvas's renders have asked for, and the one that finishes this render's frames
     /// (`set_display`).
@@ -2837,30 +3255,120 @@ enum Finish {
 /// Installed world pictures shared by standalone canvases and material pictures, and the canvas's image graph
 /// and view stage.
 struct PaintErrors {
-    word: crate::display_program::ErrorWord,
+    word: crate::display_program::ErrorWord<2>,
+    read: PaintRead,
+}
+
+#[derive(Clone)]
+struct PaintRead {
     document: Arc<Prepared>,
+    buffer: wgpu::Buffer,
+}
+
+/// Copy the drawn children's words before the producer can start its next frame.
+/// The output slot maps them together with the frame's other results.
+#[derive(Clone)]
+pub(crate) struct FramePaintErrors {
+    pub(crate) readback: wgpu::Buffer,
+    reads: Vec<PaintRead>,
+}
+
+impl FramePaintErrors {
+    fn snapshot(renderer: &Renderer, reads: Vec<PaintRead>) -> Option<Self> {
+        if reads.is_empty() { return None; }
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        let receipt = Self::record(renderer, &mut encoder, reads);
+        renderer.queue.submit([encoder.finish()]);
+        receipt
+    }
+    fn record(renderer: &Renderer, encoder: &mut wgpu::CommandEncoder, reads: Vec<PaintRead>) -> Option<Self> {
+        if reads.is_empty() { return None; }
+        let readback = crate::gpu_memory::buffer(&renderer.device, &wgpu::BufferDescriptor {
+            label: Some("canvas group paint diagnostics"), size: 8 * reads.len() as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        for (index, read) in reads.iter().enumerate() {
+            encoder.copy_buffer_to_buffer(&read.buffer, 0, &readback, 8 * index as u64, 8);
+        }
+        Some(Self { readback, reads })
+    }
+
+    pub(crate) fn collect(&self) -> Result<()> {
+        let bytes = self.readback.get_mapped_range(..);
+        let result = self.reads.iter().zip(bytes.chunks_exact(8))
+            .try_for_each(|(read, word)| read.check([u32::from_le_bytes(word[..4].try_into().unwrap()), u32::from_le_bytes(word[4..].try_into().unwrap())]));
+        drop(bytes);
+        self.readback.unmap();
+        result
+    }
 }
 
 impl PaintErrors {
     fn new(r: &Renderer, document: &Arc<Prepared>) -> Option<Self> {
-        (!document.paints.sources.is_empty()).then(|| Self {
-            word: crate::display_program::ErrorWord::new(r, "canvas path paint errors"),
-            document: document.clone(),
+        (!document.paints.sources.is_empty()).then(|| {
+            let word = crate::display_program::ErrorWord::new(r, "canvas path paint errors");
+            let read = PaintRead { buffer: word.buffer().clone(), document: document.clone() };
+            Self { word, read }
         })
     }
+}
 
-    fn check(&self, code: u32) -> Result<()> {
+impl PaintRead {
+
+    fn check(&self, [code, inputs]: [u32; 2]) -> Result<()> {
         if code != 0 {
             let site = (code - 1) / 2;
             let field = if code % 2 == 1 { "fill" } else { "stroke" };
+            let mut chain = Vec::new();
+            let mut parent = self.document.rest[site as usize].parent;
+            while let Some(i) = parent {
+                if self.document.worlds.iter().any(|part| part.item == i && part.is_group()) {
+                    chain.push(format!("node {:?} / ", self.document.items[i].name));
+                }
+                parent = self.document.rest[i].parent;
+            }
+            chain.reverse();
+            let owner = chain.concat();
             let name = &self.document.items[site as usize].name;
-            bail!("path {name:?} (item {site}).{field}: paint returned a non-finite colour");
+            let kind = if self.document.items[site as usize].text.is_some() { "text" } else { "path" };
+            let program = self.document.paints.program_at_inputs.get(&inputs).context("unknown paint input offset in frame diagnostic")?;
+            bail!("{owner}{kind} {name:?} (item {site}).{field}: paint program {program:?} returned a non-finite colour");
         }
         Ok(())
     }
 }
 
+/// A same-space boundary owns a coverage plan and graph, sharing the canvas's
+/// item indices, sampled values, source names and text batches.
+#[derive(Default)]
+struct ScopeInputs {
+    live: bool,
+    rows: Vec<usize>,
+    pictures: Vec<usize>,
+    /// File paints needing the other preparation (browser sRGB or natural texels).
+    raster_rows: Vec<usize>,
+}
+
+struct Group {
+    working: v2::WorkingColorSpace,
+    engine: std::rc::Rc<crate::canvas_draw::Engine>,
+    page: crate::canvas_draw::Page,
+    convert: crate::canvas_world::Convert,
+    retained: Option<crate::canvas_draw::Retained>,
+    graph: std::rc::Rc<crate::compositor::CanvasGraph>,
+    view: Option<crate::display_program::PictureStage>,
+    paints: Option<PaintErrors>,
+}
+
+enum EmbeddedPicture {
+    World(Box<crate::canvas_world::World>),
+    Group(Box<Group>),
+}
+
 pub(crate) struct Pictures {
+    plans: RefCell<PicturePlans>,
+    /// Count from the producer plan whose publications a replica can borrow.
+    snapshot_readers: std::cell::Cell<usize>,
     paint_errors: Option<PaintErrors>,
     /// The canvas's image graph (`composition.compositor`), run over each drawn picture before any view.
     graph: Option<crate::compositor::CanvasGraph>,
@@ -2868,27 +3376,336 @@ pub(crate) struct Pictures {
     /// picture. A root canvas's stage belongs to its `Target`, which builds it for the display a render
     /// encodes for.
     view: Option<crate::display_program::PictureStage>,
-    worlds: RefCell<Vec<crate::canvas_world::World>>,
-    pool: moda_engine::pixel::pool::TexturePool,
+    worlds: Vec<RefCell<EmbeddedPicture>>,
+    group_errors: Option<crate::display_program::ErrorWord>,
     convert: crate::canvas_world::Convert,
 }
+struct FramePictures<'a> {
+    installed: &'a Pictures,
+    renderer: &'a Renderer,
+    document: &'a Document,
+    frame: &'a Frame,
+    index: Option<u32>,
+    errors: Option<&'a wgpu::Buffer>,
+    paints: RefCell<Option<&'a mut Vec<PaintRead>>>,
+    root_engine: &'a crate::canvas_draw::Engine,
+    engines: Vec<Option<std::rc::Rc<crate::canvas_draw::Engine>>>,
+    scopes: Arc<[ScopeInputs]>,
+    slots: Vec<Option<CaptureTexture>>,
+    pending: HashMap<String, usize>,
+    text: Vec<Option<moda_engine::text_draw::TextBuilder>>,
+    started: Vec<std::cell::Cell<bool>>,
+    paint_reported: Vec<std::cell::Cell<bool>>,
+}
+
+impl<'a> FramePictures<'a> {
+    fn new(installed: &'a Pictures, renderer: &'a Renderer, document: &'a Document, frame: &'a Frame,
+        root_engine: &'a crate::canvas_draw::Engine, index: Option<u32>, errors: Option<&'a wgpu::Buffer>,
+        paints: Option<&'a mut Vec<PaintRead>>, previous: &[Option<Picture>]) -> Self {
+        let count = installed.worlds.len();
+        let scopes = document.evaluated.borrow().as_ref().expect("evaluated frame").state.scopes.clone();
+        let mut engines = Vec::with_capacity(count);
+        let mut slots = Vec::with_capacity(count);
+        let mut pending = HashMap::new();
+        for (p, part) in installed.worlds.iter().enumerate() {
+            let (engine, size) = match &mut *part.borrow_mut() {
+                EmbeddedPicture::Group(group) => (Some(group.engine.clone()), document.page.size),
+                EmbeddedPicture::World(world) => {
+                    if !scopes[p].live { world.hide(); }
+                    (None, world.size)
+                }
+            };
+            engines.push(engine);
+            slots.push(scopes[p].live.then(|| {
+                let slot = previous.get(p).and_then(Option::as_ref).map_or_else(
+                    || CaptureTexture::pending(size), |slot| CaptureTexture::pending_as(&slot.src, size));
+                pending.insert(slot.key().to_owned(), p);
+                slot
+            }));
+        }
+        Self { installed, renderer, document, frame, index, errors, paints: RefCell::new(paints), root_engine,
+            engines, scopes, slots, pending, text: vec![None; count + 1], started: vec![Default::default(); count + 1],
+            paint_reported: vec![Default::default(); count] }
+    }
+
+    fn picture(&self, p: usize) -> Picture {
+        let size = match &self.document.worlds[p].source {
+            PictureSource::Group(_) => self.document.page.size,
+            PictureSource::World(scene) => scene.render.resolution,
+        };
+        Picture { src: self.slots[p].as_ref().expect("drawn picture").key().to_owned(), size }
+    }
+
+    fn prepare(&mut self) -> Result<PictureGraph> {
+        let mut graph = PictureGraph::new(self.slots.len() + 1);
+        for (p, slot) in self.slots.iter().enumerate() {
+            if slot.is_none() { continue; }
+            let mut part = self.installed.worlds[p].borrow_mut();
+            let EmbeddedPicture::Group(group) = &mut *part else { continue };
+            let scope = &self.scopes[p];
+            if !scope.raster_rows.is_empty() {
+                let evaluated = self.document.evaluated.borrow();
+                let state = &evaluated.as_ref().expect("evaluated frame").state;
+                let mut rasters = BTreeSet::new();
+                for &i in &scope.raster_rows {
+                    let node = state.nodes[i].as_deref().unwrap_or(&self.document.items[i].node);
+                    visit_image_paints(node, &state.values[i], state.draws.get(i), |src| { rasters.insert(src.to_owned()); });
+                }
+                self.document.media.borrow_mut().capture_rasters(&rasters, group.page.working.is_some())?;
+            }
+            let pictures = scope.pictures.iter().map(|&i| (i, self.picture(i))).collect();
+            let mut plan = self.document.capture_plan(self.document.worlds[p].item, group, &scope.rows, &pictures)?;
+            plan.materialize(group.retained.as_mut().expect("planned group"))?;
+            self.text[p] = Some(plan.text.clone());
+            moda_engine::text_draw::install_text_builder(Some(plan.text));
+            let added = graph.add_scope(p, group.engine.publication_engine(), &plan.coverage, true, &self.pending);
+            moda_engine::text_draw::install_text_builder(None);
+            added?;
+        }
+        Ok(graph)
+    }
+
+    fn root(&self) -> usize { self.slots.len() }
+
+    fn snapshot_fits(&self, readers: usize) -> bool {
+        let stages = self.installed.graph.as_ref().map_or(&[][..], |g| g.stage_bytes());
+        PicturePlans::root_bytes(self.root_engine.publication_engine(), self.document.page.size, stages, readers)
+            <= moda_engine::pixel::pool::TexturePool::budget_from_env()
+    }
+
+    fn root_slots(&self) -> Vec<Option<Picture>> {
+        let mut slots = vec![None; self.root()];
+        for &p in &self.scopes[self.root()].pictures { slots[p] = Some(self.picture(p)); }
+        slots
+    }
+
+    fn add_root(&mut self, graph: &mut PictureGraph, plan: &crate::canvas_draw::Plan) -> Result<()> {
+        let root = self.root();
+        self.text[root] = Some(plan.text.clone());
+        moda_engine::text_draw::install_text_builder(Some(plan.text.clone()));
+        let added = graph.add_scope(root, self.root_engine.publication_engine(), &plan.coverage, false, &self.pending);
+        moda_engine::text_draw::install_text_builder(None);
+        added
+    }
+
+    fn snapshot(&self, graph: &mut PictureGraph, readers: &[usize]) -> Result<Vec<moda_engine::external_texture::SharedCapture>> {
+        readers.iter().zip(self.installed.plans.borrow_mut().draw(graph, self, readers)?).map(|(&p, output)| {
+            let capture = self.binding(p, output, &self.installed.convert, self.document.page.working.is_none())?;
+            capture.share_as(self.slots[p].as_ref().unwrap().key()).context("picture has no immutable publication")
+        }).collect()
+    }
+
+    fn binding(&self, p: usize, output: wgpu::Texture, convert: &crate::canvas_world::Convert, srgb: bool) -> Result<CaptureTexture> {
+        use crate::canvas_world::Crossing;
+        let crossing = if self.document.worlds[p].is_group() { (!srgb).then_some(Crossing::AssociatedToCanvas) } else { Some(Crossing::ToCanvas) };
+        let Some(crossing) = crossing else { return Ok(CaptureTexture::published(output)); };
+        let texture = crate::gpu_memory::texture(&self.renderer.device, &wgpu::TextureDescriptor {
+            label: Some("picture in reader encoding"), size: output.size(), mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        });
+        let mut encoder = self.renderer.device.create_command_encoder(&Default::default());
+        convert.encode(self.renderer, &mut encoder, &output, &texture.create_view(&Default::default()), texture.format(), crossing);
+        let command = encoder.finish();
+        self.renderer.errors.check()?;
+        self.renderer.queue.submit([command]);
+        Ok(CaptureTexture::published(texture))
+    }
+
+}
+
+impl PictureHost for FramePictures<'_> {
+    type Bindings = Vec<CaptureTexture>;
+
+    fn engine(&self, scope: usize) -> &moda_engine::Engine {
+        self.engines.get(scope).and_then(Option::as_deref).unwrap_or(self.root_engine).publication_engine()
+    }
+
+    fn output(&self, scope: usize) -> ([u32; 2], wgpu::TextureFormat, Option<wgpu::TextureFormat>) {
+        let size = self.document.page.size;
+        let float = wgpu::TextureFormat::Rgba16Float;
+        match self.installed.worlds.get(scope).map(|part| part.borrow()).as_deref() {
+            Some(EmbeddedPicture::World(world)) => (world.size, float, None),
+            Some(EmbeddedPicture::Group(group)) => match &group.view {
+                Some(view) => (size, view.format(self.renderer), Some(float)),
+                None => (size, float, None),
+            },
+            None if self.installed.graph.is_some() => (size, float, None),
+            None => (size, self.root_engine.publication_engine().frame_format(), None),
+        }
+    }
+
+    fn world_storage(&self, worlds: &[usize]) -> Result<(u64, u64)> {
+        for &id in worlds {
+            if let EmbeddedPicture::World(world) = &mut *self.installed.worlds[id].borrow_mut() {
+                world.prepare_recording(self.renderer)?;
+            }
+        }
+        let mut total = (0, 0);
+        for (id, installed) in self.installed.worlds.iter().enumerate() {
+            if let EmbeddedPicture::World(world) = &*installed.borrow() {
+                let (resident, pending) = world.storage(worlds.binary_search(&id).is_ok());
+                total.0 += resident;
+                total.1 += pending;
+            }
+        }
+        Ok(total)
+    }
+    fn stage_bytes(&self, scope: usize) -> Vec<u64> {
+        match self.installed.worlds.get(scope).map(|part| part.borrow()).as_deref() {
+            Some(EmbeddedPicture::Group(group)) => group.graph.stage_bytes().to_vec(),
+            None => self.installed.graph.as_ref().map_or_else(Vec::new, |g| g.stage_bytes().to_vec()),
+            _ => Vec::new(),
+        }
+    }
+    fn allocate_stage(&self, bytes: u64) -> wgpu::Buffer {
+        crate::compositor::CanvasGraph::allocate_stage(self.renderer, bytes)
+    }
+
+    fn converts_binding(&self, scope: usize, child: usize) -> bool {
+        let linear = match self.installed.worlds.get(scope).map(|part| part.borrow()).as_deref() {
+            Some(EmbeddedPicture::Group(group)) => group.page.working.is_some(),
+            _ => self.document.page.working.is_some(),
+        };
+        linear || !self.document.worlds[child].is_group()
+    }
+
+    fn bind(&self, scope: usize, pictures: &[(usize, wgpu::Texture)]) -> Result<Self::Bindings> {
+        let group = self.installed.worlds.get(scope).map(|part| part.borrow());
+        let (engine, convert, working, paint) = match group.as_deref() {
+            Some(EmbeddedPicture::Group(group)) => (group.engine.as_ref(), &group.convert, group.working, &group.paints),
+            _ => (self.root_engine, &self.installed.convert, self.document.working(), &self.installed.paint_errors),
+        };
+        let mut bindings = Vec::with_capacity(pictures.len());
+        for (p, output) in pictures {
+            let capture = self.binding(*p, output.clone(), convert, working == v2::WorkingColorSpace::Srgb)?;
+            let slot = self.slots[*p].as_ref().expect("publication slot");
+            bindings.push(capture.share_as(slot.key()).expect("immutable picture").enter());
+        }
+        engine.path_programs(&self.document.paints.sources, &self.frame.paint_words, self.frame.paint_images.slots(working), paint.as_ref().map(|e| e.word.buffer()))?;
+        if !self.started[scope].replace(true) { engine.clear_path_errors(); }
+        moda_engine::text_draw::install_text_builder(self.text[scope].clone());
+        Ok(bindings)
+    }
+
+    fn finish(&self, p: usize, capture: Option<wgpu::Texture>, stages: &[wgpu::Buffer]) -> Result<wgpu::Texture> {
+        if p == self.root() {
+            let capture = capture.context("canvas has no page")?;
+            return match &self.installed.graph {
+                Some(graph) => graph.draw_in(self.renderer, stages, &capture, &self.frame.request, &self.frame.request,
+                    self.index, &self.frame.images, self.errors, None),
+                None => Ok(capture),
+            };
+        }
+        let request = self.frame.worlds[p].as_ref().context("picture input has no local instant")?;
+        match &mut *self.installed.worlds[p].borrow_mut() {
+            EmbeddedPicture::World(world) => world.draw(self.renderer, request).map_err(device),
+            EmbeddedPicture::Group(group) => {
+                let capture = capture.context("group has no capture")?;
+                let local = request.exact()?;
+                let scene = self.frame.request.exact()?;
+                let samples = self.document.samples.borrow();
+                let images = group.graph.image_names().map(|name| {
+                    let base = self.document.images[name].time.as_ref().map_or_else(|| local.clone(), |t| vork_time::exact::Germ::point(t.exact()));
+                    Ok((name.to_owned(), self.document.plan.image_time_exact(&samples, &scene, name, base)?))
+                }).collect::<Result<Vec<_>>>()?;
+                let output = group.graph.draw_in(self.renderer, stages, &capture, request, &self.frame.request, self.index, &images, self.errors, None)?;
+                if !self.paint_reported[p].replace(true)
+                    && let (Some(reads), Some(paint)) = (self.paints.borrow_mut().as_deref_mut(), &group.paints) {
+                    reads.push(paint.read.clone());
+                }
+                if let Some(view) = &group.view { view_picture(self.renderer, view, &output, request, &self.frame.request, self.errors) } else { Ok(output) }
+            }
+        }
+    }
+}
+
+impl Drop for FramePictures<'_> {
+    fn drop(&mut self) { moda_engine::text_draw::install_text_builder(None); }
+}
+
 impl Pictures {
     /// `floating`: the picture is read by a world, so an authored view delivers it floating point.
     pub(crate) fn new(renderer: &Renderer, document: &Document, base: &Path, floating: bool) -> Result<Self> {
         document.media.borrow_mut().prepare_gpu(renderer)?;
-        let worlds = document.worlds.iter().map(|world| crate::canvas_world::World::install(renderer, world.scene.clone(), base, &document.opened)
-            .with_context(|| format!("node {:?}", document.items[world.item].name))).collect::<Result<Vec<_>>>()?;
+        let mut engines = Vec::new();
+        let mut graphs = HashMap::new();
+        let mut worlds = Vec::new();
+        for part in &document.worlds {
+            let installed = (|| -> Result<_> {
+                let group = match &part.source {
+                    PictureSource::World(scene) => return Ok(EmbeddedPicture::World(Box::new(
+                        crate::canvas_world::World::install(renderer, scene.clone(), base, &document.opened)?))),
+                    PictureSource::Group(group) => group,
+                };
+                let scene = document.view.as_ref().expect("group graph resources");
+                let working = group.working_space();
+                let engine = match engines.iter().find(|(space, _)| *space == working) {
+                    Some((_, engine)) => std::rc::Rc::clone(engine),
+                    None => {
+                        let engine = std::rc::Rc::new(crate::canvas_draw::Engine::for_group(renderer, working)?);
+                        engines.push((working, engine.clone()));
+                        engine
+                    }
+                };
+                let page = crate::canvas_draw::Page { keyed: None, #[cfg(any(test, feature = "packing-oracle"))] packing: false, size: document.page.size, scale: [1.; 2], offset: [0.; 2],
+                    background: None, working: crate::canvas_draw::working_color(working) };
+                // A graph's mutable uploads and scratch are consumed in queue order.
+                // Identical entry bindings in this document can share that installation
+                // across occurrences, each of which still publishes its own picture.
+                let key = serde_json::to_vec(&(working, &group.compositor))?;
+                let graph = match graphs.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(hit) => std::rc::Rc::clone(hit.get()),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let graph = crate::compositor::CanvasGraph::for_composition(renderer, scene, Some(group), base, &document.opened)?
+                            .context("group compositor is empty")?;
+                        slot.insert(std::rc::Rc::new(graph)).clone()
+                    }
+                };
+                let reader = crate::output_device::Target::default();
+                let view = (!crate::display_program::Prepared::identity_composition(Some(group), reader)).then(||
+                    crate::display_program::PictureStage::for_composition(renderer, scene, Some(group), base, reader, true, &document.opened)).transpose()?;
+                Ok(EmbeddedPicture::Group(Box::new(Group { working, engine, page, graph, view, retained: None, convert: crate::canvas_world::Convert::into_canvas(working),
+                    paints: PaintErrors::new(renderer, &document.prepared) })))
+            })().with_context(|| format!("node {:?}", document.items[part.item].name))?;
+            worlds.push(installed);
+        }
+        let group_errors = worlds.iter().any(|p| matches!(p, EmbeddedPicture::Group(_)))
+            .then(|| crate::display_program::ErrorWord::new(renderer, "group compositor errors"));
         let view = if floating { Self::reader_stage(renderer, document, base)? } else { None };
         let graph = document.view.as_ref().map(|scene| crate::compositor::CanvasGraph::new(renderer, scene, base, &document.opened)).transpose()?.flatten();
-        Ok(Self { paint_errors: PaintErrors::new(renderer, &document.prepared), graph, view, worlds: RefCell::new(worlds), pool: moda_engine::pixel::pool::TexturePool::new(&renderer.device, moda_engine::pixel::pool::TexturePool::budget_from_env()),
+        Ok(Self { plans: Default::default(), snapshot_readers: Default::default(), paint_errors: PaintErrors::new(renderer, &document.prepared), graph, view, group_errors, worlds: worlds.into_iter().map(RefCell::new).collect(),
             convert: crate::canvas_world::Convert::into_canvas(document.working) })
     }
+    pub(crate) fn set_sample_budget(&self, renderer: &Renderer, samples: u32) -> Result<()> {
+        for part in &self.worlds {
+            if let EmbeddedPicture::World(world) = &mut *part.borrow_mut() {
+                world.set_sample_budget(renderer, samples)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_graph_edit(&self, document: &Document, name: &str, material: &v2::Material, writes: &mut Vec<(wgpu::Buffer, Vec<u32>)>) -> Result<bool> {
+        if document.paints.bindings.contains_key(name) || document.view.as_ref().is_some_and(|s| matches!(s.view(), v2::NameOr::Name(n) if n == name)) {
+            return Ok(false);
+        }
+        if let Some(graph) = &self.graph && !graph.stage_edit(name, material, writes)? { return Ok(false); }
+        for (installed, part) in self.worlds.iter().zip(&document.worlds) {
+            match (&*installed.borrow(), &part.source) {
+                (EmbeddedPicture::Group(group), PictureSource::Group(spec)) if !matches!(spec.view.as_ref(), Some(v2::NameOr::Name(n)) if n == name)
+                    && group.graph.stage_edit(name, material, writes)? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     fn worker(renderer: &Renderer, document: &Arc<Prepared>,
         programs: Option<Arc<crate::compositor::CanvasGraphPrograms>>) -> Result<Self> {
         let graph = programs.map(|programs| crate::compositor::CanvasGraph::from_programs(renderer,
             document.view.as_ref().expect("a graph has an installed scene"), programs)).transpose()?;
-        Ok(Self { paint_errors: PaintErrors::new(renderer, document), graph, view: None, worlds: Default::default(),
-            pool: moda_engine::pixel::pool::TexturePool::new(&renderer.device, moda_engine::pixel::pool::TexturePool::budget_from_env()),
+        Ok(Self { plans: Default::default(), snapshot_readers: Default::default(), paint_errors: PaintErrors::new(renderer, document), graph, view: None, group_errors: None, worlds: Default::default(),
             convert: crate::canvas_world::Convert::into_canvas(document.working) })
     }
 
@@ -2906,41 +3723,24 @@ impl Pictures {
     /// `errors`: the shader diagnostics of the frame the picture is drawn for, where the graph records a result
     /// that is not finite; without them the graph's own word (`CanvasGraph::errors`).
     fn draw(&self, renderer: &Renderer, document: &Document, frame: &Frame, output_index: Option<u32>, engine: &crate::canvas_draw::Engine, errors: Option<&wgpu::Buffer>,
-        recording: Option<moda_engine::scratch::OutputRecording<'_>>, planned: impl FnOnce()) -> Result<(wgpu::Texture, Option<moda_engine::scratch::FramePrefix>)> {
+        paints: Option<&mut Vec<PaintRead>>, recording: Option<moda_engine::scratch::OutputRecording<'_>>, planned: impl FnOnce()) -> Result<(wgpu::Texture, Option<moda_engine::scratch::FramePrefix>)> {
         let _gpu = moda_engine::prof::capturing().then(moda_engine::gpu_profile::resume);
-        // Each present world is drawn by the 3D renderer at its local time, and its frame crosses into a pool
-        // texture Moda's engine samples as an image: on the GPU, in queue order before Moda's drawing.
-        let worlds_profile = (!frame.worlds.is_empty()).then(|| moda_engine::prof::span("canvas.worlds"));
-        let mut captures = Vec::new();
-        let mut pictures = vec![None; frame.worlds.len()];
-        let mut stored = Vec::new();
-        let mut worlds = self.worlds.borrow_mut();
-        // Release every hidden camera before admitting any newly visible one,
-        // independent of authored world order. Pictures already submitted keep
-        // their native resources through their consumers.
-        for (world, request) in worlds.iter_mut().zip(&frame.worlds) {
-            if request.is_none() { world.hide(); }
-        }
-        for ((world, request), picture) in worlds.iter_mut().zip(&frame.worlds).zip(&mut pictures) {
-            let Some(request) = request else { continue };
-            let [w, h] = world.size;
-            let output = world.draw(renderer, request).map_err(device)?;
-            let texture = self.pool.acquire(w, h, moda_engine::pixel::image::Storage::F16).map_err(|error| device(anyhow::anyhow!("a world's picture: {error}")))?;
-            let mut encoder = renderer.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world picture") });
-            self.convert.encode(renderer, &mut encoder, output, texture.view(), texture.texture().format(), crate::canvas_world::Crossing::ToCanvas);
-            #[cfg(feature = "frame-profile")]
-            crate::frame_profile::count("queue_submissions", 1);
-            renderer.queue.submit([encoder.finish()]);
-            let capture = moda_engine::external_texture::CaptureTexture::new(texture);
-            stored.push((capture.key().to_string(), [w, h], capture.upload_id));
-            *picture = Some((capture.key().to_string(), [w, h]));
-            captures.push(capture);
-        }
-        if !frame.worlds.is_empty() { crate::canvas_draw::install_captures(&stored); }
-        drop(worlds_profile);
+        // All descendant graph and view diagnostics share this frame's word.
+        let errors = errors.or_else(|| self.group_errors.as_ref().map(|word| {
+            renderer.queue.write_buffer(word.buffer(), 0, &[0; 4]);
+            word.buffer()
+        }));
+        self.snapshot_readers.set(0);
+        let mut parts = FramePictures::new(self, renderer, document, frame, engine, output_index, errors, paints, &[]);
+        let root = parts.root();
+        let pictures = parts.root_slots();
+        let has_inputs = !parts.scopes[root].pictures.is_empty();
+        let mut graph = parts.prepare()?;
+        // Child pictures and parent continuations submit in dependency order.
+        let recording = if has_inputs { drop(recording); None } else { recording };
         // Evaluation has already written changed rows. A world capture is a further
         // scene input installed by plan(), so it must go through that step first.
-        engine.path_programs(&document.paints.sources, &frame.paint_words, self.paint_errors.as_ref().map(|e| e.word.buffer()))?;
+        engine.path_programs(&document.paints.sources, &frame.paint_words, frame.paint_images.slots(document.working), self.paint_errors.as_ref().map(|e| e.word.buffer()))?;
         let held = if pictures.is_empty() && !document.stale.get() {
             document.retained.borrow().as_ref().zip(document.text.borrow().as_ref())
                 .and_then(|(scene, text)| engine.picture(scene.picture_scene(), &std::rc::Rc::downgrade(text)))
@@ -2954,22 +3754,102 @@ impl Pictures {
             }.map_err(scene_error)?;
             planned();
             let _profile = moda_engine::prof::span("canvas.draw");
-            engine.render_resident(&mut plan, document.retained.borrow_mut().as_mut().expect("planned scene")).map_err(device)?
+            let mut retained = document.retained.borrow_mut();
+            let retained = retained.as_mut().expect("planned scene");
+            if has_inputs {
+                plan.materialize(retained)?;
+                parts.add_root(&mut graph, &plan)?;
+            }
+            let snapshot = engine.publishing().then(|| graph.snapshot_inputs(root)).flatten()
+                .filter(|ids| parts.snapshot_fits(ids.len()));
+            if !has_inputs {
+                engine.render_resident(&mut plan, retained).map_err(device)?
+            } else if let Some(readers) = snapshot {
+                self.snapshot_readers.set(readers.len());
+                let captures = parts.snapshot(&mut graph, &readers)?;
+                let _bindings: Vec<_> = captures.iter().map(|capture| capture.enter()).collect();
+                let output = engine.render_resident(&mut plan, retained).map_err(device)?;
+                engine.release_group_publications();
+                output
+            } else {
+                let output = self.plans.borrow_mut().draw(&mut graph, &parts, &[root])?.pop().expect("canvas output");
+                return Ok((output, None));
+            }
         };
-        drop(captures);
-        self.composite(renderer, drawn, frame, output_index, errors, recording.and_then(|r| r.finish()))
+        drop(parts);
+        self.composite(renderer, engine, drawn, frame, output_index, errors, recording.and_then(|r| r.finish()))
     }
 
-    fn composite(&self, renderer: &Renderer, drawn: wgpu::Texture, frame: &Frame, output_index: Option<u32>, errors: Option<&wgpu::Buffer>,
+    /// Prepare immutable group publications with the parent coverage plan. The worker only
+    /// samples these textures. Graph working storage remains on the producer, reusable as
+    /// soon as its publication commands have been submitted.
+    fn share_frame(&self, renderer: &Renderer, document: &Document, frame: &mut Frame, index: u32, engine: &crate::canvas_draw::Engine)
+        -> Result<crate::canvas_draw::SharedPlan> {
+        if frame.worlds.is_empty() { return document.shared_plan(engine); }
+        let errors = crate::gpu_memory::buffer(&renderer.device, &wgpu::BufferDescriptor {
+            label: Some("group publication errors"), size: 4, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        // Keep the image slots from the admitted serial plan. Each worker binds its
+        // immutable publications under those slots while it consumes this snapshot.
+        let previous: Vec<_> = {
+            let evaluated = document.evaluated.borrow();
+            let state = &evaluated.as_ref().context("group frame was not evaluated")?.state;
+            document.worlds.iter().map(|part| state.values[part.item].world.clone()).collect()
+        };
+        let mut reads = Vec::new();
+        let mut parts = FramePictures::new(self, renderer, document, frame, engine, Some(index), Some(&errors), Some(&mut reads), &previous);
+        let slots = parts.root_slots();
+        if slots.iter().zip(&previous).any(|(now, old)| now.is_some() != old.is_some()) {
+            return Err(crate::canvas_host_memory::SerialGrowth.into());
+        }
+        let mut graph = parts.prepare()?;
+        let plan = document.plan(&slots)?;
+        parts.add_root(&mut graph, &plan)?;
+        let readers = graph.snapshot_inputs(parts.root()).filter(|ids| ids.len() <= self.snapshot_readers.get() && parts.snapshot_fits(ids.len()))
+            .ok_or(crate::canvas_host_memory::SerialGrowth)?;
+        let captures = parts.snapshot(&mut graph, &readers)?;
+        drop(parts);
+        let shared = engine.publish(&plan).context("group picture coverage plan could not be shared")?;
+        let paints = FramePaintErrors::snapshot(renderer, reads);
+        frame.groups = Some(PublishedGroups { errors, captures, paints });
+        Ok(shared)
+    }
+
+    fn composite(&self, renderer: &Renderer, engine: &crate::canvas_draw::Engine, drawn: wgpu::Texture, frame: &Frame, output_index: Option<u32>, errors: Option<&wgpu::Buffer>,
         mut prefix: Option<moda_engine::scratch::FramePrefix>) -> Result<(wgpu::Texture, Option<moda_engine::scratch::FramePrefix>)> {
         let picture = if let Some(graph) = &self.graph {
             let _profile = moda_engine::prof::span("canvas.compositor");
-            graph.draw(renderer, &drawn, &frame.request, output_index, &frame.images, errors, prefix.as_mut())?
+            let readers = frame.groups.as_ref().map_or(self.snapshot_readers.get(), |groups| groups.captures.len());
+            let stages = self.plans.borrow_mut().root_stages(engine.publication_engine(), [drawn.width(), drawn.height()],
+                graph.stage_bytes(), readers, |bytes| crate::compositor::CanvasGraph::allocate_stage(renderer, bytes));
+            graph.draw_in(renderer, &stages, &drawn, &frame.request, &frame.request, output_index, &frame.images, errors, prefix.as_mut())?
         } else {
             drawn
         };
         Ok((picture, prefix))
     }
+}
+
+fn view_picture(renderer: &Renderer, view: &crate::display_program::PictureStage, drawn: &wgpu::Texture,
+    request: &vork_time::Request, scene_request: &vork_time::Request, errors: Option<&wgpu::Buffer>) -> Result<wgpu::Texture> {
+    // Each draw's viewed picture is a texture of its own: its readers are recorded in commands submitted
+    // later (a world's shutter samples, a frame's finish), after further draws.
+    let viewed = crate::gpu_memory::texture(&renderer.device, &wgpu::TextureDescriptor {
+        label: Some("canvas viewed picture"), size: drawn.size(), mip_level_count: 1, sample_count: 1,
+        dimension: wgpu::TextureDimension::D2, format: view.format(renderer),
+        // COPY_SRC: tests read the picture back.
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    let mut encoder = renderer.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("canvas view") });
+    view.encode_in(renderer, &mut encoder, drawn, &viewed, request, scene_request, errors)?;
+    #[cfg(feature = "frame-profile")]
+    crate::frame_profile::count("queue_submissions", 1);
+    let command = encoder.finish();
+    renderer.errors.check()?;
+    renderer.queue.submit([command]);
+    if errors.is_none() { view.check(renderer)?; }
+    Ok(viewed)
 }
 
 /// One frame in flight: its finished pixels stay on the GPU until acceptance and encoder release.
@@ -2986,6 +3866,7 @@ struct Slot {
     /// stage's, then the EXR picture's view stage's (four bytes each; a step the frame has not leaves its word
     /// zero), read with the frame's other results.
     picture_errors: Option<wgpu::Buffer>,
+    group_paints: Option<FramePaintErrors>,
     /// This render's read of the canvas's picture after its view, for EXR.
     raw: Option<RawRead>,
     diagnostic_gpu: Option<moda_engine::gpu_profile::PendingFrame>,
@@ -3062,7 +3943,7 @@ impl Target {
     fn with_pictures(renderer: &Renderer, size: [u32; 2], float: bool, pictures: Pictures, engine: crate::canvas_draw::Engine) -> Self {
         let stride = (size[0] * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         Self { engine, device: renderer.device.clone(), size, drawn: RefCell::new(None), frame_format: renderer.output_format(), finish: Default::default(), compiler: renderer.compiler.clone(), stride,
-            pictures, display: Default::default(), float, picture: Default::default() }
+            png_pixels: Default::default(), pictures, display: Default::default(), float, picture: Default::default() }
     }
 
     /// Prepare this render's EXR picture: the canvas's picture after its view, as a reader takes it
@@ -3138,9 +4019,10 @@ impl Target {
             stats: crate::display_stats::Stats::new(&renderer.device),
             ring,
             readback,
-            picture_errors: (self.pictures.paint_errors.is_some() || self.pictures.graph.is_some() || self.display.borrow().stage().is_some() || raw.as_ref().is_some_and(|raw| raw.picture.is_some()))
+            group_paints: None,
+            picture_errors: (self.pictures.group_errors.is_some() || self.pictures.paint_errors.is_some() || self.pictures.graph.is_some() || self.display.borrow().stage().is_some() || raw.as_ref().is_some_and(|raw| raw.picture.is_some()))
                 .then(|| crate::gpu_memory::buffer(&renderer.device, &wgpu::BufferDescriptor {
-                    label: Some("canvas picture errors"), size: 16,
+                    label: Some("canvas picture errors"), size: 20,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
                 })),
             raw,
@@ -3152,12 +4034,16 @@ impl Target {
     /// exposure reduction and, with a readback, the copy of its pixels.
     fn encode(&self, renderer: &Renderer, document: &Document, frame: &Frame, index: u32, slot: &mut Slot, planned: impl FnOnce()) -> Result<OutputCommand> {
         let recording = self.engine.record_for_output();
-        let (picture, prefix) = self.pictures.draw(renderer, document, frame, Some(index), &self.engine, None, Some(recording), planned)?;
-        self.encode_drawn(renderer, picture, frame, slot, prefix)
+        let mut reads = Vec::new();
+        let (picture, prefix) = self.pictures.draw(renderer, document, frame, Some(index), &self.engine, None, Some(&mut reads), Some(recording), planned)?;
+        let mut command = self.encode_drawn(renderer, picture, frame, slot, prefix)?;
+        slot.group_paints = FramePaintErrors::record(renderer, &mut command, reads);
+        Ok(command)
     }
 
     fn encode_drawn(&self, renderer: &Renderer, drawn: wgpu::Texture, frame: &Frame, slot: &mut Slot,
         prefix: Option<moda_engine::scratch::FramePrefix>) -> Result<OutputCommand> {
+        slot.group_paints = frame.groups.as_ref().and_then(|group| group.paints.clone());
         *self.drawn.borrow_mut() = Some(drawn);
         let _profile = moda_engine::prof::span("canvas.output.convert_record");
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("canvas frame") });
@@ -3165,8 +4051,10 @@ impl Target {
         // Each step's error word travels with this frame, before the next frame's graph and view clear them.
         let display = self.display.borrow();
         if let Some(errors) = &slot.picture_errors {
-            if let Some(paint) = &self.pictures.paint_errors { encoder.copy_buffer_to_buffer(paint.word.buffer(), 0, errors, 12, 4); }
-            if let Some(graph) = &self.pictures.graph { encoder.copy_buffer_to_buffer(graph.errors(), 0, errors, 0, 4); }
+            if let Some(paint) = &self.pictures.paint_errors { encoder.copy_buffer_to_buffer(paint.word.buffer(), 0, errors, 12, 8); }
+            if let Some(word) = frame.groups.as_ref().map(|g| &g.errors).or_else(|| self.pictures.group_errors.as_ref().map(|w| w.buffer())).or_else(|| self.pictures.graph.as_ref().map(|g| g.errors())) {
+                encoder.copy_buffer_to_buffer(word, 0, errors, 0, 4);
+            }
             if let Some(view) = display.stage() { encoder.copy_buffer_to_buffer(view.errors(), 0, errors, 4, 4); }
         }
         // The picture after its view, for EXR: the reader's floating stage writes it; without one it is the
@@ -3259,9 +4147,9 @@ impl Target {
 
     /// A slot's frame once its submission is done: its exposure, with a readback its RGBA8 pixels, and with a
     /// raw read the picture after its view as associated float RGBA.
-    fn collect(&self, renderer: &Renderer, slot: &mut Slot, submission: wgpu::SubmissionIndex) -> Result<(crate::Exposure, Option<crate::png_output::CanvasPixels>, Option<Vec<[f32; 4]>>)> {
+    fn collect(&self, renderer: &Renderer, slot: &mut Slot, submission: wgpu::SubmissionIndex) -> Result<(crate::Exposure, Option<Arc<crate::png_output::CanvasPixels>>, Option<Vec<[f32; 4]>>)> {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mapped = [slot.stats.pending().context("canvas exposure was not recorded")?].into_iter().chain(slot.readback.then_some(&slot.ring.readback)).chain(&slot.picture_errors).chain(slot.raw.as_ref().map(|raw| &raw.readback)).chain(slot.diagnostic_gpu.iter().flat_map(|gpu| gpu.readbacks())).collect::<Vec<_>>();
+        let mapped = [slot.stats.pending().context("canvas exposure was not recorded")?].into_iter().chain(slot.readback.then_some(&slot.ring.readback)).chain(&slot.picture_errors).chain(slot.group_paints.iter().map(|p| &p.readback)).chain(slot.raw.as_ref().map(|raw| &raw.readback)).chain(slot.diagnostic_gpu.iter().flat_map(|gpu| gpu.readbacks())).collect::<Vec<_>>();
         for buffer in &mapped {
             let sender = sender.clone();
             buffer.map_async(wgpu::MapMode::Read, .., move |result| { let _ = sender.send(result); });
@@ -3270,22 +4158,23 @@ impl Target {
         for _ in &mapped { receiver.recv().context("canvas readback").map_err(device)?.context("canvas readback").map_err(device)?; }
         slot.diagnostic_time = slot.diagnostic_gpu.as_ref().map(|gpu| gpu.time());
         let picture_errors = slot.picture_errors.as_ref().map(|errors| {
-            let codes = { let mapped = errors.get_mapped_range(..); [0, 4, 8, 12].map(|at| u32::from_le_bytes(mapped[at..at + 4].try_into().expect("four bytes"))) };
+            let codes = { let mapped = errors.get_mapped_range(..); [0, 4, 8, 12, 16].map(|at| u32::from_le_bytes(mapped[at..at + 4].try_into().expect("four bytes"))) };
             errors.unmap();
             codes
         });
         // The frame's completion is proved before its results are read as the scene's: every pixel
         // counted, and nothing recorded by the device. Only then are the picture's error words the scene's.
-        let exposure = slot.stats.read(u64::from(self.size[0]) * u64::from(self.size[1]))?.context("canvas exposure was not recorded")?;
+        let exposure = renderer.errors.frame_complete(slot.stats.read(u64::from(self.size[0]) * u64::from(self.size[1])))?.context("canvas exposure was not recorded")?;
         renderer.errors.check()?;
         // Every step's word is read before the frame's error is chosen. A view written for another display
         // is wrong at every frame, so it outranks a non-finite result, which is this frame's refusal, as a
         // world's is: a sequence of per-frame files skips that.
-        let paint_code = picture_errors.map_or(0, |codes| codes[3]);
-        let codes = picture_errors.into_iter().flat_map(|[graph, display, raw, _]| [graph, display, raw]).filter(|&code| code != 0).collect::<Vec<_>>();
+        let child_paints = slot.group_paints.take().map_or(Ok(()), |p| p.collect());
+        let paint_code = picture_errors.map_or([0; 2], |codes| [codes[3], codes[4]]);
+        let codes = picture_errors.into_iter().flat_map(|[graph, display, raw, _, _]| [graph, display, raw]).filter(|&code| code != 0).collect::<Vec<_>>();
         let wrong_display = codes.contains(&vork_slang::registry::VIEW_DESTINATION);
         let code = if wrong_display { vork_slang::registry::VIEW_DESTINATION } else { codes.first().copied().unwrap_or(0) };
-        if let Err(error) = crate::display_program::refuse(code).and_then(|_| match &self.pictures.paint_errors { Some(p) => p.check(paint_code), None => Ok(()) }) {
+        if let Err(error) = crate::display_program::refuse(code).and_then(|_| match &self.pictures.paint_errors { Some(p) => p.read.check(paint_code), None => Ok(()) }).and(child_paints) {
             // The frame delivers nothing: let go of its pixels, so its slot can take another frame.
             if slot.readback { slot.ring.readback.unmap(); }
             if let Some(raw) = &slot.raw { raw.readback.unmap(); }
@@ -3293,22 +4182,14 @@ impl Target {
         }
         let _conversion = moda_engine::prof::span("canvas.output.convert_record");
         let pixels = slot.readback.then_some(&slot.ring.readback).map(|readback| {
-            let row_bytes = self.size[0] as usize * 4;
-            let stride = self.stride as usize;
-            let len = row_bytes * self.size[1] as usize;
             let mapped = readback.get_mapped_range(..);
-            let bytes = if stride == row_bytes {
-                mapped[..len].to_vec()
-            } else {
-                let mut pixels = Vec::with_capacity(len);
-                for row in mapped.chunks(stride).take(self.size[1] as usize) {
-                    pixels.extend_from_slice(&row[..row_bytes]);
-                }
-                pixels
-            };
+            let pixels = crate::png_output::CanvasPixels::pack(
+                &mut self.png_pixels.borrow_mut(), &mapped, self.size[0] as usize * 4,
+                self.stride as usize, self.size[1] as usize, slot.frame.format(),
+            );
             drop(mapped);
             readback.unmap();
-            crate::png_output::CanvasPixels::new(bytes, slot.frame.format())
+            pixels
         });
         let raw = slot.raw.as_ref().map(|raw| {
             let mut rgba = Vec::with_capacity((self.size[0] * self.size[1]) as usize);
@@ -3348,10 +4229,8 @@ fn check_document(scene: &Scene, base: &Path, renderer: &Renderer, opened: &crat
         crate::compositor::CanvasGraph::new(renderer, scene, base, &document.opened)?;
         crate::display_program::PictureStage::new(renderer, scene, base, Default::default(), false, &document.opened)?;
     }
-    // Each world installs as its own 3D scene.
-    for world in &document.worlds {
-        renderer.install_with_options(world.scene.clone(), base, crate::InstallOptions { opened: document.opened.clone(), readback: Default::default(), ..Default::default() })
-            .with_context(|| format!("node {:?}", document.items[world.item].name))?;
+    if !document.worlds.is_empty() {
+        Pictures::new(renderer, &document, base, true)?;
     }
     Ok(())
 }
@@ -3389,7 +4268,7 @@ pub(crate) fn warm(scene: &Scene, base: &Path, renderer: &Renderer, display: cra
     target.finish(renderer, &mut command, &surface, &frame.request, Some(&slot.frame))?;
     #[cfg(feature = "frame-profile")]
     crate::frame_profile::count("queue_submissions", 1);
-    let submission = command.submit(&renderer.queue);
+    let submission = command.submit(renderer)?;
     renderer.wait(Some(submission))?;
     renderer.errors.check()
 }
@@ -3456,8 +4335,41 @@ impl Kept {
     /// Stage the new CPU inputs while the published document still owns its installation. The
     /// first evaluated sample supplies the same row writes as a seek during an export.
     pub(crate) fn revise(&mut self, renderer: &Renderer, scene: Arc<Scene>, base: &Path, call: LookOverrides,
-        opened: &crate::footage::Opened, unchanged: &BTreeSet<&Path>, changes: &[serde_json::Value]) -> Result<bool> {
+        opened: &crate::footage::Opened, unchanged: &BTreeSet<&Path>, changes: &[serde_json::Value],
+        previous_compiler: Option<&crate::programs::session_inputs::Capture>) -> Result<bool> {
         let old = &self.document;
+        if self.target.pictures.group_errors.is_some() && !changes.is_empty() {
+            let mut names = BTreeSet::new();
+            let mut writes = Vec::new();
+            let numeric = |value: Option<&v2::Input>| matches!(value, Some(v2::Input::Number(_) | v2::Input::Vector(_)));
+            let graph_inputs = changes.iter().all(|path| {
+                let Some([table, name, inputs, field, ..]) = path.as_array().map(Vec::as_slice) else { return false };
+                let (Some(name), Some(field)) = (name.as_str(), field.as_str()) else { return false };
+                if table != "materials" || inputs != "inputs" || ![&*self.scene, &*scene].iter()
+                    .all(|s| numeric(s.materials.get(name).and_then(|m| m.inputs.get(field)))) { return false; }
+                names.insert(name);
+                true
+            });
+            if graph_inputs {
+                let mut covered = true;
+                for name in names {
+                    let start = writes.len();
+                    covered &= self.target.pictures.stage_graph_edit(old, name, &scene.materials[name], &mut writes)
+                        .with_context(|| format!("materials.{name}.inputs"))? && writes.len() != start;
+                }
+                if covered {
+                    // Only the input words change. Publish the observations of the
+                    // retained programs into this candidate before changing any buffer.
+                    let Some(prior) = previous_compiler else { return Ok(false) };
+                    let Some(current) = crate::programs::session_inputs::current() else { return Ok(false) };
+                    current.lock().unwrap().include(&prior.lock().unwrap())?;
+                    for (buffer, words) in writes { renderer.uploads.write_buffer(&buffer, 0, bytemuck::cast_slice(&words)); }
+                    self.scene = scene;
+                    self.call = call;
+                    return Ok(true);
+                }
+            }
+        }
         let paint_inputs_only = !changes.is_empty()
             && scene.compositor().is_empty() && scene.composition.as_ref().is_none_or(|c| c.view.is_none())
             && old.images.values().all(|image| image.render.is_none() && image.compositor().is_empty()) && changes.iter().all(|path| {
@@ -3468,14 +4380,14 @@ impl Kept {
         // images. A warned producer must run for the changed document.
         // A non-native display can already have compiled a view.
         if (!paint_inputs_only && (old.view.is_some() || !self.target.display.borrow().built.is_empty()))
-            || self.target.picture.borrow().is_some() || has_worlds(&scene.nodes)
+            || self.target.picture.borrow().is_some() || !old.worlds.is_empty() || !scene.composition_parts().is_empty()
             || !self.document_warnings.is_empty() || !self.target_warnings.is_empty() || !self.image_warnings.is_empty()
         {
             return Ok(false);
         }
         let (next, document_warnings) = crate::warnings::Notices::capture(||
             Document::prepare_document(&scene, base, None, opened, Some((old, unchanged))))?;
-        if (!paint_inputs_only && next.view.is_some()) || next.page != old.page || next.items.len() != old.items.len()
+        if (!paint_inputs_only && next.view.is_some()) || !next.page.same_output(&old.page) || next.items.len() != old.items.len()
             || !Arc::ptr_eq(&next.fonts.host, &old.fonts.host) || old.stale.get() {
             return Ok(false);
         }
@@ -3486,8 +4398,9 @@ impl Kept {
             && old.paints.sources == next.paints.sources
         {
             if let Some(errors) = &mut self.target.pictures.paint_errors {
-                errors.document = next.prepared.clone();
+                errors.read.document = next.prepared.clone();
             }
+            self.document.media.borrow_mut().adopt_materials(&mut next.media.borrow_mut(), renderer);
             self.document.prepared = next.prepared;
             self.document_warnings = document_warnings;
             self.scene = scene;
@@ -3499,7 +4412,15 @@ impl Kept {
         let ((), image_warnings) = crate::warnings::Notices::capture(|| next.install_images())?;
         // Text stamps are local to a bound row. Compare the new specs against that row's
         // previous specs, even when neither document has an animated text style.
-        next.text_specs.borrow_mut().clone_from(&old.text_specs.borrow());
+        {
+            let old_specs = old.text_specs.borrow();
+            let mut next_specs = next.text_specs.borrow_mut();
+            for (before, after) in old.items.iter().zip(&next.items) {
+                if let (Some(src), Some(dst)) = (before.text, after.text) {
+                    next_specs[dst].clone_from(&old_specs[src]);
+                }
+            }
+        }
         for cached in next.text_specs.borrow_mut().iter_mut().flatten() { cached.style_revision = None; }
         let request = vork_time::Request::Numeric(0.);
         next.evaluate(&request)?;
@@ -3540,7 +4461,7 @@ impl Kept {
             return Err(error);
         }
         if let Some(e) = &mut self.target.pictures.paint_errors && !next.paints.sources.is_empty() {
-            e.document = next.prepared.clone();
+            e.read.document = next.prepared.clone();
         } else {
             self.target.pictures.paint_errors = PaintErrors::new(renderer, &next.prepared);
         }
@@ -3602,7 +4523,7 @@ pub(crate) struct Request {
     pub device_reused: bool,
     /// A session's document and GPU side from an earlier render on the same renderer, reused when this render
     /// resolves to the same scene.
-    pub kept: Option<Kept>,
+    pub kept: Option<Box<Kept>>,
     pub admission_warnings: crate::warnings::Notices,
 }
 
@@ -3621,9 +4542,9 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let is_exr = |path: &PathBuf| shot::exr_destination(path);
     for path in &out {
         ensure_usage!(shot::recognized_destination(path),
-            "--out {}: unrecognized extension; use .png (one still), .exr (with %06d), .mp4, .mov, or a directory (no extension, or end the path with /)", path.display());
-        ensure_usage!(!is_exr(path) || path.file_name().is_some_and(|name| name.to_string_lossy().contains("%06d")), "EXR destination requires a %06d frame placeholder");
-        ensure_usage!(!is_png(path) || !shot::has_frame_pattern(path), "--out {}: PNG frame patterns are unsupported; use a directory (every frame as NNNNNN.png)", path.display());
+            "--out {}: unrecognized extension; use .png (one still), .exr (with {EXR_FRAME_FIELD}), .mp4, .mov, or a directory (no extension, or end the path with /)", path.display());
+        ensure_usage!(!is_exr(path) || path.file_name().is_some_and(|name| name.to_string_lossy().contains(EXR_FRAME_FIELD)), "EXR destination requires a {EXR_FRAME_FIELD} frame placeholder");
+        ensure_usage!(!is_png(path) || !shot::has_frame_pattern(path), "--out {}: PNG frame patterns are unsupported; use a directory (every frame as {}.png)", path.display(), "N".repeat(OUTPUT_FRAME_DIGITS));
     }
     shot::validate_unique_destinations(&out)?;
     let video_paths: Vec<PathBuf> = out.iter().filter(|p| is_video(p)).cloned().collect();
@@ -3704,7 +4625,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         let available = moda_engine::gpu_profile::enable(&renderer.device, &renderer.queue);
         eprintln!("canvas GPU timestamps available: {available}; query resolution serializes frames");
     }
-    for prepared in &prepared { prepared.validate_fallback(frames as u64, Some(&renderer.device)).map_err(device)?; }
+    for prepared in &prepared { prepared.validate_fallback_with_health(frames as u64, Some(&renderer.device), renderer.errors.health()).map_err(device)?; }
     let install_start = Instant::now();
     let (target, target_warnings) = match kept_target {
         Some((target, notices)) => {
@@ -3737,7 +4658,11 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     if raws { target.set_raw(&renderer, &document, &base)?; }
     let target_install_ms = install_start.elapsed().as_secs_f64() * 1000.;
     // Frames in flight: the CPU builds the next frames while the GPU draws and the encoders take the earlier ones.
-    let independent = document.worlds.is_empty() && document.media.borrow().is_empty();
+    // A frame lends immutable group publications to the workers,
+    // including their colour conversions. World cameras and footage paint readers
+    // retain mutable resources on the serial lane.
+    let shareable = document.worlds.iter().all(PicturePart::is_group);
+    let independent = shareable && document.media.borrow().is_empty();
     let frame_bytes = (u64::from(w) * 4).div_ceil(256) * 256 * u64::from(h);
     // Native device/local/unified headroom decides whether replication is
     // optional. The encoder validates its fixed serial buffer independently.
@@ -3746,12 +4671,17 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let serial_capacity = crate::constants::FRAMES_IN_FLIGHT.min(frames);
     // Each destination may retain conversion textures and a native shared ring;
     // readback/output slots include both the 8-bit and float pictures.
-    let slot_bytes = frame_bytes.saturating_mul(8 + 3 * video_paths.len() as u64);
+    // The serial producer supplies the publication count before any optional slot opens.
+    let publication_bytes = u64::from(w) * u64::from(h) * 8;
+    let output_slot_bytes = frame_bytes.saturating_mul(8 + 3 * video_paths.len() as u64);
     let ring_workers = (renderer.device.limits().max_buffer_size / frame_bytes.max(1) / 2).max(1) as usize;
     let limit = limit.min(ring_workers);
     let full_capacity = serial_capacity.max(limit * 2).min(frames);
-    let capacity = crate::canvas_parallel::ring_limit(free, slot_bytes, serial_capacity, full_capacity);
+    let capacity = crate::canvas_parallel::ring_limit(free, output_slot_bytes, serial_capacity, full_capacity);
     let worker_limit = if free.is_some() { crate::canvas_parallel::replicas_for_ring(limit, capacity, full_capacity) } else { 1 };
+    if diagnostics && can_replicate && worker_limit == 1 {
+        eprintln!("canvas concurrency: optional output ring unavailable; keep serial");
+    }
     let mut workers = 1;
     // Native encoders keep the serial ring. Optional output slots and histories
     // are reserved only when main's existing policy admits parallel rendering.
@@ -3762,7 +4692,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     };
     let before_encoder = host_memory.as_ref().filter(|_| video).and_then(|host| host.sample(None));
     let encoder_open_start = diagnostics.then(Instant::now);
-    let mut encoders = prepared.into_iter().map(|prepared| prepared.open(renderer.device.clone(), renderer.queue.clone(), frames as u64, serial_capacity).map_err(device)).collect::<Result<Vec<_>>>()?;
+    let mut encoders = prepared.into_iter().map(|prepared| prepared.open_with_health(renderer.errors.health().clone(), renderer.device.clone(), renderer.queue.clone(), frames as u64, serial_capacity).map_err(device)).collect::<Result<Vec<_>>>()?;
     if let (Some(host), Some(before)) = (&mut host_memory, before_encoder) { host.output_opened(before); }
     let completion_handoff = !encoders.is_empty() && encoders.iter().all(Encoder::uses_completion_handoff);
     // Each slot's ring entry on every encoder, installed in frame order so entry indices match the slots.
@@ -3777,8 +4707,10 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         crate::png_output::FrameOutputWriter::canvas_exr(path.clone(), w, h, exr_codec, in_flight, output_index(0) as usize,
             (fps.numerator() as i32, fps.denominator() as u32), raw_colors[path])).collect();
     let install_ms = target_install_ms + slot_start.elapsed().as_secs_f64() * 1000.;
-    eprintln!("render: canvas {w}x{h}; {frames} frames; {} text and {} path node(s), {} world(s)", document.items.iter().filter(|item| item.text.is_some()).count(),
-        document.items.iter().filter(|item| matches!(item.node.kind, crate::canvas_draw::Kind::Path(_))).count(), document.worlds.len());
+    let groups = document.worlds.iter().filter(|part| part.is_group()).count();
+    let group_count = if groups > 0 { format!(", {groups} group compositor(s)") } else { String::new() };
+    eprintln!("render: canvas {w}x{h}; {frames} frames; {} text and {} path node(s), {} world(s){group_count}", document.texts.len(),
+        document.items.iter().filter(|item| matches!(item.node.kind, crate::canvas_draw::Kind::Path(_))).count(), document.worlds.len() - groups);
     vork_slang::progress::phase("Rendering frames", frames);
     let setup_host = diagnostics.then(moda_engine::prof::take_capture);
     let loop_start = Instant::now();
@@ -3840,6 +4772,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                     let _gpu_capture = diagnostics.then(moda_engine::gpu_profile::capture_state);
                     while let Ok((_frame, _time, instant, plan, slot)) = receive.recv() {
                         current.replace(Some((_frame as usize, slot)));
+                        renderer.errors.check()?;
                         let mut job = current.borrow_mut();
                         let slot = &mut job.as_mut().unwrap().1;
                         #[cfg(feature = "frame-profile")]
@@ -3851,10 +4784,11 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                         let frame_profile = moda_engine::prof::span("canvas.frame");
                         if diagnostics { moda_engine::gpu_profile::begin_frame(&renderer.device, &renderer.queue, slot.diagnostic_gpu.take()); }
                         let recording = target.engine.record_for_output();
-                        target.engine.path_programs(&prepared.paints.sources, &instant.paint_words, target.pictures.paint_errors.as_ref().map(|e| e.word.buffer())).map_err(device)?;
-                        let drawn = target.engine.draw_shared(&plan, &shared_masks).map_err(device)?;
+                        target.engine.path_programs(&prepared.paints.sources, &instant.paint_words, instant.paint_images.slots(prepared.working), target.pictures.paint_errors.as_ref().map(|e| e.word.buffer())).map_err(device)?;
+                        let _captures = instant.groups.as_ref().map(PublishedGroups::enter);
+                        let drawn = target.engine.draw_shared(&plan, &shared_masks, instant.groups.is_some()).map_err(device)?;
                         drop(plan);
-                        let (drawn, prefix) = target.pictures.composite(renderer, drawn, &instant, Some(output_index(_frame as usize)), None, recording.finish())?;
+                        let (drawn, prefix) = target.pictures.composite(renderer, &target.engine, drawn, &instant, Some(output_index(_frame as usize)), instant.groups.as_ref().map(|g| &g.errors), recording.finish())?;
                         let mut command = target.encode_drawn(renderer, drawn, &instant, slot, prefix)?;
                         host_memory.check(_frame as usize)?;
                         let output_profile = moda_engine::prof::span("canvas.output.release_convert_submit");
@@ -3870,7 +4804,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                         // All consumers of this worker's resolve texture are queued before its next draw.
                         #[cfg(feature = "frame-profile")]
                         crate::frame_profile::count("queue_submissions", 1);
-                        let submission = command.submit(&renderer.queue);
+                        let submission = command.submit(renderer)?;
                         if let Some(start) = draw_start { slot.work.draw_ms = start.elapsed().as_secs_f64() * 1000.; }
                         drop(output_profile);
                         drop(frame_profile);
@@ -3959,6 +4893,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                 crate::frame_profile::count("queue_submissions", 1);
                 let copy = copy.finish();
                 let _submit = moda_engine::prof::span("canvas.output.native_submit");
+                renderer.errors.check()?;
                 let submission = renderer.queue.submit([copy]);
                 drop(convert_profile);
                 submission
@@ -3988,6 +4923,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             }
             Ok(gpu_time)
         };
+        let mut reported_worker_frame = false;
         let mut collect = |(frame, time, frame_start, submission): (usize, f32, Instant, Option<wgpu::SubmissionIndex>), slots: &mut [Option<Slot>], encoders: &mut [Encoder], pool: &CanvasWorkers, workers: usize, in_flight: usize, schedule: &mut Schedule| -> Result<()> {
             let parallel = !pool.is_empty();
             let submission = match submission {
@@ -3997,7 +4933,12 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                     let (completed, slot, submission) = pool[frame % workers - 1].1.recv().context("canvas frame worker stopped")??;
                     ensure!(completed == frame, "canvas worker completion order");
                     slots[frame % in_flight] = Some(slot);
-                    submission.map_err(RetryCanvas::error)?
+                    let submission = submission.map_err(RetryCanvas::error)?;
+                    if diagnostics && !reported_worker_frame {
+                        eprintln!("canvas concurrency: worker completed frame {}", output_index(frame));
+                        reported_worker_frame = true;
+                    }
+                    submission
                 }
             };
             let delivery_start = automatic.then(Instant::now);
@@ -4052,7 +4993,6 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             }
             let handoff_profile = moda_engine::prof::span("canvas.output.handoff");
             if let Some(rgba) = rgba {
-                let rgba = std::sync::Arc::new(rgba);
                 let lease = png_lease.as_ref().expect("PNG readback has a writer credit");
                 for writer in &png_writers {
                     writer.push_canvas(output_index(frame) as usize, rgba.clone(), lease.clone())?;
@@ -4120,7 +5060,8 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             }
             let may_admit = !memory_refused && stable_after_refresh.is_none();
             if may_admit && frame > 0 && workers == 1 && (awaiting_publication || forced_workers.is_some() && admission_limit > 1 && frames > 2) {
-                if document.retained.borrow().as_ref().is_some_and(|scene| target.engine.published(scene.picture_scene()).is_some()) {
+                if document.retained.borrow().as_ref().and_then(|scene| target.engine.published(scene.picture_scene()))
+                    .is_some() {
                     wanted = if automatic { 2 } else { admission_limit };
                 } else if awaiting_publication {
                     target.engine.publish_masks(false);
@@ -4170,9 +5111,12 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                     if workers == 1 { target.engine.publish_masks(false); }
                 } else {
                     let (used, free) = crate::canvas_parallel::headroom(&renderer.device).unwrap_or((u64::MAX, 0));
-                    wanted = wanted.min((free / used.max(frame_bytes).max(1)) as usize);
+                    let slot_bytes = output_slot_bytes.saturating_add(publication_bytes.saturating_mul(target.pictures.snapshot_readers.get() as u64));
+                    let budgeted = crate::canvas_parallel::ring_limit(Some(free), slot_bytes, serial_capacity, full_capacity);
+                    wanted = wanted.min(crate::canvas_parallel::replicas_for_ring(limit, budgeted, full_capacity))
+                        .min((free / used.max(frame_bytes).max(1)) as usize);
                     let sample = host.sample(None).ok_or(wgpu::optional_allocations::Refused)?;
-                    let reserve = sample.reserve();
+                    let reserve = crate::canvas_host_memory::reserve(sample);
                     let bytes = host.replica_residency().saturating_add(vork_scene::LOAD_STACK_BYTES as u64);
                     let admitted = (workers + 1..=wanted).rev().find(|&count| {
                         let extra = crate::canvas_parallel::extra_slots(in_flight, capacity, count);
@@ -4239,8 +5183,8 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             let prepared_frame = if !pool.is_empty() {
                 host_memory.as_ref().unwrap().check(frame)?;
                 let prepared = crate::canvas_host_memory::with_workers(|| -> Result<_> {
-                    let instant = document.frame(&request).map_err(scene_error)?;
-                    let plan = document.shared_plan(&target.engine)?;
+                    let mut instant = document.frame(&request).map_err(scene_error)?;
+                    let plan = target.pictures.share_frame(&renderer, &document, &mut instant, output_index(frame), &target.engine)?;
                     Ok((instant, plan))
                 });
                 match prepared {
@@ -4286,8 +5230,9 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             if diagnostics { moda_engine::gpu_profile::begin_frame(&renderer.device, &renderer.queue, slot.diagnostic_gpu.take()); }
             let mut command = if let Some(plan) = plan {
                 let recording = target.engine.record_for_output();
-                target.engine.path_programs(&document.paints.sources, &instant.paint_words, target.pictures.paint_errors.as_ref().map(|e| e.word.buffer())).map_err(device)?;
-                let drawn = match target.engine.draw_shared(&plan, &shared_masks) {
+                target.engine.path_programs(&document.paints.sources, &instant.paint_words, instant.paint_images.slots(document.working), target.pictures.paint_errors.as_ref().map(|e| e.word.buffer())).map_err(device)?;
+                let _captures = instant.groups.as_ref().map(PublishedGroups::enter);
+                let drawn = match target.engine.draw_shared(&plan, &shared_masks, instant.groups.is_some()) {
                     Ok(drawn) => drawn,
                     Err(error) if crate::failure::cause::<moda_engine::frame::MissingSharedCapture>(&error).is_some() => {
                         producer_result = Err(error);
@@ -4295,7 +5240,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
                     }
                     Err(error) => return Err(device(error)),
                 };
-                let (drawn, prefix) = target.pictures.composite(&renderer, drawn, &instant, Some(output_index(frame)), None, recording.finish())?;
+                let (drawn, prefix) = target.pictures.composite(&renderer, &target.engine, drawn, &instant, Some(output_index(frame)), instant.groups.as_ref().map(|g| &g.errors), recording.finish())?;
                 target.encode_drawn(&renderer, drawn, &instant, slot, prefix)?
             } else { target.encode(&renderer, &document, &instant, output_index(frame), slot, || {
                 if automatic { draw_start = Some(Instant::now()); }
@@ -4324,7 +5269,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
             if diagnostics { slot.diagnostic_gpu = moda_engine::gpu_profile::end_frame(&mut command); }
             #[cfg(feature = "frame-profile")]
             crate::frame_profile::count("queue_submissions", 1);
-            let submission = command.submit(&renderer.queue);
+            let submission = command.submit(&renderer)?;
             let submitted = automatic.then(Instant::now);
             // Native completion owns synchronization with VT. Queue it immediately,
             // then build later frames while GPU/codec/writer retain these bounded slots.
@@ -4395,11 +5340,16 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let finish_profile = moda_engine::prof::span("canvas.output.finish");
     let finish_start = Instant::now();
     // Finish every accepted stream before reporting an encoder error.
-    let finished: Vec<Result<()>> = encoders.iter_mut().map(|encoder| encoder.finish().map(|_| ()).map_err(device)).collect();
+    let frames = if interrupted { rendered_frames } else { frames };
+    let finished: Vec<_> = encoders.iter_mut().map(|encoder| {
+        encoder.finish_with(|path| match &sound {
+            Some(sound) => sound.mux(path, frames as u64),
+            None => Ok(()),
+        }).map(|_| ()).map_err(device)
+    }).collect();
     if !encoders.is_empty() { crate::timing::encoded(finish_start); }
     let encoder_finish_ms = finish_start.elapsed().as_secs_f64() * 1000.;
     finished.into_iter().collect::<Result<()>>()?;
-    let frames = if interrupted { rendered_frames } else { frames };
     drop(finish_profile);
     renderer.errors.check().map_err(device)?;
     // Every frame is drawn, so the pipelines this canvas needed all exist (a later frame can be the
@@ -4416,9 +5366,6 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     }
     if moda_engine::prof::on() {
         eprintln!("canvas host profile (inclusive process totals): {}", moda_engine::prof::report_json());
-    }
-    if let Some(sound) = &sound {
-        sound.mux(&out, frames as u64)?;
     }
     let mut sidecars = Vec::new();
     let mut exposures = Vec::new();
@@ -4530,6 +5477,41 @@ mod paint_tests;
 mod canvas_regressions {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    #[ignore = "requires case-sensitive storage, supported GPU and pinned Slang"]
+    #[cfg(target_os = "linux")]
+    fn uppercase_exr_replaces_the_requested_frame() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let scene = root.join("scene.json");
+        let requested = root.join("Take-%06d.EXR");
+        let frame = root.join("Take-000000.EXR");
+        let render = |background| -> Result<()> {
+            std::fs::write(&scene, serde_json::to_vec(&json!({
+                "version":2, "composition":{"space":"2d"},
+                "render":{"resolution":[16,16],"background":background},
+                "nodes":[]
+            }))?)?;
+            crate::shot::Shot { scene: scene.clone(), out: vec![requested.clone().into()],
+                at: Some("0".parse()?), ..Default::default() }.render()?;
+            Ok(())
+        };
+        let read = || -> Result<Vec<[f32; 4]>> {
+            let picture = exr::prelude::read_first_rgba_layer_from_file(&frame,
+                |size, _| (size, vec![[0.; 4]; size.area()]),
+                |(size, pixels), at, (r,g,b,a): (f32,f32,f32,f32)| {
+                    pixels[at.flat_index_for_size(*size)] = [r,g,b,a];
+                })?;
+            Ok(picture.layer_data.channel_data.pixels.1)
+        };
+        render("red")?;
+        assert!(read()?.iter().all(|p| *p == [1., 0., 0., 1.]));
+        render("blue")?;
+        assert!(read()?.iter().all(|p| *p == [0., 0., 1., 1.]));
+        assert!(!frame.with_extension("exr").exists());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires real GPU and pinned Slang"]
@@ -4692,7 +5674,7 @@ mod canvas_regressions {
         let render = |name: &str, at: &str, compositor: Value, programs: Value| -> Result<Vec<u8>> {
             let document = json!({"version": 2, "composition": {"space": "2d", "compositor": compositor},
                 "render": {"resolution": [32, 32], "duration": 2, "background": "rgb(128, 64, 32)"}, "nodes": [],
-                "materials": {"grade": {"program": "grade"}, "pass": {"program": "pass"}, "add": {"program": "add", "inputs": {"small": {"step": "small"}}}},
+                "materials": {"grade": {"program": "grade"}, "pattern": {"program": "pattern"}, "clear": {"program": "clear"}, "read": {"program": "read", "inputs": {"small": {"step": "small"}}}},
                 "programs": programs,
                 "animation": [{"tracks": [{"path": ["materials", "grade", "inputs", "gain"], "keys": [[0, 0.5], [1, 1.0]]}]}]});
             let scene = root.join(format!("{name}.json"));
@@ -4703,16 +5685,42 @@ mod canvas_regressions {
         };
         let programs = json!({
             "grade": {"source": "import vork; public struct Inputs { float gain = 1.; }; public float4 composite(CompositeContext ctx, Inputs inputs) { float4 c = compositor_sample(ctx.uv); return float4(c.rgb * inputs.gain, c.a); }"},
-            "pass": {"source": "import vork; public struct Inputs {}; public float4 composite(CompositeContext ctx, Inputs inputs) { return compositor_sample(ctx.uv); }"},
-            "add": {"source": "import vork; public struct Inputs { Image small; }; public float4 composite(CompositeContext ctx, Inputs inputs) { float4 c = compositor_sample(inputs.small, ctx.uv); return float4(c.rgb * 0.5, c.a); }"}});
+            "pattern": {"source": r#"
+                import vork;
+                public struct Inputs {};
+                public float4 composite(CompositeContext ctx, Inputs inputs) {
+                    int2 pixel = int2(ctx.uv * ctx.size);
+                    if (all(pixel == int2(3, 5))) return float4(1, 0, 0, 1);
+                    if (all(pixel == int2(10, 2))) return float4(0, 1, 0, 1);
+                    return float4(0, 0, 0, 1);
+                }"#},
+            "clear": {"source": "import vork; public struct Inputs {}; public float4 composite(CompositeContext ctx, Inputs inputs) { return float4(0, 0, 1, 1); }"},
+            "read": {"source": r#"
+                import vork;
+                public struct Inputs { Image small; };
+                public float4 composite(CompositeContext ctx, Inputs inputs) {
+                    if (any(compositor_size(inputs.small) != float2(16, 16))) return float4(1, 1, 0, 1);
+                    return compositor_load(inputs.small, int2(ctx.uv * 16));
+                }"#}});
         // The graph reads the picture's code values: half of code 128 is code 64, not half its light.
         let half = render("half", "0", json!(["grade"]), programs.clone())?;
         assert!(half.chunks_exact(4).all(|pixel| pixel == [64, 32, 16, 255]), "{:?}", &half[..4]);
         let whole = render("whole", "1", json!(["grade"]), programs.clone())?;
         assert!(whole.chunks_exact(4).all(|pixel| pixel == [128, 64, 32, 255]), "{:?}", &whole[..4]);
-        // A named step at half resolution, read by the last entry and resampled to the output.
-        let stepped = render("stepped", "1", json!([{"material": "pass", "name": "small", "resolution": 0.5}, "add"]), programs.clone())?;
-        assert!(stepped.chunks_exact(4).all(|pixel| pixel == [64, 32, 16, 255]), "{:?}", &stepped[..4]);
+        // The intervening blue output and the original brown canvas cannot
+        // satisfy the named read. A full-size saved step fails the size check.
+        let stepped = render("stepped", "1",
+            json!([{"material": "pattern", "name": "small", "resolution": 0.5}, "clear", "read"]),
+            programs.clone())?;
+        for (index, pixel) in stepped.chunks_exact(4).enumerate() {
+            let (x, y) = (index % 32, index / 32);
+            let expected = match (x / 2, y / 2) {
+                (3, 5) => [255, 0, 0, 255],
+                (10, 2) => [0, 255, 0, 255],
+                _ => [0, 0, 0, 255],
+            };
+            assert_eq!(pixel, expected, "pixel ({x}, {y})");
+        }
         let mut broken = programs;
         broken["grade"] = json!({"source": "import vork; public struct Inputs { float gain = 1.; }; public float4 composite(CompositeContext ctx, Inputs inputs) { float4 c = compositor_sample(ctx.uv); return float4(float3(1. / (c.r - c.r)), c.a); }"});
         let error = format!("{:#}", render("broken", "0", json!(["grade"]), broken).err().context("a non-finite canvas graph rendered")?);
@@ -5122,19 +6130,29 @@ mod canvas_regressions {
     }
 
     #[test]
-    fn luminance_mask_does_not_paint_referenced_definitions() {
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn luminance_mask_does_not_paint_referenced_definitions() -> Result<()> {
+        let renderer = crate::test_renderer()?;
         let doc = document(json!([
             {"name":"picture", "type":"path", "d":"M0 0H100V100H0Z", "fill":"red", "mask":"mask-group"},
             {"name":"mask-group", "children":[
-                {"name":"white", "type":"path", "d":"M0 0H100V100H0Z", "fill":"white", "clip-path":"cut"},
-                {"name":"cut", "type":"path", "d":"M0 0H50V100H0Z", "fill":"black"}
+                {"type":"path", "d":"M0 0H40V100H0Z", "fill":"white", "clip-path":"cut"},
+                {"name":"cut", "type":"path", "d":"M20 0H80V100H20Z", "fill":"white"}
             ]}
         ]), json!([]));
-        let drawing = drawing(&doc);
-        let nodes = drawing["nodes"].as_array().unwrap();
-        let mask = nodes.iter().find(|node| node["id"] == "n0.luminance").unwrap();
-        assert_eq!(mask["children"].as_array().unwrap().len(), 1, "{drawing}");
-        assert!(!nodes.iter().any(|node| node["id"] == "n0.luminance/3"), "{drawing}");
+        let engine = crate::canvas_draw::Engine::new_picture(&renderer, false, doc.working())?;
+        let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
+        let texture = engine.render_to_texture(&doc.plan_snapshot(&frame, &[])?)?;
+        let [width, height] = doc.page.size;
+        let rgba = moda_engine::readback::read_texture_rgba(&renderer.device, &renderer.queue, &texture, width, height)?;
+        let pixel = |x| {
+            let offset = ((height / 2 * width + x) * 4) as usize;
+            &rgba[offset..offset + 4]
+        };
+        assert_eq!(pixel(10), [0, 0, 0, 0], "outside the clip");
+        assert_eq!(pixel(30), [255, 0, 0, 255], "mask paint inside the clip");
+        assert_eq!(pixel(60), [0, 0, 0, 0], "only the clip definition covers this pixel");
+        Ok(())
     }
 }
 

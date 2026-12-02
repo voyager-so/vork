@@ -300,7 +300,7 @@ pub enum PollError {
     WrongSubmissionIndex(u64, u64),
     /// The device was lost (driver reset, GPU timeout or fault) before the
     /// submission completed; the message is the backend's description.
-    DeviceLost(alloc::string::String),
+    DeviceLost(DeviceLostReason, alloc::string::String),
 }
 
 // This impl could be derived by `thiserror`, but by not doing so, we can reduce the number of
@@ -317,7 +317,7 @@ impl fmt::Display for PollError {
                 that has not been returned by a successful submission \
                 (last successful submission: {successful}"
             ),
-            PollError::DeviceLost(message) => write!(f, "The device was lost while waiting: {message}"),
+            PollError::DeviceLost(_, message) => write!(f, "The device was lost while waiting: {message}"),
         }
     }
 }
@@ -613,4 +613,10 @@ pub enum DeviceLostReason {
     Unknown = 0,
     /// The device's `destroy` method was called.
     Destroyed = 1,
+    /// The logical device was invalidated by an out-of-memory error.
+    OutOfMemory,
+    /// A subsequent operation on an already invalidated device.
+    Parent,
+    /// The native MTLCommandBufferErrorDomain code for a failed submission.
+    MetalCommandBuffer(i64),
 }

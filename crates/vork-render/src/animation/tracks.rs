@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use glam::Quat;
 use vork_scene::v2;
+mod bounds;
 mod exact;
 mod weights;
 mod clocks;
@@ -554,18 +555,10 @@ pub(crate) struct Plan {
 impl Plan {
     #[cfg(test)]
     pub fn compile(scene: &v2::Scene, base: &std::path::Path) -> Result<Self> {
-        Self::compile_with_buffers(scene, base, None)
-    }
-    pub fn compile_with_buffers(
-        scene: &v2::Scene,
-        base: &std::path::Path,
-        workspace: Option<&std::collections::BTreeMap<String, crate::buffers::AttributeData>>,
-    ) -> Result<Self> {
-        Self::compile_in(scene, base, workspace, &Default::default())
+        Self::compile_in(scene, base, None, &Default::default())
     }
     /// Compile within a document open: inferred spans come from the sources that open read
-    /// (`opened`), the same ones installation uses. [`Self::compile_with_buffers`] is a
-    /// compile on its own, reading the sources itself.
+    /// (`opened`), the same ones installation uses.
     pub(crate) fn compile_in(
         scene: &v2::Scene,
         base: &std::path::Path,
@@ -1887,6 +1880,7 @@ impl Plan {
             .collect();
         Ok(())
     }
+    #[cfg(test)]
     pub fn camera_at(&self, time: f32, fallback: usize) -> usize {
         self.camera_at_request(&vork_time::Request::Numeric(time),fallback).expect("validated camera request")
     }
@@ -2204,6 +2198,23 @@ impl Plan {
         property: &v2::NodeProperty,
         base: &[f32],
     ) -> Vec<[f32; 2]> {
+        self.numeric_envelope(base, *property == v2::NodeProperty::Scale, |target| {
+            matches!(target, v2::TrackTarget::Node { node: n, property: p } if n == node && p == property)
+        })
+    }
+
+    pub(crate) fn material_scalar_envelope(&self, material: &str, input: &str, base: f32) -> [f32; 2] {
+        self.numeric_envelope(&[base], false, |target| {
+            matches!(target, v2::TrackTarget::Material { material: m, input: i } if m == material && i == input)
+        })[0]
+    }
+
+    fn numeric_envelope(
+        &self,
+        base: &[f32],
+        scale: bool,
+        matches_target: impl Fn(&v2::TrackTarget) -> bool,
+    ) -> Vec<[f32; 2]> {
         fn add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
             [a[0] + b[0], a[1] + b[1]]
         }
@@ -2285,8 +2296,8 @@ impl Plan {
         for (index, layer) in self.layers.iter().enumerate() {
             let weight = weights[index];
             for track in &layer.tracks {
-                let matches_node = matches!(&track.target, Some(v2::TrackTarget::Node { node: n, property: p }) if n == node && p == property);
-                if track.weight_target.is_none() && !matches_node {
+                let matches = track.target.as_ref().is_some_and(&matches_target);
+                if track.weight_target.is_none() && !matches {
                     continue;
                 }
                 let Channel::Numeric(curve) = &track.channel else {
@@ -2297,14 +2308,14 @@ impl Plan {
                 if let Some(target) = track.weight_target {
                     weights[target] = combine(weights[target], bound[0], weight, additive, false);
                 }
-                if matches_node {
+                if matches {
                     for (out, bound) in result.iter_mut().zip(bound) {
                         *out = combine(
                             *out,
                             bound,
                             weight,
                             additive,
-                            *property == v2::NodeProperty::Scale,
+                            scale,
                         );
                     }
                 }
@@ -2368,18 +2379,20 @@ pub(crate) fn fold_material_inputs(scene: &mut v2::Scene, base: &std::path::Path
     }
     let fields: Vec<_> = fields.into_iter().filter_map(|(field, fixed)| fixed.then_some(field)).collect();
     for (slot, (name, input)) in fields.iter().enumerate() {
-        let value = scene.materials[name].inputs.get(input);
+        let material = &scene.materials[name];
+        let value = material.inputs.get(input);
+        let native = material.implementation() == v2::MaterialImplementation::OpenPbr;
         let default = match value {
             Some(v2::Input::Number(v)) => vec![*v],
             Some(v2::Input::Vector(v)) => v.clone(),
             Some(v2::Input::Bool(_)) => continue,
-            Some(v2::Input::Attribute(binding)) if scene.materials[name].program == "std/openpbr" => match &binding.factor {
+            Some(v2::Input::Attribute(binding)) if native => match &binding.factor {
                 Some(v2::Factor::Number(v)) => vec![*v],
                 Some(v2::Factor::Vector(v)) => v.clone(),
                 None => vec![1.; if matches!(v2::OpenPbrParam::find(input).unwrap().kind, v2::OpenPbrKind::Color3 | v2::OpenPbrKind::Vector3) {3} else {1}],
             },
             Some(_) => continue,
-            None if scene.materials[name].program == "std/openpbr" => {
+            None if native => {
                 let p = v2::OpenPbrParam::find(input).unwrap();
                 if p.kind == v2::OpenPbrKind::Vector3 {vec![0.;3]} else {p.default.to_vec()}
             },

@@ -1,5 +1,8 @@
 //! Version 2 authoring contract: the one scene model the renderer installs.
 mod output;
+mod paint_reads;
+pub use paint_reads::{PaintInput, PaintRead, PaintReads, PaintRole};
+pub use image_plan::{CompositeReads, sampled_compositor_images, trace_compositor};
 pub use output::{ColorConversion, OutputDestination, OutputDisplay, WorkingColorSpace};
 pub use vork_time::Time;
 pub mod animation;
@@ -14,6 +17,8 @@ mod image_plan;
 pub mod light;
 pub mod material;
 pub mod node;
+mod node_index;
+use node_index::NodeIndex;
 pub mod profile;
 pub mod render;
 mod schema;
@@ -34,7 +39,7 @@ pub use profile::*;
 pub use render::*;
 pub use time::*;
 pub use schema::{api_field, documents, lookup_only_field, schema};
-pub use validate::{validate_openpbr_input, MediaReaders};
+pub use validate::{validate_openpbr_input, CanvasRead, MediaReaders};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -67,16 +72,60 @@ pub enum NameOr<T> {
     Name(String),
     Inline(T),
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("x-help-extra" = "coordinates: glTF right-handed Y-up; cameras look along local -Z"))]
+// Paint reads belong to these exact nodes and resolved tracks. Any edit starts
+// a new revision. A cloned scene owns new node addresses and builds its own index.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
 pub struct Scene {
+    fields: SceneFields,
+    #[serde(skip)]
+    paint_reads: std::sync::OnceLock<PaintReads>,
+}
+
+impl Clone for Scene {
+    fn clone(&self) -> Self {
+        Self { fields: self.fields.clone(), paint_reads: Default::default() }
+    }
+}
+
+impl std::ops::Deref for Scene {
+    type Target = SceneFields;
+    fn deref(&self) -> &SceneFields { &self.fields }
+}
+
+impl std::ops::DerefMut for Scene {
+    fn deref_mut(&mut self) -> &mut SceneFields { self.fields_mut() }
+}
+
+impl Scene {
+    /// Borrow several disjoint fields for one edit.
+    pub fn fields_mut(&mut self) -> &mut SceneFields {
+        self.paint_reads.take();
+        &mut self.fields
+    }
+}
+
+/// File bytes consumed during native geometry expansion and their authored origin.
+#[derive(Clone, Debug)]
+pub struct ExpansionFile {
+    pub digest: [u8; 32],
+    pub owner: String,
+    pub authored: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename = "Scene", deny_unknown_fields)]
+#[schemars(extend("x-help-extra" = "coordinates: glTF right-handed Y-up; cameras look along local -Z"))]
+pub struct SceneFields {
+    /// Compiler-observed pixel reads for media-clock admission.
+    #[serde(skip)]
+    pub composite_reads: Table<CompositeReads>,
     /// Authored locations for diagnostics; never scene content or resource identity.
     #[serde(skip)]
     pub origins: std::collections::BTreeMap<String, Vec<String>>,
     /// Paths and byte digests consumed by native geometry expansion.
     #[serde(skip)]
-    pub expansion_files: std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>,
+    pub expansion_files: std::collections::BTreeMap<std::path::PathBuf, ExpansionFile>,
     /// Private copies of executable-relative display data for an installed revision.
     #[serde(skip)]
     pub library_files: std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>,
@@ -145,13 +194,8 @@ pub struct Propagation {
     /// World-space minimum and maximum in metres; rays leaving continue straight.
     pub bounds: [[f32; 3]; 2],
 }
-/// The deepest a node hierarchy is promised to load and draw: a node, its child, and so on down.
-pub const MAX_NODE_DEPTH: usize = 1000;
-/// The deepest nesting of arrays and objects a scene document may have. Each level of node children is two (the
-/// node's object and its `children` array), so this holds a hierarchy [`MAX_NODE_DEPTH`] deep and, beside it,
-/// the 127 levels a document had for everything else before nodes had their own. A deeper document is refused
-/// when it is read ([`diagnostics::too_deep`]).
-pub const MAX_JSON_DEPTH: usize = 2 * MAX_NODE_DEPTH + 127;
+use vork_limits::{MAX_OBJECT_ID, MIN_OBJECT_ID};
+pub use vork_limits::{MAX_JSON_DEPTH, MAX_NODE_DEPTH, MAX_RENDER_SAMPLES, MIN_RENDER_SAMPLES};
 /// The stack a thread needs to read, check, build and draw a document nested [`MAX_JSON_DEPTH`] deep. The
 /// loader and the walks over a scene's nodes recurse once per level; the deepest of them, the typed read of a
 /// node's children, was measured at between 4.2 and 8.4 KB a level in a release build (2,000 levels overflow
@@ -345,29 +389,30 @@ impl Scene {
                 validate_name(n)?;
             }
         }
-        let mut names = BTreeMap::new();
+        let mut names = NodeIndex::default();
         let mut groups = std::collections::HashSet::new();
         let mut cameras = 0;
         let mut has_assets = false;
         fn visit<'a>(
             nodes: &'a [Node],
-            names: &mut BTreeMap<&'a str, &'a Node>,
+            names: &mut NodeIndex<'a>,
             groups: &mut std::collections::HashSet<&'a str>,
             cameras: &mut usize,
             has_assets: &mut bool,
         ) -> Result<()> {
             for n in nodes {
+                let (id, unique) = names.push(n);
                 if !n.name.is_empty() {
                     validate_name(&n.name)?;
                     ensure!(
-                        names.insert(&n.name, n).is_none(),
+                        unique,
                         "duplicate node name {:?}; node names must be unique",
                         n.name
                     );
                 }
                 ensure!(
-                    n.pass_index.is_none_or(|v| (1..=65535).contains(&v)),
-                    "node {:?}: pass_index 0 is reserved for background; use 1..65535",
+                    n.pass_index.is_none_or(|v| (MIN_OBJECT_ID..=MAX_OBJECT_ID).contains(&v)),
+                    "node {:?}: pass_index 0 is reserved for background; use {MIN_OBJECT_ID}..{MAX_OBJECT_ID}",
                     n.name
                 );
                 if let NodeKind::Asset {
@@ -378,8 +423,8 @@ impl Scene {
                     for (name, node) in overrides {
                         groups.extend(node.light_link_tags.iter().flatten().map(String::as_str));
                         ensure!(
-                            node.pass_index.is_none_or(|v| (1..=65535).contains(&v)),
-                            "asset override {name:?}: pass_index 0 is reserved for background; use 1..65535"
+                            node.pass_index.is_none_or(|v| (MIN_OBJECT_ID..=MAX_OBJECT_ID).contains(&v)),
+                            "asset override {name:?}: pass_index 0 is reserved for background; use {MIN_OBJECT_ID}..{MAX_OBJECT_ID}"
                         );
                     }
                 }
@@ -388,11 +433,13 @@ impl Scene {
                     *cameras += 1;
                 }
                 visit(&n.children, names, groups, cameras, has_assets)?;
+                names.end[id] = names.nodes.len();
             }
             Ok(())
         }
         visit(&self.nodes, &mut names, &mut groups, &mut cameras, &mut has_assets)?;
-        self.validate_canvas(&names)?;
+        let drawing = self.media_readers();
+        self.validate_canvas(&names, &drawing)?;
         ensure!(!require_camera || cameras > 0 || has_assets || self.is_canvas(), "scene requires at least one camera");
         fn validate_links(nodes: &[Node], groups: &std::collections::HashSet<&str>) -> Result<()> {
             for node in nodes {
@@ -452,8 +499,8 @@ impl Scene {
             Ok(())
         }).filter_map(Result::err));
         if let Err(error) = self.validate_image_sources(&names) {errors.push(error);}
-        if let Err(error) = self.validate_media_clocks() {errors.push(error);}
-        if let Err(error) = self.validate_resources(&names,require_camera) {errors.push(error);}
+        if let Err(error) = self.validate_media_clocks(&drawing) {errors.push(error);}
+        if let Err(error) = self.validate_resources(&names, require_camera, &drawing) {errors.push(error);}
         diagnostics::joined(errors)
     }
 }
@@ -621,7 +668,7 @@ mod tests {
             (serde_json::json!({"version":2,"nodes":[camera,{"composition":{"space":"3d"}}]}), "scene.nodes[1].composition: a world inside a 3D world is not built yet; its nodes are already in the world"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"group"}]}), "scene.nodes[0]: type \"group\": use type \"node\" for a canvas group, or omit type"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[camera]}), "scene.nodes[0]: type \"camera\": a 2D canvas accepts node (group), text and path types; camera in a canvas is not built yet; put it in a world (composition {space: \"3d\"})"),
-            (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":[{"content":"a","fill":{"program":"p"}}],"font":"a.ttf"}]}), "scene.nodes[0].content[0].fill: program paint is supported on paths only; for text write a CSS colour or gradient, or {\"image\": name}"),
+            (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":[{"content":"a","fill":{"program":"p"}}],"font":"a.ttf"}]}), "scene.nodes[0].content[0].fill: put the program in a material: {\"material\": {\"program\": name}}"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"render":{"background":[0,0,0]},"nodes":[text]}), "render.background: a 2D canvas's background is \"transparent\" or a CSS colour"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"render":{"camera":"c"},"nodes":[text]}), "render.camera: not built for a 2D canvas yet; a canvas takes render.resolution, fps, duration and background"),
             (serde_json::json!({"version":2,"composition":{"space":"2d"},"nodes":[{"type":"text","content":"a","font":"a.ttf","white-space":"pre"}]}), "node \"\": white-space \"pre\" is not built yet; normal, nowrap and pre-line are"),
@@ -949,7 +996,7 @@ mod standard_defaults_tests {
 }
 
 pub use constants::{
-    ENVIRONMENT_COLOR, LIGHT_TEMPERATURE_MAX, LIGHT_TEMPERATURE_MIN, MAX_RENDER_SAMPLES, OUTPUT_CHANNELS,
+    ENVIRONMENT_COLOR, LIGHT_TEMPERATURE_MAX, LIGHT_TEMPERATURE_MIN, OUTPUT_CHANNELS,
     RENDER_SAMPLES, MOTION_BLUR_SHUTTER,
 };
 

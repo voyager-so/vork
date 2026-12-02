@@ -157,7 +157,7 @@ impl Device {
         let module = self
             .inner
             .create_shader_module(desc, wgt::ShaderRuntimeChecks::checked());
-        ShaderModule { inner: module }
+        ShaderModule { inner: module, passthrough_code_bytes: 0 }
     }
 
     /// Deprecated: Use [`create_shader_module_trusted`][csmt] instead.
@@ -201,7 +201,7 @@ impl Device {
         runtime_checks: crate::ShaderRuntimeChecks,
     ) -> ShaderModule {
         let module = self.inner.create_shader_module(desc, runtime_checks);
-        ShaderModule { inner: module }
+        ShaderModule { inner: module, passthrough_code_bytes: 0 }
     }
 
     /// Creates a shader module which will bypass wgpu's shader tooling and validation and be used directly by the backend.
@@ -215,8 +215,13 @@ impl Device {
         &self,
         desc: ShaderModuleDescriptorPassthrough<'_>,
     ) -> ShaderModule {
+        let passthrough_code_bytes = if cfg!(target_vendor = "apple") {
+            desc.msl.as_ref().map_or(0, |source| source.len())
+        } else {
+            desc.spirv.as_ref().map_or(0, |words| core::mem::size_of_val(words.as_ref()))
+        };
         let module = unsafe { self.inner.create_shader_module_passthrough(&desc) };
-        ShaderModule { inner: module }
+        ShaderModule { inner: module, passthrough_code_bytes }
     }
 
     /// Creates an empty [`CommandEncoder`].
@@ -260,6 +265,18 @@ impl Device {
     ) -> BindGroupLayout {
         let layout = self.inner.create_bind_group_layout(desc);
         BindGroupLayout { inner: layout }
+    }
+
+    /// Requests allocation sized to the populated trailing texture array on Vulkan.
+    #[must_use]
+    pub fn create_variable_texture_bind_group_layout(
+        &self, desc: &BindGroupLayoutDescriptor<'_>,
+    ) -> BindGroupLayout {
+        #[cfg(wgpu_core)]
+        if let Some(device) = self.inner.as_core_opt() {
+            return BindGroupLayout { inner: device.bind_group_layout_with_allocation(desc, true) };
+        }
+        self.create_bind_group_layout(desc)
     }
 
     /// Creates a [`PipelineLayout`].
@@ -746,6 +763,21 @@ pub(crate) enum RequestDeviceErrorKind {
 
 static_assertions::assert_impl_all!(RequestDeviceError: Send, Sync);
 
+impl RequestDeviceError {
+    /// Whether Vulkan rejected a feature or extension while enabling path callables.
+    #[doc(hidden)]
+    pub fn is_missing_path_support(&self) -> bool {
+        #[cfg(wgpu_core)]
+        if let RequestDeviceErrorKind::Core(wgc::instance::RequestDeviceError::Device(
+            wgc::device::DeviceError::MissingPathSupport(_),
+        )) = &self.inner
+        {
+            return true;
+        }
+        false
+    }
+}
+
 impl fmt::Display for RequestDeviceError {
     fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
@@ -757,6 +789,18 @@ impl fmt::Display for RequestDeviceError {
             }
             #[cfg(not(any(webgpu, wgpu_core)))]
             _ => unimplemented!("unknown `RequestDeviceErrorKind`"),
+        }
+    }
+}
+
+#[cfg(wgpu_core)]
+impl RequestDeviceError {
+    /// The typed native cause of an admission failure, before a device callback exists.
+    pub fn core_error(&self) -> Option<&wgc::instance::RequestDeviceError> {
+        match &self.inner {
+            RequestDeviceErrorKind::Core(error) => Some(error),
+            #[cfg(webgpu)]
+            RequestDeviceErrorKind::WebGpu(_) => None,
         }
     }
 }

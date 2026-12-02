@@ -103,18 +103,17 @@ pub(super) fn image_info(
         return Ok(json!({"width":render.resolution[0],"height":render.resolution[1]}));
     }
     let path = base.join(image.file.as_ref().context("ask: image has no file")?);
-    let (path, axes) = if crate::footage::is_sequence(&path) {
-        // Both footage consumers decode frames in stored axes.
+    let path = if crate::footage::is_sequence(&path) {
         let source = opened.source(&path)?;
         let index = source.frame_index_exact(&sequence_time()?, fps)?;
-        (source.files()[index].clone(), StillAxes::Stored)
+        source.files()[index].clone()
     } else if crate::footage::is_media(&path) {
         return opened.movie_info(&path);
     } else {
-        (path, still_axes)
+        path
     };
     let source = opened.files.source(&path);
-    let (width, height) = source.dimensions(matches!(axes, StillAxes::CanvasPaint))
+    let (width, height) = source.dimensions(matches!(still_axes, StillAxes::CanvasPaint))
         .with_context(|| crate::texture_source::DecodeLocation::image_info(source.name))?;
     Ok(json!({"width":width,"height":height}))
 }
@@ -140,10 +139,9 @@ mod tests {
             image_info(&image, base, &opened, fps, axes, || vork_time::Request::Numeric(0.).exact())
         };
         let stored = json!({"width":32,"height":16});
-        assert_eq!(info("frame.01.jpg", StillAxes::CanvasPaint)?, json!({"width":16,"height":32}));
-        assert_eq!(info("frame.01.jpg", StillAxes::Stored)?, stored);
-        for axes in [StillAxes::CanvasPaint, StillAxes::Stored] {
-            assert_eq!(info("frame.%02d.jpg", axes)?, stored);
+        for file in ["frame.01.jpg", "frame.%02d.jpg"] {
+            assert_eq!(info(file, StillAxes::CanvasPaint)?, json!({"width":16,"height":32}));
+            assert_eq!(info(file, StillAxes::Stored)?, stored);
         }
         Ok(())
     }

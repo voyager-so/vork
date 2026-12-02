@@ -60,8 +60,11 @@ pub(crate) fn table_scenes(r: &Renderer) -> Vec<serde_json::Value> {
     let solid = serde_json::json!({"type": "mesh", "geometry": "box", "materials": ["glass"], "translation": [0, 0, -1]});
     let materials = serde_json::json!({"table": {"inputs": {"base_color": [0.8, 0.8, 0.8]}},
         "glass": {"inputs": {"transmission_weight": 1.0}},
+        "metal": {"inputs": {"base_metalness": 1.0}},
         "skin": {"inputs": {"subsurface_weight": 0.5}}});
-    let meshes = [vec![triangle("table")], vec![solid.clone()], vec![solid, triangle("skin")]];
+    // A reflective opaque receiver beside glass needs its table evaluator with
+    // transmitting scene bindings and without subsurface transport.
+    let meshes = [vec![triangle("table")], vec![solid.clone()], vec![solid.clone(), triangle("metal")], vec![solid, triangle("skin")]];
     meshes.iter().flat_map(|meshes| shadows(r).into_iter().map(|sun| {
         let mut scene = scene(serde_json::json!([]), serde_json::Value::Null,
             meshes.clone(), serde_json::json!({"type": "camera", "name": "c", "translation": [0,0,3]}),
@@ -123,8 +126,8 @@ fn scene(compositor: serde_json::Value, motion_blur: serde_json::Value, meshes: 
 fn program_scenes(r: &Renderer, name: &'static str, source: &str) -> Result<Vec<serde_json::Value>> {
     if name == crate::splats::PROGRAM {
         // Its inputs are SH attributes only a capture supplies: the importer binds
-        // them, promotes to path transport and selects the Gaussian intersection
-        // kernels, exactly as a render of a splat asset does. Splats need ray queries.
+        // them and selects the Gaussian intersection kernels, exactly as a render
+        // of a splat asset does. Splats need ray queries and path transport.
         if !r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) { return Ok(Vec::new()); }
         return setup_splats()?.into_iter().map(|file| Ok(scene(serde_json::json!([]), serde_json::Value::Null,
             vec![serde_json::json!({"type": "asset", "name": "m", "file": file})],
@@ -255,8 +258,9 @@ fn prepare(mut value: serde_json::Value, mut settings: v2::Settings) -> Result<v
 /// infinite world, which may have no finite emission integral. Setup certifies
 /// compilation, not the semantics of those synthetic scenes.
 /// Bound live installs: each job already fans out into compiler/driver workers.
-/// A configuration the renderer refuses for a scene (path transport of an unbounded
-/// sampled world medium) is one no render compiles: setup skips it.
+/// A configuration the renderer refuses for a scene (raster transport of a path-only
+/// feature, path transport of an unbounded sampled world medium) is one no render
+/// compiles: setup skips it.
 fn run(r: &Renderer, jobs: impl Iterator<Item = (serde_json::Value, v2::Settings)>, options: InstallOptions) -> Result<()> {
     let jobs:Vec<_>=jobs.collect();
     let phase=if jobs.iter().all(|(_,settings)|settings.integrator.is_path()) {
@@ -295,7 +299,11 @@ fn run(r: &Renderer, jobs: impl Iterator<Item = (serde_json::Value, v2::Settings
                     Ok(())
                 };
                 match compile() {
-                    // Sampled transport refuses a library medium it cannot bound; every other refusal is a failure.
+                    // Raster configurations of path-only catalogue scenes, and path
+                    // configurations on a device without path transport, never compile.
+                    Err(error) if crate::failure::raster_refused(&error) => {}
+                    Err(error) if crate::failure::cause::<crate::gpu_memory::DeviceLimit>(&error)
+                        .is_some_and(|limit| r.path_unavailable.as_ref() == Some(&limit.0)) => {}
                     Err(error) if crate::failure::cause::<crate::medium::SampledRefusal>(&error).is_some() => {}
                     Err(error) => failures.lock().unwrap().push((name, error)),
                     Ok(()) => {}
@@ -380,8 +388,7 @@ fn warm_canvas_views(r: &Renderer) -> Result<()> {
 /// inside a filtered group is composited into the group's capture, at that capture's sample count: `soft` holds
 /// a blurred and a shadowed node, and so does a shadowed group (`lifted`). Blend modes other
 /// than normal are left to first use.
-fn canvas_catalogue(float: bool, effects: bool) -> Result<v2::Scene> {
-    let image = setup_image()?;
+fn canvas_catalogue(float: bool, effects_image: Option<&Path>) -> Result<v2::Scene> {
     let rect = "M4 4H28V28H4Z";
     let rounded = "M8 4H24A4 4 0 0 1 28 8V24A4 4 0 0 1 24 28H8A4 4 0 0 1 4 24V8A4 4 0 0 1 8 4Z";
     let circle = "M4 16A12 12 0 1 0 28 16A12 12 0 1 0 4 16Z";
@@ -398,7 +405,9 @@ fn canvas_catalogue(float: bool, effects: bool) -> Result<v2::Scene> {
             {"name": "ring", "type": "path", "d": circle, "fill": "none", "stroke": "#e0e1dd", "stroke-width": 3, "stroke-linecap": "round",
                 "pathLength": 100, "stroke-dasharray": [60, 40], "stroke-dashoffset": 10, "translation": [0, 64, 0]}
     ]);
-    if effects {
+    let mut images = serde_json::json!({});
+    if let Some(image) = effects_image {
+        images["picture"] = serde_json::json!({"file": image});
         nodes.as_array_mut().expect("nodes").extend(serde_json::json!([
             {"name": "photo", "type": "path", "d": rounded, "fill": {"image": "picture", "fit": "cover"}, "translation": [32, 64, 0]},
             {"name": "pattern", "type": "path", "d": rect, "fill": {"image": "picture"}, "stroke": "#ffffff", "stroke-width": 1, "stroke-opacity": 0.6, "translation": [64, 64, 0]},
@@ -432,20 +441,23 @@ fn canvas_catalogue(float: bool, effects: bool) -> Result<v2::Scene> {
     }
     Ok(serde_json::from_value(serde_json::json!({"version": 2, "composition": composition,
         "render": {"resolution": [96, 96], "background": "#101820"},
-        "images": {"picture": {"file": image}}, "nodes": nodes}))?)
+        "images": images, "nodes": nodes}))?)
 }
 
 /// The pipelines a canvas's drawing creates: both catalogue pages on an 8-bit and on a float canvas, drawn as
 /// a render draws them, and text on each. Text has no font here; its batches are built in code
 /// (`canvas_draw::warm_text`).
 fn warm_canvas_drawing(r: &Renderer) -> Result<()> {
+    let assets = tempfile::tempdir()?;
+    let image = assets.path().join("picture.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])).save(&image)?;
     for float in [false, true] {
         let precision = if float { "float" } else { "8-bit" };
-        for effects in [false, true] {
-            crate::canvas::warm(&canvas_catalogue(float, effects)?, Path::new("."), r, Default::default())
-                .with_context(|| format!("setup canvas drawing ({precision}{})", if effects { ", effects" } else { "" }))?;
+        for effects_image in [None, Some(image.as_path())] {
+            crate::canvas::warm(&canvas_catalogue(float, effects_image)?, Path::new("."), r, Default::default())
+                .with_context(|| format!("setup canvas drawing ({precision}{})", if effects_image.is_some() { ", effects" } else { "" }))?;
         }
-        crate::canvas_draw::warm_text(r, float).with_context(|| format!("setup canvas text ({precision})"))?;
+        crate::canvas_draw::warm_text(r, float, true).with_context(|| format!("setup canvas text ({precision})"))?;
     }
     Ok(())
 }
@@ -461,12 +473,19 @@ fn starter_scene() -> Result<v2::Scene> {
     Ok(scene)
 }
 
+pub(crate) fn warm_startup_canvas(r: &Renderer) -> Result<()> {
+    // Plain 8-bit paths, shapes and vector text use the normal drawing and
+    // delivery pipelines. Other precisions and effects belong to exhaustive setup.
+    crate::canvas::warm(&canvas_catalogue(false, None)?, Path::new("."), r, Default::default())?;
+    crate::canvas_draw::warm_text(r, false, false)
+}
+
 pub(crate) fn warm_startup(r: &Renderer, variants: pipelines::VariantCompile) -> Result<()> {
     vork_slang::progress::phase("Setup: warming the init starter at the default profile", 1);
     let mut scene = starter_scene()?;
     if !r.release_preparation {
         let profile = v2::Profile::load(v2::DEFAULT_PROFILE)?;
-        crate::denoise::resolve_default(r, &mut scene, &profile.name, profile.level, false);
+        crate::denoise::resolve_default(r, &mut scene.render.settings, &profile.name, profile.level, false)?;
     }
     let installed = r.install_with_options(scene, Path::new("."), InstallOptions {
         variants,
@@ -542,7 +561,7 @@ mod tests {
             let keys=r.disk_cache.path("test-plain-hit-keys",1,blake3::hash(b""));
             r.compiler = pipelines::Compiler::new(&r.device, r.cache.as_ref(), pipelines::Known::load(keys,false), r.compiler.blob());
             // This regression covers the exhaustive catalogue's raster hit selection.
-            passes::decoupled::warm_shaders(&r);
+            passes::decoupled::warm_shaders(&r)?;
             warm_raster_tables(&r)?;
             r.finish_shader_warmup()?;
             let mut scene = crate::test_scene(serde_json::json!({"version":2,
@@ -669,7 +688,8 @@ mod tests {
             scene["materials"]["std"]["inputs"] = serde_json::json!({"density": 0., "emission": [1., 1., 1.]});
         }
         compile(&r, &scenes)?;
-        let (scene, integrator) = compile_jobs(&scenes)?.into_iter().next().context("fog compile job")?;
+        // Fog renders only on path transport; raster configurations refuse it.
+        let (scene, integrator) = compile_jobs(&scenes)?.into_iter().find(|(_, settings)| settings.integrator.is_path()).context("fog compile job")?;
         let installed = r.install_with_options(prepare(scene, integrator)?, Path::new("."),
             InstallOptions { variants: pipelines::VariantCompile::Fallback, ..Default::default() })?;
         let mut frame = installed.create_frame_slot(&r, Default::default())?;
@@ -696,7 +716,7 @@ mod tests {
         let known = pipelines::Known::load(r.disk_cache.path("pipeline-keys", 1, blake3::hash(b"")), false);
         r.compiler = pipelines::Compiler::new(&r.device, r.cache.as_ref(), known, r.compiler.blob());
         // Setup's shipped camera generics, then its built-in-material scenes.
-        passes::decoupled::warm_shaders(&r);
+        passes::decoupled::warm_shaders(&r)?;
         compile(&r, &table_scenes(&r))?;
         let variants = || -> Result<std::collections::BTreeSet<std::ffi::OsString>> {
             Ok(std::fs::read_dir(&root)?.flatten().map(|e| e.file_name())

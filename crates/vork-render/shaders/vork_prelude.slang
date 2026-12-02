@@ -80,7 +80,12 @@ float2 equirect_uv(float3 d) {
     // before atan2: Metal may return NaN for atan2(0,0). Proposal inversion
     // reaches the north pole exactly when its latitude sample is zero.
     if (d.x==0. && d.z==0.) {return float2(.5,d.y>0. ? 0. : 1.);}
-    return float2(atan2(d.z,d.x)/REG_TAU+.5,atan2(length(d.xz),d.y)/REG_PI);
+    // An axial hit normal can rotate onto a signed-zero denominator. Metal
+    // fast atan2 can then choose the opposite quadrant, including latitude
+    // -0.5 at the equator. These axis coordinates are exact in turns.
+    let longitude=d.x==0. ? (d.z>0. ? .75 : .25) : atan2(d.z,d.x)/REG_TAU+.5;
+    let latitude=d.y==0. ? .5 : atan2(length(d.xz),d.y)/REG_PI;
+    return float2(longitude,latitude);
 }
 float2 environment_uv(float3 direction, float4x4 rotation) {
     return equirect_uv(normalize(mul(float4(direction,0.),rotation).xyz));
@@ -105,6 +110,10 @@ void camera_ray_line(float2 ndc,Frame f,out float3 origin,out float3 direction) 
         let camera=(ndc-shift)/f.projection.yx;
         direction=normalize(forward+right*camera.x+up*camera.y);
     }
+}
+float camera_clip_distance(Frame f,float3 origin,float3 direction,float depth) {
+    let forward=-float3(f.view[0].z,f.view[1].z,f.view[2].z);
+    return max(0.,(depth-dot(origin-f.eye.xyz,forward))/dot(direction,forward));
 }
 float3 reflection_fallback(float3 ray, float roughness, Frame frame, Texture2D environment, SamplerState environment_sampler) {
     var radiance=frame.radiance.xyz;

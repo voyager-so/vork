@@ -135,6 +135,7 @@ fn image_fill(node: &RawNode) -> moda_scene::paint::ImagePaint {
         _ => moda_scene::paint::ImagePaint {
             src: None,
             placement: Default::default(),
+            sampler: None,
             adjust: None,
         },
     }

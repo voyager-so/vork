@@ -30,8 +30,21 @@ use crate::{
     },
 };
 
+pub(crate) fn trace_build_size(message: core::fmt::Arguments<'_>) {
+    #[cfg(feature = "std")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var_os("VORK_TRACE_AS_SIZES").is_some()) {
+            std::eprintln!("{message}");
+        }
+    }
+    log::debug!("{message}");
+}
+
 #[derive(Clone, Debug, Error)]
 pub enum CreateBlasError {
+    #[error("Acceleration structure requires {0} bytes for {1}, exceeding max_buffer_size ({2} bytes)")]
+    BufferLimit(u64, &'static str, u64),
     #[error("AABB geometry does not support flag {0:?}")]
     InvalidAabbFlag(wgt::AccelerationStructureFlags),
     #[error(transparent)]
@@ -57,7 +70,8 @@ impl WebGpuError for CreateBlasError {
         match self {
             Self::Device(e) => e.webgpu_error_type(),
             Self::MissingFeatures(e) => e.webgpu_error_type(),
-            Self::MissingIndexData
+            Self::BufferLimit(..)
+            | Self::MissingIndexData
             | Self::InvalidAabbFlag(..)
             | Self::InvalidVertexFormat(..)
             | Self::TooManyGeometries(..)
@@ -68,6 +82,8 @@ impl WebGpuError for CreateBlasError {
 
 #[derive(Clone, Debug, Error)]
 pub enum CreateTlasError {
+    #[error("Acceleration structure requires {0} bytes for {1}, exceeding max_buffer_size ({2} bytes)")]
+    BufferLimit(u64, &'static str, u64),
     #[error(transparent)]
     Device(#[from] DeviceError),
     #[error(transparent)]
@@ -83,7 +99,7 @@ impl WebGpuError for CreateTlasError {
         match self {
             Self::Device(e) => e.webgpu_error_type(),
             Self::MissingFeatures(e) => e.webgpu_error_type(),
-            Self::DisallowedFlag(..) | Self::TooManyInstances(..) => ErrorType::Validation,
+            Self::BufferLimit(..) | Self::DisallowedFlag(..) | Self::TooManyInstances(..) => ErrorType::Validation,
         }
     }
 }
@@ -91,6 +107,8 @@ impl WebGpuError for CreateTlasError {
 /// Error encountered while attempting to do a copy on a command encoder.
 #[derive(Clone, Debug, Error)]
 pub enum BuildAccelerationStructureError {
+    #[error("Acceleration structure requires {0} bytes for {1}, exceeding max_buffer_size ({2} bytes)")]
+    BufferLimit(u64, &'static str, u64),
     #[error("AABB geometry requires an 8-byte aligned offset and stride >= 24 aligned to 8 bytes")]
     InvalidAabbLayout,
     #[error("AABB buffer range overflows the address space")]
@@ -154,6 +172,12 @@ pub enum BuildAccelerationStructureError {
     #[error("Blas {0:?} stride was required to be a multiple of {1} but stride given was {2}")]
     VertexStrideUnaligned(ResourceErrorIdent, u64, u64),
 
+    #[error("Triangle geometry {0} exceeds the native 32-bit range: {1}")]
+    TriangleParameterTooLarge(&'static str, u64),
+
+    #[error("Triangle geometry vertex byte range exceeds 64 bits")]
+    VertexRangeOverflow,
+
     #[error("Blas {0:?} index count was provided at creation or building, but not the other")]
     BlasIndexCountProvidedMismatch(ResourceErrorIdent),
 
@@ -210,6 +234,7 @@ impl WebGpuError for BuildAccelerationStructureError {
             Self::MissingFeatures(e) => e.webgpu_error_type(),
             Self::InsufficientBufferSize(..)
             | Self::InvalidAabbLayout
+            | Self::BufferLimit(..)
             | Self::AabbRangeOverflow
             | Self::UnalignedIndexBufferOffset(..)
             | Self::UnalignedTransformBufferOffset(..)
@@ -221,6 +246,8 @@ impl WebGpuError for BuildAccelerationStructureError {
             | Self::DifferentBlasVertexFormats(..)
             | Self::VertexStrideTooSmall(..)
             | Self::VertexStrideUnaligned(..)
+            | Self::TriangleParameterTooLarge(..)
+            | Self::VertexRangeOverflow
             | Self::BlasIndexCountProvidedMismatch(..)
             | Self::IncompatibleBlasIndexCount(..)
             | Self::DifferentBlasIndexFormats(..)

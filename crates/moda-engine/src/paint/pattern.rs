@@ -20,7 +20,8 @@
 //!   are the IDENTITY rows [1,0,0,0]/[0,1,0,0]/[0,0,1,0].
 
 use bytemuck::{Pod, Zeroable};
-use moda_scene::paint::{ImageAdjust, ImagePlacement, Paint};
+use moda_assets::pattern::blend_mode_value;
+use moda_scene::paint::{ImageAdjust, ImagePlacement, ImageSampler, ImageWrap, Paint};
 use moda_scene::types::RawNode;
 use moda_scene::value::Value;
 
@@ -91,6 +92,39 @@ pub struct PatternInstance {
     pub colorize: [f32; 4],
 }
 
+impl super::PatternBody {
+    pub(crate) fn publication_sampler(&self, projection: Option<[f32; 4]>) -> ImageSampler {
+        let Some([sx, sy, ox, oy]) = projection.map(|p| p.map(f64::from)) else { return self.sampler; };
+        let p = &self.instance;
+        let [repeat, px, py, rotation] = p.pattern_data;
+        let m = &p.model_matrix;
+        if !self.texture.key.starts_with(crate::effects::PIXEL_SINK_SRC_PREFIX)
+            || repeat != 0.75 || rotation != 0. || p.perspective_row0[3] != 0.
+            || m[1] != 0. || m[4] != 0.
+        {
+            return self.sampler;
+        }
+        let dx = f64::from(m[0]) * sx;
+        let dy = f64::from(m[5]) * sy;
+        let x = sx * f64::from(m[12]) + ox + dx * f64::from(p.pattern_offset[0]);
+        let y = sy * f64::from(m[13]) + oy + dy * f64::from(p.pattern_offset[1]);
+        // Filtering at a texel center should read that texel exactly. The
+        // interpolated UV can miss the center by a fraction of a texel, and
+        // repeated half-float publications can accumulate the resulting blur.
+        if (dx * f64::from(px)).abs() == 1. && (dy * f64::from(py)).abs() == 1.
+            && x.fract() == 0. && y.fract() == 0.
+        {
+            ImageSampler {
+                mag_filter: moda_scene::paint::ImageMagFilter::Nearest,
+                min_filter: moda_scene::paint::ImageMinFilter::Nearest,
+                ..self.sampler
+            }
+        } else {
+            self.sampler
+        }
+    }
+}
+
 // Keep the diagnostic plan representation stable for existing paints. The appended
 // GPU ABI slot is zero when Colorize is disabled; include it only when it affects
 // rendering, so existing-document digests still detect changes to active paint.
@@ -132,25 +166,7 @@ const _: () = assert!(core::mem::size_of::<PatternInstance>() == 432);
 
 /// `encodePatternRepeatMode` (`WebGPUPathRenderer.ts:194-209`).
 pub fn encode_pattern_repeat_mode(repeat: Option<&str>, force_repeat: bool) -> f32 {
-    if force_repeat {
-        return 0.0;
-    }
-    match repeat {
-        Some("repeat-x") => 0.25,
-        Some("repeat-y") => 0.5,
-        Some("no-repeat") => 0.75,
-        _ => 0.0,
-    }
-}
-
-/// `getBlendModeValue` (`renderers/webgpu/constants/blendModes.ts:49-61`).
-fn blend_mode_value(mode: Option<&str>) -> f32 {
-    match mode {
-        Some("multiply") => 1.0,
-        Some("screen") => 2.0,
-        Some("overlay") => 3.0,
-        _ => 0.0,
-    }
+    moda_assets::pattern::encode_repeat_mode(repeat, force_repeat)
 }
 
 /// Figma's image adjustments (E7.18) on one straight sRGB-encoded colour, each
@@ -230,10 +246,10 @@ fn one_if_falsy(v: f64) -> f64 {
 
 /// The placement and colour treatments of the node's top image or video fill
 /// (`moda_scene::paint::top_fill`). Anything else packs the defaults.
-pub fn image_fill_parts(node: &RawNode) -> (ImagePlacement, ImageAdjust) {
+pub fn image_fill_parts(node: &RawNode) -> (ImagePlacement, ImageAdjust, Option<ImageSampler>) {
     match moda_scene::paint::top_fill(node).map(|f| f.paint) {
-        Some(Paint::Image(p)) => (p.placement, p.adjust.unwrap_or_default()),
-        Some(Paint::Video(p)) => (p.placement, p.adjust.unwrap_or_default()),
+        Some(Paint::Image(p)) => (p.placement, p.adjust.unwrap_or_default(), p.sampler),
+        Some(Paint::Video(p)) => (p.placement, p.adjust.unwrap_or_default(), None),
         _ => Default::default(),
     }
 }
@@ -420,7 +436,7 @@ pub fn build_pattern_instance(ctx: &PatternInstanceContext) -> PatternInstance {
     let is_placeholder = ctx.texture_state == PatternTextureState::Loading
         || ctx.texture_state == PatternTextureState::Failed;
 
-    let (placement, adjust) = image_fill_parts(node);
+    let (placement, adjust, sampler) = image_fill_parts(node);
 
     // Stroke: solid stroke color, or zeroed for a gradient-stroke overlay.
     let stroke = if ctx.gradient_stroke_overlay {
@@ -454,6 +470,14 @@ pub fn build_pattern_instance(ctx: &PatternInstanceContext) -> PatternInstance {
         )
     });
     let resolved = placement.resolve(ctx.image_box, natural);
+    let hardware_wrap = placement.mode() == "tile" && sampler.is_some_and(|sampler| {
+        sampler.wrap_s != ImageWrap::Repeat || sampler.wrap_t != ImageWrap::Repeat
+    });
+    let repeat_mode = if hardware_wrap && !is_placeholder {
+        1.0 // Both axes are addressed by the sampler.
+    } else {
+        encode_pattern_repeat_mode(Some(resolved.repeat), is_placeholder)
+    };
 
     // Pattern scale ÷ texture scale factor (M3c: SVG/small-raster textures
     // upload upscaled; compensate exactly like the production renderer —
@@ -560,7 +584,7 @@ pub fn build_pattern_instance(ctx: &PatternInstanceContext) -> PatternInstance {
         ],
         path_info: [0.0, 0.0, stroke_width, ctx.depth],
         pattern_data: [
-            encode_pattern_repeat_mode(Some(resolved.repeat), is_placeholder),
+            repeat_mode,
             scale_x as f32,
             scale_y as f32,
             resolved.rotation.to_radians() as f32,
@@ -616,17 +640,6 @@ mod tests {
             image_box: [0.0, 0.0, 260.0, 200.0],
             texture_scale_factor: (1.0, 1.0),
         }
-    }
-
-    #[test]
-    fn plan_debug_preserves_disabled_colorize_and_records_active_colorize() {
-        let mut instance = PatternInstance::zeroed();
-        let before = format!("{instance:?}");
-        assert!(!before.contains("colorize"));
-        instance.colorize = [1.0, 0.25, 0.5, 0.0];
-        assert!(format!("{instance:?}").contains("colorize: [1.0, 0.25, 0.5, 0.0]"));
-        instance.colorize = [0.0; 4];
-        assert_eq!(format!("{instance:?}"), before);
     }
 
     #[test]

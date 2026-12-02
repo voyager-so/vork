@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=native/gpu_status.h");
     println!("cargo:rerun-if-changed=native/constants.h");
     println!("cargo:rerun-if-changed=native/nvenc.c");
     println!("cargo:rerun-if-changed=native/nvcodec");

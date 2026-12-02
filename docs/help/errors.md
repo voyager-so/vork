@@ -4,9 +4,10 @@ EXIT CODES
 3 invalid scene/program
 4 device, GPU memory, encoder, setup or uncategorized failure
 5 filesystem I/O (including other stdout write failures)
-A refused frame (e.g. non-finite radiance) stops the render, including videos and sequences, and leaves written frames without meta.json.
-A canvas PNG/EXR sequence skips non-finite view/compositor frames, finishes the
-range, then exits nonzero naming refused frames, without meta.json.
+A refused frame stops a 3D world sequence or any video render. A canvas
+PNG/EXR sequence can skip refused frames (for example, a non-finite view result)
+and write the other frames. It then exits nonzero, lists the refused frame
+indices, and omits completion metadata.
 
 If setup cannot open a GPU on Linux, it checks Vulkan ICD driver files and names
 libraries that cannot load or expose Vulkan entry points. A GPU visible in

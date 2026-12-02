@@ -1,0 +1,4227 @@
+import vork_medium_point;
+import surface_lighting;
+import emitter_mesh_proposal;
+
+struct MediumColumn {
+    static const uint OpticalRecord = 0u;
+    static const uint SourceSlots = 1u;
+    static const uint GuideLight = 2u;
+    static const uint EndpointWeight = 3u;
+    static const uint VolumeDepth = 4u;
+    static const uint FilmMeasure = 5u;
+    static const uint OpticalRecords = 6u;
+    static const uint OpticalWords = 6u;
+    static const uint LightPoints = OpticalRecords+OpticalWords;
+    static const uint LightPointWords = 6u;
+    static const uint ResolveSlots = LightPoints+LightPointWords;
+    static const uint EnvironmentWeight = ResolveSlots+1u;
+    static const uint Count = EnvironmentWeight+3u;
+};
+
+import subsurface_transport;
+// The queue header contains the indirect dispatch width, height and depth.
+// Each column following a header has one word per slot in the camera band.
+import staged_transport;
+#ifdef VORK_STAGED_PROPAGATION
+static const bool has_authored_flight=true;
+#else
+static const bool has_authored_flight=false;
+#endif
+import catcher;
+import camera_dispatch;
+import propagation_call;
+import vork_spectrum;
+import path_moment;
+import gaussian_geometry;
+import vork_shadow_coverage;
+import path_sampler;
+import hair_lighting;
+import frame;
+import vork_constants;
+import stream;
+import vork_sampling;
+import sample_clamp;
+import vork_material_table;
+import material_layout;
+
+#if defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)
+import hit_geometry;
+#define path_hit_buffers staged_hit_buffers
+#endif
+
+// Fractional blocker nodes have a separate binding so their reservation does
+// not divide the common path queues into smaller camera bands.
+[[vk::binding(29,0)]] RWStructuredBuffer<uint> path_blockers : register(u19);
+
+[[vk::binding(31,0)]] RWStructuredBuffer<uint> film_pixels : register(u21);
+
+bool tracks_optics() { return (path_settings.sampling.z&16u)!=0u; }
+bool nominal_controls() { return frame.integrator.x!=0u; }
+bool has_gaussians() { return (path_settings.sampling.w&128u)!=0u; }
+bool catcher_pass() { return (path_settings.sampling.w&32u)!=0u; }
+bool has_catcher_film() { return (path_settings.sampling.w&64u)!=0u; }
+
+enum PathColumn : uint {
+    OriginX, OriginY, OriginZ, DirectionX, DirectionY, DirectionZ, Maximum,
+    ThroughputR, ThroughputG, ThroughputB, Rng, RayEvent, HitInstance, HitObject,
+    HitPrimitive, HitDistance, HitU, HitV, RadianceR, RadianceG, RadianceB,
+    PreviousPdf, LightGroups, Bounce, FilmFlags, DiffuseCount, GlossyCount, TransmissionCount, TransparentCount, OpticalCount, OpticalHead, Interface, CameraIor, Crossing, CameraBoundarySlots, BoundarySlots, CommitSlots, TermR, TermG, TermB, LastWorldX, LastWorldY, LastWorldZ, ClosestSlots, UnsortedSlots, SurfaceSlots, WalkExitSlots, ConnectionMask, WalkExitOrBlendLimit, MissSlots, LampLikelihood, MeshLikelihood, FinishSlots, SampleSeed, PointWorldX, PointWorldY, PointWorldZ, FirstAccepted, OutputSlots, OutputDirX, OutputDirY, OutputDirZ, OutputLobe, SampleDepth, CatcherSlots, CatcherBackgroundR, CatcherBackgroundG, CatcherBackgroundB, RawEnvironmentR, RawEnvironmentG, RawEnvironmentB, CameraOriginX, CameraOriginY, CameraOriginZ, CameraDirectionX, CameraDirectionY, CameraDirectionZ, ObserverX, ObserverY, ObserverZ, CameraMin, CameraMax, CameraGuide, ForegroundCoverage
+}
+
+// Allocate film flag bit positions here so new entries cannot alias existing flags.
+enum FilmBit : uint { Covered, Invalid, Stalled, MediumStall, ScatteredCamera, PendingCameraData, MediumEscape, ReceiverSegment, CameraNull, PendingLitArrival, Holdout, AnalyticEmitter, GeometryEndpoint }
+static const uint film_covered=1u<<uint(FilmBit.Covered), film_invalid=1u<<uint(FilmBit.Invalid);
+static const uint film_medium_stall=1u<<uint(FilmBit.MediumStall), film_medium_escape=1u<<uint(FilmBit.MediumEscape);
+static const uint film_scattered_camera=1u<<uint(FilmBit.ScatteredCamera), film_pending_camera_data=1u<<uint(FilmBit.PendingCameraData);
+static const uint film_receiver_segment=1u<<uint(FilmBit.ReceiverSegment), film_camera_null=1u<<uint(FilmBit.CameraNull);
+static const uint film_stalled=1u<<uint(FilmBit.Stalled);
+static const uint film_analytic_emitter=1u<<uint(FilmBit.AnalyticEmitter);
+
+// The staged medium pass reads this tag after field crossings have been merged.
+enum EndpointKind : uint { Open = 0, Analytic = film_analytic_emitter, Geometry = 1u<<uint(FilmBit.GeometryEndpoint) }
+
+// Each round owns its indirect arguments until the exposure is complete.
+#define round_words (has_media() ? 66u : 60u)
+bool reflecting_lit_enabled() { return (asuint(path_settings.adaptive.w)&4u)!=0u; }
+uint round_count() { return (path_settings.bounces.x + path_settings.limits.z + 2u)*(reflecting_lit_enabled()?2u:1u); }
+bool has_media() { return (path_settings.propagation.x & 2u)!=0u; }
+uint header(uint word) { return asuint(path_settings.clamp.w) + word; }
+uint queue_lane_offset() {
+#ifdef VORK_METAL
+    return WavePrefixSum(1u);
+#else
+    return WavePrefixCountBits(true);
+#endif
+}
+bool uniform_queue_address(uint address) {
+#ifdef VORK_METAL
+    return WaveActiveAllTrue(address == WaveReadLaneFirst(address));
+#else
+    return WaveActiveAllEqual(address);
+#endif
+}
+void reserve_queue(uint word, uint count, out uint first) {
+    InterlockedAdd(path_pixels[header(word)], count, first);
+}
+void publish_regions(uint word, uint last) {
+    InterlockedMax(path_pixels[header(word)], last);
+}
+uint column_address(PathColumn column, uint slot) {
+    if (uint(column)>=uint(PathColumn.FirstAccepted)) {
+        uint end=path_settings.queue_layout.w;
+        return end-(MediumColumn.Count*uint(has_media())+1u+uint(PathColumn.SampleDepth)+20u*uint(has_catcher_film())-uint(column))*path_settings.propagation.y+slot;
+    }
+    return 48u + uint(column) * path_settings.propagation.y + slot;
+}
+// The low byte is the traversal mask. A null crossing changes this mask but
+// keeps the preceding proposal's event in the high byte for environment MIS.
+uint ray_permissions(uint slot) {
+    return path_pixels[column_address(PathColumn.RayEvent,slot)] & 0xffu;
+}
+uint last_scatter_event(uint events) {
+    return events>0xffu ? events>>8u : events;
+}
+// Optional columns grow back from the first round header. Stock spectral
+// paths retain their wavelength and precomputed color factors. Authored optics retain the observer,
+// and a sensor retains the quantities it receives for each arrival.
+enum CameraPlane : uint {
+    Wavelength, Scale, Observer, ObserverY, ObserverZ, FilmU, FilmV, Time,
+    OpticalLength, PhysicalOrigin, PhysicalOriginY, PhysicalOriginZ,
+    Emission, EmissionG, EmissionB, EmissionLength, EmissionBounce,
+    LightLength, SampledLightLength, MeshLength, FieldLength, SegmentProposalLength, SegmentLightLength, SegmentSampledLightLength
+}
+uint survival_word(uint slot) {
+    return path_settings.queue_layout.z-path_settings.propagation.y+slot;
+}
+bool early_surface_gate() {
+    return !has_media() && !has_catcher_film() && !arrival_sensor();
+}
+float2 contribution_limits(uint slot) {
+    // Clamp physical throughput, then compensate the surviving sample.
+    return path_settings.clamp.xy * asfloat(path_pixels[survival_word(slot)]);
+}
+uint optional_word(uint slot, uint plane) {
+    return path_settings.queue_layout.z - (plane+2u)*path_settings.propagation.y + slot;
+}
+// The first seven optional planes hold this sample's guide until Finish accepts it.
+uint camera_word(uint slot,uint plane) {
+    return optional_word(slot,plane+7u*uint(path_settings.environment.w!=0u));
+}
+void store_sample_guides(uint slot,float4 albedo,float3 normal) {
+    for(uint k=0u;k<4u;++k) path_pixels[optional_word(slot,k)]=asuint(albedo[k]);
+    for(uint k=0u;k<3u;++k) path_pixels[optional_word(slot,4u+k)]=asuint(normal[k]);
+}
+bool authored_camera() { return (frame.camera_program.z & 8u) != 0u; }
+bool arrival_sensor() { return (frame.camera_program.z & 4u) != 0u; }
+float camera_value(uint slot,uint plane) { return asfloat(path_pixels[camera_word(slot,plane)]); }
+void store_camera_value(uint slot,uint plane,float value) { path_pixels[camera_word(slot,plane)]=asuint(value); }
+float3 camera_vector(uint slot,uint plane) {
+    return float3(camera_value(slot,plane),camera_value(slot,plane+1),camera_value(slot,plane+2));
+}
+void write_camera_depth(uint slot,float3 world) {
+    if ((path_settings.sampling.w&1u)!=0u) {
+        let clip=camera_world_clip(world,frame);
+        float depth=clip.z/clip.w;
+        if((frame.camera_program.z&2u)!=0u) {
+            let distance=length(world-camera_vector(slot,CameraPlane.Observer));
+            depth=distance/(1.+distance);
+        }
+        path_pixels[column_address(PathColumn.SampleDepth,slot)]=asuint(depth);
+    }
+}
+void store_camera_vector(uint slot,uint plane,float3 value) {
+    for(uint i=0;i<3;++i) store_camera_value(slot,plane+i,value[i]);
+}
+uint spectral_planes() { return arrival_sensor() ? uint(CameraPlane.SegmentSampledLightLength)+1u : (authored_camera() ? 5u : 1u); }
+bool spectral_camera() { return (frame.camera_program.z & 1u) != 0u; }
+bool weighted_camera() { return (frame.camera_program.z & 16u) != 0u; }
+uint weight_plane() { return spectral_planes()+7u*uint(spectral_camera()); }
+void restore_wavelength(uint slot) {
+    if (spectral_camera()) {
+        float wavelength = camera_value(slot,CameraPlane.Wavelength);
+        path_sensor_context.wavelength = wavelength;
+        path_wavelength_scale = authored_camera() ? camera_value(slot,CameraPlane.Scale) : 1.;
+        vork_path_wavelength = wavelength*path_wavelength_scale;
+        path_basis_word=camera_word(slot,spectral_planes());
+    }
+}
+void restore_sensor(uint slot) {
+    if (arrival_sensor()) {
+        path_sensor_context.uv=float2(camera_value(slot,CameraPlane.FilmU),camera_value(slot,CameraPlane.FilmV));
+        path_sensor_context.time=camera_value(slot,CameraPlane.Time);
+    }
+}
+float3 arrival(uint slot,float distance) {
+    if (!spectral_camera() && !arrival_sensor()) return float3(1.);
+    restore_sensor(slot);
+    return path_arrival(distance);
+}
+void advance_optics(uint slot,float3 world,float ior) {
+    let distance=length(world-camera_vector(slot,CameraPlane.PhysicalOrigin));
+    store_camera_value(slot,CameraPlane.OpticalLength,camera_value(slot,CameraPlane.OpticalLength)+distance*ior);
+    store_camera_vector(slot,CameraPlane.PhysicalOrigin,world);
+}
+void store_vector(PathColumn first, uint slot, float3 value) {
+    uint base = column_address(first, slot);
+    uint stride = path_settings.propagation.y;
+    for (uint i = 0; i < 3; ++i) path_pixels[base + i * stride] = asuint(value[i]);
+}
+
+float3 load_vector(PathColumn first, uint slot) {
+    uint base = column_address(first, slot);
+    uint stride = path_settings.propagation.y;
+    return asfloat(uint3(path_pixels[base], path_pixels[base + stride], path_pixels[base + 2u * stride]));
+}
+
+enum PathQueue : uint { Closest, Surface, Miss, Finish }
+void enqueue(PathQueue queue, PathColumn slots, uint slot) {
+    uint base = 0u;
+    uint count = WaveActiveCountBits(true);
+    uint word = 3u * uint(queue);
+    uint stage = path_settings.propagation.z;
+    if (queue == PathQueue.Closest && stage != 1u && stage != 13u && stage != 31u) word += round_words * ((asuint(path_settings.adaptive.w)&12u)==4u ? 2u : 1u);
+    if (WaveIsFirstLane()) reserve_queue(word, count, base);
+    uint offset = WaveReadLaneFirst(base) + queue_lane_offset();
+    path_pixels[column_address(slots, offset)] = slot;
+}
+
+// Admission borrows the finish slot list before any camera ray exists.
+void adaptive_admission(uint3 dispatch_id) {
+    uint2 local = dispatch_id.xy;
+    uint2 size = path_image_size();
+    uint2 pixel = tile_pixel(local);
+    PathMoment moment;
+    if (!nominal_controls() && !begin_path_sample(true, pixel, size.x, size.y, uint(frame.temporal.x), moment)) return;
+    append_boundary(path_settings.pool.w * round_words + 3u, PathColumn.FinishSlots, local.y * size.x + local.x);
+}
+
+// Straight crossings keep the bounce count. Surface and phase continuations increment it.
+bool camera_segment(uint slot) {
+    return path_pixels[column_address(PathColumn.Bounce,slot)]==0u;
+}
+// A reference is launched only for a full path that reached the receiver.
+// Revisit its straight-through surfaces so both arms draw free-flight distances
+// over the same camera intervals. Volume and light traversal keep their filters.
+bool replay_camera_nulls(uint slot) {
+    return catcher_pass() && has_media() &&
+        (path_pixels[column_address(PathColumn.FilmFlags,slot)]&film_camera_null)!=0u && camera_segment(slot);
+}
+// A launch covers columns from tile.x of every tile.w-th row from tile.y. A
+// nonzero tile.z passes over every tile.z-th of those rows, from the first.
+uint2 tile_pixel(uint2 local) {
+    uint step = local.y;
+    if (path_settings.tile.z > 1u) step += step / (path_settings.tile.z - 1u) + 1u;
+    return uint2(path_settings.tile.x + local.x, path_settings.tile.y + step * path_settings.tile.w);
+}
+// Slots keep their initial pixel and sample plane until the batch drains.
+uint path_progress(uint slot) { return path_pixels[column_address(PathColumn.Bounce,slot)]; }
+uint sample_plane(uint slot) { return path_settings.pool.y > 1u ? path_settings.boundaries.z + slot / path_settings.pool.x : 0u; }
+uint slot_sample(uint slot) { return uint(frame.temporal.x) + sample_plane(slot); }
+uint2 slot_pixel(uint slot) {
+    uint width = path_image_size().x;
+    uint local = path_settings.pool.y > 1u ? slot % path_settings.pool.x : slot;
+    return tile_pixel(uint2(local % width, local / width));
+}
+void mark_invalid_pixel(uint address) {
+    InterlockedOr(film_pixels[path_settings.matte.y+address/32u],1u<<(address%32u));
+}
+void record_light_drops(uint slot,uint dropped) {
+    if(dropped!=0u && !nominal_controls()) {
+        let pixel=slot_pixel(slot);
+        let address=pixel.y*path_image_size().x+pixel.x;
+        if(path_settings.pool.y>1u && (asuint(path_settings.adaptive.w)&1u)!=0u) {
+            // The exposure can still skip this speculative sample.
+            path_pixels[output_address(sample_plane(slot),address,1u+path_settings.environment.z)]+=dropped;
+        } else {
+            record_dropped_light_samples(shader_errors,dropped);
+            mark_invalid_pixel(address);
+        }
+    }
+}
+void invalidate_continuation(uint slot) {
+    path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_invalid;
+    route_after_surface(slot,false,false);
+}
+// Sample planes outlive their slots until the frame graph consumes them
+// in exposure order. They start immediately beyond the final round header.
+void store_output(uint at, float4 value) {
+    for (uint k=0u;k<4u;++k) path_pixels[at+k]=asuint(value[k]);
+}
+float4 load_output(uint at) {
+    return asfloat(uint4(path_pixels[at],path_pixels[at+1],path_pixels[at+2],path_pixels[at+3]));
+}
+void publish_sample(uint3 dispatch_id) {
+    uint2 pixel = dispatch_id.xy;
+    uint2 size = path_image_size();
+    uint slot = pixel.y * size.x + pixel.x;
+    bool adaptive = (asuint(path_settings.adaptive.w) & 1u) != 0u;
+    uint sample = uint(frame.temporal.x) % path_settings.pool.y;
+    uint at = output_address(sample,slot,0u);
+    float4 value = load_output(at);
+    uint index=uint(frame.temporal.x);
+    PathMoment moment={};
+    if(adaptive && !begin_path_sample(true,pixel,size.x,size.y,index,moment)) return;
+    uint flags=asuint(value.w);
+    value.w=float(flags&film_covered);
+    for (uint a=0u;a<path_settings.environment.z;++a)
+        path_aovs[slot*path_settings.environment.z+a]=load_output(at+4u*(a+1u));
+    commit_film_sample(slot+sample*size.x*size.y,pixel,value,(flags&film_invalid)!=0u,has_authored_flight && (flags&film_stalled)!=0u);
+    if(adaptive) {
+        uint dropped=path_pixels[at+4u*(1u+path_settings.environment.z)];
+        if(dropped!=0u) {
+            record_dropped_light_samples(shader_errors,dropped);
+            mark_invalid_pixel(slot);
+        }
+        finish_path_sample(slot,index,value,moment);
+    }
+    path_output[pixel]=value;
+}
+
+// A fixed camera batch with no containment stage has a contiguous closest
+// queue. Its first traversal can use the slot index directly.
+bool dense_camera_queue() {
+    return (asuint(path_settings.adaptive.w) & 1u) == 0u && path_settings.propagation.x == 0u && !catcher_pass();
+}
+// The caller clears the indirect width and sets height and depth to one.
+enum FlightPlane : uint { Observer, ObserverY, ObserverZ, NearClip, FarClip, Bounce, PreviousDistance, Escaped, Pending, HitPoint, HitPointY, HitPointZ, SegmentDirection, SegmentDirectionY, SegmentDirectionZ };
+uint flight_word(uint slot,FlightPlane plane) {
+    return path_settings.authored_flight.z+uint(plane)*path_settings.propagation.y+slot;
+}
+float3 flight_vector(uint slot,FlightPlane plane) {
+    let base=flight_word(slot,plane);
+    let stride=path_settings.propagation.y;
+    return asfloat(uint3(path_pixels[base],path_pixels[base+stride],path_pixels[base+2u*stride]));
+}
+void store_flight_vector(uint slot,FlightPlane plane,float3 value) {
+    for(uint i=0;i<3;i++) path_pixels[flight_word(slot,plane)+i*path_settings.propagation.y]=asuint(value[i]);
+}
+void start_camera(uint3 launch, bool reference) {
+    uint2 size = path_image_size();
+    uint2 pixel = tile_pixel(launch.xy);
+    uint slot = launch.x + size.x * launch.y + launch.z * path_settings.pool.x;
+    bool adaptive = (asuint(path_settings.adaptive.w) & 1u) != 0u;
+    uint plane = path_settings.boundaries.z + launch.z;
+    if (!reference && adaptive && path_settings.pool.y == 1u) {
+        slot = path_pixels[column_address(PathColumn.FinishSlots,launch.x)];
+        pixel = slot_pixel(slot);
+    }
+    uint index = uint(frame.temporal.x) + plane;
+    if (dense_camera_queue() && all(launch == uint3(0u))) {
+        uint first = uint(frame.temporal.x) + path_settings.boundaries.z;
+        // Publish only the slots this launch initializes: its own planes
+        // (sampling.x), within the batch and the frame's remaining samples.
+        uint planes = min(path_settings.sampling.x, path_settings.pool.y - min(path_settings.boundaries.z, path_settings.pool.y));
+        uint live = min(planes, uint(frame.temporal.y) - min(first,uint(frame.temporal.y)));
+        publish_regions(0u,path_settings.pool.x * live);
+    }
+    if (plane >= path_settings.pool.y || index >= uint(frame.temporal.y)) return;
+    if (path_settings.pool.y > 1u) {
+        uint at = output_address(plane,pixel.y*size.x+pixel.x,0u);
+        if(adaptive) path_pixels[at+4u*(1u+path_settings.environment.z)]=0u;
+        for (uint a=1u;a<=path_settings.environment.z;++a) store_output(at+4u*a,float4(0.));
+    }
+    if (path_settings.pool.y > 1u && adaptive && frame.temporal.x > 0. && path_moments[pixel.y*size.x+pixel.x].stopped != 0u) {
+        return;
+    }
+    path_pixels[survival_word(slot)]=asuint(1.);
+    // Requested but unwritten AOVs still return zero even when no hit evaluation is needed.
+    if(!nominal_controls() && !catcher_pass() && path_settings.pool.y==1u) for(uint a=0u;a<path_settings.environment.z;++a)
+        path_aovs[(pixel.y*size.x+pixel.x)*path_settings.environment.z+a]=0.;
+    if (first_outputs_requested() && !catcher_pass()) {
+        path_pixels[column_address(PathColumn.FirstAccepted,slot)]=0u;
+        if ((path_settings.sampling.w&1u)!=0u) path_pixels[column_address(PathColumn.SampleDepth,slot)]=asuint(1.);
+        if ((path_settings.sampling.w&2u)!=0u) field_ids[pixel]=0u;
+        if ((path_settings.sampling.w&4u)!=0u) field_normals[pixel]=float4(0.);
+        if (!nominal_controls() && path_settings.environment.w!=0u)
+            store_sample_guides(slot,float4(0.,0.,0.,float(spectral_camera())),float3(0.));
+    }
+    uint seed = path_settings.sampling.y;
+    if ((path_settings.sampling.z & 4u) != 0u) seed ^= pixel_hash(asuint(frame.scene.x));
+    let sampler = path_sampler(pixel, index, uint(frame.temporal.y), seed);
+    PathCameraSampleRay ray;
+    if(reference) {
+        ray.origin=load_vector(PathColumn.CameraOriginX,slot);
+        ray.direction=load_vector(PathColumn.CameraDirectionX,slot);
+        ray.observer=load_vector(PathColumn.ObserverX,slot);
+        ray.minimum=asfloat(path_pixels[column_address(PathColumn.CameraMin,slot)]);
+        ray.maximum=asfloat(path_pixels[column_address(PathColumn.CameraMax,slot)]);
+        ray.guide_light=path_pixels[column_address(PathColumn.CameraGuide,slot)];
+        restore_wavelength(slot);
+    } else if (!path_camera_ray(pixel, sampler, ray,has_media())) {path_pixels[column_address(PathColumn.RayEvent,slot)]=0u; return;}
+    let reference_plate=reference && has_authored_flight && path_settings.matte.z==5u && frame.flags.z==0. && frame.environment.w!=0.;
+    if ((!reference && path_settings.matte.z==4u) || reference_plate) {
+        PathCameraRay environment={};
+        environment.origin=ray.observer;
+        environment.direction=ray.direction;
+
+#ifdef VORK_METAL
+        environment=metal_path_call(path_settings.sampling.w>>13u,environment,vork_table_args);
+#else
+        CallShader(path_settings.sampling.w>>13u,environment);
+#endif
+        if(reference_plate) escaped_environment=environment.weight;
+        else if(path_settings.pool.y>1u)
+            store_output(output_address(plane,pixel.y*size.x+pixel.x,0u),float4(environment.weight,0.));
+        else path_output[pixel]=float4(environment.weight,0.);
+    }
+    if (has_catcher_film()) {
+        if(reference) {
+            if(path_settings.matte.z==4u)
+                path_output[pixel]=float4(load_vector(PathColumn.RawEnvironmentR,slot),0.);
+        } else {
+            store_vector(PathColumn.CameraOriginX,slot,ray.origin);
+            store_vector(PathColumn.CameraDirectionX,slot,ray.direction);
+            store_vector(PathColumn.ObserverX,slot,ray.observer);
+            path_pixels[column_address(PathColumn.CameraMin,slot)]=asuint(ray.minimum);
+            path_pixels[column_address(PathColumn.CameraMax,slot)]=asuint(ray.maximum);
+            path_pixels[column_address(PathColumn.CameraGuide,slot)]=ray.guide_light;
+            if(path_settings.matte.z==4u) store_vector(PathColumn.RawEnvironmentR,slot,path_output[pixel].rgb);
+            path_pixels[column_address(PathColumn.ForegroundCoverage,slot)]=0u;
+        }
+    }
+    if (!reference && spectral_camera()) {
+        store_camera_value(slot,CameraPlane.Wavelength,path_sensor_context.wavelength);
+        uint at=spectral_planes();
+        store_camera_vector(slot,at,spectral_basis(vork_path_wavelength));
+        store_camera_value(slot,at+3u,spectral_illuminant(vork_path_wavelength));
+        store_camera_vector(slot,at+4u,spectral_response(path_sensor_context.wavelength));
+    }
+    if (!reference && authored_camera()) {
+        store_camera_value(slot,CameraPlane.Scale,path_wavelength_scale);
+        store_camera_vector(slot,CameraPlane.Observer,ray.observer);
+        if (arrival_sensor()) {
+            store_camera_value(slot,CameraPlane.FilmU,path_sensor_context.uv.x);
+            store_camera_value(slot,CameraPlane.FilmV,path_sensor_context.uv.y);
+            store_camera_value(slot,CameraPlane.Time,path_sensor_context.time);
+            store_camera_value(slot,CameraPlane.OpticalLength,0.);
+            store_camera_vector(slot,CameraPlane.PhysicalOrigin,ray.observer);
+        }
+    }
+    if(reference && arrival_sensor()) {
+        store_camera_value(slot,CameraPlane.OpticalLength,0.);
+        store_camera_vector(slot,CameraPlane.PhysicalOrigin,ray.observer);
+    }
+    if(has_authored_flight) {
+        store_flight_vector(slot,FlightPlane.Observer,ray.observer);
+        path_pixels[flight_word(slot,FlightPlane.NearClip)]=asuint(ray.minimum);
+        path_pixels[flight_word(slot,FlightPlane.FarClip)]=asuint(ray.maximum);
+        path_pixels[flight_word(slot,FlightPlane.Bounce)]=~0u;
+        ray.origin=ray.observer;
+        ray.minimum=0.;
+    }
+    store_vector(PathColumn.OriginX, slot, ray.origin);
+    store_vector(PathColumn.DirectionX, slot, ray.direction);
+    if (!reference && weighted_camera()) store_camera_vector(slot,weight_plane(),ray.weight);
+    store_vector(PathColumn.ThroughputR, slot, float3(1.));
+    path_pixels[column_address(PathColumn.Maximum, slot)] = asuint(max(0., ray.maximum - ray.minimum));
+    path_pixels[column_address(PathColumn.Rng, slot)] = screen_ray_hash(pixel, index, seed);
+    if(has_gaussians()) {
+        path_pixels[column_address(PathColumn.SampleSeed,slot)]=screen_ray_hash(pixel,index,seed);
+        set_gaussian_source(slot,uint2(~0u));
+    }
+    path_pixels[column_address(PathColumn.RayEvent, slot)] = REG_RAY_CAMERA;
+    path_pixels[column_address(PathColumn.Bounce, slot)] = 0u;
+    path_pixels[column_address(PathColumn.TransparentCount, slot)] = 0u;
+    path_pixels[column_address(PathColumn.DiffuseCount, slot)] = 0u;
+    path_pixels[column_address(PathColumn.GlossyCount, slot)] = 0u;
+    path_pixels[column_address(PathColumn.TransmissionCount, slot)] = 0u;
+    path_pixels[column_address(PathColumn.PreviousPdf, slot)] = 0u;
+    path_pixels[column_address(PathColumn.LightGroups, slot)] = 0u;
+    let replay=reference && has_media() ? path_pixels[column_address(PathColumn.FilmFlags,slot)]&film_camera_null : 0u;
+    path_pixels[column_address(PathColumn.FilmFlags,slot)]=film_covered|replay;
+    store_vector(PathColumn.RadianceR, slot, float3(0.));
+    if(tracks_optics()) {
+        path_pixels[column_address(PathColumn.OpticalCount,slot)]=0u;
+        path_pixels[column_address(PathColumn.OpticalHead,slot)]=0u;
+        path_pixels[column_address(PathColumn.Interface,slot)]=0u;
+        path_pixels[column_address(PathColumn.CameraIor,slot)]=asuint(1.);
+    }
+    if(has_media()) {
+        // Before scattering, the environment weight columns hold camera transmittance.
+        if(frame.flags.z>0.) for(uint k=0u;k<3u;k++) path_pixels[medium_word_at(MediumColumn.EnvironmentWeight+k,slot)]=asuint(1.);
+        path_pixels[medium_word_at(MediumColumn.GuideLight,slot)]=ray.guide_light;
+        path_pixels[medium_word_at(MediumColumn.VolumeDepth,slot)]=0u;
+        if(!reference) path_pixels[medium_word_at(MediumColumn.FilmMeasure,slot)]=asuint(ray.film_measure);
+    }
+    if(reference && frame.flags.z==0.) {
+        // The reference escape still reads the raw source from path_output.
+        // This copy goes directly to opaque beauty after the catcher ratio.
+        restore_wavelength(slot);
+        path_camera_pixel=pixel;
+        let sky=frame.environment.w==0. ? path_spectrum(frame.background.rgb,true)
+            : path_environment(ray.direction,REG_RAY_CAMERA,0u,ray.observer);
+        uint dropped=0u;
+        let term=clamp_sample(sky*arrival(slot,REG_FP32_MAX),emitter_hit_limit(0u,path_settings.clamp.xy),dropped);
+        store_vector(PathColumn.CatcherBackgroundR,slot,film_radiance(slot,term));
+    }
+    if ((path_settings.propagation.x&1u)!=0u) append_boundary(29u,PathColumn.CameraBoundarySlots,slot);
+    else if (!dense_camera_queue()) enqueue(PathQueue.Closest, PathColumn.ClosestSlots, slot);
+}
+
+void admit_camera(uint3 dispatch_id) {
+    start_camera(dispatch_id,false);
+}
+void admit_catcher_reference(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.CatcherSlots,dispatch_id.x)];
+    let width=path_image_size().x;
+    start_camera(uint3(slot%width,slot/width,0u),true);
+}
+
+bool admit_gaussian(PathGeometry g,uint seed,uint2 source,uint instance,uint object,uint primitive,float3 local_origin,float3 local_direction,RayDesc ray,out float t) {
+    let h=gaussian_intersection<PathGeometry>(g,instance,primitive,local_origin,local_direction,ray.TMin,ray.TMax);
+    t=h.t;
+    return gaussian_accept<PathGeometry>(g,instance,primitive,object,h,ray.Origin,ray.Direction,seed,source);
+}
+
+// Frames with participating media reserve these side columns.
+uint medium_word_at(uint column,uint slot) {
+    return path_settings.queue_layout.w-(MediumColumn.Count-column)*path_settings.propagation.y+slot;
+}
+// Resolve visits each slot once, including vertices with both kinds of light.
+static const uint medium_segment_bit=1u<<31u;
+static const uint medium_scatter_bit=1u<<30u;
+static const uint medium_slot_mask=~(medium_segment_bit|medium_scatter_bit);
+void queue_medium(uint word,uint column,uint slot) {
+    uint base=0u;
+    let n=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()) reserve_queue(word,n,base);
+    path_pixels[medium_word_at(column,WaveReadLaneFirst(base)+queue_lane_offset())]=slot;
+}
+// Bounds are in carrier-local space and widened at installation. The transformed
+// direction is left unnormalized so that the endpoint remains in world metres.
+bool crosses_medium(float3 origin,float3 direction,float maximum) {
+    if(!has_media() || maximum<=0.) return false;
+    uint base=frame.medium.x;
+    if((frame.medium.w&1u)!=0u && material_words[base+2u]!=0xffffffffu) return true;
+    for(uint i=0u;i<material_words[base+1u];++i) {
+        let desc=base+material_words[base]+i*REG_MEDIUM_BOUND_WORDS;
+        let root=base+material_words[desc+1u];
+        let inverse=transpose(object_normal(material_words[desc]));
+        let o=mul(float4(origin,1.),inverse).xyz;
+        let d=mul(float4(direction,0.),inverse).xyz;
+        float near=0.,far=maximum;
+        for(uint axis=0u;axis<3u;++axis) {
+            let lo=asfloat(material_words[root+axis]);
+            let hi=asfloat(material_words[root+4u+axis]);
+            if(d[axis]==0.) {
+                if(o[axis]<lo || o[axis]>hi) {far=-1.;break;}
+            } else {
+                let a=(lo-o[axis])/d[axis]; let b=(hi-o[axis])/d[axis];
+                near=max(near,min(a,b)*(1.-4.*REG_FP32_EPSILON));
+                far=min(far,max(a,b)*(1.+4.*REG_FP32_EPSILON));
+            }
+        }
+        if(far>=near) return true;
+    }
+    return false;
+}
+uint closest_slot(uint3 dispatch_id) {
+    uint id=dispatch_id.x;
+    if(path_settings.matte.w==0u && dense_camera_queue()) return id;
+    return path_pixels[column_address(PathColumn.ClosestSlots,id)];
+}
+// A negative result requests the material evaluator with a point footprint.
+float fixed_triangle_coverage(RayIntersection hit,uint r) {
+    let record=material_records[r];
+    if(material_blocks_connection(r) || (record.tag.x!=0u && record.extra.y>0. && material_words[record.tag.w-2u]==~0u)) return 1.;
+    if(record.extra.y<=0. || (record.tag.x==0u && !material_alpha_attribute(r))) return ray_candidate_opacity(path_words,hit,r);
+    return -1.;
+}
+DielectricHit staged_closest_hit<P:IProgram,let fields:bool=false>(uint slot,uint event,RayDesc ray,uint2 source,float field_start=0.) {
+    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
+    query.TraceRayInline(path_scene, catcher_pass() ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_NONE, event, ray);
+    let g=PathGeometry(path_words,path_hit_buffers);
+    let distance=ray.TMax-field_start;
+    let field_origin=ray.Origin+field_start*ray.Direction;
+    FieldRootCursor cursor={};
+    DielectricHit closest={};
+    float committed_distance=-1.;
+    bool querying=true;
+    for(;;) {
+        DielectricHit candidate={};
+        bool triangle=false;
+        if(querying) {
+            if(!query.Proceed()) {
+                closest.t=-1.;
+                if(query.CommittedStatus()!=COMMITTED_NOTHING) {
+                    closest.t=query.CommittedRayT();
+                    closest.instance=query.CommittedInstanceIndex();
+                    closest.object=query.CommittedInstanceID();
+                    closest.primitive=query.CommittedPrimitiveIndex();
+                    closest.world_to_object=query.CommittedWorldToObject3x4();
+                    if(query.CommittedStatus()==COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
+                        closest.barycentrics=float2(-1.,0.);
+                        closest.gaussian_point=ray.Origin+closest.t*ray.Direction;
+                    } else closest.barycentrics=query.CommittedTriangleBarycentrics();
+                }
+                committed_distance=closest.t;
+                if(!fields || path_settings.implicit.y==0u || distance<=0.) return closest;
+                if(closest.t>=0.) closest.t-=field_start;
+                querying=false;
+                continue;
+            }
+            if(query.CandidateType()!=CANDIDATE_PROCEDURAL_PRIMITIVE) {
+                if (query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+                if (!catcher_keeps(query.CandidateInstanceID())) continue;
+                let hit=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
+                if(has_media() && (material_records[material_record(hit.instance_custom_data)].tag.z&REG_FLAG_MEDIUM_BOUNDARY)!=0u) continue;
+                let owner=instance_has_solid_owner<PathGeometry>(g,hit.instance_index,path_settings.boundaries.xw);
+#if defined(VORK_PATH_MEDIA) && !defined(VORK_PROGRAM_TRACE)
+                if(fields) {
+                    if(!candidate_covers_side(hit.instance_custom_data,query.CandidateTriangleFrontFace(),owner)) continue;
+                    let coverage=fixed_triangle_coverage(hit,material_record(hit.instance_custom_data));
+                    if(coverage>=0.) {
+                        if(coverage>0.) query.CommitNonOpaqueTriangleHit();
+                        continue;
+                    }
+                    triangle=true;
+                    candidate.object=hit.instance_custom_data;
+                    candidate.instance=hit.instance_index;
+                    candidate.primitive=hit.primitive_index;
+                    candidate.barycentrics=hit.barycentrics;
+                    candidate.world_to_object=query.CandidateWorldToObject3x4();
+                } else
+#endif
+                {
+                    if(candidate_accepts<P,PathGeometry>(g,path_words,hit,query.CandidateTriangleFrontFace(),
+                            query.CandidateWorldToObject3x4(),ray.Direction,float2(2.)/float2(path_image_size()),owner))
+                        query.CommitNonOpaqueTriangleHit();
+                    continue;
+                }
+            } else {
+                candidate.object=query.CandidateInstanceID();
+                candidate.instance=query.CandidateInstanceIndex();
+                candidate.primitive=query.CandidatePrimitiveIndex();
+                candidate.world_to_object=query.CandidateWorldToObject3x4();
+                RayDesc clipped=ray;
+                if(query.CommittedStatus()!=COMMITTED_NOTHING) clipped.TMax=query.CommittedRayT();
+                float t;
+                if(!catcher_keeps(candidate.object) || !admit_gaussian(g,path_pixels[column_address(PathColumn.SampleSeed,slot)],source,candidate.instance,candidate.object,candidate.primitive,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),clipped,t)) continue;
+                candidate.t=t;
+                candidate.gaussian_point=ray.Origin+t*ray.Direction;
+                candidate.barycentrics=float2(-1.,0.);
+            }
+        } else if(!next_field_root<PathGeometry>(g,closest,path_settings.implicit.xy,field_origin,ray.Direction,distance,event,~0u,cursor,candidate)) {
+            if(closest.field) closest.t+=field_start;
+            else closest.t=committed_distance;
+            return closest;
+        }
+        let scale=material_texture_scale;
+        if(triangle) material_texture_scale=0.;
+        let h=dielectric_surface<Unspecialized,P,PathGeometry>(g,candidate,ray.Direction,triangle ? 2./float2(path_image_size()) : float2(0.),Lobe(0u,0.));
+        material_texture_scale=scale;
+        let alpha=h.s.closure.geometry_opacity;
+        if(querying) {
+            if((triangle || !h.s.discarded) && candidate_scalar_opacity(material_record(candidate.object),alpha)>0.) {
+                if(triangle) query.CommitNonOpaqueTriangleHit();else query.CommitProceduralPrimitiveHit(candidate.t);
+            }
+        } else {
+            let accepted=!h.s.discarded && alpha>0.;
+            finish_field_root(cursor,candidate.t,closest.t>=0. ? closest.t : distance,accepted);
+            if(accepted) closest=candidate;
+        }
+    }
+}
+void advance_flight(uint unit,float3 origin,float3 direction,inout PropagationCall flight) {
+#ifdef VORK_INLINE_FLIGHT
+    flight.direction=direction;
+    flight.status=authored_segment(path_settings.authored_flight.x,frame.scene.x,origin,flight.direction,
+        flight.escaped,flight.previous_distance,flight.distance,flight.radiance);
+#else
+    flight.position=origin;
+    flight.direction=direction;
+    flight.time=frame.scene.x;
+    flight.base=path_settings.authored_flight.x;
+#ifdef VORK_METAL
+    flight=metal_path_call(unit,flight,vork_table_args);
+#else
+    CallShader(unit,flight);
+#endif
+#endif
+}
+void remember_hit_segment(uint slot,PropagationCall flight,float3 origin,float distance) {
+    path_pixels[flight_word(slot,FlightPlane.Bounce)]=path_pixels[column_address(PathColumn.Bounce,slot)];
+    path_pixels[flight_word(slot,FlightPlane.PreviousDistance)]=asuint(flight.previous_distance);
+    path_pixels[flight_word(slot,FlightPlane.Escaped)]=uint(flight.escaped);
+    path_pixels[flight_word(slot,FlightPlane.Pending)]=asuint(max(0.,flight.distance-distance));
+    store_flight_vector(slot,FlightPlane.HitPoint,origin+flight.direction*distance);
+}
+void store_field_hit(uint slot,DielectricHit hit) {
+    path_pixels[column_address(PathColumn.HitInstance,slot)]=hit.instance;
+    path_pixels[column_address(PathColumn.HitObject,slot)]=hit.object;
+    path_pixels[column_address(PathColumn.HitPrimitive,slot)]=~0u;
+    path_pixels[column_address(PathColumn.HitDistance,slot)]=asuint(hit.t);
+    path_pixels[column_address(PathColumn.HitU,slot)]=0u;
+    path_pixels[column_address(PathColumn.HitV,slot)]=0u;
+    uint at=field_record(slot);
+    write_walk_vector(at,hit.field_hit.local);
+    write_walk_vector(at+3u,hit.field_hit.normal);
+    write_walk_vector(at+6u,hit.field_hit.shading_normal);
+}
+#ifdef VORK_INLINE_FLIGHT
+// Most segments of a curved flight cross empty space. An opaque query with no
+// candidate handling proves that cheaply; the material-aware traversal then runs
+// only for a segment that meets geometry. It is conservative: any triangle, either
+// face, any procedural box or any implicit field sends the segment to that traversal.
+bool flight_segment_empty(RayDesc ray,uint event) {
+    if(path_settings.implicit.y!=0u) return false;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> probe;
+    probe.TraceRayInline(path_scene,RAY_FLAG_NONE,event,ray);
+    return !probe.Proceed() && probe.CommittedStatus()==COMMITTED_NOTHING;
+}
+#endif
+uint clip_to_camera_emitter(uint event,inout RayDesc ray) {
+    uint source=~0u;
+    if(frame.shadow_links.w!=0u && event==REG_RAY_CAMERA) {
+        let light=camera_local_emitter(ray.Origin,ray.Direction,ray.TMin,ray.TMax,source);
+        ray.TMax=light.distance;
+    }
+    return source;
+}
+void closest_hit<P:IProgram,let propagated:bool>(uint3 dispatch_id) {
+    uint slot=closest_slot(dispatch_id);
+    if(replay_camera_nulls(slot)) catcher_without_cg=false;
+    uint event = ray_permissions(slot);
+    if (event == 0u) return;
+    let film_flags=column_address(PathColumn.FilmFlags,slot);
+    if(frame.shadow_links.w!=0u || has_media())
+        path_pixels[film_flags]&=~(film_analytic_emitter|uint(EndpointKind.Geometry));
+    restore_wavelength(slot);
+    RayDesc ray;
+    ray.Origin = load_vector(PathColumn.OriginX, slot);
+    ray.Direction = load_vector(PathColumn.DirectionX, slot);
+    ray.TMin = 0.;
+    ray.TMax = asfloat(path_pixels[column_address(PathColumn.Maximum, slot)]);
+    PropagationCall flight={};
+    PropagationCycle cycle={};
+    var maximum=ray.TMax;
+    float pending=0.;
+    if(propagated && path_pixels[flight_word(slot,FlightPlane.Bounce)]==path_pixels[column_address(PathColumn.Bounce,slot)]) {
+        flight.previous_distance=asfloat(path_pixels[flight_word(slot,FlightPlane.PreviousDistance)]);
+        flight.escaped=path_pixels[flight_word(slot,FlightPlane.Escaped)]!=0u;
+        pending=max(0.,asfloat(path_pixels[flight_word(slot,FlightPlane.Pending)])-
+            length(ray.Origin-flight_vector(slot,FlightPlane.HitPoint)));
+    }
+    float3 observer=0.;
+    float near_clip=0.;
+    if(propagated && event==REG_RAY_CAMERA) {
+        observer=flight_vector(slot,FlightPlane.Observer);
+        near_clip=asfloat(path_pixels[flight_word(slot,FlightPlane.NearClip)]);
+        maximum=asfloat(path_pixels[flight_word(slot,FlightPlane.FarClip)]);
+    }
+#ifdef VORK_PATH_MEDIA
+    SegmentLights visits={};
+    visits.rng=pixel_hash(path_pixels[column_address(PathColumn.Rng,slot)]^0x72fe009du);
+#endif
+#ifdef VORK_INLINE_FLIGHT
+    float3 weight=load_vector(PathColumn.ThroughputR,slot);
+    let flight_rng=path_pixels[column_address(PathColumn.Rng,slot)];
+#endif
+    for(;;) {
+    if(propagated) {
+#ifndef VORK_INLINE_FLIGHT
+        let weight=load_vector(PathColumn.ThroughputR,slot);
+        let flight_rng=path_pixels[column_address(PathColumn.Rng,slot)];
+#endif
+        if(pending>0.) {
+            flight.distance=pending;
+            flight.direction=ray.Direction;
+            flight.radiance=float3(1.);
+            pending=0.;
+        } else if(!flight.escaped && cycle.repeats(ray.Origin,ray.Direction,flight.previous_distance,0.,weight,flight_rng)) flight.status=2u;
+        else {
+            advance_flight(path_settings.authored_flight.y,ray.Origin,ray.Direction,flight);
+        }
+        if(flight.status!=0u) {
+#ifdef VORK_INLINE_FLIGHT
+            store_vector(PathColumn.ThroughputR,slot,weight);
+#endif
+            if(flight.status==3u) path_boundary_error(REG_PATH_PROPAGATION_ERROR,1u);
+            if(flight.status==2u) path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_stalled;
+#ifdef VORK_PATH_MEDIA
+            flush_segment_light(slot,visits);
+#endif
+            route_after_surface(slot,false,false);
+            return;
+        }
+#ifdef VORK_INLINE_FLIGHT
+        weight*=flight.radiance;
+#else
+        store_vector(PathColumn.ThroughputR,slot,weight*flight.radiance);
+#endif
+        ray.Direction=flight.direction;
+        ray.TMax=flight.distance;
+        if(event==REG_RAY_CAMERA) {
+            let travelled=length(ray.Origin-observer);
+            ray.TMax=min(ray.TMax,max(0.,maximum-travelled));
+            ray.TMin=min(ray.TMax,max(0.,near_clip-travelled));
+        }
+        if(ray.TMax<REG_FP32_MAX) ray.TMax=asfloat(asuint(ray.TMax)+1u);
+#ifndef VORK_INLINE_FLIGHT
+        store_vector(PathColumn.OriginX,slot,ray.Origin);
+        store_vector(PathColumn.DirectionX,slot,ray.Direction);
+#endif
+    }
+    let light_source=clip_to_camera_emitter(event,ray);
+#if defined(VORK_INLINE_FLIGHT) && !defined(VORK_PATH_MEDIA)
+    // Without tracked optics, the miss branch below only moves a finite segment's
+    // origin. Do that here for a proven-empty segment that meets no camera-visible
+    // emitter; the full loop body costs about as much as the traversal it would skip.
+    if(light_source==~0u && flight.distance<REG_FP32_MAX && !tracks_optics() && !arrival_sensor() && flight_segment_empty(ray,event)) {
+        ray.Origin+=ray.Direction*flight.distance;
+        continue;
+    }
+#endif
+    let hit=staged_closest_hit<P,propagated>(slot,event,ray,has_gaussians() ? gaussian_source(slot) : uint2(~0u),ray.TMin);
+#ifdef VORK_INLINE_FLIGHT
+    if(hit.t>=0. || hit.field || light_source!=~0u || flight.distance==REG_FP32_MAX) {
+        store_vector(PathColumn.ThroughputR,slot,weight);
+        store_vector(PathColumn.OriginX,slot,ray.Origin);
+        store_vector(PathColumn.DirectionX,slot,ray.Direction);
+    }
+#endif
+    if(tracks_optics()) path_pixels[column_address(PathColumn.Interface,slot)]=0u;
+    let field_distance=hit.field ? hit.t : -1.;
+    if(hit.field) store_field_hit(slot,hit);
+    else if(hit.t>=0.) {
+        path_pixels[column_address(PathColumn.HitInstance,slot)]=hit.instance;
+        path_pixels[column_address(PathColumn.HitObject,slot)]=hit.object;
+        path_pixels[column_address(PathColumn.HitPrimitive,slot)]=hit.primitive;
+        path_pixels[column_address(PathColumn.HitDistance,slot)]=asuint(hit.t);
+        if(hit.barycentrics.x<0.) store_vector(PathColumn.PointWorldX,slot,hit.gaussian_point);
+        path_pixels[column_address(PathColumn.HitU,slot)]=asuint(hit.barycentrics.x);
+        path_pixels[column_address(PathColumn.HitV,slot)]=asuint(hit.barycentrics.y);
+    }
+    let kind=hit.field || hit.t>=0. ? EndpointKind.Geometry : light_source!=~0u ? EndpointKind.Analytic : EndpointKind.Open;
+    if(kind==EndpointKind.Analytic) {
+        path_pixels[film_flags]|=film_analytic_emitter;
+        path_pixels[column_address(PathColumn.HitPrimitive,slot)]=light_source;
+        path_pixels[column_address(PathColumn.HitDistance,slot)]=asuint(ray.TMax);
+    } else if(!propagated && has_media() && kind==EndpointKind.Geometry)
+        path_pixels[film_flags]|=uint(EndpointKind.Geometry);
+#ifdef VORK_PATH_MEDIA
+    if(propagated) {
+        float medium_limit=kind==EndpointKind.Geometry ? hit.t : kind==EndpointKind.Analytic ? ray.TMax : flight.distance;
+        if(medium_leg<P>(slot,dispatch_id.x,ray.Origin+ray.TMin*ray.Direction,ray.Direction,max(0.,medium_limit-ray.TMin),kind,visits)) {
+            flush_segment_light(slot,visits);
+            return;
+        }
+        if(kind!=EndpointKind.Open || flight.distance==REG_FP32_MAX) {
+            flush_segment_light(slot,visits);
+            path_pixels[medium_word_at(MediumColumn.GuideLight,slot)]=0xffffffffu;
+        }
+    }
+#endif
+    if(field_distance>=0.) {
+        remember_hit_segment(slot,flight,ray.Origin,field_distance);
+        route_medium_endpoint(slot,path_pixels[column_address(PathColumn.HitInstance,slot)],path_pixels[column_address(PathColumn.HitObject,slot)]);
+        return;
+    }
+    if (hit.t<0.) {
+        if(kind==EndpointKind.Analytic) {
+            if(propagated || (path_settings.implicit.y==0u && !has_media()))
+                enqueue(PathQueue.Miss, PathColumn.MissSlots, slot);
+            return;
+        }
+        if(propagated && flight.distance<REG_FP32_MAX) {
+            let next=ray.Origin+ray.Direction*flight.distance;
+            float ior=1.;
+            if(tracks_optics()) {
+                let state=occupancy(slot);
+                if(!has_media() || asfloat(path_pixels[medium_word_at(MediumColumn.EndpointWeight,slot)])>=0.)
+#ifdef VORK_INLINE_FLIGHT
+                    weight*=state.attenuation(max(0.,flight.distance-ray.TMin));
+#else
+                    store_vector(PathColumn.ThroughputR,slot,load_vector(PathColumn.ThroughputR,slot)*state.attenuation(max(0.,flight.distance-ray.TMin)));
+#endif
+                ior=state.ior();
+            }
+            if(arrival_sensor()) advance_optics(slot,next,ior);
+            ray.Origin=next;
+            continue;
+        }
+        if(!propagated && (path_settings.implicit.y!=0u || has_media())) path_pixels[column_address(PathColumn.HitDistance,slot)]=asuint(-1.);
+        else enqueue(PathQueue.Miss, PathColumn.MissSlots, slot);
+        return;
+    }
+    if(propagated) remember_hit_segment(slot,flight,ray.Origin,hit.t);
+    if(!propagated && path_settings.implicit.y!=0u) return;
+    if(propagated || !has_media()) route_medium_endpoint(slot,hit.instance,hit.object);
+    return;
+    }
+}
+void merge_field_crossings<P:IProgram>(uint3 dispatch_id) {
+    uint slot=closest_slot(dispatch_id);
+    if(path_pixels[column_address(PathColumn.RayEvent,slot)]==0u) return;
+    restore_wavelength(slot);
+    DielectricHit hit={};
+    hit.t=asfloat(path_pixels[column_address(PathColumn.HitDistance,slot)]);
+    let film_flags=column_address(PathColumn.FilmFlags,slot);
+    let emitter=(path_pixels[film_flags]&film_analytic_emitter)!=0u;
+    let maximum=emitter ? hit.t : asfloat(path_pixels[column_address(PathColumn.Maximum,slot)]);
+    if(emitter) hit.t=-1.;
+    if (hit.t>=0.) {
+        hit.instance=path_pixels[column_address(PathColumn.HitInstance,slot)];
+        hit.object=path_pixels[column_address(PathColumn.HitObject,slot)];
+    }
+    let g=PathGeometry(path_words,path_hit_buffers);
+    if(replay_camera_nulls(slot)) catcher_without_cg=false;
+    hit=merge_field_hits<P,PathGeometry>(g,hit,path_settings.implicit.xy,load_vector(PathColumn.OriginX,slot),
+        load_vector(PathColumn.DirectionX,slot),maximum,
+        ray_permissions(slot));
+    if(hit.field) {
+        path_pixels[film_flags]=(path_pixels[film_flags]&~film_analytic_emitter)|uint(EndpointKind.Geometry);
+        store_field_hit(slot,hit);
+    }
+    if(has_media()) return;
+    if(hit.t<0.) enqueue(PathQueue.Miss,PathColumn.MissSlots,slot);
+    else route_medium_endpoint(slot,hit.instance,hit.object);
+}
+void route_medium_endpoint(uint slot,uint instance,uint object) {
+    let g=PathGeometry(path_words,path_hit_buffers);
+    if(has_gaussians()) {
+        uint2 source=uint2(~0u);
+        if(asfloat(path_pixels[column_address(PathColumn.HitU,slot)])<0.) {
+            let record=g.word(instance*REG_RAY_SLOT_WORDS+2u);
+            source=uint2(object,path_pixels[column_address(PathColumn.HitPrimitive,slot)]+g.word(record+10u));
+        }
+        set_gaussian_source(slot,source);
+    }
+    // Camera boundary admission consumes its list before the first intersection.
+    // Reuse those slots for opaque endpoints until this round's shading completes.
+    uint flags=material_records[material_record(object)].tag.z;
+    if ((flags&(REG_FLAG_NO_SURFACE_SCATTER|REG_FLAG_VERTEX_ALPHA))==REG_FLAG_NO_SURFACE_SCATTER
+        && !tracks_optics() && !arrival_sensor() && !spectral_camera() && !has_catcher_film()
+        && (objects[object].metadata.y&REG_OBJECT_HOLDOUT)==0u) {
+        append_boundary(51u,PathColumn.CameraBoundarySlots,slot);
+        return;
+    }
+    if (tracks_optics() && (path_pixels[column_address(PathColumn.OpticalCount,slot)]!=0u ||
+        (instance_solid<PathGeometry>(g,instance,path_settings.boundaries.xw)!=0xffffffffu &&
+         (material_records[material_record(object)].tag.z&REG_FLAG_NO_SOLID_BOUNDARY)==0u)))
+        append_boundary(23u,PathColumn.BoundarySlots,slot);
+    else publish_surface(slot,object);
+}
+uint surface_bucket(uint object) {
+    let record=material_records[material_record(object)];
+    return (record.tag.z & REG_FLAG_CONSTANT_SURFACE)!=0u ? 0u : record.tag.x;
+}
+void publish_surface(uint slot,uint object) {
+    uint buckets=uint(path_settings.clamp.z);
+    uint region=slot/max(4096u,2u*buckets);
+    uint bucket=surface_bucket(object);
+    uint address=region_counts()+2u*region*buckets+bucket;
+    uint count=WaveActiveCountBits(true);
+    if (uniform_queue_address(address)) {
+        if (WaveIsFirstLane()) InterlockedAdd(path_pixels[address], count);
+    } else InterlockedAdd(path_pixels[address],1u);
+    uint last=WaveActiveMax(region)+1u;
+    if (WaveIsFirstLane()) publish_regions(15u, last);
+    enqueue(PathQueue.Surface, PathColumn.UnsortedSlots, slot);
+}
+
+void weight_miss_arrivals(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.MissSlots,dispatch_id.x)];
+    restore_wavelength(slot);
+    var distance=REG_FP32_MAX;
+    if(arrival_sensor() && (path_pixels[column_address(PathColumn.FilmFlags,slot)]&film_analytic_emitter)!=0u) {
+        let origin=load_vector(PathColumn.OriginX,slot);
+        let direction=load_vector(PathColumn.DirectionX,slot);
+        let endpoint=origin+direction*asfloat(path_pixels[column_address(PathColumn.HitDistance,slot)]);
+        distance=camera_value(slot,CameraPlane.OpticalLength)+length(endpoint-camera_vector(slot,CameraPlane.PhysicalOrigin))*occupancy(slot).ior();
+    }
+    store_vector(PathColumn.ThroughputR,slot,load_vector(PathColumn.ThroughputR,slot)*arrival(slot,distance));
+}
+void shade_miss(uint3 dispatch_id) {
+    uint slot = path_pixels[column_address(PathColumn.MissSlots, dispatch_id.x)];
+    restore_wavelength(slot);
+    let events=path_pixels[column_address(PathColumn.RayEvent,slot)];
+    uint event=events & 0xffu;
+    uint groups = path_pixels[column_address(PathColumn.LightGroups, slot)];
+    float3 direction = load_vector(PathColumn.DirectionX, slot);
+    uint width=path_image_size().x;
+    path_camera_pixel=slot_pixel(slot);
+    if (path_settings.pool.y>1u) path_environment_plane = sample_plane(slot);
+    // Opacity cutouts preserve the incoming event. Straight glass owns the film
+    // sample too, but reaches the World with transmission visibility.
+    bool primary = event == REG_RAY_CAMERA;
+    let emitter=(path_pixels[column_address(PathColumn.FilmFlags,slot)]&film_analytic_emitter)!=0u;
+    float alpha = primary && frame.flags.z > 0. && !emitter ? 0. : 1.;
+    float3 sky = float3(0.);
+    var throughput=load_vector(PathColumn.ThroughputR,slot);
+    if(emitter) {
+        let source=path_pixels[column_address(PathColumn.HitPrimitive,slot)];
+        let origin=load_vector(PathColumn.OriginX,slot);
+        if(first_outputs_requested() && !catcher_pass() && path_pixels[column_address(PathColumn.FirstAccepted,slot)]==0u
+            && (path_pixels[column_address(PathColumn.FilmFlags,slot)]&film_scattered_camera)==0u)
+            write_camera_depth(slot,origin+direction*asfloat(path_pixels[column_address(PathColumn.HitDistance,slot)]));
+        sky=path_spectrum(emitter_eval_li<Unspecialized>(specialized_light<Unspecialized>(lights[source]),origin,direction).radiance,true);
+        if(!has_media() && tracks_optics())
+            throughput*=occupancy(slot).attenuation(asfloat(path_pixels[column_address(PathColumn.HitDistance,slot)]));
+    } else if (alpha > 0.) {
+        if(has_authored_flight && primary && path_settings.matte.z==5u) {
+            PathCameraRay environment={};
+            environment.origin=flight_vector(slot,FlightPlane.Observer);
+            environment.direction=direction;
+#ifdef VORK_METAL
+            environment=metal_path_call(0u,environment,vork_table_args);
+#else
+            CallShader(0u,environment);
+#endif
+            escaped_environment=environment.weight;
+        }
+        sky = primary && frame.environment.w == 0. ? path_spectrum(frame.background.rgb, true)
+            : path_environment(direction, event, groups, authored_camera() ? camera_vector(slot,CameraPlane.Observer) : frame.eye.xyz);
+    }
+    float pdf = abs(asfloat(path_pixels[column_address(PathColumn.PreviousPdf, slot)]));
+    bool volume = last_scatter_event(events) == REG_RAY_VOLUME && has_media();
+    if (volume) {
+        for (uint i=0u;i<3u;++i) sky[i]*=asfloat(path_pixels[medium_word_at(MediumColumn.EnvironmentWeight+i,slot)]);
+    }
+    float mis = pdf>0. && has_authored_flight ? mis_power(pdf,1./(4.*REG_PI)) : ((environment_strategy() || volume) && pdf>0. ? mis_power(pdf,environment_density(direction)) : 1.);
+    float limit = emitter_hit_limit(path_progress(slot) & 255u,contribution_limits(slot));
+    uint dropped = 0u;
+
+    float3 term = clamp_sample(throughput * sky * mis, limit, dropped);
+    record_light_drops(slot,dropped);
+    store_vector(PathColumn.RadianceR, slot, load_vector(PathColumn.RadianceR, slot) + term);
+    if(alpha==0.) {
+        uint at=column_address(PathColumn.FilmFlags,slot);
+        path_pixels[at]=(path_pixels[at]&~film_covered) | (has_media() ? film_medium_escape : 0u);
+    }
+    route_after_surface(slot,false,false);
+}
+
+float film_measure(uint slot) {
+    return has_media() ? asfloat(path_pixels[medium_word_at(MediumColumn.FilmMeasure,slot)]) : 1.;
+}
+float3 film_radiance(uint slot,float3 light) {
+    let weight=weighted_camera() ? camera_vector(slot,weight_plane()) : float3(1.);
+    return light*weight*frame.radiance.w*film_measure(slot);
+}
+
+// Commit this camera sample once, after its last contributing path finishes.
+bool commit_film_sample(uint slot,uint2 pixel,inout float4 value,bool invalid,bool stalled) {
+    uint address=pixel.y*path_image_size().x+pixel.x;
+    if(path_settings.pool.y==1u && first_outputs_requested()) {
+        if((path_pixels[column_address(PathColumn.FilmFlags,slot)]&(1u<<uint(FilmBit.Holdout)))!=0u)
+            value=float4(0.,0.,0.,float(frame.flags.z==0.));
+        if((path_settings.sampling.w&1u)!=0u)
+            field_depth[pixel]=float2(asfloat(path_pixels[column_address(PathColumn.SampleDepth,slot)]));
+    }
+    if(nominal_controls()) return true;
+    bool guides=path_settings.environment.w!=0u;
+    float measure=film_measure(slot);
+    if (path_settings.pool.y>1u) value.rgb*=frame.radiance.w;
+    else value.rgb=film_radiance(slot,value.rgb);
+    if(frame.flags.z>0.) value.w*=measure;
+    float4 albedo=0.,normal=0.;
+    if(guides) {
+        for(uint k=0u;k<4u;++k) albedo[k]=asfloat(path_pixels[optional_word(slot,k)]);
+        for(uint k=0u;k<3u;++k) normal[k]=asfloat(path_pixels[optional_word(slot,4u+k)]);
+        albedo*=measure; normal*=measure;
+        invalid=invalid || !all(isfinite(albedo)) || !all(isfinite(normal));
+    }
+#ifdef VORK_TEST_POISON_PATH_SAMPLE
+    // Publication sees the absolute sample index, including in batched frames.
+    poison_path_sample(address, uint(frame.temporal.x), value);
+#endif
+    invalid=invalid || !all(isfinite(value));
+    uint channels=path_settings.environment.z;
+    for(uint a=0u;a<channels;++a) {
+        if(has_media()) path_aovs[address*channels+a]*=measure;
+        invalid=invalid || !all(isfinite(path_aovs[address*channels+a]));
+    }
+    if(invalid || (has_authored_flight && stalled)) {
+#ifdef VORK_STAGED_PROPAGATION
+        if(stalled) {
+            record_medium_discarded_radiance(value.rgb);
+            uint previous;
+            InterlockedAdd(shader_errors[REG_TERMINATED_MEDIUM_PATHS_WORD],1u,previous);
+            if(previous==0xffffffffu) InterlockedAdd(shader_errors[REG_TERMINATED_MEDIUM_PATHS_WORD+1u],1u);
+        }
+#endif
+        value=0.; albedo=0.; normal=0.;
+        for(uint a=0u;a<channels;++a) path_aovs[address*channels+a]=0.;
+#ifdef VORK_STAGED_PROPAGATION
+        if(invalid)
+#endif
+        {
+            uint previous;
+            InterlockedAdd(shader_errors[REG_DROPPED_PATH_SAMPLES_WORD],1u,previous);
+            if(previous==0xffffffffu) InterlockedAdd(shader_errors[REG_DROPPED_PATH_SAMPLES_WORD+1u],1u);
+        }
+        mark_invalid_pixel(address);
+    }
+    if(guides) {
+        if(uint(frame.temporal.x)>0u) {
+            albedo+=path_guides[2u*address];
+            normal+=path_guides[2u*address+1u];
+        }
+        path_guides[2u*address]=albedo;
+        path_guides[2u*address+1u]=normal;
+    }
+    return !invalid && (!has_authored_flight || !stalled);
+}
+
+void finish_opaque(uint3 dispatch_id) {
+    uint slot = path_pixels[column_address(PathColumn.FinishSlots, dispatch_id.x)];
+    // The film is the final consumer for surface and medium paths alike.
+    if(tracks_optics()) {
+        PathOccupancy<sparse_path_boundaries> state={};
+        state.spill=path_pixels[column_address(PathColumn.OpticalHead,slot)];
+        if(state.spill!=0u) {
+            state.clear();
+            store_occupancy(slot,state);
+        }
+    }
+    uint width = path_image_size().x;
+    uint2 pixel = slot_pixel(slot);
+    if(nominal_controls()) {
+        float4 unused=0.;
+        commit_film_sample(slot,pixel,unused,false,false);
+        return;
+    }
+    restore_wavelength(slot);
+    var radiance=load_vector(PathColumn.RadianceR,slot);
+    let flags=path_pixels[column_address(PathColumn.FilmFlags,slot)];
+    float coverage=float(flags&film_covered);
+    if(has_media()) {
+        if((flags&film_medium_escape)!=0u) {
+            float3 transmitted;
+            for(uint k=0u;k<3u;k++) transmitted[k]=asfloat(path_pixels[medium_word_at(MediumColumn.EnvironmentWeight+k,slot)]);
+            coverage=1.-dot(transmitted,float3(1./3.));
+        }
+    }
+    float4 value=float4(radiance,coverage);
+    if (path_settings.pool.y>1u) {
+        // A later spatial tile reuses the slot before exposure-order publication.
+        if (weighted_camera()) value.rgb*=camera_vector(slot,weight_plane());
+        // Publication decodes the film flags after adaptive admission.
+        value.w=asfloat(flags);
+        store_output(output_address(sample_plane(slot),pixel.y*width+pixel.x,0u),value);
+    } else {
+        if(!has_catcher_film()) commit_film_sample(slot,pixel,value,(flags&film_invalid)!=0u,has_authored_flight && (flags&film_stalled)!=0u);
+        path_output[pixel]=value;
+    }
+}
+
+void adaptive_moments(uint3 dispatch_id) {
+    uint slot = path_pixels[column_address(PathColumn.FinishSlots, dispatch_id.x)];
+    uint width = path_image_size().x;
+    uint2 pixel=slot_pixel(slot);
+    uint address=pixel.y*width+pixel.x;
+    uint index = uint(frame.temporal.x);
+    PathMoment moment = {};
+    if (index > 0u) moment = path_moments[address];
+    float4 value = path_output[uint2(address % width, address / width)];
+    finish_path_sample(address,index,value,moment);
+}
+// A connection owns its result until its parent resumes after visibility.
+uint connection_term_count() { return path_settings.propagation.w; }
+uint segment_light_term() { return connection_term_count()-REG_PATH_ANALYTIC_TERMS; }
+uint connection_mask(uint first,uint count) { return ((1u<<count)-1u)<<first; }
+static const uint surface_connection_mask=(1u<<REG_PATH_SURFACE_TERMS)-1u;
+static const uint surface_flight_bit_offset=REG_PATH_SURFACE_TERMS+1u;
+static const uint lit_connection_count_mask=0x7fffffffu>>REG_PATH_SURFACE_TERMS;
+// Physical flight is shared by timing and Beer attenuation. Visibility owns
+// its displaced ray endpoints independently.
+struct OutgoingSegment {
+    uint owner;
+    float distance;
+    DielectricSegment medium() { return owner!=0u ? read_segment(owner) : path_segment(path_air()); }
+    float arrival_length(float prefix) {
+        return distance<REG_FP32_MAX ? prefix+distance*medium().ior : REG_FP32_MAX;
+    }
+};
+struct OpaqueConnection {
+    float3 origin;
+    float3 direction;
+    float maximum;
+    uint mask;
+    uint caster_groups;
+    float3 value;
+    OutgoingSegment segment;
+};
+bool first_outputs_requested() { return (path_settings.sampling.z&8u)!=0u; }
+uint connection_base() {
+    return 48u+(uint(PathColumn.FinishSlots)+1u+(has_gaussians() ? 6u : 0u))*path_settings.propagation.y;
+}
+// All surface terms of one result group leave the same vertex. This pair is
+// published once with that group and retired with its RGB results.
+uint result_gaussian_source(uint slot) {
+    return connection_base()-2u*path_settings.propagation.y+2u*slot;
+}
+void set_gaussian_source(uint slot,uint2 source) {
+    let at=result_gaussian_source(slot);
+    path_pixels[at]=source.x;
+    path_pixels[at+1u]=source.y;
+}
+uint2 gaussian_source(uint slot) {
+    let at=result_gaussian_source(slot);
+    return uint2(path_pixels[at],path_pixels[at+1u]);
+}
+static const uint volume_connection_mask=1u<<30u;
+uint2 connection_gaussian_source(uint slot,uint kind) {
+    return (kind&volume_connection_mask)!=0u ? uint2(~0u) : gaussian_source(slot);
+}
+// A negative length marks a term whose flight evaluated the sensor at the emitter.
+static const float detected_flight_length=-1.;
+static const uint detected_emission_bit=1u<<30u;
+uint medium_length_plane(uint term) {
+    if(term>=segment_light_term()) return uint(CameraPlane.SegmentLightLength)+term-segment_light_term();
+    if(term<REG_PATH_ENVIRONMENT_BASE) return uint(CameraPlane.LightLength)+term-REG_PATH_ANALYTIC_BASE;
+    return term==REG_PATH_MEDIUM_MESH_TERM ? uint(CameraPlane.MeshLength) : uint(CameraPlane.FieldLength);
+}
+// A connection stores its physical RGB row. Group neighbouring slots so
+// Resolve finds the terms for the same wave close together.
+uint result_id(uint slot,uint term) {
+    uint first=slot&~31u;
+    uint width=min(32u,path_settings.propagation.y-first);
+    return first*connection_term_count()+term*width+(slot-first);
+}
+uint result_block(uint id) {
+    uint terms=connection_term_count();
+    return terms==8u ? (id>>8u)*32u : (id/(32u*terms))*32u;
+}
+uint result_slot(uint id) {
+    uint first=result_block(id);
+    uint width=min(32u,path_settings.propagation.y-first);
+    return first+(width==32u ? (id&31u) : (id-first*connection_term_count())%width);
+}
+uint result_address(uint slot,uint term) { return connection_base()+result_id(slot,term)*3u; }
+void save_term(uint id, float3 value) {
+    uint destination=connection_base()+id*3u;
+    for (uint i = 0u; i < 3u; ++i) path_pixels[destination + i] = asuint(value[i]);
+}
+// Each field spans the compact connection queue.
+uint connection_record(uint id) {
+    return connection_base()+path_settings.queue_layout.x*3u+id;
+}
+uint connection_word(uint record,uint field) {
+    return record+field*path_settings.queue_layout.x;
+}
+float3 connection_vector(uint record,uint field) {
+    return asfloat(uint3(path_pixels[connection_word(record,field)],path_pixels[connection_word(record,field+1u)],path_pixels[connection_word(record,field+2u)]));
+}
+void store_connection_vector(uint record,uint field,float3 value) {
+    for(uint i=0u;i<3u;++i) path_pixels[connection_word(record,field+i)]=asuint(value[i]);
+}
+static const uint flight_emission=0x100u,flight_light=0x200u;
+static const uint linked_casters_bit=1u<<29u;
+uint connection_groups(uint record) {
+    if((path_pixels[connection_word(record,10u)]&linked_casters_bit)==0u) return ~0u;
+    return path_pixels[connection_word(record,11u)];
+}
+uint shadow_seed(uint vertex_seed,uint term) {
+    return pixel_hash(vertex_seed ^ pixel_hash(term) ^ REG_SAMPLING_STREAM_SHADOW_ALPHA);
+}
+uint queue_connection(uint slot, uint term, OpaqueConnection c, bool receiver=false) {
+    uint count = WaveActiveCountBits(true);
+    uint first = 0u;
+    if (WaveIsFirstLane()) reserve_queue(12u, count, first);
+    uint index = WaveReadLaneFirst(first) + queue_lane_offset();
+    uint record = connection_record(index);
+    for (uint i = 0; i < 3; ++i) {
+        path_pixels[connection_word(record,i)] = asuint(c.origin[i]);
+        path_pixels[connection_word(record,3u+i)] = asuint(c.direction[i]);
+        path_pixels[connection_word(record,6u+i)] = asuint(c.value[i]);
+    }
+    path_pixels[connection_word(record,9u)] = asuint(c.maximum);
+    bool linked=(c.mask&255u)==REG_RAY_SHADOW && c.caster_groups!=~0u;
+    path_pixels[connection_word(record,10u)] = c.mask | (linked ? linked_casters_bit : 0u);
+    if(linked || has_authored_flight) path_pixels[connection_word(record,11u)] = c.caster_groups;
+    uint owner=result_id(slot,term);
+    path_pixels[connection_word(record,12u)] = owner;
+    // Fork a stream from the path identity at this vertex. A later
+    // continuation can change both RNG and transparent depth.
+    bool can_shade=has_authored_flight || (c.mask&255u)!=0u && ((path_settings.sampling.z&64u)!=0u || path_settings.implicit.y!=0u);
+    if(can_shade || has_media()) {
+        uint seed=path_pixels[column_address(PathColumn.Rng,slot)];
+        path_pixels[connection_word(record,13u)] = ((c.mask>>16u)&15u)!=0u ? seed : shadow_seed(seed,term);
+    }
+    if(can_shade) path_blockers[index * 8u + 7u] = receiver ? 0u : path_pixels[column_address(PathColumn.TransparentCount,slot)];
+    if(can_shade || c.segment.owner!=0u) path_pixels[connection_word(record,14u)]=c.segment.owner;
+    if(c.segment.owner!=0u && (!has_authored_flight || (c.mask&(flight_emission|flight_light))==0u)) {
+        path_blockers[index*8u]=asuint(c.segment.distance); // Free until Shadow Trace.
+        uint n=WaveActiveCountBits(true), base=0u;
+        if(WaveIsFirstLane()) reserve_queue(32u, n, base);
+        path_pixels[shadow_slots()+WaveReadLaneFirst(base)+queue_lane_offset()]=index;
+    }
+    return record;
+}
+// Compact the connections with unresolved blockers for shadow shading.
+uint shadow_slots() {
+    uint buckets=uint(path_settings.clamp.z);
+    uint size=max(4096u,2u*buckets);
+    return region_counts()+2u*buckets*((path_settings.propagation.y+size-1u)/size);
+}
+void load_connection_ray(uint record,out RayDesc ray,out float3 value) {
+    for (uint i=0;i<3;++i) {
+        ray.Origin[i]=asfloat(path_pixels[connection_word(record,i)]);
+        ray.Direction[i]=asfloat(path_pixels[connection_word(record,3u+i)]);
+        value[i]=asfloat(path_pixels[connection_word(record,6u+i)]);
+    }
+    ray.TMin=0.; ray.TMax=asfloat(path_pixels[connection_word(record,9u)]);
+}
+
+struct ShadowBlocker {
+    float distance;
+    RayIntersection hit;
+    float opacity;
+};
+bool blocker_before(ShadowBlocker a,ShadowBlocker b) {
+    if(a.distance!=b.distance) return a.distance<b.distance;
+    if(a.hit.instance_index!=b.hit.instance_index) return a.hit.instance_index<b.hit.instance_index;
+    return a.hit.primitive_index<b.hit.primitive_index;
+}
+
+void retain_blocker<let N:int>(ShadowBlocker blocker,inout ShadowBlocker batch[N],inout uint count,inout bool more) {
+    uint at=count;
+    if(count==N) {
+        more=true;
+        if(!blocker_before(blocker,batch[N-1])) return;
+        at=N-1;
+    } else ++count;
+    while(at>0u && blocker_before(blocker,batch[at-1u])) {
+        batch[at]=batch[at-1u];
+        --at;
+    }
+    batch[at]=blocker;
+}
+
+bool collect_field_blockers<P:IProgram,let N:int,let defer_procedural:bool=false>(RayDesc ray,uint mask,uint groups,
+    bool resuming,ShadowBlocker cursor,inout ShadowBlocker batch[N],inout uint count,inout bool more) {
+    let g=PathGeometry(path_words,path_hit_buffers);
+    for(uint i=0u;i<path_settings.implicit.y;i++) {
+        let at=path_settings.implicit.x+3u*i;
+        uint object=g.word(at+1u), descriptor=g.word(at+2u);
+        if(!catcher_keeps(object) || collapsed_endpoint(objects[object].model) ||
+           (objects[object].metadata.y&mask)==0u ||
+           (mask==REG_RAY_SHADOW && groups!=~0u && !links_intersect(objects[object].metadata.x,groups))) continue;
+        float minimum=ray.TMin;
+        while(minimum<ray.TMax) {
+            let root=field_intersection<PathGeometry>(g,descriptor,object,ray.Origin,ray.Direction,minimum,ray.TMax);
+            if(!root.found) break;
+            let hit=RayIntersection(g.word(at),object,~0u,float2(asfloat(descriptor),minimum));
+            ShadowBlocker blocker={root.t,hit,0.};
+            minimum=root.t+REG_FP32_GAMMA7*max(1.,abs(root.t));
+            if(resuming && !blocker_before(cursor,blocker)) continue;
+            if(defer_procedural) {
+                blocker.opacity=-1.;
+                retain_blocker<N>(blocker,batch,count,more);
+                continue;
+            }
+            let surface=field_surface<Unspecialized,P>(object,root,ray.Direction,float2(0.),Lobe(0u,0.));
+            if(surface.s.discarded) continue;
+            blocker.opacity=saturate(surface.s.closure.geometry_opacity);
+            // Main counts every admitted field crossing on analytic connections.
+            if(blocker.opacity<=0. && mask!=REG_RAY_SHADOW) continue;
+            if(blocker.opacity>=1. && (material_records[material_record(object)].tag.z&REG_FLAG_NULL_CONNECTION)==0u) return false;
+            retain_blocker<N>(blocker,batch,count,more);
+        }
+    }
+    return true;
+}
+
+// Keep the nearest N unresolved hits after the cursor. Reusing the original
+// origin and including the cursor distance preserves coincident triangles.
+bool collect_blockers<P:IProgram,let N:int,let defer_procedural:bool=false>(RayDesc ray,uint mask,uint groups,uint record,
+    bool resuming,ShadowBlocker cursor,inout ShadowBlocker batch[N],inout uint count,inout bool more,inout float3 value) {
+    let g=PathGeometry(path_words,path_hit_buffers);
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(path_scene,RAY_FLAG_FORCE_NON_OPAQUE,mask,ray);
+    while (q.Proceed()) {
+        bool point=q.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE;
+        float t;
+        float2 uv=float2(0.);
+        if(point) {
+            uint slot=result_slot(path_pixels[connection_word(record,12u)]);
+            let source=connection_gaussian_source(slot,path_pixels[connection_word(record,10u)]);
+            if(!admit_gaussian(g,path_pixels[column_address(PathColumn.SampleSeed,slot)],source,q.CandidateInstanceIndex(),q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateObjectRayOrigin(),q.CandidateObjectRayDirection(),ray,t)) continue;
+        } else {
+            uv=q.CandidateTriangleBarycentrics();
+            t=q.CandidateTriangleRayT();
+        }
+        let hit=RayIntersection(q.CandidateInstanceIndex(),q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),uv);
+        ShadowBlocker blocker={t,hit,0.};
+        if (resuming && !blocker_before(cursor,blocker)) continue;
+        uint object=hit.instance_custom_data;
+        if (!catcher_keeps(object)) continue;
+        if (mask==REG_RAY_SHADOW) {
+            if (groups!=~0u && !links_intersect(objects[object].metadata.x,groups)) continue;
+            if (!point && !connection_owns_hit<PathGeometry>(g,hit,q.CandidateWorldToObject3x4(),ray.Direction)) continue;
+        } else {
+            let owner=instance_has_solid_owner<PathGeometry>(g,hit.instance_index,path_settings.boundaries.xw);
+            if (!point && !candidate_covers_side(object,q.CandidateTriangleFrontFace(),owner)) continue;
+        }
+        let mat=material_records[material_record(object)];
+        if((mat.tag.z&REG_FLAG_MEDIUM_BOUNDARY)!=0u) continue;
+        if ((mat.tag.z&(REG_FLAG_OPAQUE_BLOCKER|REG_FLAG_VERTEX_ALPHA))==REG_FLAG_OPAQUE_BLOCKER) {
+            if(point) q.CommitProceduralPrimitiveHit(t); else q.CommitNonOpaqueTriangleHit();
+            continue;
+        }
+        // Analytic coverage with no null response has no ordered shading
+        // work. It neither draws from the connection stream nor spends a crossing.
+        bool coverage_only=mask==REG_RAY_SHADOW && (mat.tag.z&REG_FLAG_NULL_CONNECTION)==0u;
+        if(defer_procedural && point) {
+            blocker.opacity=-1.;
+            retain_blocker<N>(blocker,batch,count,more);
+            continue;
+        }
+        if(resuming && coverage_only) continue;
+        float opacity;
+        if(!defer_procedural && point) {
+            let h=gaussian_surface<Unspecialized,P,PathGeometry>(g,hit.instance_index,hit.primitive_index,object,q.CandidateWorldToObject3x4(),ray.Origin+t*ray.Direction,ray.Direction,float2(0.),Lobe(0u,0.));
+            opacity=h.s.discarded ? 0. : saturate(h.s.closure.geometry_opacity);
+        } else opacity=candidate_coverage<P,PathGeometry>(g,path_words,hit,q.CandidateWorldToObject3x4(),ray.Direction,float2(2.)/float2(path_image_size()));
+        if (opacity<=0.) continue;
+        if (opacity>=1. && (mat.tag.z&REG_FLAG_NULL_CONNECTION)==0u) {
+            if(point) q.CommitProceduralPrimitiveHit(t); else q.CommitNonOpaqueTriangleHit();
+            continue;
+        }
+        if(coverage_only) {
+            value*=1.-opacity;
+            continue;
+        }
+        blocker.opacity=opacity;
+        retain_blocker<N>(blocker,batch,count,more);
+    }
+    return q.CommittedStatus()==COMMITTED_NOTHING;
+}
+void store_first_blocker(uint id,ShadowBlocker blocker,bool more) {
+    let hit=blocker.hit;
+    uint node=id*8u;
+    path_blockers[node]=asuint(blocker.distance);
+    path_blockers[node+1u]=hit.instance_index;
+    path_blockers[node+2u]=hit.instance_custom_data;
+    path_blockers[node+3u]=hit.primitive_index;
+    path_blockers[node+4u]=asuint(hit.barycentrics.x);
+    path_blockers[node+5u]=asuint(hit.barycentrics.y);
+    // Coverage is nonnegative. Its sign bit carries the continuation flag.
+    path_blockers[node+6u]=asuint(blocker.opacity)|(more ? 0x80000000u : 0u);
+}
+
+ShadowBlocker first_blocker(uint node,uint flags) {
+    let hit=RayIntersection(path_blockers[node+1u],path_blockers[node+2u],path_blockers[node+3u],
+        asfloat(uint2(path_blockers[node+4u],path_blockers[node+5u])));
+    ShadowBlocker blocker={asfloat(path_blockers[node]),hit,asfloat(flags&0x7fffffffu)};
+    return blocker;
+}
+
+void trace_field_blockers<P:IProgram>(uint3 dispatch_id) {
+    uint id=dispatch_id.x, record=connection_record(id);
+    uint node=id*8u, mask=path_pixels[connection_word(record,10u)]&255u;
+    path_blockers[node+1u]=~0u;
+    RayDesc ray; float3 value;
+    load_connection_ray(record,ray,value);
+    if(mask==0u || !any(value!=float3(0.))) return;
+    if(spectral_camera()) restore_wavelength(result_slot(path_pixels[connection_word(record,12u)]));
+    ShadowBlocker first[1]; uint count=0u; bool more=false;
+    if(!collect_field_blockers<P,1>(ray,mask,connection_groups(record),false,ShadowBlocker(),first,count,more)) {
+        store_connection_vector(record,6u,float3(0.));
+        return;
+    }
+    if(count!=0u) store_first_blocker(id,first[0],more);
+}
+
+void shadow_trace<P:IProgram>(uint3 dispatch_id) {
+
+    uint id=dispatch_id.x, record=connection_record(id);
+    RayDesc ray; float3 value;
+    if(spectral_camera()) restore_wavelength(result_slot(path_pixels[connection_word(record,12u)]));
+    load_connection_ray(record,ray,value);
+    uint destination=path_pixels[connection_word(record,12u)];
+    if(!any(value!=float3(0.))) { save_term(destination,float3(0.)); return; }
+    uint mask=path_pixels[connection_word(record,10u)]&255u;
+    uint count=0u; bool more=false;
+    ShadowBlocker first[1];
+    if(path_settings.implicit.y!=0u) {
+        let flags=path_blockers[id*8u+6u];
+        if(path_blockers[id*8u+1u]!=~0u) { first[0]=first_blocker(id*8u,flags); count=1u; more=(flags>>31u)!=0u; }
+    }
+    let initial_value=value;
+    bool visible=mask==0u || collect_blockers<P,1>(ray,mask,connection_groups(record),record,false,ShadowBlocker(),first,count,more,value);
+    // Only unresolved blockers need the zero fallback while Shadow Shade runs.
+    save_term(destination,visible && count==0u ? value : float3(0.));
+    if(!visible || count==0u) return;
+    if(any(value!=initial_value)) store_connection_vector(record,6u,value);
+    store_first_blocker(id,first[0],more);
+    uint base=0u,live=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()) reserve_queue(19u,live,base);
+    path_pixels[shadow_slots()+WaveReadLaneFirst(base)+queue_lane_offset()]=id;
+}
+
+bool apply_blocker<P:IProgram,let defer_procedural:bool=false>(ShadowBlocker blocker,uint record,uint mask,float3 dir,
+    inout uint rng,inout uint transparent,inout float3 value) {
+    let g=PathGeometry(path_words,path_hit_buffers);
+    let hit=blocker.hit;
+    uint object=hit.instance_custom_data;
+    float opacity=blocker.opacity;
+    float3 sheet=float3(0.);
+    let null_connection=(material_records[material_record(object)].tag.z&REG_FLAG_NULL_CONNECTION)!=0u;
+    bool coverage=defer_procedural && opacity<0.;
+    if (coverage || null_connection) {
+        bool analytic_field=hit.primitive_index==~0u && mask==REG_RAY_SHADOW;
+        HitSurface h;
+        if(hit.primitive_index==~0u) {
+            let root=field_intersection<PathGeometry>(g,asuint(hit.barycentrics.x),object,connection_vector(record,0u),dir,
+                hit.barycentrics.y,asfloat(path_pixels[connection_word(record,9u)]));
+            h=field_point(object,root,dir,float2(0.),P.gradient_material(object));
+        } else {
+            let inverse=(float3x4)object_normal(object);
+            HitTriangle triangle;
+            var bary=hit.barycentrics;
+            var pixel=float2(2.)/float2(path_image_size());
+            if(gaussian_geometry<PathGeometry>(g,hit.instance_index)) {
+                let world=connection_vector(record,0u)+dir*blocker.distance;
+                triangle=gaussian_triangle<PathGeometry>(g,hit.instance_index,hit.primitive_index,object,inverse,world);
+                bary=float2(0.);
+                pixel=float2(0.);
+            } else {
+                triangle=hit_triangle<PathGeometry>(g,hit.instance_index,hit.primitive_index,object,inverse);
+            }
+            h=triangle_point(triangle,hit.primitive_index,bary,dir,pixel,P.gradient_material(triangle.object));
+            h.k.material_filter=float3(0.);
+        }
+        if(!h.entering) h.face=-h.face;
+        for(;;) {
+            Lobe lobe=Lobe(0u,0.);
+            if(!coverage && !analytic_field) lobe=Lobe(LOBE_PICK,path_random(rng));
+            h.s=surface_at<Unspecialized,P>(h.v,h.entering,-dir,h.k,lobe);
+#ifdef VORK_NO_FILM
+            h.s.closure.thin_film_weight=0.;
+#endif
+            if(!coverage) break;
+            if(h.s.discarded) return true;
+            opacity=saturate(h.s.closure.geometry_opacity);
+            if(opacity<=0. && !analytic_field) return true;
+            if(!null_connection) {
+                if(mask==REG_RAY_SHADOW && !analytic_field) {value*=1.-opacity;return any(value>float3(0.));}
+                break;
+            }
+            coverage=false;
+            if(analytic_field) break;
+        }
+        if(null_connection) {
+            bool fibre=(path_pixels[connection_word(record,10u)]&0x80000000u)!=0u;
+            if(fibre && !h.s.closure.geometry_thin_walled && h.s.closure.transmission_weight>0.) return false;
+            sheet=fibre || h.s.is_hair ? float3(0.) : transport_null_transmittance<Unspecialized>(h.s.closure,-dir,OutgoingSegment(path_pixels[connection_word(record,14u)],0.).medium(),h.s.geometric,h.face)*h.s.weight;
+        }
+    }
+    sheet=path_spectrum(sheet);
+    if (mask==REG_RAY_SHADOW) {
+        value*=1.-opacity+opacity*sheet;
+        if ((hit.primitive_index==~0u || any(sheet>float3(0.))) && transparent++>=path_settings.limits.z) return false;
+    } else {
+        if (opacity>=1. || path_random(rng)<opacity) value*=sheet;
+        if (transparent++>=path_settings.limits.z) return false;
+    }
+    if (!any(value>float3(0.))) return false;
+    return true;
+}
+#ifdef VORK_STAGED_FLIGHT
+// An emission connection needs the same material bank for candidate coverage,
+// its sampled endpoint, and indexed emission lobes. Select the request before
+// evaluation so gathering another root or lobe adds no driver resume program.
+enum EmissionStep { Segment, Hardware, Fields, Endpoint, Lobe, Arrival }
+float3 staged_emission<P:IProgram>(float3 origin,float3 direction,uint event,uint groups,uint transparent,
+    DielectricSegment optical,float optical_length,inout uint rng,uint2 launch_point) {
+    let g=PathGeometry(path_words,path_hit_buffers);
+    let footprint=2./float2(path_image_size());
+    var step=EmissionStep.Segment;
+    PropagationCycle cycle={};
+    bool escaped=false;
+    float previous_distance=0.,pending=0.;
+    float3 throughput=float3(1.),radiance=float3(0.);
+    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
+    DielectricHit hit={};
+    FieldRootCursor cursor={};
+    uint lobe_index=0u,lobe_count=0u;
+    float3 emitted=float3(0.),arrival_weight=float3(0.);
+    float3 next_origin=float3(0.);
+    float next_pending=0.;
+    for(;;) {
+        if(step==EmissionStep.Segment) {
+            if(pending<=0.) {
+                if(!escaped && flight_repeats(cycle,origin,direction,previous_distance,float(transparent),throughput,rng)) return radiance;
+                float3 transfer;
+                if(!propagation_segment(origin,direction,escaped,previous_distance,pending,transfer)) return radiance;
+                throughput*=transfer;
+            }
+            let ray=path_ray(origin,direction,pending);
+#ifdef VORK_INLINE_FLIGHT
+            // The Endpoint step's miss, in place for a proven-empty finite segment.
+            if(pending<REG_FP32_MAX && flight_segment_empty(ray,event)) {
+                throughput*=straight_participating_transmittance(origin,direction,pending,rng)*segment_attenuation(optical,pending);
+                if(!any(throughput>float3(0.))) return radiance;
+                origin+=direction*pending;optical_length+=pending*optical.ior;
+                pending=0.;
+                continue;
+            }
+#endif
+            uint flags=catcher_enabled ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_NONE;
+#ifdef VORK_PATH_MEDIA
+            flags|=RAY_FLAG_FORCE_NON_OPAQUE;
+#endif
+            query.TraceRayInline(path_scene,flags,event,ray);
+            cursor.index=0u;cursor.minimum=0.;
+            hit={};hit.t=-1.;
+            step=EmissionStep.Hardware;
+        }
+        DielectricHit request=hit;
+        Lobe lobe=Lobe(0u,0.);
+        float2 pixel=float2(0.);
+        bool triangle=false;
+        if(step==EmissionStep.Hardware) {
+            if(!query.Proceed()) {
+                if(query.CommittedStatus()!=COMMITTED_NOTHING) {
+                    hit.t=query.CommittedRayT();
+                    hit.instance=query.CommittedInstanceIndex();hit.object=query.CommittedInstanceID();
+                    hit.primitive=query.CommittedPrimitiveIndex();hit.world_to_object=query.CommittedWorldToObject3x4();
+                    if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) hit.barycentrics=query.CommittedTriangleBarycentrics();
+                    else {hit.barycentrics=float2(-1.,0.);hit.gaussian_point=origin+direction*hit.t;}
+                }
+                step=EmissionStep.Fields;
+                continue;
+            }
+            request.object=query.CandidateInstanceID();
+            if(!catcher_keeps(request.object)) continue;
+            request.instance=query.CandidateInstanceIndex();request.primitive=query.CandidatePrimitiveIndex();
+            request.world_to_object=query.CandidateWorldToObject3x4();
+            if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE) {
+                let maximum=query.CommittedStatus()==COMMITTED_NOTHING ? path_ray(origin,direction,pending).TMax : query.CommittedRayT();
+                let h=gaussian_intersection<PathGeometry>(g,request.instance,request.primitive,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),0.,maximum);
+                if(!gaussian_accept<PathGeometry>(g,request.instance,request.primitive,request.object,h,origin,direction,gaussian_sample_identity,launch_point)) continue;
+                request.gaussian_point=origin+direction*h.t;
+                request.barycentrics=float2(-1.,0.);request.t=h.t;
+            } else {
+                if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+                triangle=true;
+                let owner=instance_has_solid_owner<PathGeometry>(g,request.instance,path_settings.boundaries.xw);
+                if(!candidate_covers_side(request.object,query.CandidateTriangleFrontFace(),owner)) continue;
+                let r=material_record(request.object);
+                let record=material_records[r];
+#ifdef VORK_PATH_MEDIA
+                if((record.tag.z&REG_FLAG_MEDIUM_BOUNDARY)!=0u) continue;
+#endif
+                request.barycentrics=query.CandidateTriangleBarycentrics();
+                let coverage=fixed_triangle_coverage(RayIntersection(request.instance,request.object,request.primitive,request.barycentrics),r);
+                if(coverage>=0.) {
+                    if(coverage>0.) query.CommitNonOpaqueTriangleHit();
+                    continue;
+                }
+                pixel=footprint;
+            }
+        } else if(step==EmissionStep.Fields) {
+            if(!next_field_root<PathGeometry>(g,hit,path_settings.implicit.xy,origin,direction,pending,event,~0u,cursor,request)) {
+                step=EmissionStep.Endpoint;continue;
+            }
+        } else if(step==EmissionStep.Endpoint) {
+            let stop=hit.t<0. ? pending : hit.t;
+            throughput*=straight_participating_transmittance(origin,direction,stop,rng)*segment_attenuation(optical,stop);
+            if(!any(throughput>float3(0.))) return radiance;
+            if(hit.t<0.) {
+                if(pending==REG_FP32_MAX) {
+                    arrival_weight=throughput;emitted=path_environment(direction,event,groups);
+                    optical_length=REG_FP32_MAX;step=EmissionStep.Arrival;
+                } else {
+                    origin+=direction*pending;optical_length+=pending*optical.ior;
+                    pending=0.;step=EmissionStep.Segment;
+                }
+                continue;
+            }
+            optical_length+=hit.t*optical.ior;
+            lobe=Lobe(LOBE_PICK,path_random(rng));pixel=footprint;
+        } else if(step==EmissionStep.Lobe) {
+            lobe=Lobe(lobe_index,0.);pixel=footprint;
+        } else {
+            radiance+=arrival_weight*emitted*path_arrival(optical_length);
+            if(hit.t<0. || !any(throughput>float3(0.)) || transparent++>=path_settings.limits.z) return radiance;
+            origin=next_origin;pending=next_pending;step=EmissionStep.Segment;
+            continue;
+        }
+        let previous_scale=material_texture_scale;
+        if(triangle) material_texture_scale=0.;
+        let h=dielectric_surface<Unspecialized,P,PathGeometry>(g,request,direction,pixel,lobe);
+        material_texture_scale=previous_scale;
+        if(step==EmissionStep.Hardware) {
+            if((triangle || !h.s.discarded) && candidate_scalar_opacity(material_record(request.object),h.s.closure.geometry_opacity)>0.) {
+                if(triangle) query.CommitNonOpaqueTriangleHit();else query.CommitProceduralPrimitiveHit(request.t);
+            }
+        } else if(step==EmissionStep.Fields) {
+            let accepted=!h.s.discarded && h.s.closure.geometry_opacity>0.;
+            finish_field_root(cursor,request.t,hit.t>=0. ? hit.t : pending,accepted);
+            if(accepted) hit=request;
+        } else if(step==EmissionStep.Endpoint) {
+            let c=prepare_for_wavelength(RgbClosure(h.s.closure)).value;
+            launch_point=uint2(h.v.object,h.v.primitive);
+            next_origin=origin_offset(hit.object,h.v.world,h.face,direction);
+            next_pending=max(0.,pending-hit.t-length(next_origin-h.v.world));
+            if(c.geometry_opacity<1. && path_random(rng)>=c.geometry_opacity) {
+                if(transparent++>=path_settings.limits.z) return radiance;
+                origin=next_origin;pending=next_pending;step=EmissionStep.Segment;
+                continue;
+            }
+            arrival_weight=throughput;
+            throughput*=h.s.is_hair ? float3(0.) : transport_null_transmittance<Unspecialized>(c,-direction,optical,h.s.geometric,h.face)*h.s.weight;
+            let record=material_records[material_record(hit.object)];
+            emitted=float3(0.);lobe_index=0u;
+            let dark=(record.tag.z&REG_FLAG_GLTF_UNLIT)==0u && ((record.tag.z&REG_FLAG_NO_PROGRAM_EMISSION)!=0u ||
+                (record.tag.x!=0u && material_words[record.tag.w-1u]==~0u));
+            step=!dark && material_covers_side<Unspecialized>(h.v,h.entering) ? EmissionStep.Lobe : EmissionStep.Arrival;
+        } else {
+            if(lobe_index==0u) lobe_count=h.s.discarded || h.s.is_hair ? 0u : h.s.lobes;
+            if(lobe_count!=0u)
+                emitted+=surface_emission(h.s.closure,layers<Unspecialized>(h.s.closure,h.s.view))*h.s.weight;
+            if(++lobe_index>=lobe_count) {emitted=path_spectrum(emitted,true);step=EmissionStep.Arrival;}
+        }
+    }
+}
+#endif
+void propagated_light<P:IProgram,let analytic:bool>(uint3 dispatch_id) {
+    uint id=dispatch_id.x;
+#ifdef VORK_PATH_MEDIA
+    medium_dispatch_index=id;
+#endif
+    uint record=connection_record(id);
+    uint destination=path_pixels[connection_word(record,12u)];
+    uint slot=result_slot(destination);
+    restore_wavelength(slot);
+    RayDesc ray;
+    float3 value;
+    load_connection_ray(record,ray,value);
+#ifdef VORK_STAGED_FLIGHT
+    let kind=path_pixels[connection_word(record,10u)];
+    if((kind&(analytic ? flight_light : flight_emission))==0u) return;
+    let source=path_pixels[connection_word(record,11u)];
+    let at=path_pixels[connection_word(record,14u)];
+    let optical=OutgoingSegment(at,0.).medium();
+    let transparent=path_blockers[id*8u+7u];
+    var rng=path_pixels[connection_word(record,13u)];
+    float optical_length=0.;
+    if(arrival_sensor()) {
+        path_sensor_context.uv=float2(camera_value(slot,CameraPlane.FilmU),camera_value(slot,CameraPlane.FilmV));
+        path_sensor_context.time=camera_value(slot,CameraPlane.Time);
+        optical_length=(kind&volume_connection_mask)!=0u && destination>=result_id(slot,segment_light_term())
+            ? camera_value(slot,CameraPlane.SegmentProposalLength) : camera_value(slot,CameraPlane.OpticalLength);
+    }
+    uint2 point=uint2(~0u);
+    if(has_gaussians()) {
+        gaussian_sample_identity=path_pixels[column_address(PathColumn.SampleSeed,slot)];
+        point=connection_gaussian_source(slot,kind);
+    }
+    float3 emitted;
+    if(analytic) emitted=segment_analytic<Unspecialized,P>(ray.Origin,ray.Direction,source,transparent,optical,optical_length,rng,point);
+    else emitted=staged_emission<P>(ray.Origin,ray.Direction,kind&255u,source,transparent,optical,optical_length,rng,point);
+    if(transport_stalled) InterlockedOr(path_pixels[column_address(PathColumn.FilmFlags,slot)],film_stalled);
+    save_term(destination,value*emitted);
+#endif
+}
+void propagated_shadow<P:IProgram>(uint3 dispatch_id) {
+    uint id=dispatch_id.x;
+#ifdef VORK_PATH_MEDIA
+    medium_dispatch_index=id;
+#endif
+    uint record=connection_record(id);
+    uint destination=path_pixels[connection_word(record,12u)];
+    uint slot=result_slot(destination);
+    restore_wavelength(slot);
+    RayDesc ray;
+    float3 value;
+    load_connection_ray(record,ray,value);
+    if((path_pixels[connection_word(record,10u)]&(flight_light|flight_emission))!=0u) return;
+    let launch_direction=ray.Direction;
+    let distance=ray.TMax;
+    let endpoint=ray.Origin+distance*ray.Direction;
+    let mask=path_pixels[connection_word(record,10u)]&255u;
+    let groups=connection_groups(record);
+    uint rng=path_pixels[connection_word(record,13u)];
+    float remaining=distance;
+    float3 gain=float3(1.);
+    PropagationCall flight={};
+    PropagationCycle cycle={};
+    save_term(destination,float3(0.));
+    for(;;) {
+        if(!flight.escaped && cycle.repeats(ray.Origin,ray.Direction,flight.previous_distance,remaining,gain,0u)) flight.status=2u;
+        else advance_flight(path_settings.authored_flight.y,ray.Origin,ray.Direction,flight);
+        if(flight.status!=0u) {
+            if(flight.status==3u) path_boundary_error(REG_PATH_PROPAGATION_ERROR,1u);
+            if(flight.status==2u) InterlockedOr(path_pixels[column_address(PathColumn.FilmFlags,slot)],film_stalled);
+            return;
+        }
+        ray.Direction=flight.direction;
+        ray.TMax=min(flight.distance,remaining);
+        gain*=flight.radiance;
+#ifdef VORK_PATH_MEDIA
+        gain*=straight_participating_transmittance(ray.Origin,ray.Direction,ray.TMax,rng);
+#endif
+        if(mask!=0u) {
+            store_connection_vector(record,0u,ray.Origin);
+            store_connection_vector(record,3u,ray.Direction);
+            path_pixels[connection_word(record,9u)]=asuint(ray.TMax);
+            ShadowBlocker cursor={};
+            bool resuming=false;
+            uint transparent=path_blockers[id*8u+7u];
+            for(;;) {
+                ShadowBlocker batch[4];
+                uint count=0u;
+                bool more=false;
+                if(!collect_field_blockers<P,4,true>(ray,mask,groups,resuming,cursor,batch,count,more)) return;
+                if(!collect_blockers<P,4,true>(ray,mask,groups,record,resuming,cursor,batch,count,more,gain)) return;
+                for(uint k=0u;k<count;k++) {
+                    cursor=batch[k];
+                    if(!apply_blocker<P,true>(cursor,record,mask,ray.Direction,rng,transparent,gain)) return;
+                }
+                if(!more) break;
+                resuming=true;
+            }
+        }
+        if(!any(gain>float3(0.))) return;
+        ray.Origin+=ray.Direction*ray.TMax;
+        remaining-=ray.TMax;
+        if(remaining<=0. || ray.TMax==REG_FP32_MAX) {
+            let reached=distance==REG_FP32_MAX ? length(ray.Direction-launch_direction)<=REG_FP32_GAMMA7
+                : length(ray.Origin-endpoint)<=REG_FP32_GAMMA7*max(1.,distance);
+            if(reached) save_term(destination,value*gain);
+            return;
+        }
+    }
+}
+float3 shade_blocker_chain<P:IProgram>(uint node,uint record,RayDesc ray,uint mask,uint2 rng,float3 primary,float3 secondary,bool grouped) {
+    uint2 transparent=uint2(path_blockers[node+7u]);
+    uint flags=path_blockers[node+6u];
+    ShadowBlocker cursor=first_blocker(node,flags);
+    float3 values[2]={primary,secondary};
+    uint active=grouped ? 3u : 1u;
+    bool more=(flags>>31u)!=0u;
+    ShadowBlocker batch[4];
+    batch[0]=cursor;
+    uint count=1u;
+    for(;;) {
+        for(uint i=0u;i<count;++i) {
+            cursor=batch[i];
+            // Share the ordered traversal. Each surviving lobe keeps its own
+            // material pick, coverage draws and crossing budget at this hit.
+            uint remaining=active;
+            while(remaining!=0u) {
+                uint k=uint(firstbitlow(remaining));
+                remaining&=remaining-1u;
+                if(!apply_blocker<P>(cursor,record,mask,ray.Direction,rng[k],transparent[k],values[k])) {
+                    values[k]=float3(0.);
+                    active&=~(1u<<k);
+                }
+            }
+            if(active==0u) return float3(0.);
+        }
+        if(!more) break;
+        // Keep the original interval and advance only the ordered hit key.
+        count=0u; more=false;
+        if(!collect_field_blockers<P,4>(ray,mask,connection_groups(record),true,cursor,batch,count,more)) return float3(0.);
+        if(!collect_blockers<P,4>(ray,mask,connection_groups(record),record,true,cursor,batch,count,more,values[0])) return float3(0.);
+    }
+    return values[0]+values[1];
+}
+void shade_shadow<P:IProgram>(uint3 dispatch_id) {
+    uint id=path_pixels[shadow_slots()+dispatch_id.x];
+    uint record=connection_record(id);
+    uint destination=path_pixels[connection_word(record,12u)];
+    uint slot=result_slot(destination);
+    if(spectral_camera()) restore_wavelength(slot);
+    RayDesc ray; float3 value;
+    load_connection_ray(record,ray,value);
+    uint flags=path_pixels[connection_word(record,10u)];
+    uint secondary=(flags>>16u)&15u;
+    uint seed=path_pixels[connection_word(record,13u)];
+    // Only a connection with unresolved fractional visibility needs to recover
+    // both lobes. The unpublished result row holds the secondary RGB fraction.
+    float3 secondary_value=0.;
+    if(secondary!=0u) {
+        uint at=result_address(slot,secondary);
+        secondary_value=value*asfloat(uint3(path_pixels[at],path_pixels[at+1u],path_pixels[at+2u]));
+        value-=secondary_value;
+    }
+    uint primary=secondary<5u ? 2u : (secondary<8u ? 5u : 8u);
+    uint2 rng=uint2(seed,0u);
+    if(secondary!=0u) rng=uint2(shadow_seed(seed,primary),shadow_seed(seed,secondary));
+    save_term(destination,shade_blocker_chain<P>(id*8u,record,ray,flags&255u,rng,value,secondary_value,secondary!=0u));
+}
+
+import surface;
+import variant;
+import dielectric_scene;
+import hit;
+import ray_coverage;
+import implicit_scene;
+import catcher;
+import vork_ray_alpha;
+import light_connection;
+import light_tree;
+import dielectric_interface;
+import vork_shadow_visibility;
+import bsdf;
+import openpbr_core;
+import emitter;
+import emitter_mesh;
+import environment_proposal;
+import material;
+import closure;
+
+uint region_counts() { return connection_base() + path_settings.queue_layout.x * 18u; }
+uint open_lighting_address(uint slot) { return path_settings.queue_layout.z+6u*slot; }
+void reset_all(uint3 dispatch_id,uint dispatch_width) {
+    uint id=dispatch_id.x;
+    if (id==0u) {
+        // Compare the two ends of the layout using the same addressing
+        // functions as the producers. Camera storage spans the whole install.
+        uint slots=path_settings.propagation.y;
+        uint camera_planes=(path_settings.sampling.z>>8u)&255u;
+        uint hair=(path_settings.sampling.z>>16u)&1u;
+        uint guides=7u*uint(path_settings.environment.w!=0u);
+        uint current_camera=weighted_camera() ? weight_plane()+3u
+            : spectral_camera() ? spectral_planes()+7u
+            : arrival_sensor() ? uint(CameraPlane.SegmentSampledLightLength)+1u
+            : authored_camera() ? uint(CameraPlane.ObserverZ)+1u : 0u;
+        uint optional_start=camera_planes+guides==0u ? survival_word(0u)
+            : optional_word(0u,camera_planes+guides-1u);
+        uint tail_start=first_outputs_requested() ? column_address(PathColumn.FirstAccepted,0u)
+            : has_catcher_film() ? column_address(PathColumn.CatcherSlots,0u)
+            : has_media() ? medium_word_at(0u,0u) : path_settings.queue_layout.w;
+        uint forward=fibre_record(hair*slots);
+        uint carriers=has_media() ? material_words[frame.medium.x+1u] : 0u;
+        uint overflow_words=carriers==0u ? 0u : (carriers-1u)>>5u;
+        uint phase_planes=4u*(carriers-min(carriers,1u));
+        uint header_end=header((round_count()+1u)*round_words);
+        uint used=header_end;
+        if(path_settings.pool.y>1u) {
+            uint2 size=path_image_size();
+            used=output_address(path_settings.pool.y-1u,size.x*size.y-1u,path_settings.environment.z)
+                +4u+(asuint(path_settings.adaptive.w)&1u);
+        }
+        if(current_camera>camera_planes || forward!=optional_start || tail_start!=open_lighting_address(((path_settings.sampling.z>>17u)&1u)*slots)
+            || path_settings.queue_layout.w+(has_authored_flight ? (12u+3u*uint(has_media()))*slots : 0u)+overflow_words*path_settings.queue_layout.x+(3u*((carriers+31u)>>5u)+phase_planes)*slots!=header(0u)
+            || result_id(slots-1u,connection_term_count()-1u)+1u!=path_settings.queue_layout.x
+            || header_end!=path_settings.pool.z || used!=path_settings.queue_layout.y)
+            InterlockedMax(shader_errors[0],REG_PATH_LAYOUT_INVALID);
+        path_pixels[41]=0u;
+        if(has_catcher_film() && !catcher_pass()) {
+            path_pixels[45]=0u; path_pixels[46]=1u; path_pixels[47]=1u;
+        }
+    }
+    for (uint r=id; r<=path_settings.pool.w; r+=dispatch_width) {
+        uint base = header(r * round_words);
+        for (uint w=0u; w<round_words; ++w) {
+            // Width, height, depth triplets, interrupted by scalar counters.
+            bool dimension = (w<18u && w%3u!=0u)
+                || (w>=49u && w%3u!=0u) || w==46u || w==47u || w==20u || w==21u || (w>=23u && w<44u && (w-23u)%3u!=0u);
+            path_pixels[base+w]=dimension ? 1u : 0u;
+        }
+    }
+    uint buckets=uint(path_settings.clamp.z);
+    uint size=max(4096u,2u*buckets);
+    uint regions=(path_settings.propagation.y+size-1u)/size;
+    // Scatter reads offsets only for occupied buckets, after prefix_regions wrote them.
+    for (uint n=id;n<buckets*regions;n+=dispatch_width)
+        path_pixels[region_counts()+n+(n/buckets)*buckets]=0u;
+}
+void prefix_regions(uint3 dispatch_id) {
+    uint buckets=uint(path_settings.clamp.z);
+    uint base=region_counts()+dispatch_id.x*2u*buckets;
+    uint total=0u;
+    for (uint k=0u;k<buckets;++k) total+=path_pixels[base+k];
+    if (total==0u) return;
+    uint start;
+    InterlockedAdd(path_pixels[header(18u)],total,start);
+    for (uint k=0u;k<buckets;++k) {
+        uint count=path_pixels[base+k];
+        if(count==0u) continue;
+        path_pixels[base+buckets+k]=start;
+        start+=count;
+        path_pixels[base+k]=0u;
+    }
+}
+void scatter_material_ids(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.UnsortedSlots,dispatch_id.x)];
+    uint buckets=uint(path_settings.clamp.z);
+    uint region=slot/max(4096u,2u*buckets);
+    uint object=path_pixels[column_address(PathColumn.HitObject,slot)];
+    uint bucket=surface_bucket(object);
+    uint address=region_counts()+(2u*region+1u)*buckets+bucket;
+    uint offset=0u;
+    uint live=WaveActiveCountBits(true);
+    if (uniform_queue_address(address)) {
+        if (WaveIsFirstLane()) InterlockedAdd(path_pixels[address],live,offset);
+        offset=WaveReadLaneFirst(offset)+queue_lane_offset();
+    } else InterlockedAdd(path_pixels[address],1u,offset);
+    path_pixels[column_address(PathColumn.SurfaceSlots,offset)]=slot;
+}
+uint proposal(uint slot, uint term, HitSurface h, float3 error, float3 direction,
+              float distance, uint mask, uint groups, float3 value, bool shadowed, bool through_slab=false) {
+    if (!any(value != float3(0.))) return 0u;
+    let segment=outgoing_segment(slot,h.s.geometric,direction,distance);
+    if (arrival_sensor() && term<REG_PATH_ENVIRONMENT_BASE) {
+        let length=segment.arrival_length(camera_value(slot,CameraPlane.OpticalLength));
+        store_camera_value(slot,uint(CameraPlane.LightLength)+term-REG_PATH_ANALYTIC_BASE,length);
+    }
+    if (!has_authored_flight && !has_media() && !shadowed && segment.owner==0u) { save_term(result_id(slot, term), value); return 1u<<term; }
+    OpaqueConnection connection;
+    connection.origin = through_slab
+        ? walk_vector(walk_record(slot)+9u)
+        : path_origin(h,h.v.world,error,direction);
+    float4 ray = surface_ray_connection(connection.origin, h.v.world, direction, distance);
+    connection.direction = ray.xyz;
+    connection.maximum = ray.w;
+    connection.mask = shadowed ? (h.s.is_hair && mask!=REG_RAY_SHADOW ? mask|0x80000000u : mask) : 0u;
+    connection.segment=segment;
+    connection.caster_groups = groups;
+    connection.value = value;
+    queue_connection(slot, term, connection);
+    return 1u<<term;
+}
+
+uint queue_light_flight(uint slot,uint term,HitSurface h,float3 error,float3 direction,uint kind,uint source,float3 value) {
+    if(!any(value>float3(0.))) return 0u;
+    OpaqueConnection c={path_origin(h,h.v.world,error,direction),direction,REG_FP32_MAX,kind,source,value,outgoing_segment(slot,h.s.geometric,direction,REG_FP32_MAX)};
+    queue_connection(slot,term,c);
+    // These terms evaluate sensor response at the reached source.
+    return (1u|(1u<<surface_flight_bit_offset))<<term;
+}
+float3 constant_radiance(uint material) {
+    return path_spectrum(material_constant_color(material,MATERIAL_EMISSION_COLOR_WORD)
+        *material_value(material,MATERIAL_EMISSION_LUMINANCE_WORD),true);
+}
+
+// One request per sampled source. All receiver events share its radiance and coverage.
+uint source_record(uint id) {
+    return walk_record(path_settings.propagation.y)+11u*id;
+}
+uint field_record(uint slot) { return source_record(path_settings.propagation.y) + 9u*slot; }
+void shade_sampled_source<P:IProgram>(uint3 dispatch_id) {
+    // Counter 20 is available because exit sorting has no separate item counter.
+    uint at=source_record(dispatch_id.x);
+    if (spectral_camera()) {
+        uint record = max(path_pixels[at+8u],max(path_pixels[at+9u],path_pixels[at+10u]));
+        uint destination = path_pixels[connection_word(record,12u)];
+        restore_wavelength(result_slot(destination));
+    }
+    DielectricHit hit={};
+    hit.instance=path_pixels[at]; hit.object=path_pixels[at+1u]; hit.primitive=path_pixels[at+2u];
+    hit.barycentrics=asfloat(uint2(path_pixels[at+3u],path_pixels[at+4u]));
+    hit.world_to_object=(float3x4)object_normal(hit.object);
+    let axis=walk_vector(at+5u);
+    let point=hit_emitter<PathGeometry>(PathGeometry(path_words,path_hit_buffers),hit.instance,
+        hit.primitive,hit.object,hit.world_to_object,hit.barycentrics);
+    set_material_texture_sample_count(PathShadows<Unspecialized,P>.sample_count());
+    float3 emitted,face=point.face;
+    float4 answer;
+    uint tag=material_records[material_record(hit.object)].tag.x;
+    bool callable=P.mesh_request(tag,hit.instance,hit.primitive,hit.object,float3(hit.barycentrics,0.),axis,float2(0.),
+            (float3x3)hit.world_to_object,true,answer);
+    if (callable) emitted=path_spectrum(answer.xyz,true)*answer.w;
+    else if (!sampled_mesh_emission<Unspecialized,NoPrograms>(hit,axis,point.face,face,emitted)) emitted=float3(0.);
+    for(uint k=0u;k<3u;++k) {
+        uint record=path_pixels[at+8u+k];
+        if(record==0u) continue;
+        if (!callable && any(emitted>float3(0.))) {
+            let delta=origin_offset(hit.object,point.point,face,-axis)-connection_vector(record,0u);
+            bool fibre_connection=(path_pixels[connection_word(record,10u)]&0x80000000u)!=0u;
+            float maximum=fibre_connection ? dot(delta,axis) : length(delta);
+            if (maximum>0.) {
+                store_connection_vector(record,3u,fibre_connection ? axis : delta/maximum);
+                path_pixels[connection_word(record,9u)]=asuint(maximum);
+            } else emitted=float3(0.);
+        }
+        store_connection_vector(record,6u,connection_vector(record,6u)*emitted);
+    }
+}
+float lamp_score(uint i,float3 world,float power) {
+    let l=lights[i];
+    if(l.position.w==0.) return power;
+    let delta=world-l.position.xyz;
+    let squared=max(dot(delta,delta),1e-12);
+    let direction=delta*rsqrt(squared);
+    if(l.position.w==3.) {
+        if(dot(l.direction.xyz,delta)<=0.) return 0.;
+        let area=cross(l.emitter_u.xyz,l.emitter_v.xyz);
+        let magnitude=length(area);
+        let facing=magnitude>0. ? abs(dot(area,direction))/magnitude : 0.;
+        return power*facing/(REG_PI*max(squared,magnitude/(2.*REG_PI)));
+    }
+    let cone=l.position.w==2. ? float(dot(direction,l.direction.xyz)>=l.direction.w) : 1.;
+    return power*cone/(4.*REG_PI*max(squared,l.params.y*l.params.y));
+}
+uint receiver_lamp(uint slot,float2 u,float3 world,bool guided,out float probability) {
+    let count=path_light_nodes[0].links.w;
+    if(!guided || count<=1u) {
+        path_pixels[column_address(PathColumn.LampLikelihood,slot)]=asuint(1.);
+        return pick_light(u,world,probability);
+    }
+    uint installed=uint(frame_light_count(frame));
+    float total=0.;
+    for(uint i=0u;i<installed;i=uint(lights[i].params.x)) {
+        total+=lamp_score(i,world,lights[i].params.w);
+    }
+    bool weighted=total>0. && isfinite(total);
+    float uniform_mass=(weighted ? .01 : 1.)/float(count);
+    float roll=u.x;
+    uint rank=0u;
+    for(uint i=0u;i<installed;) {
+        let group=lights[i];
+        let end=uint(group.params.x);
+        if(all(group.radiance.rgb==float3(0.))) { i=end; continue; }
+        uint members=end-i;
+        float guided_mass=weighted ? .99*(lamp_score(i,world,group.params.w)/total) : 0.;
+        float sampled=guided_mass+float(members)*uniform_mass;
+        if(roll<sampled || rank+members==count) {
+            uint picked=i;
+            if(members>1u) {
+                // In a run the geometric factor cancels. The cumulative
+                // power and member count give the original mixture CDF.
+                uint hi=end-1u;
+                while(picked<hi) {
+                    uint mid=(picked+hi)/2u;
+                    float fraction=group.params.w>0. ? lights[mid].params.z/group.params.w : 0.;
+                    if(roll<guided_mass*fraction+float(mid-i+1u)*uniform_mass) hi=mid;
+                    else picked=mid+1u;
+                }
+                float power=max(dot(lights[picked].radiance.rgb,float3(.2126,.7152,.0722)),0.);
+                sampled=uniform_mass+(group.params.w>0. ? guided_mass*(power/group.params.w) : 0.);
+            }
+            let leaf=path_light_nodes[rank+(picked-i)].source.w;
+            probability=light_tree_probability(path_light_nodes,leaf,world);
+            path_pixels[column_address(PathColumn.LampLikelihood,slot)]=asuint(probability/sampled);
+            return picked;
+        }
+        roll-=sampled;
+        rank+=members;
+        i=end;
+    }
+    probability=0.;
+    return 0u;
+}
+struct MeshProposal {
+    EmitterTriangle source;
+    float3 axis, origin, endpoint, ray_direction, power;
+    uint visible;
+    float maximum, distance, density, likelihood, roulette;
+    bool constant_source;
+};
+bool prepare_mesh_proposal(float3 world,PathSampler sampler,out MeshProposal mesh,bool guided=false) {
+    mesh={};
+    let base=mesh_emitters();
+    if(path_words[base]==0u) return false;
+    let geometry=PathGeometry(path_words,path_hit_buffers);
+    if(path_emitter_weights[1]<=0.) return false;
+    let u=path_triangle_sample(sampler);
+    let selected=guided ? flux_mesh_sample<PathGeometry>(geometry,base,u.xyz,path_emitter_weights,world)
+        : emitter_mesh_sample<PathGeometry>(geometry,base,u.xyz,path_emitter_weights);
+    mesh.roulette=u.w;
+    mesh.likelihood=guided ? emitter_mesh_probability<PathGeometry>(geometry,base,selected.instance,selected.primitive,path_emitter_weights)/selected.probability : 1.;
+    if (!catcher_keeps(selected.object)) return false;
+    DielectricHit hit={};
+    hit.instance=selected.instance; hit.object=selected.object; hit.primitive=selected.primitive;
+    hit.world_to_object=(float3x4)object_normal(hit.object); hit.barycentrics=selected.barycentrics;
+    let point=hit_emitter<PathGeometry>(geometry,hit.instance,hit.primitive,hit.object,hit.world_to_object,hit.barycentrics);
+    let delta=point.point-world;
+    float distance=length(delta);
+    if (distance<=0.) return false;
+    let axis=delta/distance;
+    float pdf=mesh_pdf<Unspecialized>(hit,world,point.point,point.face);
+    if (pdf<=0.) return false;
+    uint material=material_record(hit.object);
+    uint flags=material_records[material].tag.z;
+    bool constant_source=(flags & REG_FLAG_CONSTANT_PROGRAM_EMISSION)!=0u;
+    bool front=dot(point.face,axis)<0.;
+    if (!material_covers_side<Unspecialized>(hit.object,front)) return false;
+    let offset_face=front ? point.face : -point.face;
+    float3 emitted=constant_source ? constant_radiance(material)*material_constant_alpha(material) : float3(1.);
+    if (!any(emitted>float3(0.))) return false;
+    uint visible=objects[hit.object].metadata.y;
+    let start=world;
+    let end=origin_offset(hit.object,point.point,offset_face,-axis);
+    float maximum=length(end-start);
+    if (maximum<=0.) return false;
+    mesh.source=selected;
+    mesh.axis=axis; mesh.origin=start; mesh.endpoint=end; mesh.ray_direction=(end-start)/maximum;
+    mesh.distance=distance; mesh.maximum=maximum; mesh.density=pdf; mesh.power=emitted; mesh.visible=visible;
+    mesh.constant_source=constant_source;
+    return true;
+}
+void publish_source(EmitterTriangle hit,float3 axis,uint3 records) {
+    uint first=0u, count=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()) reserve_queue(45u, count, first);
+    uint at=source_record(WaveReadLaneFirst(first)+queue_lane_offset());
+    path_pixels[at]=hit.instance; path_pixels[at+1u]=hit.object; path_pixels[at+2u]=hit.primitive;
+    path_pixels[at+3u]=asuint(hit.barycentrics.x); path_pixels[at+4u]=asuint(hit.barycentrics.y);
+    write_walk_vector(at+5u,axis);
+    for(uint k=0u;k<3u;++k) path_pixels[at+8u+k]=records[k];
+}
+float3 light_roulette(float3 value, inout uint rng) {
+    float threshold=path_settings.adaptive.z;
+    let importance=max(value.x,max(value.y,value.z));
+    if (threshold>0. && importance<threshold) {
+        float keep=importance/threshold;
+        if (path_random(rng)>=keep) return float3(0.);
+        return value/keep;
+    }
+    return value;
+}
+// Make one decision for the whole mesh proposal because Resolve clamps the
+// sum of its visible events. Its likelihood is applied after that clamp.
+float mesh_connection_keep(MeshProposal mesh, float3 importance) {
+    let threshold=path_settings.adaptive.z;
+    // Keep nonfinite samples on the existing visibility and diagnostic path.
+    if (!mesh.constant_source || !all(importance<threshold)) return 1.;
+    let strength=max(importance.x,max(importance.y,importance.z));
+    if (strength==0.) return 1.;
+
+    // Round up to a probability represented exactly by the sampler's bins.
+    // The floor also bounds the surviving samples' amplification.
+    let keep=max(1.,ceil(strength/threshold*4096.))*(1./4096.);
+    return mesh.roulette<keep ? keep : 0.;
+}
+uint sampled_field_record(uint slot) {
+    return field_record(path_settings.propagation.y)+14u*slot;
+}
+// Curves and fibres intersect their tessellated triangles. Procedural hits
+// instead retain the accepted world point and derive their face from the splat.
+float3 receiver_point(DielectricHit hit,out float3 face) {
+    if(hit.field) {
+        face=hit.field_hit.normal;
+        return field_varying(hit.object,hit.field_hit).world;
+    }
+    let geometry=PathGeometry(path_words,path_hit_buffers);
+    if(hit.barycentrics.x<0.) {
+        let splat=gaussian_triangle<PathGeometry>(geometry,hit.instance,hit.primitive,hit.object,
+            hit.world_to_object,hit.gaussian_point);
+        face=hit_face(splat);
+        return hit.gaussian_point;
+    }
+    let triangle=hit_triangle<PathGeometry>(geometry,hit.instance,hit.primitive,hit.object,hit.world_to_object);
+    face=hit_face(triangle);
+    return hit_point(triangle,float3(1.-hit.barycentrics.x-hit.barycentrics.y,hit.barycentrics));
+}
+// This fixed stage runs only for scenes with an emitting grid. It proposes
+// one source for all receiver lobes, before Surface evaluates their responses.
+void sample_field_source<P:IProgram>(uint3 dispatch_id) {
+    let slots=path_settings.propagation.z==40u ? PathColumn.WalkExitSlots : PathColumn.SurfaceSlots;
+    uint slot=path_pixels[column_address(slots,dispatch_id.x)];
+    restore_wavelength(slot);
+    uint width=path_image_size().x;
+    uint2 pixel=slot_pixel(slot);
+    path_camera_pixel=pixel;
+    set_material_texture_sample_count(PathShadows<Unspecialized,P>.sample_count());
+    let hit=load_hit(slot);
+    float3 face;
+    let world=receiver_point(hit,face);
+    if(dot(face,load_vector(PathColumn.DirectionX,slot))>=0.) face=-face;
+    let source=implicit_source<Unspecialized,P>(world,surface_position_error(hit.object,world),face,surface_sampler(pixel,slot_sample(slot)));
+    uint at=sampled_field_record(slot);
+    path_pixels[at]=source.found ? source.object : ~0u;
+    if(!source.found) return;
+    write_walk_vector(at+1u,source.direction);
+    write_walk_vector(at+4u,source.point);
+    write_walk_vector(at+7u,source.face);
+    write_walk_vector(at+10u,source.emitted);
+    path_pixels[at+13u]=asuint(source.pdf);
+}
+void publish_first_outputs(uint slot,float3 direction,float lobe_sample) {
+    if (!catcher_pass() && first_outputs_requested() && camera_segment(slot) && path_pixels[column_address(PathColumn.FirstAccepted,slot)]==0u) {
+        path_pixels[column_address(PathColumn.FirstAccepted,slot)]=1u;
+        store_vector(PathColumn.OutputDirX,slot,direction);
+        path_pixels[column_address(PathColumn.OutputLobe,slot)]=asuint(lobe_sample);
+        append_boundary(57u,PathColumn.OutputSlots,slot);
+    }
+}
+[[vk::binding(30,0)]] RWStructuredBuffer<SampledClosure> lit_closures : register(u20);
+PathSampler surface_sampler(uint2 pixel,uint index_in_exposure) {
+    uint seed = path_settings.sampling.y;
+    if ((path_settings.sampling.z & 4u) != 0u) seed ^= pixel_hash(asuint(frame.scene.x));
+    var sampler = path_sampler(pixel,index_in_exposure,uint(frame.temporal.y),seed);
+    sampler.vertex = path_settings.matte.w;
+    return sampler;
+}
+// Thickness and random walks are mutually exclusive. Store the two geometric
+// distances in the existing subsurface arena until Surface consumes them.
+void measure_slab(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.SurfaceSlots,dispatch_id.x)];
+    let hit=load_hit(slot);
+    let at=walk_record(slot);
+    if (hit.field || hit.barycentrics.x<0.) {
+        // A Gaussian has no triangle slab or outward face crossing.
+        path_pixels[at]=asuint(-1.);
+        return;
+    }
+    let triangle=hit_triangle<PathGeometry>(PathGeometry(path_words,path_hit_buffers),hit.instance,hit.primitive,hit.object,hit.world_to_object);
+    let world=triangle_varying(triangle,hit.primitive,hit.barycentrics).world;
+    let face=hit_face(triangle);
+    let direction=load_vector(PathColumn.DirectionX,slot);
+    let inward=dot(face,direction)<0. ? -face : face;
+    let thickness=subsurface_exit(path_scene,hit.object,world,inward);
+    float chord=-1.;
+    float3 light_axis=float3(0.);
+    if (thickness>=0. && path_light_nodes[0].links.w>0u) {
+        let u=path_light(surface_sampler(slot_pixel(slot),slot_sample(slot)));
+        float probability;
+        let light=pick_light(u.zw,world,probability);
+        // Preserve the proposal that owns this chord, including a front-side miss.
+        path_pixels[at+12u]=light;
+        path_pixels[at+13u]=asuint(probability);
+        let visible=lights[light].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
+        if (probability>0. && (visible&REG_RAY_DIFFUSE)!=0u) {
+            float distance;
+            let axis=emitter_direction(light_values<Unspecialized>(light),world,u.xy,distance);
+            if (dot(inward,axis)>0.) {
+                let exit_distance=subsurface_exit(path_scene,hit.object,world,axis);
+                if (exit_distance>=0. && exit_distance<distance) {
+                    chord=exit_distance;
+                    light_axis=axis;
+                    write_walk_vector(walk_record(slot)+9u,origin_offset(hit.object,world+axis*chord,axis,axis));
+                }
+            }
+        }
+    }
+    path_pixels[at]=asuint(thickness);
+    path_pixels[at+1u]=asuint(chord);
+    write_walk_vector(at+2u,light_axis);
+}
+void measure_surface_optics(uint3 dispatch_id) {
+    if(!arrival_sensor()) return;
+    let slots=path_settings.propagation.z==45u ? PathColumn.WalkExitSlots : PathColumn.SurfaceSlots;
+    uint slot=path_pixels[column_address(slots,dispatch_id.x)];
+    bool exit_surface=path_settings.propagation.z==45u;
+    if(!exit_surface) {
+        path_pixels[camera_word(slot,CameraPlane.EmissionBounce)]=0u;
+        if(tracks_optics() && path_pixels[column_address(PathColumn.Interface,slot)]!=0u) return;
+    }
+    let hit=load_hit(slot);
+    float3 face;
+    let world=receiver_point(hit,face);
+    if(exit_surface) store_camera_vector(slot,CameraPlane.PhysicalOrigin,world);
+    else advance_optics(slot,world,1.);
+}
+// Keep slab transport off the ordinary Surface register path.
+[noinline]
+float3 apply_measured_slab(uint slot, bool exit_surface, Closure c, Closure original, float3 geometric, float3 view, out bool measured_lamp) {
+    let at=walk_record(slot);
+    let thickness=asfloat(path_pixels[at]);
+    var exit_distance=-1.;
+    measured_lamp=!exit_surface && thickness>=0. && thickness_active(c);
+    if (measured_lamp) {
+        c.subsurface_color=subsurface_slab(c,thickness).reflection;
+        exit_distance=asfloat(path_pixels[at+1u]);
+        if (exit_distance>=0.) {
+            let axis=walk_vector(at+2u);
+            let coat=c.coat_weight>0. ? c.coat_weight*coat_directional_albedo<Unspecialized>(c,view) : 0.;
+            let layer=layers<Unspecialized>(c,view,coat);
+            let response=subsurface_transmission(original,geometric,view,axis,thickness)
+                *(-dot(geometric,axis)/REG_PI)*layer.throughput*layer.crossing;
+            write_walk_vector(at+6u,response);
+        }
+    }
+    path_pixels[at+5u]=asuint(exit_distance);
+    return c.subsurface_color;
+}
+float emitter_hit_mis(uint slot,DielectricHit hit,float3 world,float3 face) {
+    // A negative PDF marks a fibre continuation. Hair proposes triangles
+    // and the environment, so a field hit has no competing light proposal.
+    let signed_pdf=asfloat(path_pixels[column_address(PathColumn.PreviousPdf,slot)]);
+    let pdf=hit.field ? max(signed_pdf,0.) : abs(signed_pdf);
+    return pdf>0. ? mis_power(pdf,has_authored_flight ? 1./(4.*REG_PI) : mesh_pdf<Unspecialized>(hit,load_vector(PathColumn.LastWorldX,slot),world,face)) : 1.;
+}
+
+// Opaque, single-lobe endpoints only emit. They need neither material sorting
+// nor a BSDF sample, and use the same hit and emission definitions as Surface.
+void shade_opaque_endpoint<P:IProgram>(uint3 dispatch_id) {
+    let slot=path_pixels[column_address(PathColumn.CameraBoundarySlots,dispatch_id.x)];
+    path_camera_pixel=slot_pixel(slot);
+    set_material_texture_sample_count(PathShadows<Unspecialized,P>.sample_count());
+    let hit=load_hit(slot);
+    let direction=load_vector(PathColumn.DirectionX,slot);
+    let h=path_hit<Unspecialized,P>(hit,direction,0.,0u);
+    if(material_covers_side<Unspecialized>(h.v,h.entering) && !h.s.discarded) {
+        let c=h.s.closure;
+        let emitted=surface_emission(c,layers<Unspecialized>(c,h.s.view))*h.s.weight;
+        let mis=emitter_hit_mis(slot,hit,h.v.world,h.face);
+        let limit=emitter_hit_limit(path_progress(slot) & 255u,contribution_limits(slot));
+        uint dropped=0u;
+        let value=load_vector(PathColumn.ThroughputR,slot)*emitted*mis;
+        store_vector(PathColumn.RadianceR,slot,load_vector(PathColumn.RadianceR,slot)+clamp_sample(value,limit,dropped));
+        record_light_drops(slot,dropped);
+    }
+    publish_first_outputs(slot,direction,0.);
+    enqueue(PathQueue.Finish,PathColumn.FinishSlots,slot);
+}
+
+uint group_surface_events(uint slot,uint first_term,inout float3 diffuse_value,float3 other_value,
+                          uint other_event,out uint extra) {
+    uint events=uint(any(diffuse_value!=0.)) | (uint(any(other_value!=0.))<<other_event);
+    extra=0u;
+    if((path_settings.sampling.z&32u)!=0u && events>1u && (events&1u)!=0u) {
+        let total=diffuse_value+other_value;
+        if((path_settings.sampling.z&64u)!=0u) {
+            uint term=first_term+other_event;
+            save_term(result_id(slot,term),other_value/select(total!=0.,total,float3(1.)));
+            extra=term<<16u;
+        }
+        diffuse_value=total;
+        events=1u;
+    }
+    return events;
+}
+
+// Evaluate each eligible event with a constant mask before publishing its direction.
+uint surface_environment(uint slot, HitSurface h, float3 error, Closure c, float3 view,
+                         float3 geometric, TransportPreparation prepared, PathSampler sampler,
+                         uint groups, uint continuation, uint event_count) {
+    let visible=frame.environment_links.x;
+    if (!light_receives(visible,frame.environment_links.y,groups)) return 0u;
+    float density;
+    let axis=environment_direction(path_environment(sampler),density);
+    if (density<=0.) return 0u;
+    uint terms=0u;
+    float3 diffuse_value=0.,other_value=0.;
+    uint other_event=1u;
+    bool sampled=false;
+    float3 radiance=float3(0.);
+    [ForceUnroll] for (uint k=0u;k<REG_PATH_EVENT_TERMS;++k) {
+        uint event=k==0u ? REG_RAY_DIFFUSE : (k==1u ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION);
+        if (k>=event_count || (visible&event)==0u ||
+            !path_event_hemisphere(c,event,axis,geometric,prepared.smooth_normal)) continue;
+        let response=transport_eval_mask(c,view,axis,event,prepared);
+        if (!any(response!=float3(0.))) continue;
+        float competing=(continuation&event)!=0u ? transport_pdf_mask(c,view,axis,event,prepared) : 0.;
+        if (!sampled) {
+            radiance=path_environment(axis,event,groups);
+            sampled=true;
+        }
+        let value=radiance*response*mis_power(density,competing)/density;
+        if(k==0u) diffuse_value=value;
+        else { other_value=value; other_event=k; }
+    }
+    uint extra;
+    uint events=group_surface_events(slot,REG_PATH_ENVIRONMENT_BASE,diffuse_value,other_value,other_event,extra);
+    while(events!=0u) {
+        uint k=uint(firstbitlow(events));
+        events&=events-1u;
+        uint event=(k==0u ? REG_RAY_DIFFUSE : (k==1u ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION))|extra;
+        terms|=proposal(slot,REG_PATH_ENVIRONMENT_BASE+k,h,error,axis,REG_FP32_MAX,event,~0u,k==0u ? diffuse_value : other_value,true);
+    }
+    return terms;
+}
+
+// Each catcher pixel has one exposure in flight. The published ratio is
+// reconstructed from its accumulated sums at the end of every exposure.
+uint foreground_word(uint2 pixel,uint channel) {
+    let size=path_image_size();
+    return (path_settings.matte.x+channel)*size.x*size.y+pixel.y*size.x+pixel.x;
+}
+float3 catcher_foreground(uint2 pixel) {
+    return asfloat(uint3(film_pixels[foreground_word(pixel,0u)],film_pixels[foreground_word(pixel,1u)],film_pixels[foreground_word(pixel,2u)]));
+}
+void store_catcher_foreground(uint2 pixel,float3 value) {
+    for(uint c=0u;c<3u;++c) film_pixels[foreground_word(pixel,c)]=asuint(value[c]);
+}
+
+bool rejected_cutout(Closure c,PathSampler sampler) {
+    return c.geometry_opacity<1. && path_opacity(sampler)>=c.geometry_opacity;
+}
+BsdfSample sample_surface_event(Closure c,float3 view,float3 random,float3 normal,float3 geometric,out TransportPreparation prepared) {
+    let face=dot(normal,view)>0. ? normal : geometric;
+    prepared=transport_prepare<Unspecialized>(c,view,true,normal,face);
+    return transport_sample(c,view,random,prepared);
+}
+bool survive_surface_scatter(uint slot,uint bounce,float3 normal,float3 direction,PathSampler sampler,inout float3 weight) {
+    // The outgoing weight is the incoming weight of the next vertex. Decide
+    // before launching its ray. Null events bypass this function.
+    bool early=early_surface_gate();
+    if(bounce+uint(early)<REG_PATH_ROULETTE_START) return true;
+    let segment=outgoing_segment(slot,normal,direction,0.);
+    let ior=segment.medium().ior;
+    let camera_ior=tracks_optics() ? asfloat(path_pixels[column_address(PathColumn.CameraIor,slot)]) : 1.;
+    let keep=path_survival(weight,ior/camera_ior);
+    if(early) sampler.vertex=bounce;
+    if(path_roulette(sampler)>keep) return false;
+    if(early) {
+        let word=survival_word(slot);
+        path_pixels[word]=asuint(asfloat(path_pixels[word])/keep);
+    }
+    weight/=keep;
+    return true;
+}
+RayDesc transparent_ray(HitSurface h,float3 geometric,float3 direction,float distance,float maximum,bool straight) {
+    let world=h.v.world;
+    let error=surface_position_error(h.v.object,world);
+    RayDesc ray;
+    ray.Origin=straight ? path_origin(h,world,error,direction) : surface_ray_origin(world,error,geometric,direction);
+    ray.Direction=direction;
+    ray.TMin=0.;
+    ray.TMax=max(0.,maximum-distance-dot(ray.Origin-world,direction));
+    return ray;
+}
+// Evaluate the sampled surface once and decide whether it supplies camera outputs.
+bool accepts_sampled_endpoint(Closure c,float incident_ior,float3 view,float3 random,float3 normal,float3 geometric,
+    float3 throughput,out BsdfSample sample,out TransportPreparation prepared,out float3 next) {
+    sample=sample_surface_event(c,view,random,normal,geometric,prepared);
+    next=throughput*sample.weight;
+    return !transport_null_event(c,incident_ior,sample);
+}
+bool null_continues(float3 throughput,uint transparent) {
+    return transparent<path_settings.limits.z && all(isfinite(throughput)) && any(throughput>float3(0.));
+}
+void shade_opaque<P:IProgram>(uint3 dispatch_id) {
+    bool resumed_lit=path_settings.propagation.z==30u;
+    bool exit_surface=path_settings.propagation.z==19u;
+    let slots=path_settings.propagation.z==19u ? PathColumn.WalkExitSlots : PathColumn.SurfaceSlots;
+    uint slot=path_pixels[column_address(slots,dispatch_id.x)];
+    restore_wavelength(slot);
+
+    uint width = path_image_size().x;
+    uint2 pixel = slot_pixel(slot);
+    path_camera_pixel = pixel;
+    if (path_settings.pool.y>1u) path_environment_plane = sample_plane(slot);
+    set_material_texture_sample_count(PathShadows<Unspecialized,P>.sample_count());
+    let hit=load_hit(slot);
+    float3 geometric; bool entering; float weight; HitSurface h;
+    var direction = load_vector(PathColumn.DirectionX,slot);
+    var view = -direction;
+    // A spatial exit reconstructs the outward normal from the first lobe.
+    // A local walk keeps the lobe chosen at this same entry point.
+    float lobe_sample=exit_surface && path_pixels[column_address(PathColumn.WalkExitOrBlendLimit,slot)]==0u ? 0. :
+        path_scatter(surface_sampler(pixel,slot_sample(slot))).w;
+    let rgb = path_closure<Unspecialized,P,true>(hit,direction,lobe_sample,0u,geometric,entering,weight,h);
+    uint index_in_exposure=slot_sample(slot);
+    var sampler=surface_sampler(pixel,index_in_exposure);
+    uint bounce=path_progress(slot);
+    uint rng=path_pixels[column_address(PathColumn.Rng,slot)];
+    let sampled=resumed_lit ? lit_closures[slot] : prepare_for_wavelength(rgb);
+    if(resumed_lit) {
+        h.s.closure=sampled.value;
+        weight=1.;
+    }
+    var c=final_path_closure<Unspecialized>(sampled.value);
+#ifdef VORK_NO_FILM
+    c.thin_film_weight=0.;
+#endif
+    uint index=tracks_optics() ? path_pixels[column_address(PathColumn.Interface,slot)] : 0u;
+    let at=index!=0u ? interface_at(index) : 0u;
+    let incident=OutgoingSegment(at,0.).medium();
+    let incident_ior=incident.ior;
+    let solid=index!=0u && path_pixels[at+13u]!=0u;
+    let transmitted_ior=solid ? read_segment(at+6u).ior : dielectric_material_ior(c,incident,vork_path_wavelength);
+    c=dielectric_interface(c,incident_ior,solid ? asfloat(path_pixels[at+12u]) : c.specular_ior,transmitted_ior/incident_ior);
+    let world = h.v.world;
+    let error = surface_position_error(hit.object,world);
+    uint published=bounce==0u ? 0x80000000u : 0u;
+    path_pixels[column_address(PathColumn.ConnectionMask,slot)]=published;
+    if (!resumed_lit && !exit_surface && rejected_cutout(c,sampler)) {
+        store_vector(PathColumn.TermR,slot,float3(0.));
+        uint transparent=path_pixels[column_address(PathColumn.TransparentCount,slot)];
+        if (transparent>=path_settings.limits.z) { route_after_surface(slot,false,false); return; }
+        path_pixels[column_address(PathColumn.TransparentCount,slot)]=transparent+1u;
+        if(has_media() && has_catcher_film() && !catcher_pass() && camera_segment(slot) &&
+            (objects[hit.object].metadata.y&REG_OBJECT_CATCHER)==0u)
+            path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_camera_null;
+        if (!c.geometry_thin_walled && c.transmission_weight>0.) clear_fibre_pdf(slot);
+        let ray=transparent_ray(h,geometric,direction,hit.t,asfloat(path_pixels[column_address(PathColumn.Maximum,slot)]),false);
+        store_vector(PathColumn.OriginX,slot,ray.Origin);
+        path_pixels[column_address(PathColumn.Maximum,slot)]=asuint(ray.TMax);
+        route_after_surface(slot,true,false); return;
+    }
+    if (!exit_surface && (path_settings.sampling.w&8u)!=0u &&
+        (objects[hit.object].metadata.y&REG_OBJECT_HOLDOUT)!=0u) {
+        if(!catcher_pass() && camera_segment(slot)) path_pixels[column_address(PathColumn.FilmFlags,slot)]|=1u<<uint(FilmBit.Holdout);
+        publish_first_outputs(slot,direction,lobe_sample);
+        store_vector(PathColumn.TermR,slot,float3(0.));
+        route_after_surface(slot,false,false);
+        return;
+    }
+    let camera_receiver=has_media() && has_catcher_film() && !resumed_lit && !exit_surface &&
+        camera_segment(slot) &&
+        (objects[hit.object].metadata.y&(REG_OBJECT_CATCHER|REG_OBJECT_HOLDOUT))==REG_OBJECT_CATCHER;
+    float3 prefix=0.;
+    if(camera_receiver) {
+        if(!catcher_pass() && frame.flags.z>0.) {
+            float3 transmitted;
+            for(uint k=0u;k<3u;++k) transmitted[k]=asfloat(path_pixels[medium_word_at(MediumColumn.EnvironmentWeight+k,slot)]);
+            path_pixels[column_address(PathColumn.ForegroundCoverage,slot)]=asuint(1.-dot(transmitted,float3(1./3.)));
+        }
+        prefix=load_vector(PathColumn.RadianceR,slot);
+        if(!catcher_pass()) store_catcher_foreground(pixel,prefix);
+        store_vector(PathColumn.RadianceR,slot,float3(0.));
+        path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_receiver_segment;
+    }
+    uint groups = objects[hit.object].metadata.x;
+    let incoming = load_vector(PathColumn.ThroughputR,slot);
+    var throughput = exit_surface ? incoming : incoming * weight;
+
+
+    uint dropped = 0u;
+    let limits=contribution_limits(slot);
+    let limit=bounce==0u ? limits.x : limits.y;
+    float connection_limit=limit;
+    if (!exit_surface && !resumed_lit && h.s.lobes>1u && h.s.picked_leaf>=0 && h.s.picked_weight>0. && limit>0.)
+        connection_limit=limit*h.s.weight/h.s.picked_weight; // compensated / physical = 1/p
+    path_pixels[column_address(PathColumn.WalkExitOrBlendLimit,slot)]=asuint(connection_limit);
+    float3 emitted=float3(0.);
+    uint material=material_record(hit.object);
+    uint flags=material_records[material].tag.z;
+    if (!resumed_lit && !exit_surface && (flags & REG_FLAG_DARK_SOURCE)==0u && material_covers_side<Unspecialized>(h.v,h.entering)) {
+        uint tag=material_records[material_record(hit.object)].tag.x;
+        float4 emission;
+        if ((flags & REG_FLAG_CONSTANT_PROGRAM_EMISSION)!=0u) emitted=constant_radiance(material);
+#ifdef VORK_PROGRAM_TRACE
+        else if(hit.field || (hit.barycentrics.x<0. && h.s.lobes>1u))
+            emitted=path_spectrum(hit_radiance<Unspecialized,P>(h),true);
+#endif
+        // Reuse the closure at the original shading point for single-lobe meshes.
+        // Procedural fields use the indexed-lobe emission callable.
+        else if (!hit.field && h.s.lobes<=1u) {
+            if(!h.s.discarded && !h.s.is_hair)
+                emitted=path_spectrum(surface_emission(h.s.closure,layers<Unspecialized>(h.s.closure,h.s.view))*h.s.weight,true);
+        } else if (P.mesh_request(tag,hit.field ? ~0u : h.k.triangle_id.x,
+                hit.field ? field_record(slot) : hit.primitive,hit.object,
+                hit.barycentrics.x<0. ? h.v.rest : float3(hit.barycentrics,0.),direction,
+                float2(2.)/float2(path_image_size()),(float3x3)hit.world_to_object,true,emission))
+            emitted=path_spectrum(emission.xyz,true);
+        else emitted=path_spectrum(emitter_mesh_radiance<Unspecialized,NoPrograms>(h),true);
+    }
+    if(any(emitted!=float3(0.))) {
+        let mis=emitter_hit_mis(slot,hit,world,geometric);
+        let contribution=incoming*emitted*mis;
+        if (arrival_sensor()) {
+            store_camera_vector(slot,CameraPlane.Emission,contribution);
+            store_camera_value(slot,CameraPlane.EmissionLength,camera_value(slot,CameraPlane.OpticalLength));
+            path_pixels[camera_word(slot,CameraPlane.EmissionBounce)]=1u+bounce;
+        } else {
+            let response=spectral_camera() ? spectral_factors(4u) : float3(1.);
+            store_vector(PathColumn.RadianceR,slot,load_vector(PathColumn.RadianceR,slot)+clamp_sample(contribution*response,emitter_hit_limit(bounce,contribution_limits(slot)),dropped));
+        }
+    }
+    record_light_drops(slot,dropped);
+    // Opacity and emission are resolved. A closure proved unable to scatter
+    // has no light connections or continuation, irrespective of its inputs.
+    if (!exit_surface && (flags&REG_FLAG_NO_SURFACE_SCATTER)!=0u) {
+        store_vector(PathColumn.TermR,slot,throughput);
+        publish_first_outputs(slot,direction,lobe_sample);
+        route_after_surface(slot,false,false);
+        return;
+    }
+    if (!resumed_lit && !exit_surface && (flags&REG_FLAG_LIT_HOOK)!=0u) {
+        publish_first_outputs(slot,direction,lobe_sample);
+        // Keep the incoming ray until the hook consumes the shadow answers.
+        // Its direct terms belong to the receiver, not the accumulated picture.
+        store_vector(PathColumn.TermR,slot,float3(0.));
+        if(arrival_sensor()) path_pixels[column_address(PathColumn.FilmFlags,slot)]|=1u<<uint(FilmBit.PendingLitArrival);
+        append_boundary(48u,PathColumn.BoundarySlots,slot);
+        return;
+    }
+    if (!exit_surface && h.s.is_hair) {
+        store_vector(PathColumn.TermR,slot,throughput);
+        publish_first_outputs(slot,direction,lobe_sample);
+        RgbFibre rgb={h.s.hair0,h.s.hair1};
+        queue_hair(slot,h,prepare_for_wavelength(rgb));
+        return;
+    }
+    if (exit_surface) {
+        let exit_normal=h.s.closure.geometry_normal;
+        c=Closure();c.base_color=float3(1.);c.base_weight=1.;c.specular_weight=0.;
+        c.specular_ior=1.;c.specular_color=float3(1.);c.specular_roughness=.5;c.geometry_opacity=1.;c.coat_ior=1.5;
+        c.geometry_normal=exit_normal;c.geometry_coat_normal=exit_normal;
+        c.subsurface_weight=0.;c.transmission_weight=0.;c.fuzz_weight=0.;c.coat_weight=0.;
+        h.s.closure=c;h.s.is_hair=false;direction=-geometric;view=geometric;
+    } else
+        if ((asuint(path_settings.adaptive.w)&2u)!=0u && entering && c.base_weight>0. && thickness_active(c) && !h.s.is_hair) {
+            let amount=c.base_weight*c.subsurface_weight*(1.-c.base_metalness)*(1.-c.transmission_weight);
+            let reflection=lerp(fresnel(max(dot(c.geometry_normal,-direction),0.),dielectric_ior(c))
+                *max(dot(c.specular_color,REG_LUMINANCE),0.),c.specular_weight,c.base_metalness);
+            let coat=c.coat_weight*fresnel(max(dot(c.geometry_coat_normal,-direction),0.),c.coat_ior);
+            let local=c.base_weight*dot(c.base_color,REG_LUMINANCE)*(1.-c.subsurface_weight)*(1.-c.base_metalness)*(1.-c.transmission_weight)
+                +reflection+coat+c.fuzz_weight+c.transmission_weight;
+            let probability=amount/(amount+local);
+            if (probability==1. || path_subsurface_entry(sampler)<probability) {
+                let layer=layers<Unspecialized>(c,-direction);
+                let reflected=c.specular_color*dielectric_albedo(max(dot(c.geometry_normal,-direction),0.),c.specular_roughness,dielectric_ior(c));
+                let entry_weight=amount*layer.scale*layer.throughput*(float3(1.)-reflected)/probability;
+                store_vector(PathColumn.TermR,slot,float3(0.));
+                store_vector(PathColumn.ThroughputR,slot,throughput*entry_weight);
+                publish_first_outputs(slot,direction,lobe_sample);
+                if (arrival_sensor()) store_camera_value(slot,CameraPlane.PhysicalOrigin,
+                    transmitted_ior);
+                queue_walk(slot,world,geometric,c,transmitted_ior/incident_ior);
+                return;
+            }
+            throughput/=1.-probability;
+            c.subsurface_color=float3(0.);
+        }
+    bool measured_lamp=false;
+    if ((frame.integrator.w&REG_INTEGRATOR_SUBSURFACE_THICKNESS)!=0u)
+        c.subsurface_color=apply_measured_slab(slot,exit_surface,c,h.s.closure,geometric,view,measured_lamp);
+    TransportPreparation prepared;
+    BsdfSample sample; float3 next;
+    let null_event=!accepts_sampled_endpoint(c,incident_ior,view,path_scatter(sampler).xyz,h.s.geometric,geometric,throughput,sample,prepared,next);
+    store_vector(PathColumn.TermR,slot,throughput);
+    uint diffuse = path_pixels[column_address(PathColumn.DiffuseCount,slot)];
+    uint glossy = path_pixels[column_address(PathColumn.GlossyCount,slot)];
+    uint transmission = path_pixels[column_address(PathColumn.TransmissionCount,slot)];
+    uint mask = continuation_mask(bounce,diffuse,glossy,transmission);
+    // A pure null sheet has no finite-direction BSDF. Preserve the analytic
+    // light pick and its roulette RNG step, which belong to this path.
+    bool only_null=null_event && c.geometry_thin_walled && dielectric_ior(c)==1. && c.specular_roughness==0.
+        && c.base_weight==0. && c.base_metalness==0. && c.specular_weight==0.
+        && c.coat_weight==0. && c.fuzz_weight==0. && c.subsurface_weight==0. && c.thin_film_weight==0.;
+    // Sample each enabled family once. The receiver evaluates the same event
+    // response for each selected direction, independent of the source family.
+    bool guided=resumed_lit || exit_surface || (flags&REG_FLAG_LIT_HOOK)==0u;
+    uint families=(path_light_nodes[0].links.w>0u ? 1u : 0u)
+        | (path_words[mesh_emitters()]>0u ? 4u : 0u) | (path_settings.implicit.w>0u ? 8u : 0u);
+    // Slab transmission is diffuse. Only a transmitting dielectric can
+    // contribute the third (BTDF) event in the ordinary light response.
+    uint event_count=c.transmission_weight>0. && c.base_metalness<1. ? REG_PATH_EVENT_TERMS : 2u;
+    let propagated=has_authored_flight;
+    if(propagated) families=(families&1u)|2u;
+    if (only_null) families &= 1u;
+    while (families!=0u) {
+        uint family=uint(firstbitlow(families));
+        families &= families-1u;
+        MeshProposal mesh={};
+        float3 axis,power=float3(1.);
+        uint visible=~0u,casters=~0u,light_index=0u;
+        float density,distance=REG_FP32_MAX,probability=1.;
+        bool shadowed=true;
+        if (family==0u) {
+            let u=path_light(sampler);
+            if (measured_lamp) {
+                path_pixels[column_address(PathColumn.LampLikelihood,slot)]=asuint(1.);
+                let at=walk_record(slot);
+                light_index=path_pixels[at+12u];
+                probability=asfloat(path_pixels[at+13u]);
+            } else light_index=receiver_lamp(slot,u.zw,world,guided,probability);
+            visible=lights[light_index].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
+            if(probability<=0. || !light_receives(visible,lights[light_index].shadow_offsets[REG_LIGHT_LINK_WORD],groups)) continue;
+            let source=emitter_sample_li<Unspecialized>(light_values<Unspecialized>(light_index),light_index,world,u.xy,index_in_exposure);
+            if(propagated && !source.delta) {
+                let light=light_values<Unspecialized>(light_index);
+                if(!null_event && any(sample.weight>float3(0.)) && (visible&sample.event)!=0u &&
+                    path_event_hemisphere(c,sample.event,sample.direction,geometric,h.s.geometric)) {
+                    let mis=sample.pdf>0. ? mis_power(sample.pdf,segment_light_pdf<Unspecialized>(light,world,sample.direction)) : 1.;
+                    published|=queue_light_flight(slot,REG_PATH_ANALYTIC_CONTINUATION_TERM,h,error,sample.direction,flight_light,light_index,sample.weight*(mis/probability));
+                }
+                float launch_pdf;
+                let launch=segment_light_direction<Unspecialized>(light,world,source.direction,source.pdf,rng,launch_pdf);
+                if(launch_pdf>0.) {
+                    let response=analytic_mis_response(c,view,launch,geometric,visible,launch_pdf,prepared);
+                    published|=queue_light_flight(slot,REG_PATH_ANALYTIC_SOURCE_TERM,h,error,launch,flight_light,light_index,response/(probability*launch_pdf));
+                }
+                continue;
+            }
+            axis=source.direction;distance=source.distance;density=source.pdf;
+            power=path_spectrum(source.delta ? source.radiance : (density>0. ? source.radiance/density : float3(0.)),true);
+            let flags=lights[light_index].shadow_offsets[REG_LIGHT_RAY_WORD];
+            casters=(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u ? ~0u : lights[light_index].shadow_offsets[REG_LIGHT_RAY_LINK_WORD];
+            shadowed=(flags&REG_LIGHT_RAY_SHADOWED)!=0u;
+        } else if (family==1u) {
+            axis=segment_direction(path_environment(sampler));
+            density=1./(4.*REG_PI);
+        } else if (family==3u) {
+            uint at=sampled_field_record(slot);
+            uint object=path_pixels[at];
+            if(object==~0u) continue;
+            axis=walk_vector(at+1u);
+            power=walk_vector(at+10u);
+            density=asfloat(path_pixels[at+13u]);
+            visible=objects[object].metadata.y;
+            mesh.origin=path_surface_origin(world,error,geometric,h.s.geometric,h.k.shadow_offset,axis);
+            mesh.endpoint=walk_vector(at+4u);
+            mesh.distance=length(mesh.endpoint-world);
+            let delta=origin_offset(object,mesh.endpoint,walk_vector(at+7u),-axis)-mesh.origin;
+            mesh.maximum=length(delta);
+            if(mesh.maximum<=0.) continue;
+            mesh.ray_direction=delta/mesh.maximum;
+        } else {
+            if(!prepare_mesh_proposal(world,sampler,mesh,guided)) continue;
+            let end=mesh.endpoint;
+            mesh.origin=path_surface_origin(world,error,geometric,h.s.geometric,h.k.shadow_offset,mesh.axis);
+            let ray=end-mesh.origin;
+            mesh.maximum=length(ray);
+            if(mesh.maximum<=0.) continue;
+            mesh.ray_direction=ray/mesh.maximum;
+            axis=mesh.axis; density=mesh.density; visible=mesh.visible; power=mesh.power;
+        }
+        let segment=outgoing_segment(slot,h.s.geometric,axis,mesh.distance);
+        if(arrival_sensor() && family>=2u) {
+            store_camera_value(slot,family==2u ? CameraPlane.MeshLength : CameraPlane.FieldLength,
+                segment.arrival_length(camera_value(slot,CameraPlane.OpticalLength)));
+        }
+        float3 analytic=float3(0.);
+        uint3 records=uint3(0u);
+        float3 diffuse_value=0.,other_value=0.;
+        uint other_event=1u;
+        if(!only_null)
+        for(uint k=0u;k<event_count;++k) {
+            uint event=k==0u ? REG_RAY_DIFFUSE : (k==1u ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION);
+            if((visible&event)==0u) continue;
+            if(propagated && family==1u) {
+                if(!segment_event_hemisphere(c,event,axis,geometric)) continue;
+            } else if(!path_event_hemisphere(c,event,axis,geometric,prepared.smooth_normal)) continue;
+            let response=transport_eval_mask(c,view,axis,event,prepared);
+            if(!any(response!=float3(0.))) continue;
+            float p=(family==0u || (mask&event)!=0u) && density>0. ? transport_pdf_mask(c,view,axis,event,prepared) : 0.;
+            float mis=density>0. ? mis_power(density,p) : 1.;
+            if(family==0u) analytic+=response*mis;
+            else if(family==1u && propagated) published|=queue_light_flight(slot,REG_PATH_ENVIRONMENT_BASE+k,h,error,axis,flight_emission|event,groups,response*mis/density);
+            else {
+                if(!any(response>float3(0.))) continue;
+                let value=power*response*mis/density;
+                if(k==0u) diffuse_value=value;
+                // Reflection and transmission occupy opposite smooth hemispheres.
+                else { other_value=value; other_event=k; }
+            }
+        }
+        if(family>=2u) {
+            if (family==2u) {
+                let keep=mesh_connection_keep(mesh,abs(diffuse_value)+abs(other_value));
+                if (keep==0.) continue;
+                path_pixels[column_address(PathColumn.MeshLikelihood,slot)]=asuint(mesh.likelihood/keep);
+            }
+            uint first_term=family==2u ? REG_PATH_MESH_BASE : REG_PATH_FIELD_BASE;
+            uint extra;
+            uint events=group_surface_events(slot,first_term,diffuse_value,other_value,other_event,extra);
+            while(events!=0u) {
+                uint k=uint(firstbitlow(events));
+                events&=events-1u;
+                uint event=(k==0u ? REG_RAY_DIFFUSE : (k==1u ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION))|extra;
+                let value=k==0u ? diffuse_value : other_value;
+                uint term=first_term+k;
+                OpaqueConnection connection={mesh.origin,mesh.ray_direction,mesh.maximum,event,~0u,value,segment};
+                published|=1u<<term;
+                records[k]=queue_connection(slot,term,connection);
+            }
+        }
+        if(family==0u) {
+            float exit_distance=-1.;
+            if ((frame.integrator.w&REG_INTEGRATOR_SUBSURFACE_THICKNESS)!=0u) {
+                let at=walk_record(slot);
+                exit_distance=asfloat(path_pixels[at+5u]);
+                if (exit_distance>=0.) analytic+=walk_vector(at+6u);
+            }
+            published|=proposal(slot,REG_PATH_ANALYTIC_SOURCE_TERM,h,error,axis,distance,REG_RAY_SHADOW,casters,light_roulette(analytic*power/probability,rng),shadowed,exit_distance>=0.);
+            if(!propagated && !null_event && (visible&sample.event)!=0u && path_event_hemisphere(c,sample.event,sample.direction,geometric,h.s.geometric)) {
+                let end=emitter_eval_li<Unspecialized>(light_values<Unspecialized>(light_index),world,sample.direction);
+                if(end.pdf>0.) {
+                    float w=sample.pdf>0. ? mis_power(sample.pdf,end.pdf) : 1.;
+                    published|=proposal(slot,REG_PATH_ANALYTIC_CONTINUATION_TERM,h,error,sample.direction,end.distance,REG_RAY_SHADOW,casters,light_roulette(sample.weight*path_spectrum(end.radiance,true)*w/probability,rng),shadowed);
+                }
+            }
+        } else if(family==2u && !mesh.constant_source && any(records!=uint3(0u))) publish_source(mesh.source,axis,records);
+    }
+    if (!propagated && !only_null && environment_strategy())
+        published|=surface_environment(slot,h,error,c,view,geometric,prepared,sampler,groups,mask,event_count);
+    path_pixels[column_address(PathColumn.Rng,slot)]=rng;
+    path_pixels[column_address(PathColumn.ConnectionMask,slot)]=published;
+    if(!all(isfinite(sample.weight)) || !all(isfinite(sample.direction)) || !isfinite(sample.pdf)) {
+        invalidate_continuation(slot); return;
+    }
+    bool crossed=sample.event==REG_RAY_TRANSMISSION &&
+        (null_event||path_event_hemisphere(c,sample.event,sample.direction,geometric,h.s.geometric));
+    if (null_event) {
+        // Null transmission continues through this surface without publishing it.
+        if(has_media() && has_catcher_film() && camera_segment(slot) &&
+            (objects[hit.object].metadata.y&REG_OBJECT_CATCHER)==0u) {
+            if(catcher_pass()) next=incoming; // Replay the cut in the ray without the CG sheet's attenuation.
+            else path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_camera_null;
+        }
+        if(camera_receiver) {
+            store_vector(PathColumn.RadianceR,slot,prefix+load_vector(PathColumn.RadianceR,slot));
+            path_pixels[column_address(PathColumn.FilmFlags,slot)]&=~film_receiver_segment;
+        }
+        clear_fibre_pdf(slot);
+        uint transparent=path_pixels[column_address(PathColumn.TransparentCount,slot)];
+        if(transparent<path_settings.limits.z && !all(isfinite(next))) { invalidate_continuation(slot); return; }
+        bool live=null_continues(next,transparent);
+        path_pixels[column_address(PathColumn.TransparentCount,slot)]=transparent+1u;
+        store_vector(PathColumn.ThroughputR,slot,next);
+        let ray=transparent_ray(h,geometric,direction,hit.t,asfloat(path_pixels[column_address(PathColumn.Maximum,slot)]),true);
+        store_vector(PathColumn.OriginX,slot,ray.Origin);
+        path_pixels[column_address(PathColumn.Maximum,slot)]=asuint(ray.TMax);
+        let at=column_address(PathColumn.RayEvent,slot);
+        path_pixels[at]=sample.event | (last_scatter_event(path_pixels[at])<<8u);
+        route_after_surface(slot,live,true);
+        return;
+    }
+    if (!exit_surface) publish_first_outputs(slot,direction,lobe_sample);
+    bool live=bounce<path_settings.bounces.x && (mask&sample.event)!=0u &&
+        path_event_hemisphere(c,sample.event,sample.direction,geometric,h.s.geometric);
+    if(live && !all(isfinite(next))) { invalidate_continuation(slot); return; }
+    live=live && any(next>float3(0.));
+    if(live) live=survive_surface_scatter(slot,bounce,h.s.geometric,sample.direction,sampler,next);
+    if (!live) { route_after_surface(slot,false,false); return; }
+    path_pixels[column_address(PathColumn.DiffuseCount,slot)]=diffuse+uint(sample.event==REG_RAY_DIFFUSE);
+    path_pixels[column_address(PathColumn.GlossyCount,slot)]=glossy+uint(sample.event==REG_RAY_SPECULAR);
+    path_pixels[column_address(PathColumn.TransmissionCount,slot)]=transmission+uint(sample.event==REG_RAY_TRANSMISSION);
+    path_pixels[column_address(PathColumn.Bounce,slot)]=bounce+1u;
+    path_pixels[column_address(PathColumn.LightGroups,slot)]=groups;
+    path_pixels[column_address(PathColumn.PreviousPdf,slot)]=asuint(sample.pdf);
+    path_pixels[column_address(PathColumn.RayEvent,slot)]=sample.event;
+    path_pixels[column_address(PathColumn.Maximum,slot)]=asuint(REG_FP32_MAX);
+    store_vector(PathColumn.LastWorldX,slot,world);
+    store_vector(PathColumn.ThroughputR,slot,next);
+    store_vector(PathColumn.DirectionX,slot,sample.direction);
+    store_vector(PathColumn.OriginX,slot,path_origin(h,world,error,sample.direction));
+    route_after_surface(slot,true,crossed);
+}
+
+void write_camera_surface<P:IProgram>(uint slot,HitSurface h,float3 direction,float weight,bool holdout,bool catcher) {
+    write_camera_depth(slot,h.v.world);
+    if ((path_settings.sampling.w&2u)!=0u) field_ids[path_camera_pixel]=uint(objects[h.v.object].opacity.y);
+    if ((path_settings.sampling.w&4u)!=0u) field_normals[path_camera_pixel]=float4(normalize(h.v.NORMAL),0.);
+    if (!nominal_controls() && path_settings.environment.w!=0u && !holdout) {
+        float4 albedo=0.,normal=0.;
+        if(!catcher) first_hit_guides<Unspecialized,P>(h,direction,weight,albedo,normal);
+        albedo.w=max(albedo.w,asfloat(path_pixels[optional_word(slot,3u)]));
+        store_sample_guides(slot,albedo,normal.xyz);
+    }
+}
+
+// Drain before a walk or another closest-hit stage can replace the hit columns.
+void first_hit_outputs<P:IProgram,let medium:bool>(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.OutputSlots,dispatch_id.x)];
+    uint width=path_image_size().x;
+    restore_wavelength(slot);
+    uint2 xy=slot_pixel(slot);
+    uint address=xy.y*width+xy.x;
+    path_camera_pixel=uint2(address%width,address/width);
+    set_material_texture_sample_count(PathShadows<Unspecialized,P>.sample_count());
+    let direction=load_vector(PathColumn.OutputDirX,slot);
+    let output_offset=path_settings.pool.y>1u ? (0x80000000u | output_address(sample_plane(slot),address,1u)) : 1u+address*path_settings.environment.z;
+    let film=path_pixels[column_address(PathColumn.FilmFlags,slot)];
+    let pending=medium && (film&film_pending_camera_data)!=0u;
+    var hit=load_hit(slot);
+    var lobe=asfloat(path_pixels[column_address(PathColumn.OutputLobe,slot)]);
+    var sampler=surface_sampler(xy,slot_sample(slot));
+    var remaining=lobe;
+    float3 origin=float3(0.), throughput=float3(1.);
+    uint event=film>>24u,transparent=0u;
+    PathOccupancy<sparse_path_boundaries> state={};
+    if(pending) {
+        path_pixels[column_address(PathColumn.FilmFlags,slot)]&=~(film_pending_camera_data|0xff000000u);
+        let source_state=occupancy(slot);
+        for(uint i=0u;i<source_state.count;i++) {
+            let entry=source_state.entry(i);
+            if(!state.append(entry)) { boundary_overflow(state,entry.boundary.object); state.clear(); return; }
+        }
+        origin=read_term(slot,REG_PATH_MEDIUM_CAMERA_ORIGIN_TERM);
+        throughput=read_term(slot,REG_PATH_MEDIUM_CAMERA_WEIGHT_TERM);
+        transparent=path_pixels[column_address(PathColumn.TransparentCount,slot)];
+    }
+    let g=PathGeometry(path_words,path_hit_buffers);
+    bool output=!pending;
+    bool prepared=false;
+    PathBoundary incident=path_air(),transmitted=incident;
+    var change=PreparedBoundary.None;
+    while(!pending || hit.t>=0.) {
+        let flags=objects[hit.object].metadata.y;
+        let holdout=(flags&REG_OBJECT_HOLDOUT)!=0u;
+        let catcher=(flags&REG_OBJECT_CATCHER)!=0u && !holdout && (pending || !has_media() || (film&film_receiver_segment)!=0u);
+        bool aovs=!nominal_controls() && !holdout && path_settings.environment.z!=0u && (pending || (film&film_scattered_camera)==0u);
+        let scatter=path_scatter(sampler);
+        if(pending) lobe=scatter.w;
+        material_output_offset=output && aovs ? output_offset : 0u;
+        float3 geometric; bool entering; float weight; HitSurface h;
+        let rgb=path_closure<Unspecialized,P>(hit,direction,lobe,0u,geometric,entering,weight,h);
+        if(output) {
+            if(!pending && has_catcher_film()) {
+                path_pixels[column_address(PathColumn.FirstAccepted,slot)]=holdout ? 3u : (catcher ? 2u : 1u);
+                if(catcher) {
+                    uint offset=0u,count=WaveActiveCountBits(true);
+                    if(WaveIsFirstLane()) InterlockedAdd(path_pixels[45],count,offset);
+                    path_pixels[column_address(PathColumn.CatcherSlots,WaveReadLaneFirst(offset)+queue_lane_offset())]=slot;
+                }
+            }
+            if(pending || (film&film_scattered_camera)==0u)
+                write_camera_surface<P>(slot,h,direction,weight,holdout,catcher);
+            break;
+        }
+        bool straight=false;
+        RayDesc ray;
+        bool needs_boundary=tracks_optics() && !prepared;
+        if(needs_boundary) {
+            // Compute the submerged continuation before the contact walk. The
+            // full material result need not survive a contact material call.
+            ray=transparent_ray(h,h.s.geometric,direction,hit.t,remaining,true);
+            let crossing=prepare_evaluated_crossing<P>(g,hit,origin,direction,event,Lobe(LOBE_PICK,lobe),state,incident,transmitted,change,h);
+            if(crossing==CrossingResult.Exhausted) break;
+            throughput*=boundary_attenuation(incident,hit.t);
+            if(crossing==CrossingResult.Surface) {prepared=true;continue;}
+        } else {
+            let incident_ior=boundary_ior(incident);
+            var c=prepare_for_wavelength(rgb).value;
+            c=boundary_closure(final_path_closure<Unspecialized>(c),incident,transmitted,change!=PreparedBoundary.None);
+            let cutout=rejected_cutout(c,sampler);
+            if(!cutout && !h.s.is_hair && (material_records[material_record(hit.object)].tag.z&REG_FLAG_LIT_HOOK)==0u
+                && ((path_settings.sampling.w&8u)==0u || (objects[hit.object].metadata.y&REG_OBJECT_HOLDOUT)==0u)
+                && transport_null_boundary(c,incident_ior)) {
+                let view=-direction;
+                TransportPreparation prepared;
+                BsdfSample sample; float3 next;
+                straight=!accepts_sampled_endpoint(c,incident_ior,view,scatter.xyz,h.s.geometric,geometric,
+                    throughput*weight,sample,prepared,next);
+                if(straight) {
+                    throughput=next;
+                    if(!null_continues(throughput,transparent)) break;
+                }
+            }
+            if(!cutout && !straight) {
+                if(aovs) {output=true;continue;}
+                write_camera_surface<P>(slot,h,direction,weight,holdout,catcher);
+                break;
+            }
+            finish_crossing(state,change,straight);
+            ray=transparent_ray(h,geometric,direction,hit.t,remaining,straight);
+        }
+        prepared=false;
+        origin=ray.Origin;
+        remaining=ray.TMax;
+        if(transparent++>=path_settings.limits.z || remaining<=0.) break;
+        if(straight) event=REG_RAY_TRANSMISSION;
+        sampler.vertex++;
+        uint2 source=uint2(~0u);
+        if(!hit.field && hit.barycentrics.x<0.) {
+            let record=g.word(hit.instance*REG_RAY_SLOT_WORDS+2u);
+            source=uint2(hit.object,hit.primitive+g.word(record+10u));
+        }
+        let light_source=clip_to_camera_emitter(event,ray);
+        hit=staged_closest_hit<P,true>(slot,event,ray,source);
+        if(light_source!=~0u && hit.t<0. && !hit.field) {
+            write_camera_depth(slot,ray.Origin+ray.Direction*ray.TMax);
+            break;
+        }
+    }
+    state.clear();
+}
+
+// Fold the full-scene sample and its catcher-only reference into separate sums.
+void resolve_catcher_film(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.FinishSlots,dispatch_id.x)];
+    uint2 size=path_image_size();
+    uint2 position=slot_pixel(slot);
+    uint pixel=position.y*size.x+position.x;
+    uint2 xy=uint2(pixel%size.x,pixel/size.x);
+    uint first=path_pixels[column_address(PathColumn.FirstAccepted,slot)];
+    bool reference=catcher_pass();
+    let flags=path_pixels[column_address(PathColumn.FilmFlags,slot)];
+    bool invalid=(flags&film_invalid)!=0u;
+    bool stalled=has_authored_flight && (flags&film_stalled)!=0u;
+    float4 value=path_output[xy];
+    if(first==2u && !reference) {
+        // These first-hit inputs are dead after the full path. Keep its result
+        // until the reference finishes so either half can invalidate the pair.
+        store_vector(PathColumn.OutputDirX,slot,value.rgb);
+        path_pixels[column_address(PathColumn.OutputLobe,slot)]=uint(invalid || !all(isfinite(value)))|(uint(stalled)<<1u);
+        path_output[xy]=0.;
+        return;
+    }
+    float4 lit=0., baseline=0., background=float4(0.,0.,0.,1.);
+    if(reference) {
+        let prior=path_pixels[column_address(PathColumn.OutputLobe,slot)];
+        invalid=invalid || (has_authored_flight ? (prior&1u)!=0u : prior!=0u) || !all(isfinite(value));
+        if(has_authored_flight) stalled=stalled || (prior&2u)!=0u;
+        lit=float4(film_radiance(slot,load_vector(PathColumn.OutputDirX,slot)),1.);
+        baseline=float4(film_radiance(slot,value.rgb),1.);
+        if(frame.flags.z==0.) background.rgb=load_vector(PathColumn.CatcherBackgroundR,slot);
+        invalid=invalid || !all(isfinite(background)) || !all(isfinite(lit)) || !all(isfinite(baseline));
+        value=float4(0.,0.,0.,float(frame.flags.z==0.));
+        if(has_media()) {
+            if(frame.flags.z>0.) value.w=asfloat(path_pixels[column_address(PathColumn.ForegroundCoverage,slot)]);
+            value.rgb=catcher_foreground(xy);
+        }
+    } else if(first!=1u && (path_pixels[column_address(PathColumn.FilmFlags,slot)]&film_scattered_camera)==0u) baseline.w=1.;
+    if(!commit_film_sample(slot,xy,value,invalid,stalled)) {lit=0.;baseline=0.;background=0.;}
+    path_output[xy]=value;
+    if(uint(frame.temporal.x)>0u) {
+        lit+=path_catcher[3u*pixel];
+        baseline+=path_catcher[3u*pixel+1u];
+        background+=path_catcher[3u*pixel+2u];
+    }
+    path_catcher[3u*pixel]=lit;
+    path_catcher[3u*pixel+1u]=baseline;
+    path_catcher[3u*pixel+2u]=background;
+    float3 ratio=select(baseline.rgb!=float3(0.),lit.rgb/select(baseline.rgb!=float3(0.),baseline.rgb,float3(1.)),float3(1.));
+    float3 result=lerp(float3(1.),ratio,lit.w/max(baseline.w,1.));
+    for(uint c=0u;c<3u;++c) film_pixels[(path_settings.matte.x+c)*size.x*size.y+pixel]=asuint(result[c]);
+}
+
+float3 read_term(uint slot,uint term) {
+    uint base=result_address(slot,term);
+    return asfloat(uint3(path_pixels[base],path_pixels[base+1u],path_pixels[base+2u]));
+}
+// Lit visibility installs reserve two RGB vectors per slot at the start of
+// the tail planes. Only Record and Resolve access them.
+void save_open_lighting(uint slot,uint terms,SurfaceLighting input) {
+    if(terms>=lit_connection_count_mask) return;
+    uint at=open_lighting_address(slot);
+    write_walk_vector(at,input.color);
+    write_walk_vector(at+3u,input.direct);
+    // The count sits above the transport arrivals and below the clamp bit.
+    path_pixels[column_address(PathColumn.ConnectionMask,slot)]|=(terms+1u)<<REG_PATH_SURFACE_TERMS;
+}
+bool open_lighting(uint slot,inout SurfaceLighting input) {
+    uint count=(path_pixels[column_address(PathColumn.ConnectionMask,slot)]>>REG_PATH_SURFACE_TERMS)&lit_connection_count_mask;
+    if(count==0u) return false;
+    for(uint term=0u;term<count-1u;term++)
+        if(any(read_term(slot,term)!=float3(1.))) return false;
+    uint at=open_lighting_address(slot);
+    input.color=walk_vector(at);
+    input.direct=walk_vector(at+3u);
+    return true;
+}
+static uint lit_slot;
+static uint lit_visibility_index;
+static float3 lit_geometric;
+// Visibility recording and replay consume the same receiver queue.
+bool record_lit_requests() { return path_settings.propagation.z==8u; }
+struct LitVisibility : IShadows {
+    static const bool probe_rays=true;
+    static bool probe_visible(float3 world,float3 normal,float3 error,float3 probe) {return true;}
+    static const bool subsurface=true;
+    static float thickness(uint object,float3 world,float3 direction) {return subsurface_exit(path_scene,object,world,direction);}
+    static uint sample_count() {return uint(frame.temporal.y);}
+    static uint integration_count(uint index,out float3 normalization) {normalization=float3(1.);return 1u;}
+    static float3 integration_sample(uint tap,inout uint index,inout float3 world) {return float3(1.);}
+    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
+        let flags=lights[light].shadow_offsets[REG_LIGHT_RAY_WORD];
+        bool shadowed=(flags&REG_LIGHT_RAY_SHADOWED)!=0u;
+        let segment=outgoing_segment(lit_slot,lit_geometric,direction,distance);
+        if (!shadowed && !has_media() && segment.owner==0u && !has_authored_flight) return float3(1.);
+        uint term=lit_visibility_index++;
+        if (!record_lit_requests()) return read_term(lit_slot,term);
+        save_term(result_id(lit_slot,term),float3(0.));
+        let origin=surface_ray_origin(world,error,normal,direction);
+        let ray=surface_ray_connection(origin,world,direction,distance);
+        let groups=(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u ? ~0u : lights[light].shadow_offsets[REG_LIGHT_RAY_LINK_WORD];
+        OpaqueConnection connection={origin,ray.xyz,ray.w,shadowed ? REG_RAY_SHADOW : 0u,groups,float3(1.),segment};
+        queue_connection(lit_slot,term,connection,true);
+        return float3(1.);
+    }
+};
+void resolve_lit<P:IProgram>(uint3 dispatch_id) {
+    let record_requests=record_lit_requests();
+
+    uint slot=path_pixels[column_address(PathColumn.BoundarySlots,dispatch_id.x)];
+    restore_wavelength(slot);
+    path_camera_pixel=slot_pixel(slot);
+    let object=path_pixels[column_address(PathColumn.HitObject,slot)];
+    let flags=material_records[material_record(object)].tag.z;
+    bool needs_rgb=(flags&REG_FLAG_LIT_IGNORES_RGB)==0u;
+    if (record_requests && !needs_rgb) return;
+    lit_slot=slot;
+    lit_visibility_index=0u;
+    let direction=load_vector(PathColumn.DirectionX,slot);
+    set_material_texture_sample_count(PathShadows<Unspecialized,P>.sample_count());
+    // Both lit passes enumerate indexed lobes. Decode lobe zero once so
+    // lighting can consume it directly. This queue contains only authored
+    // lit-hook records, whose parameters come from the material callable.
+    let h=dielectric_surface<Unspecialized,P,PathGeometry,false>(PathGeometry(path_words,path_hit_buffers),
+        load_hit(slot),direction,2./float2(path_image_size()),Lobe(0u,0.));
+    let seed=pixel_hash(path_pixels[column_address(PathColumn.Rng,slot)]+path_settings.matte.w);
+    let site=hit_site(h.v,h.k,h.face,uint2(seed,pixel_hash(seed)),slot_sample(slot),true);
+    lit_geometric=h.s.geometric;
+    Surface first=h.s;
+    first.closure.emission_luminance=0.;
+    SurfaceLighting input=SurfaceLighting(float3(0.),first.closure.geometry_opacity,float3(0.));
+    if (needs_rgb) {
+        bool evaluate=true;
+        if (!record_requests) evaluate=!open_lighting(slot,input);
+        if (evaluate) input=lit_input<Unspecialized,LitVisibility,P,true,false>(h.v,h.entering,h.k,h.s,site,first);
+    }
+    if (record_requests) {
+        save_open_lighting(slot,lit_visibility_index,input);
+        return;
+    }
+    let result=P.apply_lit(h.v,first,h.k,input);
+    RgbClosure rgb={surface_response<Unspecialized>(result).closure};
+    let sampled=prepare_for_wavelength(rgb);
+    let response=sampled.value.emission_color*sampled.value.emission_luminance;
+    let sensor=arrival_sensor() ? load_vector(PathColumn.TermR,slot) : (spectral_camera() ? spectral_factors(4u) : float3(1.));
+    uint dropped=0u;
+    uint published=path_pixels[column_address(PathColumn.ConnectionMask,slot)];
+    let limits=contribution_limits(slot);
+    let limit=(published>>31u)!=0u ? limits.x : limits.y;
+    store_vector(PathColumn.RadianceR,slot,load_vector(PathColumn.RadianceR,slot)+
+        clamp_sample(load_vector(PathColumn.ThroughputR,slot)*response*sensor,limit,dropped));
+    record_light_drops(slot,dropped);
+    if((flags&REG_FLAG_TERMINAL_LIT)==0u) {
+        lit_closures[slot]=sampled;
+        append_boundary(round_words+3u,PathColumn.SurfaceSlots,slot);
+    } else route_after_surface(slot,false,false);
+}
+float3 published_term(uint slot,uint term,uint mask) {
+    if((mask&(1u<<term))==0u) return float3(0.);
+    return read_term(slot,term);
+}
+float3 published_family<let First:uint,let Count:uint>(uint slot,uint published) {
+    float3 value=published_term(slot,First,published);
+    [ForceUnroll] for(uint k=1u;k<Count;++k) value+=published_term(slot,First+k,published);
+    return value;
+}
+void weight_vertex_arrivals(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.SurfaceSlots,dispatch_id.x)];
+    uint dropped=0u;
+    uint published=path_pixels[column_address(PathColumn.ConnectionMask,slot)];
+    let limit=(published>>31u)!=0u ? path_settings.clamp.x : path_settings.clamp.y;
+    if((published&surface_connection_mask)==0u && !arrival_sensor()) return;
+    var weight=load_vector(PathColumn.TermR,slot);
+    float3 value=load_vector(PathColumn.RadianceR,slot);
+    if (spectral_camera()) restore_wavelength(slot);
+    if (arrival_sensor()) {
+        uint saved=path_pixels[camera_word(slot,CameraPlane.EmissionBounce)];
+        if (saved!=0u) {
+            let emitted=camera_vector(slot,CameraPlane.Emission)*arrival(slot,camera_value(slot,CameraPlane.EmissionLength));
+            let term=clamp_sample(emitted,emitter_hit_limit(saved-1u,path_settings.clamp.xy),dropped);
+            value+=term;
+        }
+        // Lit publishes no surface terms. Retain its sensor response in their
+        // weight column until the material stage consumes the hook output.
+        uint film=column_address(PathColumn.FilmFlags,slot);
+        const uint pending=1u<<uint(FilmBit.PendingLitArrival);
+        if((path_pixels[film]&pending)!=0u) {
+            weight=arrival(slot,camera_value(slot,CameraPlane.OpticalLength));
+            path_pixels[film]&=~pending;
+        }
+        uint terms=published&surface_connection_mask;
+        while(terms!=0u) {
+            uint term=uint(firstbitlow(terms));
+            terms&=terms-1u;
+            if(has_authored_flight && (published&(1u<<(term+surface_flight_bit_offset)))!=0u) continue;
+            let v=read_term(slot,term);
+            if (any(v!=float3(0.))) {
+                let distance=term<REG_PATH_ENVIRONMENT_BASE ? camera_value(slot,uint(CameraPlane.LightLength)+term-REG_PATH_ANALYTIC_BASE)
+                    : (term<REG_PATH_MESH_BASE ? REG_FP32_MAX : camera_value(slot,term<REG_PATH_FIELD_BASE ? CameraPlane.MeshLength : CameraPlane.FieldLength));
+                save_term(result_id(slot,term),v*arrival(slot,distance));
+            }
+        }
+    } else if (spectral_camera()) weight*=spectral_factors(4u);
+    store_vector(PathColumn.RadianceR,slot,value);
+    store_vector(PathColumn.TermR,slot,weight);
+    record_light_drops(slot,dropped);
+}
+void resolve_vertex(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.SurfaceSlots,dispatch_id.x)];
+    uint dropped=0u;
+    uint published=path_pixels[column_address(PathColumn.ConnectionMask,slot)];
+    if((published&surface_connection_mask)==0u && !arrival_sensor()) return;
+    let limit=asfloat(path_pixels[column_address(PathColumn.WalkExitOrBlendLimit,slot)]);
+    var weight=load_vector(PathColumn.TermR,slot);
+    float3 value=load_vector(PathColumn.RadianceR,slot);
+    if ((published&connection_mask(REG_PATH_ANALYTIC_BASE,REG_PATH_ANALYTIC_TERMS))!=0u)
+        value+=clamp_sample(weight*published_family<REG_PATH_ANALYTIC_BASE,REG_PATH_ANALYTIC_TERMS>(slot,published),limit,dropped)
+            *asfloat(path_pixels[column_address(PathColumn.LampLikelihood,slot)]);
+    if ((published&connection_mask(REG_PATH_ENVIRONMENT_BASE,REG_PATH_EVENT_TERMS))!=0u)
+        value+=clamp_sample(weight*published_family<REG_PATH_ENVIRONMENT_BASE,REG_PATH_EVENT_TERMS>(slot,published),limit,dropped);
+    if ((published&connection_mask(REG_PATH_MESH_BASE,REG_PATH_EVENT_TERMS))!=0u)
+        value+=clamp_sample(weight*published_family<REG_PATH_MESH_BASE,REG_PATH_EVENT_TERMS>(slot,published),limit,dropped)
+            *asfloat(path_pixels[column_address(PathColumn.MeshLikelihood,slot)]);
+    if ((published&connection_mask(REG_PATH_FIELD_BASE,REG_PATH_EVENT_TERMS))!=0u)
+        value+=clamp_sample(weight*published_family<REG_PATH_FIELD_BASE,REG_PATH_EVENT_TERMS>(slot,published),limit,dropped);
+    store_vector(PathColumn.RadianceR,slot,value);
+    record_light_drops(slot,dropped);
+}
+DielectricHit load_hit(uint slot) {
+    DielectricHit hit = {};
+    hit.instance = path_pixels[column_address(PathColumn.HitInstance,slot)];
+    hit.object = path_pixels[column_address(PathColumn.HitObject,slot)];
+    hit.primitive = path_pixels[column_address(PathColumn.HitPrimitive,slot)];
+    hit.t = asfloat(path_pixels[column_address(PathColumn.HitDistance,slot)]);
+    hit.barycentrics = asfloat(uint2(path_pixels[column_address(PathColumn.HitU,slot)],path_pixels[column_address(PathColumn.HitV,slot)]));
+    if(hit.primitive!=~0u && hit.barycentrics.x<0.) hit.gaussian_point=load_vector(PathColumn.PointWorldX,slot);
+    hit.world_to_object = (float3x4)object_normal(hit.object);
+    if (hit.primitive == ~0u) {
+        uint at=field_record(slot);
+        hit.field=true;
+        hit.field_hit.found=true;
+        hit.field_hit.t=hit.t;
+        hit.field_hit.local=walk_vector(at);
+        hit.field_hit.normal=walk_vector(at+3u);
+        hit.field_hit.shading_normal=walk_vector(at+6u);
+    }
+    return hit;
+}
+import path_boundary;
+
+// Prepare boundary publishes one immutable pair per compact boundary-queue
+// index, never per mutable path slot. Surface and its connections retain the
+// pair until the round drains. Continuation edits the separate occupancy list.
+uint interface_base() { return shadow_slots()+connection_term_count()*path_settings.propagation.y; }
+uint interface_at(uint index) { return interface_base()+(index-1u)*14u; }
+void write_segment(uint base,DielectricSegment s) {
+    for(uint i=0;i<3;++i) path_pixels[base+i]=asuint(s.color[i]);
+    path_pixels[base+3]=asuint(s.depth);
+    path_pixels[base+4]=asuint(s.ior);
+    path_pixels[base+5]=asuint(s.reference_ior);
+}
+DielectricSegment read_segment(uint base) {
+    return DielectricSegment(asfloat(uint3(path_pixels[base],path_pixels[base+1],path_pixels[base+2])),
+        asfloat(path_pixels[base+3]),asfloat(path_pixels[base+4]),asfloat(path_pixels[base+5]));
+}
+void append_boundary(uint word,PathColumn column,uint slot) {
+    uint first=0u, count=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()) reserve_queue(word, count, first);
+    path_pixels[column_address(column,WaveReadLaneFirst(first)+queue_lane_offset())]=slot;
+}
+void store_occupancy(uint slot,PathOccupancy<sparse_path_boundaries> state) {
+    path_pixels[column_address(PathColumn.OpticalCount,slot)]=state.count;
+    path_pixels[column_address(PathColumn.OpticalHead,slot)]=state.spill;
+}
+PathOccupancy<sparse_path_boundaries> occupancy(uint slot) {
+    PathOccupancy<sparse_path_boundaries> state={};
+    if(!tracks_optics()) return state;
+    state.count=path_pixels[column_address(PathColumn.OpticalCount,slot)];
+    state.spill=path_pixels[column_address(PathColumn.OpticalHead,slot)];
+    return state;
+}
+void camera_boundary<P:IProgram>(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.CameraBoundarySlots,dispatch_id.x)];
+    restore_wavelength(slot);
+    let g=PathGeometry(path_words,path_hit_buffers);
+    uint2 pixel=slot_pixel(slot);
+    let lobe=Lobe(LOBE_PICK,path_scatter(surface_sampler(pixel,slot_sample(slot))).w);
+    let state=camera_occupancy<Unspecialized,P,PathGeometry,sparse_path_boundaries>(g,path_scene,
+        load_vector(PathColumn.OriginX,slot),float3(1.,0.,0.),path_settings.boundaries.xw,float2(2.)/float2(path_image_size()),path_settings.implicit.x,path_settings.implicit.y,lobe);
+    store_occupancy(slot,state);
+    path_pixels[column_address(PathColumn.CameraIor,slot)]=asuint(state.ior());
+    enqueue(PathQueue.Closest,PathColumn.ClosestSlots,slot);
+}
+// Stored in the existing solid-interface word. A lone contact can change
+// the optical owner only by adding or removing the last priority entry.
+enum PreparedBoundary : uint { None, Contacts, EnterOwner, ExitOwner }
+void route_after_surface(uint slot,bool live,bool crossed) {
+    if(live && tracks_optics() && (path_pixels[column_address(PathColumn.OpticalHead,slot)]!=0u ||
+        path_pixels[column_address(PathColumn.Interface,slot)]!=0u)) {
+        path_pixels[column_address(PathColumn.Crossing,slot)]=uint(crossed);
+        append_boundary(26u,PathColumn.CommitSlots,slot);
+    } else if(live) enqueue(PathQueue.Closest,PathColumn.ClosestSlots,slot);
+    else enqueue(PathQueue.Finish,PathColumn.FinishSlots,slot);
+}
+void finish_crossing(inout PathOccupancy<sparse_path_boundaries> state,PreparedBoundary change,bool crossed) {
+    if((change==PreparedBoundary.EnterOwner && !crossed) || (change==PreparedBoundary.ExitOwner && crossed)) state.pop();
+    else if(change==PreparedBoundary.Contacts) {
+        BoundaryEvent<sparse_path_boundaries> changes={};
+        changes.finish(state,crossed);
+    }
+}
+void commit_boundary(uint3 dispatch_id) {
+    uint slot=path_pixels[column_address(PathColumn.CommitSlots,dispatch_id.x)];
+    uint flags=path_pixels[column_address(PathColumn.Crossing,slot)];
+    let index=path_pixels[column_address(PathColumn.Interface,slot)];
+    if(index!=0u) {
+        let change=PreparedBoundary(path_pixels[interface_at(index)+13u]);
+        let crossed=(flags&1u)!=0u;
+        var state=occupancy(slot);
+        finish_crossing(state,change,crossed);
+        store_occupancy(slot,state);
+    }
+    enqueue(PathQueue.Closest,PathColumn.ClosestSlots,slot);
+}
+// Single-lobe material with proven optical fields. Geometry and side are
+// reconstructed with the same operations used by triangle_surface.
+HitSurface crossing_surface<P:IProgram>(PathGeometry g,DielectricHit hit,float3 direction,float2 pixel,Lobe lobe) {
+    let record=material_records[material_record(hit.object)];
+    if(hit.field || hit.barycentrics.x<0. || (record.tag.z&REG_FLAG_CONSTANT_BOUNDARY)==0u)
+        return dielectric_surface<Unspecialized,P,PathGeometry>(g,hit,direction,pixel,lobe);
+    let tri=hit_triangle<PathGeometry>(g,hit.instance,hit.primitive,hit.object,hit.world_to_object);
+    // Proven optical words need the hit and shadow offset, with no texture footprint.
+    var h=triangle_point(tri,hit.primitive,hit.barycentrics,direction,float2(0.));
+    h.s.geometric=surface_geometric(h.v,h.entering);
+    if(!h.entering) h.face=-h.face;
+    // Eight optical words followed by the two callable slots.
+    let at=record.tag.w-10u;
+    h.s.closure.specular_ior=asfloat(material_words[at]);
+    h.s.closure.specular_weight=asfloat(material_words[at+1u]);
+    h.s.closure.transmission_dispersion_scale=asfloat(material_words[at+2u]);
+    h.s.closure.transmission_dispersion_abbe_number=asfloat(material_words[at+3u]);
+    h.s.closure.transmission_color=asfloat(uint3(material_words[at+4u],material_words[at+5u],material_words[at+6u]));
+    h.s.closure.transmission_depth=asfloat(material_words[at+7u]);
+    h.s.closure.geometry_thin_walled=false;
+    h.s.closure.transmission_weight=1.; // Only the solid predicate consumes this field here.
+    return h;
+}
+// With one contact, unchanged ownership transmits immediately. A changed
+// owner is the top entry: hold it untagged until the BSDF accepts or pops it.
+bool prepare_single_boundary(inout PathOccupancy<sparse_path_boundaries> state,
+    PathBoundary boundary,bool entering,PathBoundary incident,out PathBoundary transmitted) {
+    transmitted=incident;
+    if(!entering && incident.object==boundary.object) {
+        transmitted=state.count>1u ? state.at(state.count-2u) : path_air();
+        return true;
+    }
+    let slot=state.find(boundary.object);
+    if(entering && slot==state.count) {
+        let inserted=state.insert_boundary<MaterialBoundaryPriority>(boundary);
+        if(inserted==state.count) {boundary_overflow(state,boundary.object);return false;}
+        if(inserted+1u==state.count) transmitted=state.current();
+    } else if(!entering && slot<state.count) state.remove(slot);
+    return true;
+}
+enum CrossingResult { Surface, Submerged, Exhausted }
+CrossingResult prepare_crossing<P:IProgram>(PathGeometry g,DielectricHit hit,float3 origin,float3 dir,uint event,Lobe lobe,
+    inout PathOccupancy<sparse_path_boundaries> state,out PathBoundary incident,out PathBoundary transmitted,
+    out PreparedBoundary change,out HitSurface h) {
+    uint identity=instance_solid<PathGeometry>(g,hit.instance,path_settings.boundaries.xw);
+    h={};
+    if(identity!=0xffffffffu)
+        h=crossing_surface<P>(g,hit,dir,float2(2.)/float2(path_image_size()),lobe);
+    return prepare_evaluated_crossing<P>(g,hit,origin,dir,event,lobe,state,incident,transmitted,change,h);
+}
+CrossingResult prepare_evaluated_crossing<P:IProgram>(PathGeometry g,DielectricHit hit,float3 origin,float3 dir,uint event,Lobe lobe,
+    inout PathOccupancy<sparse_path_boundaries> state,out PathBoundary incident,out PathBoundary transmitted,
+    out PreparedBoundary change,HitSurface h) {
+    uint identity=instance_solid<PathGeometry>(g,hit.instance,path_settings.boundaries.xw);
+    if(state.count>0u && g.word(path_settings.boundaries.w-2u)!=0u) {
+        // Ray distance can round past a shared face. Test containment at the
+        // reconstructed surface point used by the crossing and outgoing ray.
+        float3 face;
+        let world=identity!=0xffffffffu ? h.v.world : receiver_point(hit,face);
+        reconcile_occupancy<PathGeometry,sparse_path_boundaries>(g,state,world,identity,path_settings.boundaries.xw);
+    }
+    incident=state.current();
+    transmitted=incident;
+    change=PreparedBoundary.None;
+    if(identity!=0xffffffffu) {
+        let solid=!h.s.closure.geometry_thin_walled && h.s.closure.transmission_weight>0.;
+        if(solid) {
+            let boundary=boundary_descriptor<Unspecialized,P,PathGeometry,true>(g,hit,dir,h,path_settings.boundaries.xw,float2(2.)/float2(path_image_size()),true);
+            let error=surface_position_error(hit.object,h.v.world);
+            let changes=boundary_event<Unspecialized,P,PathGeometry,sparse_path_boundaries,true>(g,path_scene,origin,dir,hit,h.v.world,error,h.face,
+                boundary,h.entering,state,path_settings.boundaries.xw,float2(2.)/float2(path_image_size()),event,lobe);
+            let single=changes.count==0u;
+            if(changes.exhausted || (single && !prepare_single_boundary(state,boundary,h.entering,incident,transmitted))) {
+                return CrossingResult.Exhausted;
+            }
+            change=single ? (h.entering ? PreparedBoundary.EnterOwner : PreparedBoundary.ExitOwner) : PreparedBoundary.Contacts;
+            if(!single) transmitted=changes.owner(state);
+            if(incident.object==transmitted.object && incident.medium==transmitted.medium) {
+                if(!single) changes.finish(state,true);
+                return CrossingResult.Submerged;
+            }
+        }
+    }
+    return CrossingResult.Surface;
+}
+void prepare_boundary<P:IProgram>(uint3 dispatch_id) {
+    uint id=dispatch_id.x;
+    uint slot=path_pixels[column_address(PathColumn.BoundarySlots,id)];
+    restore_wavelength(slot);
+    uint width=path_image_size().x;
+    uint2 pixel=slot_pixel(slot);
+    path_camera_pixel=pixel;
+    if (path_settings.pool.y>1u) path_environment_plane = sample_plane(slot);
+    set_material_texture_sample_count(PathShadows<Unspecialized,P>.sample_count());
+    let g=PathGeometry(path_words,path_hit_buffers);
+    let hit=load_hit(slot);
+    let origin=load_vector(PathColumn.OriginX,slot);
+    let dir=load_vector(PathColumn.DirectionX,slot);
+    var state=occupancy(slot);
+    if(arrival_sensor()) advance_optics(slot,origin+dir*hit.t,state.ior());
+    let lobe=Lobe(LOBE_PICK,path_scatter(surface_sampler(pixel,slot_sample(slot))).w);
+    PathBoundary incident,transmitted; PreparedBoundary change; HitSurface h;
+    let crossing=prepare_crossing<P>(g,hit,origin,dir,ray_permissions(slot),lobe,state,incident,transmitted,change,h);
+    if(!has_media() || asfloat(path_pixels[medium_word_at(MediumColumn.EndpointWeight,slot)])>=0.)
+        store_vector(PathColumn.ThroughputR,slot,load_vector(PathColumn.ThroughputR,slot)*boundary_attenuation(incident,hit.t));
+    if(crossing!=CrossingResult.Surface) {
+        store_occupancy(slot,state);
+        if(crossing==CrossingResult.Exhausted) { invalidate_continuation(slot); return; }
+        uint transparent=path_pixels[column_address(PathColumn.TransparentCount,slot)];
+        path_pixels[column_address(PathColumn.TransparentCount,slot)]=transparent+1u;
+        clear_fibre_pdf(slot);
+        let ray=transparent_ray(h,h.s.geometric,dir,hit.t,asfloat(path_pixels[column_address(PathColumn.Maximum,slot)]),true);
+        store_vector(PathColumn.OriginX,slot,ray.Origin);
+        path_pixels[column_address(PathColumn.Maximum,slot)]=asuint(ray.TMax);
+        route_after_surface(slot,transparent<path_settings.limits.z,false);
+        return;
+    }
+    store_occupancy(slot,state);
+    uint index=id+1u, at=interface_at(index);
+    write_segment(at,path_segment(incident));
+    write_segment(at+6u,path_segment(transmitted));
+    path_pixels[at+12u]=asuint(transmitted.reference_ior);
+    path_pixels[at+13u]=uint(change);
+    path_pixels[column_address(PathColumn.Interface,slot)]=index;
+    publish_surface(slot,hit.object);
+}
+
+// Attenuate drains its indices before Shadow Trace fills the same list for Shadow Shade.
+OutgoingSegment outgoing_segment(uint slot,float3 normal,float3 direction,float distance) {
+    uint index=tracks_optics() ? path_pixels[column_address(PathColumn.Interface,slot)] : 0u;
+    return OutgoingSegment(index==0u ? 0u : interface_at(index)+(dot(normal,direction)<0. ? 6u : 0u),distance);
+}
+void attenuate_connection(uint3 dispatch_id) {
+    let index=path_pixels[shadow_slots()+dispatch_id.x];
+    let record=connection_record(index);
+    let segment=OutgoingSegment(path_pixels[connection_word(record,14u)],asfloat(path_blockers[index*8u]));
+    let attenuation=segment_attenuation(segment.medium(),segment.distance);
+    for(uint i=0u;i<3u;++i) path_pixels[connection_word(record,6u+i)]=asuint(asfloat(path_pixels[connection_word(record,6u+i)])*attenuation[i]);
+}
+
+import path_subsurface;
+import subsurface_transport;
+
+static const uint walk_queue_word=35u;
+uint walk_record(uint id) { return interface_base()+14u*path_settings.propagation.y+19u*id; }
+void write_walk_vector(uint at,float3 value) {
+    for(uint i=0u;i<3u;++i) path_pixels[at+i]=asuint(value[i]);
+}
+float3 walk_vector(uint at) { return asfloat(uint3(path_pixels[at],path_pixels[at+1u],path_pixels[at+2u])); }
+void queue_walk(uint slot,float3 world,float3 normal,Closure c,float entry_ratio) {
+    uint start=0u, count=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()) reserve_queue(walk_queue_word, count, start);
+    uint at=walk_record(WaveReadLaneFirst(start)+queue_lane_offset());
+    path_pixels[at]=slot;
+    write_walk_vector(at+1u,world); write_walk_vector(at+4u,normal);
+    write_walk_vector(at+7u,c.subsurface_color); write_walk_vector(at+10u,c.subsurface_radius*c.subsurface_radius_scale);
+    path_pixels[at+13u]=asuint(c.subsurface_scatter_anisotropy);
+    write_walk_vector(at+14u,c.geometry_normal);
+    path_pixels[at+17u]=asuint(c.specular_roughness);
+    path_pixels[at+18u]=asuint(entry_ratio);
+}
+static uint subsurface_flight_slot;
+struct StagedSubsurfaceSegments : ISubsurfaceSegments {
+    static const bool propagated=true;
+    static bool segment(float3 p,inout float3 d,inout bool escaped,inout float previous_distance,out float limit,out float3 transfer) {
+        PropagationCall flight={};
+        flight.previous_distance=previous_distance;
+        flight.escaped=escaped;
+        advance_flight(0u,p,d,flight);
+        d=flight.direction;
+        previous_distance=flight.previous_distance;
+        escaped=flight.escaped;
+        limit=flight.distance;
+        transfer=flight.radiance;
+        if(flight.status==2u) path_pixels[column_address(PathColumn.FilmFlags,subsurface_flight_slot)]|=film_stalled;
+        if(flight.status==3u) path_boundary_error(REG_PATH_PROPAGATION_ERROR,1u);
+        return flight.status==0u;
+    }
+};
+// The first sorted list remains the parent list for resolving both passes.
+void walk_subsurface<S:ISubsurfaceSegments>(uint3 dispatch_id) {
+    // The queue contains one entry per walk, including local and absorbed walks.
+    if(dispatch_id.x==0u) add_walk_count(REG_SUBSURFACE_WALKS_WORD,path_pixels[header(walk_queue_word)]);
+    uint at=walk_record(dispatch_id.x);
+    uint slot=path_pixels[at], instance=path_pixels[column_address(PathColumn.HitInstance,slot)];
+    uint rng=path_pixels[column_address(PathColumn.Rng,slot)];
+    var c=Closure(); c.subsurface_color=walk_vector(at+7u);
+    c.subsurface_radius=1.;c.subsurface_radius_scale=walk_vector(at+10u);
+    c.subsurface_scatter_anisotropy=asfloat(path_pixels[at+13u]);
+    subsurface_flight_slot=slot;
+    c.geometry_normal=walk_vector(at+14u);
+    c.specular_roughness=asfloat(path_pixels[at+17u]);
+    let walk=subsurface_walk<S>(path_scene,path_words,path_settings.boundaries.y,
+        path_words[path_settings.boundaries.y+instance],walk_vector(at+1u),walk_vector(at+4u),c,
+        load_vector(PathColumn.DirectionX,slot),asfloat(path_pixels[at+18u]),arrival_sensor(),rng);
+    if(walk.consequential_cap) add_walk_count(REG_SUBSURFACE_CAPPED_WORD,1u);
+    path_pixels[column_address(PathColumn.Rng,slot)]=rng;
+    if (arrival_sensor()) store_camera_value(slot,CameraPlane.OpticalLength,camera_value(slot,CameraPlane.OpticalLength)
+        +walk.length*camera_value(slot,CameraPlane.PhysicalOrigin));
+    if(!any(walk.weight>float3(0.))) { route_after_surface(slot,false,false);return; }
+    store_vector(PathColumn.ThroughputR,slot,load_vector(PathColumn.ThroughputR,slot)*walk.weight);
+    path_pixels[column_address(PathColumn.WalkExitOrBlendLimit,slot)]=uint(walk.local);
+    if(!walk.local) {
+        path_pixels[column_address(PathColumn.HitInstance,slot)]=walk.boundary.instance;
+        path_pixels[column_address(PathColumn.HitObject,slot)]=walk.boundary.object;
+        path_pixels[column_address(PathColumn.HitPrimitive,slot)]=walk.boundary.primitive;
+        path_pixels[column_address(PathColumn.HitDistance,slot)]=asuint(walk.boundary.t);
+        path_pixels[column_address(PathColumn.HitU,slot)]=asuint(walk.boundary.barycentrics.x);
+        path_pixels[column_address(PathColumn.HitV,slot)]=asuint(walk.boundary.barycentrics.y);
+        store_vector(PathColumn.DirectionX,slot,-walk.direction);
+    }
+    // Resolve still needs the parent list. Compact surviving walks directly into the exit list.
+    append_boundary(38u,PathColumn.WalkExitSlots,slot);
+}
+
+void clear_fibre_pdf(uint slot) {
+    uint at=column_address(PathColumn.PreviousPdf,slot);
+    if ((path_pixels[at]&0x80000000u)!=0u) path_pixels[at]=asuint(-0.);
+}
+
+// Opposite points have the same base measure on rectangles and solar caps.
+float hair_pair_probability(HitSurface h,float3 view,LightValues light,float3 axis,float distance) {
+    var opposite=axis;
+    var jacobian=1.;
+    if(light.position.w==0.) {
+        let pole=normalize(-light.direction.xyz);
+        opposite=2.*dot(pole,axis)*pole-axis;
+    } else {
+        let offset=2.*(light.position.xyz-h.v.world)-axis*distance;
+        let r=length(offset);
+        if(r<=0.) return .5;
+        opposite=offset/r;
+        // dOmega/dA has a common plane-height numerator.
+        jacobian=pow(distance/r,3.);
+    }
+    let a=strand_tt_density(h.s.hair0,h.s.hair1,h.s.strand,h.s.geometric,view,axis);
+    let b=strand_tt_density(h.s.hair0,h.s.hair1,h.s.strand,h.s.geometric,view,opposite)*jacobian;
+    return a+b>0. ? lerp(.5,a/(a+b),.875) : .5;
+}
+
+uint fibre_record(uint i) { return source_record(path_settings.propagation.y)+(9u*uint(path_settings.implicit.y!=0u)+14u*uint(path_settings.implicit.w!=0u))*path_settings.propagation.y+23u*i; }
+void queue_hair(uint slot,HitSurface h,SampledFibre fibre) {
+    uint first=0u,count=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()) reserve_queue(54u,count,first);
+    uint at=fibre_record(WaveReadLaneFirst(first)+queue_lane_offset());
+    path_pixels[at]=slot;
+    for(uint k=0;k<4;++k) {
+        path_pixels[at+1+k]=asuint(fibre.absorption_roughness[k]);
+        path_pixels[at+5+k]=asuint(fibre.parameters[k]);
+    }
+    write_walk_vector(at+9,h.s.strand);
+    write_walk_vector(at+12,h.s.geometric);
+    write_walk_vector(at+15,h.v.world);
+    write_walk_vector(at+18,h.face);
+    path_pixels[at+21]=uint(h.entering);
+    path_pixels[at+22]=asuint(h.v.tangent_metadata.y);
+}
+
+SampledFibre read_fibre(uint at) {
+    SampledFibre fibre;
+    for(uint k=0;k<4;++k) {
+        fibre.absorption_roughness[k]=asfloat(path_pixels[at+1+k]);
+        fibre.parameters[k]=asfloat(path_pixels[at+5+k]);
+    }
+    return fibre;
+}
+void hair_response(uint3 dispatch_id) {
+    uint at=fibre_record(dispatch_id.x), slot=path_pixels[at];
+    restore_wavelength(slot);
+    uint published=path_pixels[column_address(PathColumn.ConnectionMask,slot)];
+    HitSurface h={};
+    h.s.is_hair=true;
+    let fibre=read_fibre(at);
+    h.s.hair0=fibre.absorption_roughness;
+    h.s.hair1=fibre.parameters;
+    h.s.strand=walk_vector(at+9); h.s.geometric=walk_vector(at+12);
+    h.v.world=walk_vector(at+15); h.face=walk_vector(at+18);
+    h.entering=path_pixels[at+21]!=0; h.v.tangent_metadata.y=asfloat(path_pixels[at+22]);
+    h.v.object=path_pixels[column_address(PathColumn.HitObject,slot)];
+    let world=h.v.world;
+    let error=surface_position_error(h.v.object,world);
+    let view=-load_vector(PathColumn.DirectionX,slot);
+    uint width=path_image_size().x;
+    uint2 pixel=slot_pixel(slot);
+    path_camera_pixel=pixel;
+    uint seed=path_settings.sampling.y;
+    if((path_settings.sampling.z&4u)!=0u) seed^=pixel_hash(asuint(frame.scene.x));
+    var sampler=path_sampler(pixel,slot_sample(slot),uint(frame.temporal.y),seed);
+    sampler.vertex=path_settings.matte.w;
+    uint rng=path_pixels[column_address(PathColumn.Rng,slot)];
+    let bounce=path_pixels[column_address(PathColumn.Bounce,slot)];
+    let diffuse=path_pixels[column_address(PathColumn.DiffuseCount,slot)];
+    let glossy=path_pixels[column_address(PathColumn.GlossyCount,slot)];
+    let transmission=path_pixels[column_address(PathColumn.TransmissionCount,slot)];
+    let mask=continuation_mask(bounce,diffuse,glossy,transmission);
+    let groups=objects[h.v.object].metadata.x;
+    float3 direction; bool reflected; float pdf;
+    let weight=strand_sample(h.s.hair0,h.s.hair1,h.s.strand,h.s.geometric,view,path_scatter(sampler).xyz,direction,reflected,pdf);
+    uint event=reflected ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION;
+    if(!all(isfinite(weight)) || !all(isfinite(direction)) || !isfinite(pdf)) {
+        invalidate_continuation(slot); return;
+    }
+    let propagated=has_authored_flight;
+    if(path_light_nodes[0].links.w>0u) {
+        let u=path_light(sampler); float probability;
+        uint i=receiver_lamp(slot,u.zw,world,true,probability);
+        let visible=lights[i].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
+        if(probability>0. && light_receives(visible,lights[i].shadow_offsets[REG_LIGHT_LINK_WORD],groups)) {
+            let light=light_values<Unspecialized>(i);
+            var source=emitter_sample_li<Unspecialized>(light,i,world,u.xy,slot_sample(slot));
+            if(propagated && !source.delta) {
+                if((visible&event)!=0u) {
+                    let mis=pdf>0. ? mis_power(pdf,segment_light_pdf<Unspecialized>(light,world,direction)) : 1.;
+                    published|=queue_light_flight(slot,REG_PATH_ANALYTIC_CONTINUATION_TERM,h,error,direction,flight_light,i,weight*(mis/probability));
+                }
+                float launch_pdf;
+                let launch=segment_light_direction<Unspecialized>(light,world,source.direction,source.pdf,rng,launch_pdf);
+                if(launch_pdf>0. && (visible&REG_RAY_SPECULAR)!=0u) {
+                    float fibre_pdf;
+                    let response=strand_direct(h.s.hair0,h.s.hair1,h.s.strand,h.s.geometric,view,launch,fibre_pdf);
+                    published|=queue_light_flight(slot,REG_PATH_ANALYTIC_SOURCE_TERM,h,error,launch,flight_light,i,response*(mis_power(launch_pdf,fibre_pdf)/(probability*launch_pdf)));
+                }
+            } else if((visible&REG_RAY_SPECULAR)!=0u) {
+            bool paired=(light.position.w==3. && light.emitter_u.w==0.) || (light.position.w==0. && !source.delta);
+            if(paired && source.pdf>0.) {
+                let p=hair_pair_probability(h,view,light,source.direction,source.distance);
+                if(path_random(rng)<p) {
+                    source.pdf*=2.*p;
+                } else {
+                    let opposite=light.position.w==0. ? float2(u.x,frac(u.y+.5)) : 1.-u.xy;
+                    source=emitter_sample_li<Unspecialized>(light,i,world,opposite,slot_sample(slot));
+                    source.pdf*=2.*(1.-p);
+                }
+            }
+            float fibre_pdf;
+            let response=strand_direct(h.s.hair0,h.s.hair1,h.s.strand,h.s.geometric,view,source.direction,fibre_pdf);
+            let flags=lights[i].shadow_offsets[REG_LIGHT_RAY_WORD];
+            let casters=(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u ? ~0u : lights[i].shadow_offsets[REG_LIGHT_RAY_LINK_WORD];
+            bool shadowed=(flags&REG_LIGHT_RAY_SHADOWED)!=0u;
+            let factor=source.delta ? 1. : (source.pdf>0. ? mis_power(source.pdf,fibre_pdf)/source.pdf : 0.);
+            published|=proposal(slot,REG_PATH_ANALYTIC_SOURCE_TERM,h,error,source.direction,source.distance,REG_RAY_SHADOW,casters,
+                light_roulette(response*path_spectrum(source.radiance,true)*(factor/probability),rng),shadowed);
+            var end=emitter_eval_li<Unspecialized>(light,world,direction);
+            if(paired && end.pdf>0.) end.pdf*=2.*hair_pair_probability(h,view,
+                light,direction,end.distance);
+            if(end.pdf>0.) published|=proposal(slot,REG_PATH_ANALYTIC_CONTINUATION_TERM,h,error,direction,end.distance,REG_RAY_SHADOW,casters,
+                light_roulette(weight*path_spectrum(end.radiance,true)*(mis_power(pdf,end.pdf)/probability),rng),shadowed);
+            }
+        }
+    }
+    if(!propagated && environment_strategy() && light_receives(frame.environment_links.x,frame.environment_links.y,groups)) {
+        float density; let axis=environment_direction(path_environment(sampler),density);
+        if(density>0.) {
+            let light=hair_light_sample(h,view,axis,density,mask&frame.environment_links.x,rng);
+            if(light.event!=0u) published|=proposal(slot,REG_PATH_ENVIRONMENT_BASE,h,error,axis,REG_FP32_MAX,light.event,~0u,
+                path_environment(axis,light.event,groups)*light.response,true);
+        }
+    }
+    MeshProposal mesh;
+    if(!propagated && prepare_mesh_proposal(world,sampler,mesh,true)) {
+        let light=hair_light_sample(h,view,mesh.axis,mesh.density,mask&mesh.visible,rng);
+        if(light.event!=0u) {
+            let start=path_origin(h,world,error,mesh.axis);
+            let maximum=dot(mesh.origin+mesh.maximum*mesh.ray_direction-start,mesh.axis);
+            let value=mesh.power*light.response;
+            let keep=mesh_connection_keep(mesh,abs(value));
+            if(maximum>0. && keep!=0.) {
+                path_pixels[column_address(PathColumn.MeshLikelihood,slot)]=asuint(mesh.likelihood/keep);
+                let segment=outgoing_segment(slot,h.s.geometric,mesh.axis,mesh.distance);
+                OpaqueConnection connection={start,mesh.axis,maximum,light.event,~0u,value,segment};
+                connection.mask|=0x80000000u;
+                if(arrival_sensor()) {
+                    store_camera_value(slot,CameraPlane.MeshLength,segment.arrival_length(camera_value(slot,CameraPlane.OpticalLength)));
+                }
+                published|=1u<<REG_PATH_MESH_BASE;
+                uint record=queue_connection(slot,REG_PATH_MESH_BASE,connection);
+                if(!mesh.constant_source) publish_source(mesh.source,mesh.axis,uint3(record,0u,0u));
+            }
+        }
+    }
+    path_pixels[column_address(PathColumn.Rng,slot)]=rng;
+    path_pixels[column_address(PathColumn.ConnectionMask,slot)]=published;
+    var next=load_vector(PathColumn.TermR,slot)*weight;
+    bool live=(mask&event)!=0u && bounce<path_settings.bounces.x;
+    if(live && !all(isfinite(next))) { invalidate_continuation(slot); return; }
+    live=live && any(next>float3(0.));
+    if(live) live=survive_surface_scatter(slot,bounce,h.s.geometric,direction,sampler,next);
+    if(live) {
+        path_pixels[column_address(reflected ? PathColumn.GlossyCount : PathColumn.TransmissionCount,slot)]=1u+(reflected ? glossy : transmission);
+        path_pixels[column_address(PathColumn.Bounce,slot)]=bounce+1u;
+        path_pixels[column_address(PathColumn.LightGroups,slot)]=groups;
+        path_pixels[column_address(PathColumn.PreviousPdf,slot)]=asuint(propagated ? 0. : pdf)|0x80000000u;
+        path_pixels[column_address(PathColumn.RayEvent,slot)]=event;
+        path_pixels[column_address(PathColumn.Maximum,slot)]=asuint(REG_FP32_MAX);
+        store_vector(PathColumn.LastWorldX,slot,world);
+        store_vector(PathColumn.ThroughputR,slot,next);
+        store_vector(PathColumn.DirectionX,slot,direction);
+        store_vector(PathColumn.OriginX,slot,path_origin(h,world,error,direction));
+    }
+    route_after_surface(slot,live,false);
+}
+
+#ifdef VORK_PATH_MEDIA
+// Several connections can encounter the same stalled interval. Invalidate the
+// owning sample once, without enqueueing it from a connection stage.
+void record_medium_stall(uint slot) {
+    uint previous;
+    InterlockedOr(path_pixels[column_address(PathColumn.FilmFlags,slot)],film_invalid | film_medium_stall,previous);
+    if ((previous & film_medium_stall)!=0u) return;
+    InterlockedAdd(shader_errors[REG_TERMINATED_MEDIUM_PATHS_WORD],1u,previous);
+    if(previous==0xffffffffu) InterlockedAdd(shader_errors[REG_TERMINATED_MEDIUM_PATHS_WORD+1u],1u);
+    record_medium_discarded_radiance(load_vector(PathColumn.RadianceR,slot));
+}
+PathSampler medium_sampler(uint slot) {
+    let pixel=slot_pixel(slot);
+    path_camera_pixel=pixel;
+    return surface_sampler(pixel,slot_sample(slot));
+}
+// Across adjacent legs one sampled lighting point represents all visited intervals.
+struct SegmentProposal { float3 world; float3 weight; float optical_length; uint count; };
+struct SegmentLights { SegmentProposal selected; float3 direction; uint rng; bool scatter; };
+void flush_segment_light(uint slot,SegmentLights visits) {
+    uint kinds=(visits.scatter ? medium_scatter_bit : 0u)|(visits.selected.count!=0u ? medium_segment_bit : 0u);
+    if(kinds!=0u) queue_medium(63u,MediumColumn.SourceSlots,slot|kinds);
+    if(visits.selected.count==0u) return;
+    let at=medium_word_at(MediumColumn.LightPoints,0u)+MediumColumn.LightPointWords*slot;
+    if(arrival_sensor()) store_camera_value(slot,CameraPlane.SegmentProposalLength,visits.selected.optical_length);
+    write_walk_vector(at,visits.selected.world);
+    write_walk_vector(at+3u,visits.selected.weight*float(visits.selected.count));
+    if(has_authored_flight) store_flight_vector(slot,FlightPlane.SegmentDirection,visits.direction);
+}
+bool medium_leg<P:IProgram>(uint slot,uint record,float3 origin,float3 direction,float limit,EndpointKind kind,inout SegmentLights lights_seen) {
+    medium_dispatch_index=record;
+    medium_path_slot=slot;
+    if(!crosses_medium(origin,direction,limit)) {
+        path_pixels[medium_word_at(MediumColumn.EndpointWeight,slot)]=0u;
+        return false;
+    }
+    restore_wavelength(slot);
+    let incoming=load_vector(PathColumn.ThroughputR,slot);
+    var weight=incoming;
+    var light=load_vector(PathColumn.RadianceR,slot);
+    var rng=path_pixels[column_address(PathColumn.Rng,slot)];
+    let primary=camera_segment(slot);
+    let sampler=medium_sampler(slot);
+    let optical=occupancy(slot).current();
+    float distance,analytic;
+    PathMediumInterval vertex;
+    MediumLightPoint light_point;
+    var camera_transmittance=float3(1.);
+    if(primary && frame.flags.z>0.) for(uint k=0u;k<3u;k++)
+        camera_transmittance[k]=asfloat(path_pixels[medium_word_at(MediumColumn.EnvironmentWeight+k,slot)]);
+    if(path_has_arrival_sensor()) restore_sensor(slot);
+    let prefix=path_has_arrival_sensor() ? camera_value(slot,CameraPlane.OpticalLength)
+        +dot(origin-camera_vector(slot,CameraPlane.PhysicalOrigin),direction)*boundary_ior(optical) : 0.;
+    bool noisy_medium=false;
+    let scatter=advance_medium<Unspecialized,P>(sampler,path_pixels[column_address(PathColumn.LightGroups,slot)],
+        path_pixels[column_address(PathColumn.TransparentCount,slot)],(path_pixels[column_address(PathColumn.Bounce,slot)]==0u ? path_settings.clamp.x : path_settings.clamp.y)<=0.,
+        path_pixels[medium_word_at(MediumColumn.GuideLight,slot)],analytic,origin,direction,limit,optical,primary,prefix,weight,camera_transmittance,light,rng,distance,vertex,light_point,noisy_medium);
+    if(primary && frame.flags.z>0. && !scatter) for(uint k=0u;k<3u;k++)
+        path_pixels[medium_word_at(MediumColumn.EnvironmentWeight+k,slot)]=asuint(camera_transmittance[k]);
+    if (transport_stalled) { record_medium_stall(slot); route_after_surface(slot,false,false); return true; }
+    if(primary && path_settings.environment.w!=0u && !nominal_controls() && (noisy_medium || scatter
+        || any(weight!=load_vector(PathColumn.ThroughputR,slot)) || any(light!=load_vector(PathColumn.RadianceR,slot))))
+        path_pixels[optional_word(slot,3u)]=asuint(1.);
+    if(path_sample_nonfinite) { invalidate_continuation(slot); return true; }
+    if((light_point.count!=0u || scatter) && tracks_optics()) {
+        // The integration queue owns this record until all its phase and
+        // interval connections drain. Capture once even when both need it.
+        uint segment=0u;
+        if(path_pixels[column_address(PathColumn.OpticalCount,slot)]!=0u) {
+            segment=medium_word_at(MediumColumn.OpticalRecords,0u)+MediumColumn.OpticalWords*record;
+            write_segment(segment,path_segment(optical));
+        }
+        path_pixels[medium_word_at(MediumColumn.OpticalRecord,slot)]=segment;
+    }
+    if(light_point.count!=0u) {
+        uint total=lights_seen.selected.count+light_point.count;
+        if(lights_seen.selected.count==0u || path_random(lights_seen.rng)*float(total)<float(light_point.count)) {
+            for(uint carrier=0u;carrier<path_medium_bounds();carrier+=32u) {
+                let word=carrier>>5u;
+                path_pixels[membership_address(slot,light_membership,word)]=path_pixels[membership_address(slot,leg_membership,word)];
+            }
+            lights_seen.selected.world=light_point.world;
+            lights_seen.selected.weight=light_point.weight;
+            lights_seen.selected.optical_length=light_point.optical_length;
+            lights_seen.direction=direction;
+        }
+        lights_seen.selected.count=total;
+    }
+    path_pixels[column_address(PathColumn.Rng,slot)]=rng;
+    store_vector(PathColumn.RadianceR,slot,light);
+    store_vector(PathColumn.ThroughputR,slot,weight);
+    if(!has_authored_flight) path_pixels[medium_word_at(MediumColumn.GuideLight,slot)]=0xffffffffu;
+    path_pixels[medium_word_at(MediumColumn.EndpointWeight,slot)]=asuint(-1.); // Endpoint attenuation has already been applied.
+    if(scatter) {
+        if(has_catcher_film() && primary) path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_scattered_camera;
+        if(primary && !catcher_pass() && first_outputs_requested() &&
+            ((path_settings.sampling.w&7u)!=0u || (!nominal_controls() && (path_settings.environment.z!=0u || path_settings.environment.w!=0u))) &&
+            path_pixels[column_address(PathColumn.FirstAccepted,slot)]==0u) {
+            path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_scattered_camera;
+            if(kind==EndpointKind.Analytic) {
+                write_camera_depth(slot,origin+direction*limit);
+            } else if(kind==EndpointKind.Geometry) {
+                path_pixels[column_address(PathColumn.FilmFlags,slot)]|=film_pending_camera_data|(ray_permissions(slot)<<24u);
+                // Surface terms are idle until the camera output queue drains.
+                save_term(result_id(slot,REG_PATH_MEDIUM_CAMERA_ORIGIN_TERM),load_vector(PathColumn.OriginX,slot));
+                save_term(result_id(slot,REG_PATH_MEDIUM_CAMERA_WEIGHT_TERM),incoming);
+                store_vector(PathColumn.OutputDirX,slot,direction);
+                path_pixels[column_address(PathColumn.OutputLobe,slot)]=path_pixels[column_address(PathColumn.Maximum,slot)];
+                append_boundary(57u,PathColumn.OutputSlots,slot);
+            }
+        }
+        if(has_gaussians()) set_gaussian_source(slot,uint2(~0u));
+        // The scatter source reads these coefficients using idle surface rows.
+        save_membership(slot,scatter_membership,vertex.occupied_mask);
+        if(path_medium_bounds()==0u) {
+            save_term(result_id(slot,REG_PATH_MEDIUM_SCATTERING_TERM),vertex.components[0].scattering);
+            // In a homogeneous world, a connection to infinity has zero
+            // transmittance if every spectral channel has positive extinction.
+            let opaque_world=!vertex.varying && all(vertex.extinction>float3(0.));
+            save_term(result_id(slot,REG_PATH_MEDIUM_PHASE_TERM),float3(vertex.components[0].anisotropy,vertex.scattering_power,float(opaque_world)));
+        }
+        store_vector(PathColumn.OriginX,slot,origin+direction*distance);
+        path_pixels[medium_word_at(MediumColumn.EndpointWeight,slot)]=asuint(analytic);
+        lights_seen.scatter=true;
+    }
+    // Vertex and proposal state is published before evaluating the detector.
+    if(path_has_arrival_sensor() && any(light_point.emission>0.)) {
+        float3 detected=0.;
+        for(uint k=0u;k<3u;k++) if(light_point.emission[k]>0.)
+            detected[k]=light_point.emission[k]*arrival(slot,light_point.arrival_length[k])[k];
+        store_vector(PathColumn.RadianceR,slot,load_vector(PathColumn.RadianceR,slot)+detected);
+    }
+    return scatter;
+}
+void integrate_medium<P:IProgram>(uint3 dispatch_id) {
+    let slot=closest_slot(dispatch_id);
+    if(has_catcher_film()) path_pixels[column_address(PathColumn.FilmFlags,slot)]&=~film_receiver_segment;
+    if(path_pixels[column_address(PathColumn.RayEvent,slot)]==0u) return;
+    let endpoint=asfloat(path_pixels[column_address(PathColumn.HitDistance,slot)]);
+    let origin=load_vector(PathColumn.OriginX,slot);
+    let direction=load_vector(PathColumn.DirectionX,slot);
+    // A geometry miss still integrates the world medium to infinity.
+    let kind=EndpointKind(path_pixels[column_address(PathColumn.FilmFlags,slot)]&(film_analytic_emitter|uint(EndpointKind.Geometry)));
+    let limit=kind==EndpointKind.Open ? REG_FP32_MAX : endpoint;
+    SegmentLights visits={};
+    bool ended=medium_leg<P>(slot,dispatch_id.x,origin,direction,limit,kind,visits);
+    flush_segment_light(slot,visits);
+    if(ended) return;
+    if(kind!=EndpointKind.Geometry)
+        enqueue(PathQueue.Miss,PathColumn.MissSlots,slot);
+    else route_medium_endpoint(slot,path_pixels[column_address(PathColumn.HitInstance,slot)],path_pixels[column_address(PathColumn.HitObject,slot)]);
+
+}
+uint queue_medium_light(uint slot,uint term,OpaqueConnection c) {
+    if(arrival_sensor() && term!=REG_PATH_MEDIUM_ENVIRONMENT_TERM) {
+        if((c.mask&flight_light)!=0u) {
+            store_camera_value(slot,medium_length_plane(term),detected_flight_length);
+            return queue_connection(slot,term,c);
+        }
+        let ior=c.segment.medium().ior;
+        let prefix=term>=segment_light_term() ? camera_value(slot,CameraPlane.SegmentProposalLength)
+            : camera_value(slot,CameraPlane.OpticalLength)+length(c.origin-camera_vector(slot,CameraPlane.PhysicalOrigin))*ior;
+        store_camera_value(slot,medium_length_plane(term),c.segment.arrival_length(prefix));
+    }
+    return queue_connection(slot,term,c);
+}
+uint medium_analytic_proposals(uint slot,uint first,float3 world,float3 incident,PathMediumInterval medium,PathSampler sampler,float3 weight,uint optical,float3 throughput) {
+    uint published=0u;
+    if(path_light_nodes[0].links.w!=0u) {
+        let u=path_light(sampler);
+        float probability;
+        let index=pick_light(u.zw,world,probability);
+        let contribution=lights[index].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
+        if(probability>0. && (contribution&REG_RAY_VOLUME)!=0u) {
+            let light=light_values<Unspecialized>(index);
+            let groups=lights[index].shadow_offsets[REG_LIGHT_LINK_WORD];
+            let flags=lights[index].shadow_offsets[REG_LIGHT_RAY_WORD];
+            let mask=(flags&REG_LIGHT_RAY_SHADOWED)!=0u ? REG_RAY_SHADOW : 0u;
+            let casters=(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u ? ~0u : lights[index].shadow_offsets[REG_LIGHT_RAY_LINK_WORD];
+            let scale=weight/probability;
+            let source=emitter_sample_li<Unspecialized>(light,index,world,u.xy,sampler.index);
+            if(has_authored_flight && !source.delta) {
+                let phase=phase_direction(medium,incident,path_scatter(sampler).xyz);
+                var rng=pixel_hash(path_pixels[column_address(PathColumn.Rng,slot)]^first);
+                float pdf;
+                let axis=segment_light_direction<Unspecialized>(light,world,source.direction,source.pdf,rng,pdf);
+                if(pdf>0.) {
+                    let cosine=dot(incident,axis);
+                    let value=scale*medium.linked_phase(cosine,contribution,groups)*(mis_power(pdf,medium.pdf(cosine))/pdf);
+                    OpaqueConnection c={world,axis,REG_FP32_MAX,flight_light|volume_connection_mask,index,throughput*value,OutgoingSegment(optical,REG_FP32_MAX)};
+                    if(any(value>0.)) { queue_medium_light(slot,first+REG_PATH_SOURCE_SAMPLE,c); published|=1u<<REG_PATH_SOURCE_SAMPLE; }
+                }
+                if(phase.measure>0.) {
+                    let mis=phase.pdf>0. ? mis_power(phase.pdf,segment_light_pdf<Unspecialized>(light,world,phase.direction)) : 1.;
+                    let value=scale*medium.linked_phase(phase.cosine,contribution,groups,phase.pdf==0.)*(mis/phase.measure);
+                    OpaqueConnection c={world,phase.direction,REG_FP32_MAX,flight_light|volume_connection_mask,index,throughput*value,OutgoingSegment(optical,REG_FP32_MAX)};
+                    if(any(value>0.)) { queue_medium_light(slot,first+REG_PATH_CONTINUATION_SAMPLE,c); published|=1u<<REG_PATH_CONTINUATION_SAMPLE; }
+                }
+                return published;
+            }
+            if(source.delta || source.pdf>0.) {
+                let cosine=dot(incident,source.direction);
+                let mis=source.delta ? 1. : mis_power(source.pdf,medium.pdf(cosine))/source.pdf;
+                let value=scale*mis*medium.linked_phase(cosine,contribution,groups)*path_spectrum(source.radiance,true);
+                OpaqueConnection c={world,source.direction,source.distance,mask|volume_connection_mask,casters,throughput*value,OutgoingSegment(optical,source.distance)};
+                if(any(value>0.)) {
+                    queue_medium_light(slot,first+REG_PATH_SOURCE_SAMPLE,c);
+                    published|=1u<<REG_PATH_SOURCE_SAMPLE;
+                }
+            }
+            if(source.delta) return published;
+            let phase=phase_direction(medium,incident,path_scatter(sampler).xyz);
+            let end=emitter_eval_li<Unspecialized>(light,world,phase.direction);
+            if(end.pdf>0. && phase.measure>0.) {
+                let mis=phase.pdf>0. ? mis_power(phase.pdf,end.pdf) : 1.;
+                let value=scale*mis/phase.measure*medium.linked_phase(phase.cosine,contribution,groups,phase.pdf==0.)*path_spectrum(end.radiance,true);
+                OpaqueConnection c={world,phase.direction,end.distance,mask|volume_connection_mask,casters,throughput*value,OutgoingSegment(optical,end.distance)};
+                if(any(value>0.)) {
+                    queue_medium_light(slot,first+REG_PATH_CONTINUATION_SAMPLE,c);
+                    published|=1u<<REG_PATH_CONTINUATION_SAMPLE;
+                }
+            }
+        }
+    }
+    return published;
+}
+PathMediumInterval world_scattering_medium(uint slot,out bool opaque_world) {
+    PathMediumInterval vertex={};
+    vertex.components[0].scattering=read_term(slot,REG_PATH_MEDIUM_SCATTERING_TERM);
+    let phase=read_term(slot,REG_PATH_MEDIUM_PHASE_TERM);
+    vertex.components[0].anisotropy=phase.x;
+    vertex.scattering_power=phase.y;
+    opaque_world=phase.z!=0.;
+    return vertex;
+}
+void finish_medium_sources<P:IProgram>(uint entry,float3 world,float3 incident,PathMediumInterval medium,
+    bool opaque_world,PathSampler sampler,float3 weight,uint optical,uint published) {
+    let slot=entry&medium_slot_mask;
+    let bounce=path_pixels[column_address(PathColumn.Bounce,slot)];
+    let volume=path_pixels[medium_word_at(MediumColumn.VolumeDepth,slot)];
+    let continuation=bounce<path_settings.bounces.x && volume<path_settings.limits.x;
+    if(has_authored_flight) {
+        let axis=segment_direction(path_environment(sampler));
+        let cosine=dot(incident,axis);
+        let pdf=1./(4.*REG_PI);
+        // One shadow record represents a uniformly selected nonzero component.
+        var rng=pixel_hash(path_pixels[column_address(PathColumn.Rng,slot)]^REG_SAMPLING_STREAM_SHADOW_ALPHA);
+        uint count=0u,groups=0u;
+        float3 response=float3(0.);
+        for(uint i=0u;i<=medium.bounds();++i) {
+            uint receiver;
+            let m=medium.component(i,receiver);
+            let value=m.scattering*medium_phase(m.anisotropy,cosine);
+            if(any(value>0.)) {
+                ++count;
+                if(count==1u || path_random(rng)*float(count)<1.) {
+                    response=value;
+                    groups=receiver;
+                }
+            }
+        }
+        let value=response*(float(count)*mis_power(pdf,continuation ? medium.pdf(cosine) : 0.)/pdf);
+        OpaqueConnection c={world,axis,REG_FP32_MAX,flight_emission|REG_RAY_VOLUME,groups,weight*value,OutgoingSegment(optical,REG_FP32_MAX)};
+        if(count!=0u) {
+            queue_connection(slot,REG_PATH_MEDIUM_ENVIRONMENT_TERM,c);
+            published|=(1u<<REG_PATH_MEDIUM_ENVIRONMENT_TERM)|detected_emission_bit;
+        }
+
+    }
+    else {
+        if(!opaque_world && (frame.environment_links.x&REG_RAY_VOLUME)!=0u) {
+            float pdf;
+            let axis=environment_direction(path_environment(sampler),pdf);
+            if(pdf>0.) {
+                let cosine=dot(incident,axis);
+                let response=medium.linked_phase(cosine,frame.environment_links.x,frame.environment_links.y);
+                let value=response*path_environment(axis,REG_RAY_VOLUME,medium.receiver_groups)*(mis_power(pdf,continuation ? medium.pdf(cosine) : 0.)/pdf);
+                OpaqueConnection c={world,axis,REG_FP32_MAX,REG_RAY_VOLUME|volume_connection_mask,~0u,weight*value,OutgoingSegment(optical,REG_FP32_MAX)};
+                if(any(value>0.)) {
+                    queue_medium_light(slot,REG_PATH_MEDIUM_ENVIRONMENT_TERM,c);
+                    published|=1u<<REG_PATH_MEDIUM_ENVIRONMENT_TERM;
+                }
+            }
+        }
+        if(path_settings.implicit.w!=0u) {
+            let source=implicit_source<Unspecialized,P>(world,float3(0.),float3(0.),sampler);
+            if(source.found && (objects[source.object].metadata.y&REG_RAY_VOLUME)!=0u && any(source.emitted>float3(0.))) {
+                let connection=origin_offset(source.object,source.point,source.face,-source.direction)-world;
+                let distance=length(connection);
+                if(distance>0.) {
+                    let cosine=dot(incident,source.direction);
+                    let value=medium.phase(cosine)*source.emitted*(mis_power(source.pdf,continuation ? medium.pdf(cosine) : 0.)/source.pdf);
+                    OpaqueConnection c={world,connection/distance,distance,REG_RAY_VOLUME|volume_connection_mask,~0u,weight*value,OutgoingSegment(optical,length(source.point-world))};
+                    if(any(value>0.)) {
+                        queue_medium_light(slot,REG_PATH_MEDIUM_FIELD_TERM,c);
+                        published|=1u<<REG_PATH_MEDIUM_FIELD_TERM;
+                    }
+                }
+            }
+        }
+        MeshProposal mesh;
+        if(prepare_mesh_proposal(world,sampler,mesh) && (mesh.visible&REG_RAY_VOLUME)!=0u) {
+            let cosine=dot(incident,mesh.axis);
+            let value=medium.phase(cosine)*mesh.power*(mis_power(mesh.density,continuation ? medium.pdf(cosine) : 0.)/mesh.density);
+            OpaqueConnection c={world,mesh.ray_direction,mesh.maximum,REG_RAY_VOLUME|volume_connection_mask,~0u,weight*value,OutgoingSegment(optical,mesh.distance)};
+            if(any(value>0.)) {
+                let record=queue_medium_light(slot,REG_PATH_MEDIUM_MESH_TERM,c);
+                published|=1u<<REG_PATH_MEDIUM_MESH_TERM;
+                if(!mesh.constant_source) publish_source(mesh.source,mesh.axis,uint3(record,0u,0u));
+            }
+        }
+    }
+    if(published!=0u)
+        path_pixels[column_address(PathColumn.ConnectionMask,slot)]=published|(bounce==0u ? 0x80000000u : 0u);
+    if(published!=0u || (entry&medium_segment_bit)!=0u)
+        queue_medium(60u,MediumColumn.ResolveSlots,(entry&~medium_scatter_bit)|(published!=0u ? medium_scatter_bit : 0u));
+    var rng=path_pixels[column_address(PathColumn.Rng,slot)];
+    if(arrival_sensor()) advance_optics(slot,world,boundary_ior(occupancy(slot).current()));
+    if(continuation) {
+        var phase=phase_direction(medium,incident,path_scatter(sampler).xyz);
+        uint guide=0xffffffffu;
+        if(path_settings.clamp.y<=0.) phase=medium_guided_continuation<Unspecialized>(medium,phase,incident,world,rng,guide);
+        path_pixels[medium_word_at(MediumColumn.GuideLight,slot)]=guide;
+        weight*=phase.weight;
+        if(!all(isfinite(weight))) { invalidate_continuation(slot); return; }
+        if(bounce>=REG_PATH_ROULETTE_START) {
+            let keep=path_survival(weight,boundary_ior(occupancy(slot).current())/(tracks_optics() ? asfloat(path_pixels[column_address(PathColumn.CameraIor,slot)]) : 1.));
+            weight=path_roulette(sampler)<=keep ? weight/keep : float3(0.);
+        }
+        if(any(weight>0.)) {
+            store_vector(PathColumn.ThroughputR,slot,weight);
+            let full_phase=phase.pdf>0. ? medium.phase(phase.cosine) : phase.weight*phase.measure;
+            let linked=medium.linked_phase(phase.cosine,frame.environment_links.x,frame.environment_links.y,phase.pdf==0.);
+            let environment_weight=linked/select(full_phase>float3(0.),full_phase,float3(1.));
+            for (uint i=0u;i<3u;++i) path_pixels[medium_word_at(MediumColumn.EnvironmentWeight+i,slot)]=asuint(environment_weight[i]);
+            store_vector(PathColumn.DirectionX,slot,phase.direction);
+            store_vector(PathColumn.LastWorldX,slot,world);
+            path_pixels[column_address(PathColumn.PreviousPdf,slot)]=asuint(phase.pdf);
+            path_pixels[column_address(PathColumn.Maximum,slot)]=asuint(REG_FP32_MAX);
+            path_pixels[column_address(PathColumn.RayEvent,slot)]=REG_RAY_VOLUME;
+            path_pixels[column_address(PathColumn.LightGroups,slot)]=medium.receiver_groups;
+            path_pixels[column_address(PathColumn.Bounce,slot)]=bounce+1u;
+            path_pixels[medium_word_at(MediumColumn.VolumeDepth,slot)]=volume+1u;
+            path_pixels[column_address(PathColumn.Rng,slot)]=rng;
+            enqueue(PathQueue.Closest,PathColumn.ClosestSlots,slot);
+            return;
+        }
+    }
+    enqueue(PathQueue.Finish,PathColumn.FinishSlots,slot);
+}
+void medium_light_sources<P:IProgram>(uint3 dispatch_id) {
+    medium_dispatch_index=dispatch_id.x;
+    let entry=path_pixels[medium_word_at(MediumColumn.SourceSlots,dispatch_id.x)];
+    let slot=entry&medium_slot_mask;
+    medium_path_slot=slot;
+    cache_phase_samples=true;
+    var segment=(entry&medium_segment_bit)!=0u;
+    for(;;) {
+        let at=medium_word_at(MediumColumn.LightPoints,0u)+MediumColumn.LightPointWords*slot;
+        let world=segment ? walk_vector(at) : load_vector(PathColumn.OriginX,slot);
+        let incident=segment && has_authored_flight ? flight_vector(slot,FlightPlane.SegmentDirection) : load_vector(PathColumn.DirectionX,slot);
+        restore_wavelength(slot);
+        bool opaque_world=false;
+        PathMediumInterval medium;
+        if(segment || path_medium_bounds()!=0u)
+            medium=medium_interval(world,float3(0.),0.,REG_FP32_MAX,false,segment ? light_membership : scatter_membership);
+        else medium=world_scattering_medium(slot,opaque_world);
+        if(transport_stalled) {
+            record_medium_stall(slot);
+            if(!segment) {
+                if((entry&medium_segment_bit)!=0u) queue_medium(60u,MediumColumn.ResolveSlots,slot|medium_segment_bit);
+                route_after_surface(slot,false,false);
+                return;
+            }
+            transport_stalled=false;
+        }
+        let first=segment ? segment_light_term() : REG_PATH_ANALYTIC_BASE;
+        if(segment) {
+            save_term(result_id(slot,first+REG_PATH_SOURCE_SAMPLE),float3(0.));
+            save_term(result_id(slot,first+REG_PATH_CONTINUATION_SAMPLE),float3(0.));
+        }
+        let sampler=medium_sampler(slot);
+        let weight=segment ? float3(1.) : load_vector(PathColumn.ThroughputR,slot);
+        let proposal_weight=segment ? walk_vector(at+3u) : float3(asfloat(path_pixels[medium_word_at(MediumColumn.EndpointWeight,slot)]));
+        let optical=tracks_optics() ? path_pixels[medium_word_at(MediumColumn.OpticalRecord,slot)] : 0u;
+        let published=medium_analytic_proposals(slot,first,world,incident,medium,sampler,proposal_weight,optical,weight);
+        if(!segment) {
+            finish_medium_sources<P>(entry,world,incident,medium,opaque_world,sampler,weight,optical,published);
+            return;
+        }
+        if((entry&medium_scatter_bit)==0u) {
+            queue_medium(60u,MediumColumn.ResolveSlots,entry);
+            return;
+        }
+        segment=false;
+    }
+}
+void medium_connection(uint3 dispatch_id) {
+    medium_dispatch_index=dispatch_id.x;
+    let record=connection_record(dispatch_id.x);
+    if(has_authored_flight && (path_pixels[connection_word(record,10u)]&(flight_emission|flight_light))!=0u) return;
+    let value=connection_vector(record,6u);
+    if(!any(value!=0.)) return;
+    let origin=connection_vector(record,0u);
+    let direction=connection_vector(record,3u);
+    let distance=asfloat(path_pixels[connection_word(record,9u)]);
+    if(!crosses_medium(origin,direction,distance)) return;
+    if(spectral_camera()) restore_wavelength(result_slot(path_pixels[connection_word(record,12u)]));
+    uint rng=pixel_hash(path_pixels[connection_word(record,13u)]^REG_SAMPLING_STREAM_VOLUME_RESIDUAL);
+    // Publish each interval before the next density callable. Keeping the running
+    // RGB in raygen locals across those calls corrupted shadow transmission on 595.
+    float cursor=0.;
+    while(cursor<distance) {
+        let segment=medium_interval(origin,direction,cursor,distance,false);
+        let tr=interval_transmittance(segment,origin,direction,cursor,segment.end,float3(1.),rng);
+        let remaining=connection_vector(record,6u)*tr;
+        store_connection_vector(record,6u,remaining);
+        if(transport_stalled) { record_medium_stall(result_slot(path_pixels[connection_word(record,12u)])); return; }
+        if(!any(remaining!=0.)) return;
+        cursor=segment.end;
+    }
+}
+#endif
+float3 medium_detector_term(uint slot,uint term) {
+    let value=read_term(slot,term);
+    if(!arrival_sensor() || !any(value!=0.)) return value;
+    let distance=term==REG_PATH_MEDIUM_ENVIRONMENT_TERM ? REG_FP32_MAX : camera_value(slot,medium_length_plane(term));
+    if(distance==detected_flight_length) return value;
+    return value*arrival(slot,distance);
+}
+void resolve_segment_light(uint3 dispatch_id) {
+    let entry=path_pixels[medium_word_at(MediumColumn.ResolveSlots,dispatch_id.x)];
+    let slot=entry&medium_slot_mask;
+    restore_wavelength(slot);
+    let response=spectral_camera() && !arrival_sensor() ? spectral_factors(4u) : float3(1.);
+    if((entry&medium_segment_bit)!=0u) {
+        let first=segment_light_term();
+        let light=(medium_detector_term(slot,first+REG_PATH_SOURCE_SAMPLE)+medium_detector_term(slot,first+REG_PATH_CONTINUATION_SAMPLE))*response;
+        if(has_catcher_film() && (path_pixels[column_address(PathColumn.FilmFlags,slot)]&film_receiver_segment)!=0u) {
+            if(!catcher_pass()) {
+                let pixel=slot_pixel(slot);
+                store_catcher_foreground(pixel,catcher_foreground(pixel)+light);
+            }
+        } else store_vector(PathColumn.RadianceR,slot,load_vector(PathColumn.RadianceR,slot)+light);
+    }
+    if((entry&medium_scatter_bit)!=0u) {
+        let published=path_pixels[column_address(PathColumn.ConnectionMask,slot)];
+        var direct=float3(0.);
+        uint terms=published&surface_connection_mask;
+        while(terms!=0u) {
+            let term=uint(firstbitlow(terms));
+            terms&=terms-1u;
+            if(term==REG_PATH_MEDIUM_ENVIRONMENT_TERM && (published&detected_emission_bit)!=0u) direct+=read_term(slot,term);
+            else direct+=medium_detector_term(slot,term);
+        }
+        uint dropped=0u;
+        let light=clamp_sample(direct*response,(published>>31u)!=0u ? path_settings.clamp.x : path_settings.clamp.y,dropped);
+        store_vector(PathColumn.RadianceR,slot,load_vector(PathColumn.RadianceR,slot)+light);
+        record_light_drops(slot,dropped);
+    }
+}

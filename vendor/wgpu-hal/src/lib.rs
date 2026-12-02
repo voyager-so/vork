@@ -292,6 +292,23 @@ pub use dynamic::{
     DynShaderModule, DynSurface, DynSurfaceTexture, DynTexture, DynTextureView,
 };
 
+/// One dispatch in a sequence that shares all three path descriptor sets.
+#[derive(Clone, Debug)]
+pub struct PathTraceLaunch {
+    pub pipeline: alloc::sync::Arc<dyn PathTraceExecutable>,
+    pub offset: u32,
+    pub dimensions: [u32; 3],
+}
+
+/// Submission-retained Vulkan path pipeline and shader binding table.
+pub trait PathTraceExecutable: fmt::Debug + Send + Sync {
+    /// # Safety
+    /// Encoder and groups must belong to the executable's device. The groups
+    /// must match sets 0, 1 and 3 of its pipeline layout.
+    unsafe fn record(&self, encoder: &mut dyn DynCommandEncoder, groups: [&dyn DynBindGroup; 3],
+        settings_offset: u32, dimensions: [u32; 3]);
+}
+
 #[allow(unused)]
 use alloc::boxed::Box;
 use alloc::{borrow::Cow, string::String, vec::Vec};
@@ -383,12 +400,20 @@ impl fmt::Debug for DropGuard {
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum DeviceError {
+    #[error("{0}")]
+    CreationFailed(String),
+    #[error("{0}")]
+    MissingPathSupport(String),
     #[error("Out of memory")]
     OutOfMemory,
+    #[error("{0}")]
+    AllocationOutOfMemory(String),
     #[error("Device is lost")]
     Lost,
     #[error("Device is lost: {0}")]
     LostWithReason(String),
+    #[error("Metal command buffer error {0}: {1}")]
+    MetalCommandBuffer(i64, String),
     #[error("Unexpected error variant (driver implementation is at fault)")]
     Unexpected,
     /// A native binding limit the portable limits do not express (for
@@ -537,6 +562,9 @@ pub enum PipelineCacheError {
     /// The backend refused the supplied cache data; the device is unaffected.
     #[error("pipeline cache data rejected: {0}")]
     Rejected(String),
+    /// The cache could not be staged or opened for admission.
+    #[error("pipeline cache unavailable: {0}")]
+    Unavailable(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -1784,6 +1812,8 @@ bitflags!(
     pub struct BindGroupLayoutFlags: u32 {
         /// Allows for bind group binding arrays to be shorter than the array in the BGL.
         const PARTIALLY_BOUND = 1 << 0;
+        /// Allocate the populated portion of the trailing sampled image array.
+        const VARIABLE_TEXTURE_COUNT = 1 << 1;
     }
 );
 

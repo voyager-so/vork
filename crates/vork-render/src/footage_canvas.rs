@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use std::process::Command;
 use moda_assets::PreparedImage;
+use vork_scene::v2::WorkingColorSpace;
 use std::{
     sync::{Arc, mpsc},
     thread,
@@ -30,6 +31,18 @@ fn canvas_filter(opaque: bool) -> &'static str {
         OPAQUE_FILTER
     } else {
         RGBA_FILTER
+    }
+}
+
+/// Movie decoders supply straight RGB in the stream's encoding. Direct canvas
+/// paints consume sRGB texels, so convert before reducing RGBA16 to RGBA8.
+pub(super) fn paint_rgba8(raw: &image::DynamicImage, encoding: Option<WorkingColorSpace>) -> image::RgbaImage {
+    if let Some(conversion) = encoding.map(|source| source.conversion(WorkingColorSpace::Srgb))
+        .filter(|conversion| !conversion.is_identity())
+    {
+        crate::texture_source::map_straight_rgba8(std::borrow::Cow::Borrowed(raw), |rgb| conversion.apply(rgb))
+    } else {
+        raw.to_rgba8()
     }
 }
 
@@ -159,15 +172,24 @@ impl CanvasDevice {
 }
 
 impl CanvasDecoder {
+    pub(crate) fn device(&self) -> Option<&wgpu::Device> {
+        #[cfg(any(vork_nvdecode, vork_vtdecode))]
+        { self.device.as_ref().map(|(device, _)| device) }
+        #[cfg(not(any(vork_nvdecode, vork_vtdecode)))]
+        { None }
+    }
+
     #[cfg(any(vork_nvdecode, vork_vtdecode))]
     pub(crate) fn device_frame(
         &mut self,
         video: &Video,
         index: usize,
-    ) -> Option<moda_assets::AssetEntry> {
+    ) -> Result<Option<moda_assets::AssetEntry>> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(1);
-        let (device, queue) = self.device.as_ref()?;
+        let Some((device, queue)) = self.device.as_ref() else { return Ok(None) };
+        let loss = crate::gpu_memory::session_loss(device);
+        loss.check()?;
         let frame = (|| {
             if self.native.is_none() {
                 self.native = Some(crate::footage_device::Reader::open(device, queue, video)?);
@@ -175,7 +197,9 @@ impl CanvasDecoder {
             self.native.as_mut().unwrap().frame(index)
         })();
         match frame {
-            Ok(texture) => Some(moda_assets::AssetEntry::DeviceFrame(
+            Ok(texture) => {
+                if std::env::var_os("MODA_PIPELINE_STATS").is_some() { eprintln!("canvas movie native ordinal={index}"); }
+                Ok(Some(moda_assets::AssetEntry::DeviceFrame(
                 moda_assets::ExternalImageMeta {
                     width: video.size[0],
                     height: video.size[1],
@@ -183,37 +207,46 @@ impl CanvasDecoder {
                     upload_id: SERIAL.fetch_add(1, Ordering::Relaxed),
                 },
                 Arc::new(texture),
-            )),
+            ))) },
             Err(err) => {
+                loss.check()?;
                 eprintln!(
                     "movie {} frame {index}: using portable decoder ({err})",
                     video.path.display()
                 );
                 self.native = None;
                 self.device = None;
-                None
+                loss.check()?;
+                Ok(None)
             }
         }
     }
 
     pub(super) fn canvas_frame(
         &mut self, source: &mut crate::footage::Source, index: usize, straight: bool, limit: u32, size: [u32; 2],
+        explicit: Option<vork_scene::v2::ColorSpace>,
     ) -> Result<moda_assets::AssetEntry> {
         let _decode = moda_engine::prof::span("canvas.input_decode");
-        if let crate::footage::Source::Video(video) = source {
-            #[cfg(any(vork_nvdecode, vork_vtdecode))]
-            if let Some(entry) = self.device_frame(video, index) { return Ok(entry); }
-            return Ok(moda_assets::AssetEntry::Loaded(self.frame(video, index, straight, limit)?));
-        }
-        let frame = source.frame_at_index(index, limit)?.into_rgba8();
-        anyhow::ensure!([frame.width(), frame.height()] == size, "frame dimensions changed; use a sequence with constant dimensions");
-        let mut pixels = frame.into_raw();
-        let prepared = if straight {
-            PreparedImage::from_straight(pixels, size[0], size[1])
-        } else {
-            let covered = moda_assets::decode::premultiply_in_place(&mut pixels);
-            PreparedImage::from_premultiplied_with_coverage(pixels, size[0], size[1], covered)
+        let frame = match source {
+            crate::footage::Source::Video(video) => {
+                let encoding = video.color_encoding(explicit)?;
+                if encoding == Some(WorkingColorSpace::Srgb) {
+                    #[cfg(any(vork_nvdecode, vork_vtdecode))]
+                    if let Some(entry) = self.device_frame(video, index)? { return Ok(entry); }
+                    return Ok(moda_assets::AssetEntry::Loaded(self.frame(video, index, straight, limit)?));
+                }
+                paint_rgba8(video.frame_publication(index, limit)?.as_ref(), encoding)
+            }
+            crate::footage::Source::Sequence { files, inputs, .. } => {
+                let path = &files[index];
+                let input = inputs.source(path);
+                crate::texture_source::decode_canvas_paint(path, &input.read()?, limit.max(size[0]).max(size[1]), explicit)
+                    .with_context(||format!("decode sequence frame {}; restore a valid frame or re-export the sequence", path.display()))?
+                    .into_rgba8()
+            }
         };
+        anyhow::ensure!([frame.width(), frame.height()] == size, "frame dimensions changed; use a sequence with constant dimensions");
+        let prepared = moda_assets::decode::prepare_canvas_rgba(frame, straight, limit)?;
         Ok(moda_assets::AssetEntry::Loaded(Arc::new(prepared)))
     }
 
@@ -224,6 +257,7 @@ impl CanvasDecoder {
         straight: bool,
         limit: u32,
     ) -> Result<Arc<PreparedImage>> {
+        if std::env::var_os("MODA_PIPELINE_STATS").is_some() { eprintln!("canvas movie portable ordinal={index}"); }
         video.check_limit(limit)?;
         let hardware = video.hardware && !self.software_only;
         let mut result = self.read_frame(video, index, straight, hardware, false);
@@ -303,6 +337,66 @@ impl CanvasDecoder {
 mod tests {
     use super::*;
     use crate::footage::Source;
+
+    #[test]
+    fn numbered_paint_reads_the_selected_frames_colour_before_alpha_association() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (index, transfer) in [(0, 13), (1, 8)] {
+            let file = std::fs::File::create(dir.path().join(format!("f{index}.png")))?;
+            let mut encoder = png::Encoder::new(file, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header()?;
+            writer.write_chunk(png::chunk::ChunkType(*b"cICP"), &[1, transfer, 0, 1])?;
+            writer.write_image_data(&[128; 4])?;
+        }
+        let mut source = Source::open(&dir.path().join("f%d.png"))?;
+        let mut decoder = CanvasDecoder::default();
+        for (index, explicit, straight, expected) in [
+            (0, None, true, 128),
+            (1, None, true, 188),
+            (1, None, false, 94),
+            (1, Some(vork_scene::v2::ColorSpace::Srgb), false, 64),
+        ] {
+            let moda_assets::AssetEntry::Loaded(image) =
+                decoder.canvas_frame(&mut source, index, straight, 1, [1, 1], explicit)?
+                else { unreachable!("numbered paint has CPU pixels") };
+            assert_eq!(image.rgba_premul.as_slice(), &[expected, expected, expected, 128]);
+            assert_eq!(image.straight, straight);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_movie_converts_before_either_direct_decode_path_quantizes() -> Result<()> {
+        use moda_assets::AssetEntry;
+        use vork_scene::v2::ColorSpace;
+
+        let directory = tempfile::tempdir()?;
+        let raw = directory.path().join("gray.rgb");
+        let movie = directory.path().join("gray.mkv");
+        std::fs::write(&raw, vec![128; 8 * 8 * 3 * 2])?;
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "8x8", "-i"])
+            .arg(&raw)
+            .args(["-threads", "1", "-c:v", "ffv1", "-color_primaries", "bt709", "-color_trc", "linear"])
+            .arg(&movie).status()?;
+        anyhow::ensure!(status.success(), "create tagged linear RGB fixture");
+
+        let opened = crate::footage::Opened::default();
+        let source = opened.paint_sources.bind(&opened, &movie, None, None)?;
+        for (explicit, expected) in [(None, 188), (Some(ColorSpace::Srgb), 127)] {
+            let mut decoder = CanvasDecoder::default();
+            let portable = source.direct(Some(&mut decoder), 0, true, 8, [8; 2], explicit)?;
+            let shared = source.direct(None, 0, true, 8, [8; 2], explicit)?;
+            for output in [portable, shared] {
+                let AssetEntry::Loaded(image) = &output.entry else { panic!("expected CPU pixels"); };
+                assert_eq!(image.rgba_premul.len(), 8 * 8 * 4);
+                assert!(image.rgba_premul.chunks_exact(4).all(|p|
+                    p[..3].iter().all(|&value| value.abs_diff(expected) <= 1) && p[3] == 255));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn opaque_canvas_matches_deep_rounding_and_reuses_pixels() -> Result<()> {

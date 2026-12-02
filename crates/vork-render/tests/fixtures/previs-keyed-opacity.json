@@ -1,0 +1,68 @@
+{
+  "version": 2,
+  "materials": {
+    "front": {
+      "inputs": {
+        "geometry_opacity": 0.35
+      }
+    }
+  },
+  "nodes": [
+    {
+      "type": "mesh",
+      "name": "sphere",
+      "geometry": {
+        "std": "sphere"
+      },
+      "materials": [
+        "front"
+      ]
+    },
+    {
+      "type": "camera",
+      "name": "cam",
+      "translation": [
+        0,
+        0,
+        3
+      ]
+    }
+  ],
+  "render": {
+    "resolution": [
+      192,
+      192
+    ],
+    "fps": 1,
+    "duration": 2,
+    "background": [
+      0.1,
+      0.25,
+      0.05
+    ]
+  },
+  "animation": [
+    {
+      "tracks": [
+        {
+          "path": [
+            "materials",
+            "front",
+            "inputs",
+            "geometry_opacity"
+          ],
+          "keys": [
+            [
+              0,
+              0.35
+            ],
+            [
+              1,
+              0.7
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

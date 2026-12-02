@@ -7,20 +7,12 @@
 //! the TS ear clipper's, and are pinned by area/coverage tests + goldens):
 //!   - `tessellator.rs` — De Casteljau flattening, lyon sweep-line fills
 //!     (evenodd/nonzero on self-intersecting outlines, holes from winding),
-//!     hard caps WITH truncation behavior, stroke bands
-//!     (align/caps/joins/miter-4→bevel/round 22.5°), dash routing.
-//!     Deliberate departures from the TS port (Illustrator comparison,
-//!     2026-09-24; mirrored in `WebGPUPathTessellator.ts` except the bands):
-//!       - Strokes and fills flatten to half a device pixel (F4.1): 0.5 units
-//!         at 1× (as before), halved per zoom band above and doubled per band
-//!         below (zoom × dpr on the canvas, the export scale for exports;
-//!         bands clamped to 1/16×..64×), so curved fills — placed art-brush
-//!         artwork included — keep their curves at 2× and zoomed-out curves
-//!         cost fewer vertices. Tessellations are cached per node and band.
-//!         A curved stroke or fill that would hit a cap at its band is redone
-//!         coarser, band by band, and last with the pre-band flattening
-//!         (`stroke_within_caps`, `fill_path`), so zoom never truncates or
-//!         drops anything main drew.
+//!     stroke alignment, caps, joins, and dash routing.
+//!       - Strokes and fills flatten to half a device pixel at the upper scale
+//!         of their zoom band. Projection includes the camera, output scale,
+//!         and node transform. Tessellations are cached per node and band.
+//!       - Expensive fill sweeps split into cells. Host memory, coordinate
+//!         precision and draw address range failures carry a reason.
 //!       - Every stroke piece also obeys a turn limit derived from the stroke's
 //!         outer offset (half the width centred, the whole width inside /
 //!         outside), so wide curved strokes have no visible facets. This one
@@ -51,17 +43,21 @@ mod bounds;
 pub mod connector_text;
 mod dash;
 mod sampled_dash;
+mod memory;
 pub mod line_to_path;
 pub mod curve_quality;
 pub(crate) mod paint_order;
 pub mod path_arrows;
 pub mod shape_paths;
 pub mod stroke_param;
+pub(crate) mod stroke_coverage;
 mod tessellator;
 pub mod trim_axis;
 
 pub use bounds::path_bounds;
 pub(crate) use bounds::drawn_node_path_bounds;
+pub(crate) use sampled_dash::DashPattern;
+pub(crate) use tessellator::tessellate_with_pattern;
 pub use trim_axis::TrimBy;
 pub use tessellator::{
     tessellate_combined_cached, Contour, PathClosure, PathContours,
@@ -70,7 +66,7 @@ pub use tessellator::{
     tessellate_combined_with_dash_trim, tessellate_path,
     dash_alignment_now, subpath_corners, trim_params_from_fields, with_dash_alignment,
     with_fill_sweep_budget, with_fill_vertex_cap, with_miter_limit,
-    OracleGeometry, PathEnd, TrimParams, MAX_FILL_VERTICES, axis_trim_arc_windows,
+    OracleGeometry, PathEnd, TrimParams, axis_trim_arc_windows,
 };
 
 /// Build a node's visible fill and stroke geometry. Direct path masks use the

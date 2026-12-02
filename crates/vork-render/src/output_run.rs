@@ -2,9 +2,11 @@
 use anyhow::{Context, Result};
 use std::{
     fs,
+    io::Write,
     ops::RangeInclusive,
     path::{Path, PathBuf},
 };
+use vork_limits::{EXR_FRAME_FIELD, OUTPUT_FRAME_DIGITS};
 
 pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     if super::shot::directory_marked(path) || path.extension().is_none() {
@@ -23,7 +25,7 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 fn numbered(value: &str) -> bool {
-    value.len() >= 6 && value.bytes().all(|b| b.is_ascii_digit())
+    value.len() >= OUTPUT_FRAME_DIGITS && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn png_suffix(value: &str) -> bool {
@@ -45,14 +47,25 @@ fn png_suffix(value: &str) -> bool {
         })
 }
 
+fn exr_name(pattern: &str, digits: &str) -> String {
+    pattern.replace(EXR_FRAME_FIELD, digits)
+}
+
+pub(crate) fn exr_frame_path(path: &Path, frame: usize) -> PathBuf {
+    let name = path.file_name().unwrap().to_string_lossy();
+    path.with_file_name(exr_name(&name, &format!("{frame:0OUTPUT_FRAME_DIGITS$}")))
+}
+
 fn owns(path: &Path, name: &std::ffi::OsStr, frames: Option<&RangeInclusive<u32>>) -> bool {
     if super::shot::directory_marked(path) || path.extension().is_none() {
         let Some(name) = name.to_str() else {
             return false;
         };
         let i = name.find('.').unwrap_or(name.len());
-        numbered(&name[..i]) && png_suffix(&name[i..])
-            && frames.is_none_or(|frames| name[..i].parse::<u32>().is_ok_and(|n| frames.contains(&n)))
+        numbered(&name[..i])
+            && png_suffix(&name[i..])
+            && frames
+                .is_none_or(|frames| name[..i].parse::<u32>().is_ok_and(|n| frames.contains(&n)))
     } else if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
@@ -60,19 +73,20 @@ fn owns(path: &Path, name: &std::ffi::OsStr, frames: Option<&RangeInclusive<u32>
         let Some(name) = name.to_str() else {
             return false;
         };
-        let stem = path.file_stem().unwrap().to_string_lossy();
-        let Some((prefix, _)) = stem.split_once("%06d") else {
-            return false;
-        };
-        let Some(name) = name.strip_suffix(".exr") else {
+        let pattern = path.file_name().unwrap().to_string_lossy();
+        let Some((prefix, _)) = pattern.split_once(EXR_FRAME_FIELD) else {
             return false;
         };
         let Some(rest) = name.strip_prefix(prefix) else {
             return false;
         };
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        (6..=digits).any(|n| stem.replace("%06d", &rest[..n]) == name
-            && frames.is_none_or(|frames| rest[..n].parse::<u32>().is_ok_and(|n| frames.contains(&n))))
+        (OUTPUT_FRAME_DIGITS..=digits).any(|n| {
+            exr_name(&pattern, &rest[..n]) == name
+                && frames.is_none_or(|frames| {
+                    rest[..n].parse::<u32>().is_ok_and(|n| frames.contains(&n))
+                })
+        })
     } else if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"))
@@ -91,94 +105,209 @@ fn owns(path: &Path, name: &std::ffi::OsStr, frames: Option<&RangeInclusive<u32>
 
 // A namespace is a small regular filename language. EXR placeholders may repeat;
 // treating their digits independently is conservative for overlap admission.
-#[derive(Clone, Copy)]
-enum Token { Byte(u8), Digits, Aov, AovTail }
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum Token {
+    Byte(u8),
+    Digit,
+    DigitTail,
+    Aov,
+    AovTail,
+}
 fn accepts(token: Token, byte: u8) -> bool {
     match token {
         // Reserve ASCII case variants too, so admission is safe on case-insensitive volumes.
         Token::Byte(value) => byte.eq_ignore_ascii_case(&value),
-        Token::Digits => byte.is_ascii_digit(),
+        Token::Digit | Token::DigitTail => byte.is_ascii_digit(),
         Token::Aov | Token::AovTail => byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'),
     }
 }
-fn literal(bytes: &[u8]) -> Vec<Token> { bytes.iter().copied().map(Token::Byte).collect() }
+fn literal(bytes: &[u8]) -> Vec<Token> {
+    bytes.iter().copied().map(Token::Byte).collect()
+}
 fn pattern(bytes: &[u8]) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut rest = bytes;
-    while let Some(index) = rest.windows(4).position(|part| part == b"%06d") {
+    let field = EXR_FRAME_FIELD.as_bytes();
+    while let Some(index) = rest.windows(field.len()).position(|part| part == field) {
         tokens.extend(literal(&rest[..index]));
-        tokens.extend(std::iter::repeat_n(Token::Digits, 6));
-        // A repeated token is represented separately below by a self-loop.
-        tokens.push(Token::Digits);
-        rest = &rest[index + 4..];
+        tokens.extend(std::iter::repeat_n(Token::Digit, OUTPUT_FRAME_DIGITS));
+        tokens.push(Token::DigitTail);
+        rest = &rest[index + field.len()..];
     }
     tokens.extend(literal(rest));
     tokens
 }
-// Only the seventh consecutive digit token and AOV tokens have a self-loop
-// and an epsilon exit. The first six digit tokens are mandatory.
-fn repeating(tokens: &[Token], index: usize) -> bool {
-    matches!(tokens.get(index), Some(Token::AovTail)) ||
-        (index >= 6 && tokens[index-6..=index].iter().all(|t|matches!(t, Token::Digits)))
+fn repeating(token: Token) -> bool {
+    matches!(token, Token::DigitTail | Token::AovTail)
 }
 fn intersects(a: &[Token], b: &[Token]) -> bool {
     let mut pending = vec![(0, 0)];
     let mut seen = std::collections::BTreeSet::new();
     while let Some((i, j)) = pending.pop() {
-        if !seen.insert((i, j)) { continue; }
-        if i == a.len() && j == b.len() { return true; }
-        if i < a.len() && repeating(a, i) { pending.push((i+1, j)); }
-        if j < b.len() && repeating(b, j) { pending.push((i, j+1)); }
-        if i < a.len() && j < b.len() && (0..=255).any(|c|accepts(a[i], c) && accepts(b[j], c)) {
-            pending.push((if repeating(a, i) {i}else{i+1}, if repeating(b, j) {j}else{j+1}));
+        if !seen.insert((i, j)) {
+            continue;
+        }
+        if i == a.len() && j == b.len() {
+            return true;
+        }
+        let a_token = a.get(i).copied();
+        let b_token = b.get(j).copied();
+        if a_token.is_some_and(repeating) {
+            pending.push((i + 1, j));
+        }
+        if b_token.is_some_and(repeating) {
+            pending.push((i, j + 1));
+        }
+        if let (Some(a), Some(b)) = (a_token, b_token) {
+            // Both variable character classes contain ASCII digits.
+            let shared = match (a, b) {
+                (Token::Byte(byte), token) | (token, Token::Byte(byte)) => accepts(token, byte),
+                _ => true,
+            };
+            if shared {
+                pending.push((
+                    i + usize::from(!repeating(a)),
+                    j + usize::from(!repeating(b)),
+                ));
+            }
         }
     }
     false
 }
 fn conflicts(a_dir: &Path, a: &[Vec<Token>], b_dir: &Path, b: &[Vec<Token>]) -> bool {
-    if a_dir == b_dir { return a.iter().any(|a|b.iter().any(|b|intersects(a,b))); }
+    if a_dir == b_dir {
+        return a.iter().any(|a| b.iter().any(|b| intersects(a, b)));
+    }
     // A generated file cannot also be a containing directory of another output.
     let contains = |parent: &Path, names: &[Vec<Token>], child: &Path| {
-        child.strip_prefix(parent).ok().and_then(|rest|rest.components().next())
-            .is_some_and(|part|names.iter().any(|name|intersects(name,&literal(part.as_os_str().as_encoded_bytes()))))
+        child
+            .strip_prefix(parent)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .is_some_and(|part| {
+                names
+                    .iter()
+                    .any(|name| intersects(name, &literal(part.as_os_str().as_encoded_bytes())))
+            })
     };
-    contains(a_dir,a,b_dir) || contains(b_dir,b,a_dir)
+    contains(a_dir, a, b_dir) || contains(b_dir, b, a_dir)
 }
 fn directory(path: &Path) -> &Path {
-    if super::shot::directory_marked(path) || path.extension().is_none() { path }
-    else { path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
+    if super::shot::directory_marked(path) || path.extension().is_none() {
+        path
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
 }
 fn namespace(path: &Path) -> Vec<Vec<Token>> {
     let is_directory = super::shot::directory_marked(path) || path.extension().is_none();
-    let mut names: Vec<Vec<Token>> = ["meta.json", "meta.json.pending", "camera.json", "timings.json"]
-        .iter().map(|suffix|literal(sidecar(path, suffix).file_name().unwrap().as_encoded_bytes())).collect();
-    if is_directory || path.extension().is_some_and(|e|e.eq_ignore_ascii_case("png")) {
-        let stem = if is_directory { pattern(b"%06d") } else { literal(path.file_stem().unwrap().as_encoded_bytes()) };
-        for suffix in [".png", ".depth.png", ".object_index.png", ".view_normal.png", ".motion.png", ".shadow_catcher.png"] {
-            let mut name = stem.clone(); name.extend(literal(suffix.as_bytes())); names.push(name);
+    let mut names: Vec<Vec<Token>> = [
+        "meta.json",
+        "meta.json.pending",
+        "camera.json",
+        "timings.json",
+    ]
+    .iter()
+    .map(|suffix| {
+        literal(
+            sidecar(path, suffix)
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes(),
+        )
+    })
+    .collect();
+    if is_directory
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        let stem = if is_directory {
+            let mut color = pattern(EXR_FRAME_FIELD.as_bytes());
+            color.extend(literal(b".png"));
+            names.push(color);
+            pattern(EXR_FRAME_FIELD.as_bytes())
+        } else {
+            names.push(literal(path.file_name().unwrap().as_encoded_bytes()));
+            literal(path.file_stem().unwrap().to_string_lossy().as_bytes())
+        };
+        for suffix in [
+            ".depth.png",
+            ".object_index.png",
+            ".view_normal.png",
+            ".motion.png",
+            ".shadow_catcher.png",
+        ] {
+            let mut name = stem.clone();
+            name.extend(literal(suffix.as_bytes()));
+            names.push(name);
         }
-        let mut aov = stem; aov.extend(literal(b".aov."));
+        let mut aov = stem;
+        aov.extend(literal(b".aov."));
         // At least one AOV character, then zero or more.
-        aov.push(Token::Aov); aov.push(Token::AovTail); aov.extend(literal(b".png")); names.push(aov);
-    } else if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("exr")) {
-        names.push(pattern(path.file_name().unwrap().as_encoded_bytes()));
-    } else { names.push(literal(path.file_name().unwrap().as_encoded_bytes())); }
+        aov.push(Token::Aov);
+        aov.push(Token::AovTail);
+        aov.extend(literal(b".png"));
+        names.push(aov);
+    } else if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+    {
+        names.push(pattern(path.file_name().unwrap().to_string_lossy().as_bytes()));
+    } else {
+        names.push(literal(path.file_name().unwrap().as_encoded_bytes()));
+    }
     names
 }
 
-struct DirectoryLock(fs::File);
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        // Release ownership explicitly: a concurrently spawned child can hold
-        // an inherited descriptor briefly before close-on-exec runs.
-        let _ = self.0.unlock();
-    }
-}
+mod claim;
+use claim::Claim;
 
 pub(crate) struct OutputRun {
-    // Keep lock files in place: unlinking a locked inode admits a second writer.
-    _locks: Vec<DirectoryLock>,
+    _claims: Vec<Claim>,
     manifests: Vec<PathBuf>,
+}
+
+fn stage(
+    path: &Path,
+    write: impl FnOnce(&mut tempfile::NamedTempFile) -> Result<()>,
+) -> Result<tempfile::NamedTempFile> {
+    let mut staging = tempfile::Builder::new();
+    staging.prefix(".vork-stage-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = staging
+        .tempfile_in(parent)
+        .with_context(|| format!("stage {}", path.display()))?;
+    write(&mut file)?;
+    Ok(file)
+}
+
+fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    file.persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("publish {}", path.display()))?;
+    Ok(())
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish(stage(path, |file| Ok(file.write_all(bytes)?))?, path)
+}
+
+pub(crate) fn write_wav(path: &Path, frames: &[vork_audio::Frame]) -> Result<()> {
+    publish(
+        stage(path, |file| vork_audio::write_wav(file.path(), frames))?,
+        path,
+    )
 }
 
 impl OutputRun {
@@ -187,29 +316,44 @@ impl OutputRun {
     /// `frames` limits numbered PNG/EXR cleanup; None replaces the whole clip.
     /// Completion, camera and timing sidecars always belong to this run alone.
     pub(crate) fn begin(paths: &[PathBuf], frames: Option<RangeInclusive<u32>>) -> Result<Self> {
-        let directories: Vec<_> = paths.iter().map(|path|fs::canonicalize(directory(path)))
+        let directories: Vec<_> = paths
+            .iter()
+            .map(|path| fs::canonicalize(directory(path)))
             .collect::<std::io::Result<_>>()?;
-        let namespaces: Vec<_> = paths.iter().map(|path|namespace(path)).collect();
+        let namespaces: Vec<_> = paths.iter().map(|path| namespace(path)).collect();
         for i in 0..paths.len() {
             for j in 0..i {
-                if conflicts(&directories[i], &namespaces[i], &directories[j], &namespaces[j]) {
-                    return Err(anyhow::anyhow!("overlapping output namespaces: {} and {}", paths[j].display(), paths[i].display())
-                        .context(crate::failure::FailureKind::Usage));
+                if conflicts(
+                    &directories[i],
+                    &namespaces[i],
+                    &directories[j],
+                    &namespaces[j],
+                ) {
+                    return Err(anyhow::anyhow!(
+                        "overlapping output namespaces: {} and {}",
+                        paths[j].display(),
+                        paths[i].display()
+                    )
+                    .context(crate::failure::FailureKind::Usage));
                 }
             }
         }
-        let mut locks = Vec::new();
-        // One lock per canonical directory protects every possible generated
-        // filename there, including names not present when the run begins.
-        let unique: std::collections::BTreeSet<_> = directories.into_iter().collect();
-        for directory in unique {
-            let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
-                .open(directory.join(".vork-output.lock"))?;
-            lock.try_lock().map_err(std::io::Error::from)
-                .with_context(||format!("output already in use: {}", directory.display()))?;
-            locks.push(DirectoryLock(lock));
+        let mut by_directory = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for ((directory, path), names) in directories.iter().zip(paths).zip(namespaces) {
+            by_directory
+                .entry(directory)
+                .or_default()
+                .push((path, names));
         }
-        let manifests: Vec<_> = paths.iter().map(|path|sidecar(path, "meta.json")).collect();
+        // Claim every destination before invalidating any previous output.
+        let claims = by_directory
+            .into_iter()
+            .map(|(directory, names)| Claim::acquire(directory, &names))
+            .collect::<Result<Vec<_>>>()?;
+        let manifests: Vec<_> = paths
+            .iter()
+            .map(|path| sidecar(path, "meta.json"))
+            .collect();
         // Invalidate every destination before deleting any data.
         for manifest in &manifests {
             remove(manifest)?;
@@ -218,14 +362,7 @@ impl OutputRun {
             for suffix in ["camera.json", "timings.json", "meta.json.pending"] {
                 remove(&sidecar(path, suffix))?;
             }
-            let directory = if super::shot::directory_marked(path) || path.extension().is_none() {
-                path.as_path()
-            } else {
-                path.parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."))
-            };
-            for entry in fs::read_dir(directory)? {
+            for entry in fs::read_dir(directory(path))? {
                 let entry = entry?;
                 if owns(path, &entry.file_name(), frames.as_ref()) {
                     remove(&entry.path())?;
@@ -233,18 +370,19 @@ impl OutputRun {
             }
         }
         Ok(Self {
-            _locks: locks,
+            _claims: claims,
             manifests,
         })
     }
 
     /// All data, camera and diagnostic writes must succeed before this call.
     pub(crate) fn complete(&self, metadata: &[(PathBuf, Vec<u8>)]) -> Result<()> {
-        for (path, bytes) in metadata {
-            fs::write(path.with_extension("json.pending"), bytes)?;
-        }
-        for (path, _) in metadata {
-            if let Err(error) = fs::rename(path.with_extension("json.pending"), path) {
+        let staged = metadata
+            .iter()
+            .map(|(path, bytes)| stage(path, |file| Ok(file.write_all(bytes)?)))
+            .collect::<Result<Vec<_>>>()?;
+        for ((path, _), file) in metadata.iter().zip(staged) {
+            if let Err(error) = publish(file, path) {
                 // A later publication failure must not leave an earlier manifest.
                 let cleanup: Vec<_> = self
                     .manifests
@@ -252,7 +390,7 @@ impl OutputRun {
                     .filter_map(|manifest| remove(manifest).err())
                     .map(|error| format!("{error:#}"))
                     .collect();
-                return Err(anyhow::Error::from(error).context(format!(
+                return Err(error.context(format!(
                     "publish output metadata{}",
                     if cleanup.is_empty() {
                         String::new()
@@ -271,14 +409,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exr_frame_expansion_preserves_case_and_replaces_each_field() {
+        let path = Path::new("sub-%06d/Take-%06d-copy-%06d.EXR");
+        let frame = exr_frame_path(path, 1_000_000);
+        assert_eq!(frame, Path::new("sub-%06d/Take-1000000-copy-1000000.EXR"));
+        assert!(owns(path, frame.file_name().unwrap(), Some(&(1_000_000..=1_000_000))));
+        assert!(!owns(path, frame.with_extension("exr").file_name().unwrap(), None));
+    }
+
+    #[test]
     fn selected_frames_preserve_other_invocations_even_on_failure() -> Result<()> {
         let root = std::env::temp_dir().join(format!("vork-output-range-{}", std::process::id()));
-        for destination in ["frames", "frames.v2/", "clip-%06d.exr", "repeat-%06d2-%06d.exr"] {
+        for destination in ["frames", "frames.v2/", "clip-%06d.exr", "repeat-%06d2-%06d.exr", "Take-%06d.EXR"] {
             let path = root.join(destination);
             let dir = directory(&path);
             fs::create_dir_all(dir)?;
             let names = |frame: u32| -> Vec<String> {
-                if destination.ends_with(".exr") {
+                if destination.contains(EXR_FRAME_FIELD) {
                     vec![destination.replace("%06d", &format!("{frame:06}"))]
                 } else {
                     [".png", ".depth.png", ".aov.old.png"].iter()
@@ -370,7 +517,7 @@ mod tests {
             let conflict = OutputRun::begin(std::slice::from_ref(&path), None)
                 .err()
                 .expect("locked output");
-            assert!(conflict.chain().any(|error| error.is::<std::io::Error>()));
+            assert!(conflict.to_string().contains("output already in use"));
             for suffix in ["meta.json", "camera.json", "timings.json"] {
                 assert!(!sidecar(&path, suffix).exists());
             }
@@ -436,6 +583,191 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn processes_can_write_distinct_stills_in_one_directory() -> Result<()> {
+        use crate::png_output::{CanvasPixels, FrameOutputWriter};
+        use std::sync::Arc;
+
+        fn write_still(path: &Path, red: u8) -> Result<()> {
+            let writer = FrameOutputWriter::canvas(path.to_owned(), 1, 1, 1, 0, Default::default());
+            let credit = Arc::new(crate::ring::Credit::default());
+            let pixels = CanvasPixels::new(vec![red, 0, 0, 255], wgpu::TextureFormat::Rgba8Unorm);
+            writer.push_canvas(0, Arc::new(pixels), Arc::new(credit.acquire()))?;
+            writer.finish()
+        }
+
+        const CHILD: &str = "VORK_OUTPUT_STILLS_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let first = root.join("key_1.png");
+            for path in [&first, &root.join("key_1.depth.png")] {
+                let error = OutputRun::begin(std::slice::from_ref(path), None)
+                    .err()
+                    .expect("overlapping still");
+                assert!(error.to_string().contains("output already in use"));
+            }
+            let second = root.join("key_2.png");
+            let run = OutputRun::begin(std::slice::from_ref(&second), None)?;
+            write_still(&second, 128)?;
+            run.complete(&[(sidecar(&second, "meta.json"), b"{}".to_vec())])?;
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir()?;
+        let first = root.path().join("key_1.png");
+        let run = OutputRun::begin(std::slice::from_ref(&first), None)?;
+        write_still(&first, 255)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "output_run::tests::processes_can_write_distinct_stills_in_one_directory",
+            ])
+            .env(CHILD, root.path())
+            .status()?;
+        assert!(status.success());
+        assert_eq!(image::open(&first)?.into_rgba8().get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(image::open(root.path().join("key_2.png"))?.into_rgba8().get_pixel(0, 0).0, [128, 0, 0, 255]);
+        assert!(!sidecar(&first, "meta.json").exists());
+        assert!(sidecar(&root.path().join("key_2.png"), "meta.json").exists());
+
+        // The first render failed before completion. It still released its claim.
+        drop(run);
+        let names = fs::read_dir(root.path())?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(
+            names.len(),
+            3,
+            "only the pictures and the second manifest remain"
+        );
+        let run = OutputRun::begin(&[first], None)?;
+        drop(run);
+        Ok(())
+    }
+
+    #[test]
+    fn admission_preserves_unrelated_files_with_claim_names() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let files: &[(&str, &[u8])] = &[
+            (".vork-output-notes.claim", b""),
+            (".vork-output-data.claim", b"[[{\"Byte\":42}]]"),
+            (
+                ".vork-output-invalid.claim",
+                b"vork output claim v1 .vork-output-invalid.claim\ninvalid",
+            ),
+            #[cfg(unix)]
+            (".vork-output-admission.tmp", b"notes"),
+        ];
+        for (name, contents) in files {
+            fs::write(root.path().join(name), contents)?;
+        }
+        let path = root.path().join("still.png");
+        let run = OutputRun::begin(std::slice::from_ref(&path), None)?;
+        let error = OutputRun::begin(&[path], None).err().expect("live claim");
+        assert!(error.to_string().contains("output already in use"));
+        drop(run);
+        assert_eq!(fs::read_dir(root.path())?.count(), files.len());
+        for (name, contents) in files {
+            assert_eq!(fs::read(root.path().join(name))?, *contents);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn admission_reaps_claim_from_killed_process() -> Result<()> {
+        use std::{
+            io::Read,
+            process::{Command, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        const CHILD: &str = "VORK_OUTPUT_KILLED_CHILD";
+        const READY: &str = "claim-ready";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let _run = OutputRun::begin(&[root.join("still.png")], None)?;
+            fs::File::create(root.join(READY))?;
+            std::io::stdin().read(&mut [0])?;
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir()?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "output_run::tests::admission_reaps_claim_from_killed_process",
+            ])
+            .env(CHILD, root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        // Keep stdin open so the child holds its claim until it is killed.
+        let marker = root.path().join(READY);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ready = (|| -> std::io::Result<bool> {
+            loop {
+                if marker.try_exists()? {
+                    return Ok(true);
+                }
+                if child.try_wait()?.is_some() || Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        })();
+        let killed = child.kill();
+        let status = child.wait()?;
+        assert!(ready?, "child did not acquire an output claim ({status})");
+        killed?;
+        assert!(!status.success());
+        fs::remove_file(marker)?;
+
+        let mut entries = fs::read_dir(root.path())?;
+        let abandoned = entries.next().expect("abandoned claim")?.path();
+        assert!(abandoned.extension().is_some_and(|ext| ext == "claim"));
+        assert!(entries.next().is_none());
+        let copied = root.path().join(".vork-output-copy.claim");
+        fs::copy(&abandoned, &copied)?;
+
+        let run = OutputRun::begin(&[root.path().join("still.png")], None)?;
+        assert!(!abandoned.exists());
+        assert!(copied.exists());
+        drop(run);
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_wav_write_leaves_no_partial_file_or_claim() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sound.wav");
+        let run = OutputRun::begin(std::slice::from_ref(&path), None)?;
+        write_wav(&path, &[[0.0, 0.0]])?;
+        run.complete(&[(sidecar(&path, "meta.json"), b"{}".to_vec())])?;
+        drop(run);
+
+        let run = OutputRun::begin(std::slice::from_ref(&path), None)?;
+        assert!(write_wav(&path, &[[f32::NAN, 0.0]]).is_err());
+        drop(run);
+        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_sequences_share_a_folder_until_a_frame_pattern_overlaps() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = |name| root.path().join(name);
+        let front = OutputRun::begin(&[path("front.%06d.exr")], None)?;
+        let back = OutputRun::begin(&[path("back.%06d.exr")], None)?;
+        let error = OutputRun::begin(&[path("front.%06d0.exr")], None)
+            .err()
+            .expect("overlapping EXR patterns");
+        assert!(error.to_string().contains("output already in use"));
+        let png = OutputRun::begin(&[root.path().to_owned()], None)?;
+        drop((front, back, png));
+        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn native_still_filenames_are_cleaned_when_color_is_deselected() -> Result<()> {
@@ -465,6 +797,7 @@ mod tests {
             .expect("directory cannot be removed as a manifest");
         assert!(format!("{error:#}").contains("meta.json"));
         assert_eq!(fs::read(root.join("000000.png"))?, b"previous");
+        assert_eq!(fs::read_dir(&root)?.count(), 2);
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -487,6 +820,8 @@ mod tests {
         assert!(!metadata[0].0.exists());
         assert!(metadata[1].0.is_dir());
         drop(run);
+        assert_eq!(fs::read_dir(&paths[0])?.count(), 0);
+        assert_eq!(fs::read_dir(&paths[1])?.count(), 1);
         fs::remove_dir_all(root)?;
         Ok(())
     }

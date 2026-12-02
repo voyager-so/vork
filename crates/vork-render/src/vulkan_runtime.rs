@@ -5,7 +5,7 @@ use ash::vk;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
-pub(crate) fn instance(desc: wgpu::InstanceDescriptor) -> Result<wgpu::Instance> {
+pub(crate) fn instance(desc: wgpu::InstanceDescriptor, loss: &crate::failure::SessionLoss) -> Result<wgpu::Instance> {
     // GPU-free commands never call this. Report the loader separately from its ICDs.
     let entry = unsafe { ash::Entry::load() }.context(if cfg!(target_os = "windows") {
         "Vulkan loader unavailable (vulkan-1.dll). Install your GPU vendor graphics driver including its Vulkan runtime; do not download individual DLLs"
@@ -15,7 +15,7 @@ pub(crate) fn instance(desc: wgpu::InstanceDescriptor) -> Result<wgpu::Instance>
     #[cfg(target_os = "windows")]
     { drop(entry); Ok(wgpu::Instance::new(desc)) }
     #[cfg(target_os = "linux")]
-    nvidia_instance(desc, entry)
+    nvidia_instance(desc, entry, loss)
 }
 
 /// NVIDIA's Vulkan acceleration-structure runtime can fault inside libcuda
@@ -24,6 +24,7 @@ pub(crate) fn instance(desc: wgpu::InstanceDescriptor) -> Result<wgpu::Instance>
 pub(crate) fn nvidia_ray_driver(
     adapter: &wgpu::hal::vulkan::Adapter,
     name: &str,
+    loss: &crate::failure::SessionLoss,
 ) -> Result<Option<libloading::Library>> {
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
     let mut ids = vk::PhysicalDeviceIDProperties::default();
@@ -42,7 +43,7 @@ pub(crate) fn nvidia_ray_driver(
     // Without a mask, leave CUDA initialization to the Vulkan driver.
     if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some() {
         anyhow::ensure!(
-            cuda_exposes_uuid(&library, &ids.device_uuid).context("query CUDA-visible GPUs")?,
+            cuda_exposes_uuid(&library, &ids.device_uuid, loss).context("query CUDA-visible GPUs")?,
             "{name} Vulkan acceleration structures need the rendering GPU visible to CUDA; adjust or unset CUDA_VISIBLE_DEVICES, or select another Vulkan adapter",
         );
     }
@@ -50,7 +51,7 @@ pub(crate) fn nvidia_ray_driver(
 }
 
 #[cfg(target_os = "linux")]
-fn cuda_exposes_uuid(library: &libloading::Library, uuid: &[u8; 16]) -> Result<bool> {
+fn cuda_exposes_uuid(library: &libloading::Library, uuid: &[u8; 16], loss: &crate::failure::SessionLoss) -> Result<bool> {
     // CUDA's driver ABI takes a CUdevice (int) and a CUuuid (16 bytes).
     unsafe {
         let init = library.get::<unsafe extern "C" fn(u32) -> i32>(b"cuInit\0")?;
@@ -58,26 +59,37 @@ fn cuda_exposes_uuid(library: &libloading::Library, uuid: &[u8; 16]) -> Result<b
         let device = library.get::<unsafe extern "C" fn(*mut i32, i32) -> i32>(b"cuDeviceGet\0")?;
         let get_uuid = library.get::<unsafe extern "C" fn(*mut [u8; 16], i32) -> i32>(b"cuDeviceGetUuid\0")?;
         let mut visible = 0;
-        if init(0) != 0 || count(&mut visible) != 0 {
+        let available = |status| -> Result<bool> {
+            if status != 0 {
+                loss.observe_native(vork_encode::gpu_memory::NativeStatus::Cuda(status));
+                loss.check()?;
+            }
+            Ok(status == 0)
+        };
+        if !available(init(0))? || !available(count(&mut visible))? {
             return Ok(false);
         }
-        Ok((0..visible).any(|ordinal| {
+        for ordinal in 0..visible {
             let mut handle = 0;
             let mut candidate = [0; 16];
-            device(&mut handle, ordinal) == 0
-                && get_uuid(&mut candidate, handle) == 0
+            if available(device(&mut handle, ordinal))?
+                && available(get_uuid(&mut candidate, handle))?
                 && candidate == *uuid
-        }))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
 #[cfg(target_os = "linux")]
-fn nvidia_instance(desc: wgpu::InstanceDescriptor, entry: ash::Entry) -> Result<wgpu::Instance> {
+fn nvidia_instance(desc: wgpu::InstanceDescriptor, entry: ash::Entry, loss: &crate::failure::SessionLoss) -> Result<wgpu::Instance> {
     // Respect explicit operator/CI selection before any optional probe work.
     let selected = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES",
         "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"]
         .iter().any(|name| std::env::var_os(name).is_some());
-    discover(selected, || {
+    discover(loss, selected, || {
         let extensions = unsafe { entry.enumerate_instance_extension_properties(None) }
             .context("Vulkan loader could not enumerate instance extensions for direct driver loading")?;
         Ok(extensions.iter().any(|e| e.extension_name_as_c_str()
@@ -154,22 +166,22 @@ fn initialized_instance(
         ..Default::default()
     })).map_err(|error| {
         let diagnostic = adapter_failure(&instance, &error);
-        anyhow::Error::new(error).context(diagnostic)
+        match diagnostic { Ok(message) => anyhow::Error::new(error).context(message), Err(native) => native }
     })?;
     Ok(instance)
 }
 
-pub(crate) fn adapter_failure(instance: &wgpu::Instance, error: &impl std::fmt::Display) -> String {
+pub(crate) fn adapter_failure(instance: &wgpu::Instance, error: &impl std::fmt::Display) -> anyhow::Result<String> {
     let driver = if cfg!(target_os = "windows") {
         "Vulkan loader is available, but no usable driver/device was exposed. Install the vendor Vulkan graphics driver and check device access"
     } else {
         "Vulkan loader is available, but no usable driver/device was exposed. Install the vendor Vulkan ICD and check device access. NVIDIA containers need graphics driver libraries mounted by NVIDIA Container Toolkit, not only compute/utility access"
     };
     let Some(hal) = (unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }) else {
-        return format!("{driver}; native adapter error: {error}");
+        return Ok(format!("{driver}; native adapter error: {error}"));
     };
     let raw = hal.shared_instance().raw_instance();
-    match unsafe { raw.enumerate_physical_devices() } {
+    Ok(match unsafe { raw.enumerate_physical_devices() } {
         Ok(devices) if !devices.is_empty() => {
             let details: Vec<_> = devices.into_iter().map(|device| {
                 let properties = unsafe { raw.get_physical_device_properties(device) };
@@ -182,8 +194,8 @@ pub(crate) fn adapter_failure(instance: &wgpu::Instance, error: &impl std::fmt::
             format!("GPU driver enumerated {}, but none could be opened as a graphics adapter. Compute-only hardware cannot gain graphics/ray capabilities from container flags; use supported graphics hardware such as an NVIDIA L4. Native adapter error: {error}", details.join(", "))
         }
         Ok(_) => format!("{driver}; native adapter error: {error}"),
-        Err(native) => format!("Vulkan driver failed to enumerate physical devices: {native}; native adapter error: {error}. Check the vendor driver installation and device access"),
-    }
+        Err(native) => return Err(anyhow::Error::new(native).context(format!("Vulkan driver failed to enumerate physical devices; native adapter error: {error}. Check the vendor driver installation and device access"))),
+    })
 }
 
 // Follow NVIDIA's desktop ICD choice: EGL is the fallback when X11 client
@@ -195,24 +207,27 @@ const NVIDIA_DRIVERS: [&str; 2] = ["libGLX_nvidia.so.0", "libEGL_nvidia.so.0"];
 
 #[cfg(target_os = "linux")]
 fn discover<T>(
+    loss: &crate::failure::SessionLoss,
     selected: bool,
     probe: impl FnOnce() -> Result<bool>,
     mut candidate: impl FnMut(&'static str) -> Result<T>,
     ordinary: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    if selected { return ordinary(); }
+    let health = vork_encode::gpu_memory::DeviceHealth::new(loss.clone());
+    if selected { return health.checked(ordinary()); }
     let mut failures = Vec::new();
-    match probe() {
+    match health.checked(probe()) {
         Ok(true) => for name in NVIDIA_DRIVERS {
-            match candidate(name) {
+            match health.checked(candidate(name)) {
                 Ok(value) => return Ok(value),
-                Err(error) => failures.push((name, error)),
+                Err(error) => { loss.check()?; failures.push((name, error)); }
             }
         },
         Ok(false) => {},
         Err(error) => failures.push(("direct driver loading discovery", error)),
     }
-    ordinary().map_err(|error| {
+    loss.check()?;
+    health.checked(ordinary()).map_err(|error| {
         if failures.is_empty() { return error; }
         let diagnostic = DiscoveryFailure { probes: failures, ordinary: format!("{error:#}") };
         error.context(diagnostic)
@@ -265,7 +280,7 @@ mod tests {
     fn broken_optional_driver_does_not_block_ordinary_driver() {
         for stage in ["library load", "symbol lookup", "extension enumeration", "instance initialization", "adapter request"] {
             let mut tried = Vec::new();
-            let result = discover(false, || Ok(true), |name| {
+            let result = discover(&Default::default(), false, || Ok(true), |name| {
                 tried.push(name);
                 Err(anyhow::Error::new(vk::Result::ERROR_INITIALIZATION_FAILED).context(stage))
             }, || Ok("ordinary adapter"));
@@ -278,7 +293,7 @@ mod tests {
     fn egl_is_tried_after_glx_fails() {
         for stage in ["library load", "symbol lookup", "extension enumeration", "instance initialization", "adapter request"] {
             let mut tried = Vec::new();
-            let result = discover(false, || Ok(true), |name| {
+            let result = discover(&Default::default(), false, || Ok(true), |name| {
                 tried.push(name);
                 if name == NVIDIA_DRIVERS[0] { anyhow::bail!(stage); }
                 Ok("headless EGL adapter")
@@ -290,7 +305,7 @@ mod tests {
 
     #[test]
     fn desktop_icd_is_preferred_even_when_egl_can_render() {
-        let result = discover(false, || Ok(true), |name| {
+        let result = discover(&Default::default(), false, || Ok(true), |name| {
             assert_eq!(name, "libGLX_nvidia.so.0");
             Ok("GLX adapter")
         }, || panic!("working GLX must win"));
@@ -299,7 +314,7 @@ mod tests {
 
     #[test]
     fn all_failed_paths_keep_native_causes() {
-        let error = discover::<()>(false, || Ok(true), |name| {
+        let error = discover::<()>(&Default::default(), false, || Ok(true), |name| {
             Err(anyhow::Error::new(vk::Result::ERROR_INITIALIZATION_FAILED).context(name))
         }, || Err(anyhow::Error::new(vk::Result::ERROR_INCOMPATIBLE_DRIVER).context("ordinary init"))).unwrap_err();
         let diagnostic = error.to_string();
@@ -316,7 +331,7 @@ mod tests {
     #[test]
     fn explicit_selection_never_probes_or_falls_back() {
         for works in [false, true] {
-            let result = discover(true, || panic!("explicit selection must bypass probe"),
+            let result = discover(&Default::default(), true, || panic!("explicit selection must bypass probe"),
                 |_| panic!("explicit selection must bypass candidates"),
                 || if works { Ok(()) } else { anyhow::bail!("selected driver failed") });
             assert_eq!(result.is_ok(), works);
@@ -326,9 +341,9 @@ mod tests {
 
     #[test]
     fn unavailable_direct_loading_uses_ordinary_discovery() {
-        assert_eq!(discover(false, || Ok(false), |_| panic!("unsupported extension"), || Ok(42)).unwrap(), 42);
-        assert_eq!(discover(false, || anyhow::bail!("extension enumeration failed"), |_| panic!("failed probe"), || Ok(42)).unwrap(), 42);
-        let error = discover::<()>(false, || anyhow::bail!("extension enumeration failed"),
+        assert_eq!(discover(&Default::default(), false, || Ok(false), |_| panic!("unsupported extension"), || Ok(42)).unwrap(), 42);
+        assert_eq!(discover(&Default::default(), false, || anyhow::bail!("extension enumeration failed"), |_| panic!("failed probe"), || Ok(42)).unwrap(), 42);
+        let error = discover::<()>(&Default::default(), false, || anyhow::bail!("extension enumeration failed"),
             |_| panic!("failed probe"), || anyhow::bail!("ordinary failed")).unwrap_err();
         assert!(error.to_string().contains("extension enumeration failed"));
         assert!(error.to_string().contains("ordinary failed"));
@@ -346,7 +361,7 @@ mod tests {
         }
         let desc = wgpu::InstanceDescriptor::new_without_display_handle();
         let mut attempts = 0;
-        let result = discover(false, || Ok(true), |_| {
+        let result = discover(&Default::default(), false, || Ok(true), |_| {
             attempts += 1;
             let error = nvidia_candidate(&desc, get_proc).err().unwrap();
             assert_eq!(error.downcast_ref::<vk::Result>(), Some(&vk::Result::ERROR_INITIALIZATION_FAILED));

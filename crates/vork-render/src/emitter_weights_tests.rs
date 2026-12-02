@@ -8,6 +8,14 @@ fn read(r:&Renderer,buffer:&wgpu::Buffer)->Result<Vec<f32>> {
     r.device.poll(wgpu::PollType::Wait {submission_index:Some(submission),timeout:None})?;rx.recv()??;
     Ok(bytemuck::cast_slice(&output.get_mapped_range(..)).to_vec())
 }
+fn read_proposal_mass(r:&Renderer,slot:&FrameSlot)->Result<Vec<f32>> {
+    let weights=slot.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap();
+    let mut values=read(r,&weights.buffer)?;
+    // The six planes are proposal mass, centroid XYZ, area and flux.
+    assert_eq!(values.len()%6,0);
+    values.truncate(values.len()/6);
+    Ok(values)
+}
 fn document()->serde_json::Value {
     serde_json::json!({"version":2,
         "composition":{"space":"3d","view":{"program":"std/standard"}},"render":{"resolution":[16,16],"fps":1,"duration":2,"settings":{"integrator":"path","denoiser":null,"samples":2}},
@@ -37,12 +45,12 @@ fn current_areas_follow_deformation_transforms_and_frame_slots()->Result<()> {
     let mut a=s.create_frame_slot(&r,Default::default())?;let mut b=s.create_frame_slot(&r,Default::default())?;
     let mut render=|frame:&mut FrameSlot,time|->Result<Vec<f32>> {
         s.render_frame(&r, &mut *frame, time)?;
-        read(&r,&frame.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap().buffer)
+        read_proposal_mass(&r,frame)
     };
     check(&render(&mut a,0.)?,[0.5,2.,0.]);
     check(&render(&mut b,1.)?,[3.,12.,3.]);
     // Another frame slot cannot overwrite the first slot's retained proposal.
-    check(&read(&r,&a.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap().buffer)?,[0.5,2.,0.]);
+    check(&read_proposal_mass(&r,&a)?,[0.5,2.,0.]);
     check(&render(&mut a,0.5)?,[1.5,6.,0.375]);
     check(&render(&mut a,1.)?,[3.,12.,3.]);
     check(&render(&mut a,0.)?,[0.5,2.,0.]);
@@ -149,7 +157,7 @@ fn area_reduction_crosses_workgroups_and_zeroes_padding()->Result<()> {
     input.as_object_mut().unwrap().remove("animation");
     let r=Renderer::new()?;let mut s=r.install(vork_scene::v2::from_test_value(input)?,Path::new("."))?;
     let mut frame=s.create_frame_slot(&r,Default::default())?;s.render_frame(&r, &mut frame, 0.)?;
-    let values=read(&r,&frame.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap().buffer)?;
+    let values=read_proposal_mass(&r,&frame)?;
     assert_eq!(values.len(),1024);assert_eq!(values[1]*512.,385.5);
     assert!(values[512..769].iter().all(|x|*x==1.5));
     assert!(values[769..].iter().all(|x|*x==0.));
@@ -212,7 +220,7 @@ fn emitting_mass_tracks_material_animation_and_tessellation()->Result<()> {
         let mut frame=s.create_frame_slot(&r,Default::default())?;
         for (time,expected) in [(0.,0.),(1.,24.),(0.5,12.),(0.,0.)] {
             s.render_frame(&r,&mut frame,time)?;
-            let weights=read(&r,&frame.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap().buffer)?;
+            let weights=read_proposal_mass(&r,&frame)?;
             assert!((weights[1]*(weights.len()/2) as f32-expected).abs()<1e-4,"segments {segments}, time {time}: {} != {expected}",weights[1]);
         }
     }
@@ -229,7 +237,7 @@ fn procedural_emission_retains_area_support_when_initially_dark()->Result<()> {
     let mut frame=s.create_frame_slot(&r,Default::default())?;
     for (time,expected) in [(0.,2.5),(1.,18.),(0.,2.5)] {
         s.render_frame(&r,&mut frame,time)?;
-        let weights=read(&r,&frame.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap().buffer)?;
+        let weights=read_proposal_mass(&r,&frame)?;
         assert!((weights[1]*(weights.len()/2) as f32-expected).abs()<1e-5,"program area support at {time}: {} != {expected}",weights[1]);
     }
     r.errors.check()?;Ok(())

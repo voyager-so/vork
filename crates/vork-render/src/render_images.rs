@@ -8,10 +8,10 @@ use vork_scene::v2;
 pub(crate) fn require_supported_roots(input: &v2::Scene, order: &[String]) -> Result<()> {
     if !input.render.settings.integrator.is_path() { return Ok(()); }
     ensure!(input.render.root.is_none(),
-        "render.root: path transport does not support subtree renders; use --profile std/final with depth of field and path-only effects disabled, or put the selected content in a separate scene and remove root");
+        "render.root: path transport does not support subtree renders; request raster transport with depth of field and path-only effects disabled, or put the selected content in a separate scene and remove root");
     for name in order {
         ensure!(input.images[name].render.as_ref().unwrap().root.is_none(),
-            "images[{name:?}].render.root: path transport does not support subtree renders; use --profile std/final with depth of field and path-only effects disabled, or render the capture from a separate scene without root");
+            "images[{name:?}].render.root: path transport does not support subtree renders; request raster transport with depth of field and path-only effects disabled, or render the capture from a separate scene without root");
     }
     Ok(())
 }
@@ -37,7 +37,7 @@ mod subtree_tests {
         value["render"]["root"] = "monitor".into();
         let error = require_supported_roots(&scene(value.clone())?, &[]).unwrap_err().to_string();
         assert_eq!(error,
-            "render.root: path transport does not support subtree renders; use --profile std/final with depth of field and path-only effects disabled, or put the selected content in a separate scene and remove root");
+            "render.root: path transport does not support subtree renders; request raster transport with depth of field and path-only effects disabled, or put the selected content in a separate scene and remove root");
         vork_scene::v2::replace_integrator(&mut value, serde_json::json!({"integrator":"raster"}));
         require_supported_roots(&scene(value.clone())?, &live)?;
         vork_scene::v2::replace_integrator(&mut value, serde_json::json!({"integrator":"path"}));
@@ -336,7 +336,7 @@ impl CaptureView {
     ) -> Result<bool> {
         self.sampled_uniforms.clear();
         for sample in 0..self.view.sample_count as u32 {
-            self.sampled_uniforms.push(values::capture_uniform(s, frame, image, base, sample)?);
+            self.sampled_uniforms.push(values::capture_uniform(s, frame, image, &self.view, base, sample)?);
         }
         // GPU-authored scene data has no CPU input identity.
         // Their consumers replay even at the same time; compare observable inputs
@@ -407,7 +407,7 @@ impl CaptureView {
             0,
             bytemuck::cast_slice(&self.sampled_uniforms),
         );
-        let lights: Vec<_> = frame
+        let mut lights: Vec<_> = frame
             .evaluated_lights
             .iter()
             .zip(&image.lights)
@@ -419,7 +419,7 @@ impl CaptureView {
                 light
             })
             .collect();
-        self.view.lighting.upload_lights(&mut frame.changes, &lights)?;
+        self.view.lighting.upload_lights(&mut frame.changes, &mut lights)?;
         let view = self.sampled_uniforms[0].view;
         if !self.view.transparent_order.is_empty() {
             let indirect = self.view.transparent_indirect.is_some();
@@ -483,6 +483,7 @@ impl CaptureView {
             let view = &*frame;
             for step in &view.steps {
                 if bits.runs(step.run) {
+                    if step.pass != crate::graph::Pass::Path { segments.end_path_tile(renderer, encoder); }
                     if step.pass == crate::graph::Pass::Denoise {
                         if let Some(stage) = &view.post.reconstruction { stage.encode(encoder,None); }
                         if let Some(stage) = &view.post.denoiser {

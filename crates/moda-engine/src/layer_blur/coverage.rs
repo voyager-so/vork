@@ -1,4 +1,4 @@
-//! Integrate native raster tiles into a budget-limited capture. The filters read
+//! Integrate native raster samples into the first level of a wide Gaussian. The filters read
 //! the assembled image, so their kernels cross tile boundaries on the usual grid.
 use crate::backdrop::plan::Rect;
 use crate::seams::{CaptureRaster, CoveragePlan, DrawItem};
@@ -13,6 +13,18 @@ pub(crate) struct Tile {
     /// Native pixel position of the first reduced cell's edge relative to the tile.
     pub first_edge: [f32; 2],
     pub step: [f32; 2],
+}
+
+impl Tile {
+    pub(crate) fn project(&self, plan: &mut CoveragePlan, scale: f64) -> [f64; 4] {
+        plan.scale = scale;
+        [plan.width_px, plan.height_px] = self.size;
+        plan.camera = self.camera;
+        plan.page_size = self.size.map(|n| f64::from(n) / scale);
+        let rect = [plan.camera[0], plan.camera[1], plan.page_size[0], plan.page_size[1]];
+        crate::backdrop::blend::retarget_isolation_splits(&mut plan.items, rect, plan.width_px, plan.height_px);
+        rect
+    }
 }
 
 /// The filter's original scale can be non-integral. Tile boundaries can therefore

@@ -1,6 +1,10 @@
 // Narrow adapter for the pinned Slang COM interfaces. Rust owns filesystem
 // observations and immutable replay; no Slang repro container is involved.
 #include <atomic>
+#include <slang-com-ptr.h>
+#include <fstream>
+#include <optional>
+#include <map>
 #include <cstring>
 #include <slang.h>
 #include <stdexcept>
@@ -196,10 +200,12 @@ struct Library {
     return reinterpret_cast<T>(p);
   }
 };
-extern "C" int vork_slang_compile(const char *library,
-                                  const char *compilerDirectory, int argc,
+#include "checked_imports.hpp"
+
+static int vork_slang_compile(const char *library,
+                                  const char *compilerDirectory, const std::string &materialModule, int argc,
                                   const char *const *argv, void *context,
-                                  Read read, Emit emit) noexcept {
+                                  Read read, Emit emit, const char **route) noexcept {
   try {
     // One global session per companion; requests and resolver state stay fresh.
     static Library lib(library);
@@ -230,6 +236,22 @@ extern "C" int vork_slang_compile(const char *library,
     for (auto backend : {SLANG_PASS_THROUGH_GLSLANG, SLANG_PASS_THROUGH_SPIRV_OPT,
                          SLANG_PASS_THROUGH_SPIRV_DIS, SLANG_PASS_THROUGH_SPIRV_LINK})
       session.p->setDownstreamCompilerPath(backend, libraryDirectory.c_str());
+    if (!materialModule.empty()) {
+      // The proof and final wrapper use different renderer ABI modules.
+      static CheckedImports native, effects, wrapper, identity, engine;
+      const bool tokens = materialModule == checked_import_rules::identityMode;
+      auto &imports = tokens ? identity
+                    : materialModule == checked_import_rules::effectsMode ? effects
+                    : materialModule == checked_import_rules::wrapperMode ? wrapper
+                    : materialModule == checked_import_rules::engineMode ? engine
+                    : native;
+      if (imports.compile(session.p, compilerDirectory, argc, argv, tokens, context, read, emit)) {
+        if (route)
+          *route = imports.count == 1 ? "fresh" : "reused";
+        return 0;
+      }
+      imports.session.setNull();
+    }
     Files files(context, read);
     Writer stdoutWriter(context, emit, 1), stderrWriter(context, emit, 2);
     struct Request {
@@ -358,7 +380,7 @@ int run(int argc, const char *const *argv) {
 #endif
   if (!protocolOut)
     return 2;
-  put64(2);
+  put64(3);
   std::fflush(protocolOut);
   auto readString = []() {
     auto n = get64();
@@ -370,7 +392,10 @@ int run(int argc, const char *const *argv) {
   while (true) {
     int tag = std::getchar();
     if (tag == EOF) return 0;
-    if (tag != 'C') return 2;
+    // T is a test request with M's payload. Its extra event records which
+    // path completed, so parity tests cannot pass by falling back twice.
+    if (tag != 'C' && tag != 'M' && tag != 'T') return 2;
+    auto materialModule = tag == 'C' ? std::string() : readString();
     auto directory = readString();
     auto count = get64();
     if (count > 65536) return 2;
@@ -380,14 +405,17 @@ int run(int argc, const char *const *argv) {
     for (const auto &argument : arguments) pointers.push_back(argument.c_str());
     std::vector<unsigned char> bytes;
     int result;
+    const char *route = "ordinary";
     try {
       std::filesystem::current_path(std::filesystem::u8path(directory));
-      result = vork_slang_compile(argv[1], argv[2], int(count), pointers.data(),
-                                  &bytes, remoteRead, remoteEmit);
+      result = vork_slang_compile(argv[1], argv[2], materialModule, int(count), pointers.data(),
+                                  &bytes, remoteRead, remoteEmit, tag == 'T' ? &route : nullptr);
     } catch (const std::exception &e) {
       remoteEmit(nullptr, 2, nullptr, e.what(), strlen(e.what()));
       result = -1;
     }
+    if (tag == 'T')
+      remoteEmit(nullptr, 4, nullptr, route, strlen(route));
     std::fputc('D', protocolOut);
     put64(uint32_t(result));
     std::fflush(protocolOut);

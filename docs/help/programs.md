@@ -1,5 +1,5 @@
 PROGRAMS
-For a canvas path fill or stroke, implement float4 paint(PaintContext c, Inputs i). See vork help paint.
+For a canvas path or text fill or stroke, implement float4 paint(PaintContext c, Inputs i). See vork help paint.
 Geometry builders (box, sphere, grid, cylinder, cone, torus, capsule, revolve,
 sweep): vork help std --all. For data-only surfaces use std/openpbr (vork help
 materials). Data bindings share shipped code; custom surfaces can add first-render compilation.
@@ -62,9 +62,8 @@ Hit fields: hit, distance, position, geometric_normal, shading_normal, object_id
 instance_index, primitive_id, barycentrics (three weights), uv (UV0), front_facing.
 Object selection is exact public identity; mask selects the low eight AS visibility bits.
 Miss: distance=-1, identities=0xffffffffu, other fields zero.
-Every reached call counts toward the work limit, even if its result is unused; dead branches cost no work.
-Raster installs ray resources on demand. Prefer fixed loop bounds; exhaustion refuses
-the exposure without publishing its partial output. For compute queries
+The exposure profile counts every reached call, including calls with unused results.
+Raster installs ray resources on demand. Use finite loop bounds. For compute queries
 select an immutable triangle collider by pass_index (object). Animated, computed
 and self-dependent targets refuse. Ticks and replay use the installed snapshot.
 Implicit queries are unqualified. Real-time queries require a qualified profile

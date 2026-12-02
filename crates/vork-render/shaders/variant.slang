@@ -47,9 +47,6 @@ interface IVariant {
     // Some installed material can pass a straight path connection through a
     // covered point; false proves every covered candidate blocks it.
     static const bool has_null_connection;
-    // Some camera sample may start inside a solid. Only a path key carrying
-    // the installed proof (FEATURE_CAMERA_EXTERIOR) is false.
-    static const bool has_camera_interior;
     // Scene unions of a transport kernel's key (surface.slang installed_surface):
     // some installed closure can have a subsurface lobe; some installed material
     // is a fibre program. Distinct from `subsurface`, the raster diffusion technique.
@@ -106,7 +103,6 @@ struct Unspecialized : IVariant {
     static const bool has_weighted_ior = true;
     static const bool has_gltf_tint = true;
     static const bool has_null_connection = true;
-    static const bool has_camera_interior = true;
     static const bool has_subsurface = true;
     static const bool has_hair = true;
     static const bool has_scattering = true;

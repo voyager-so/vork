@@ -247,18 +247,12 @@ fn glyphs_to_d(records: &[moda_text::vector::ops::VectorAnalyticRecord], curves:
 /// `{ type: 'linear', start, end, stops }` or `{ type: 'radial', center, radiusX, radiusY, rotation, stops }`.
 fn gradient_paint_json(g: &moda_text::ops::TextGradientUniforms) -> moda_scene::value::Value {
     use moda_scene::value::json;
-    let count = (g.config[0].max(0.0) as usize).min(g.stops.len());
-    let stops: Vec<moda_scene::value::Value> = g.stops[..count]
-        .iter()
-        .map(|&[offset, r, gr, packed]| {
-            // `floor(b·255) + a·0.99999` (packTextGradientUniformFloats).
-            let b = packed.floor();
-            let a = ((packed - b) / 0.99999).clamp(0.0, 1.0);
-            let a = (a * 1000.0).round() / 1000.0;
+    let stops: Vec<moda_scene::value::Value> = g.stops.iter()
+        .map(|&[offset, r, g, b, a]| {
             let c = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
             json!({
                 "offset": offset,
-                "color": format!("rgba({}, {}, {}, {})", c(r), c(gr), b.clamp(0.0, 255.0) as u8, a),
+                "color": format!("rgba({}, {}, {}, {})", c(r), c(g), c(b), a),
             })
         })
         .collect();
@@ -342,10 +336,7 @@ pub(crate) fn node_text_geometry(scene: &Scene, node_id: &str) -> Result<TextGeo
 enum FillMode {
     /// Decline effect passes, shader fills and per-glyph opacity.
     Strict,
-    /// Leave the effect passes out and draw the rest as flat fills, ignoring per-glyph opacity.
-    Lenient,
-    /// As `Lenient`, but a glyph's own opacity (a `text.units` unit's) splits the line's fill and scales its
-    /// opacity; a glyph at opacity 0 is left out.
+    /// Skip effect passes and split the line's fill for per-glyph opacity. Skip fully transparent glyphs.
     GlyphOpacity,
 }
 

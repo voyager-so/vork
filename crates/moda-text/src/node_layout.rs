@@ -30,19 +30,27 @@ pub struct RichTextNodeSpec {
 impl RichTextNodeSpec {
     /// The width lines wrap at: `width ?? 400`, or unbounded for auto-width text.
     pub fn wrap_width(&self) -> f64 {
-        if self.auto_width {
-            f64::INFINITY
-        } else {
-            self.width.unwrap_or(400.0).max(0.0)
-        }
+        wrap_width(self.width, self.auto_width)
     }
 
     /// Vertical text: the length lines wrap at, `height ?? 200`, or unbounded for auto-width text.
     pub fn inline_wrap_width(&self) -> f64 {
-        if self.auto_width {
-            f64::INFINITY
-        } else {
-            self.height.unwrap_or(200.0).max(0.0)
-        }
+        inline_wrap_width(self.height, self.auto_width)
+    }
+}
+
+pub(crate) fn wrap_width(width: Option<f64>, auto_width: bool) -> f64 {
+    if auto_width {
+        f64::INFINITY
+    } else {
+        width.unwrap_or(400.0).max(0.0)
+    }
+}
+
+pub(crate) fn inline_wrap_width(height: Option<f64>, auto_width: bool) -> f64 {
+    if auto_width {
+        f64::INFINITY
+    } else {
+        height.unwrap_or(200.0).max(0.0)
     }
 }

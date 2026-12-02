@@ -3,13 +3,13 @@ use super::dash::{
     BASE_DASH_STROKE_WIDTH, normalize_dash_pattern, scale_dash_pattern, seed_dash_phase,
 };
 use super::moda_engine_path_types::LineCap;
-use super::tessellator::MAX_DASH_STEPS;
+use super::memory;
 use moda_scene::dash::{DashList, SampledDash};
 use num_bigint::{BigInt, BigUint, Sign};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-pub(super) enum DashPattern<'a> {
+pub(crate) enum DashPattern<'a> {
     Static(&'a [f64]),
     Sampled(&'a SampledDash),
 }
@@ -48,9 +48,17 @@ impl CompactDash {
             .filter(|&count| count > 0)
             .and_then(|count| count.checked_mul(1 + count % 2));
         let limit = if corners {
-            MAX_DASH_STEPS / 3
+            let count = period
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("stroke-dasharray corner period exceeds the host address range")?;
+            memory::check(
+                count
+                    .checked_mul(std::mem::size_of::<f64>())
+                    .ok_or(memory::EXHAUSTED)?,
+            )?;
+            count
         } else {
-            authored.saturating_mul(2).min(MAX_DASH_STEPS / 3)
+            authored.saturating_mul(2)
         };
 
         // Resolve the mix once, keeping exact coefficients for both forms.
@@ -101,6 +109,10 @@ impl CompactDash {
             }
         }
 
+        if corners {
+            return Err("stroke-dasharray corner period exceeds coordinate precision".into());
+        }
+
         let (scale, exponent) = dyadic(dash.scale);
         if scale == 0 {
             sources.clear();
@@ -137,23 +149,15 @@ impl CompactDash {
         )
     }
 
-    pub(super) fn on_fraction(&self) -> f64 {
-        let (on, total) = if let Some(values) = &self.rounded {
-            (values.iter().step_by(2).sum(), values.iter().sum())
-        } else {
-            let mean = |even| {
-                self.sources
-                    .iter()
-                    .map(|source| source.mean(self.unit, even))
-                    .sum::<f64>()
-            };
-            (mean(true) * 0.5, mean(false))
-        };
-        if total > 0. && total.is_finite() {
-            (on / total).clamp(0., 1.)
-        } else {
-            1.
-        }
+    pub(super) fn has_no_on_runs(&self) -> bool {
+        self.rounded.as_ref().map_or_else(
+            || self.sources.iter().all(|source| {
+                // An odd source period visits both parities on repeat.
+                let step = if source.values.len() % 2 == 0 { 2 } else { 1 };
+                source.values.iter().step_by(step).all(|&value| value == 0.0)
+            }),
+            |values| values.iter().step_by(2).all(|&value| value == 0.0),
+        )
     }
 
     pub(super) fn phase(&self, offset: f64) -> Result<Phase<'_>, String> {
@@ -392,16 +396,6 @@ impl Source {
                 Self::collect(right, &(weight * numerator), exponent + shift, out);
             }
         }
-    }
-
-    fn mean(&self, unit: i32, even: bool) -> f64 {
-        let count = self.values.len();
-        let stride = if even && count % 2 == 0 { 2 } else { 1 };
-        self.values
-            .iter()
-            .step_by(stride)
-            .map(|&value| to_distance(&self.exact(value, unit), unit) / (count / stride) as f64)
-            .sum()
     }
 
     fn exact(&self, value: f64, unit: i32) -> BigUint {

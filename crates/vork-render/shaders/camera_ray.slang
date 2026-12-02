@@ -40,11 +40,9 @@ public float2 camera_sample_lens(StructuredBuffer<uint4> samples, uint sample) {
 
 // The camera's clipped transport segment starts at its projected near plane.
 public float camera_near_distance(float3 origin,float3 direction) {
-    let forward=-float3(frame.view[0].z,frame.view[1].z,frame.view[2].z);
-    return max(0.,(frame.params.x-dot(origin-frame.eye.xyz,forward))/dot(direction,forward));
+    return camera_clip_distance(frame,origin,direction,frame.params.x);
 }
 
 public float camera_far_distance(float3 origin,float3 direction) {
-    let forward=-float3(frame.view[0].z,frame.view[1].z,frame.view[2].z);
-    return max(0.,(frame.params.y-dot(origin-frame.eye.xyz,forward))/dot(direction,forward));
+    return camera_clip_distance(frame,origin,direction,frame.params.y);
 }

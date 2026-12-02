@@ -18,6 +18,14 @@ float medium_sample_majorant(float3 absorption,float3 scattering) {
         medium_majorant_add(absorption.y,scattering.y),
         medium_majorant_add(absorption.z,scattering.z)));
 }
+// Scale before adding when the sum of finite channels could overflow.
+float medium_channel_mean(float3 density) {
+    if(max(density.x,max(density.y,density.z)) > REG_FP32_MAX*.25) {
+        let scaled=density*.25;
+        return (scaled.x+scaled.y+scaled.z)*(4./3.);
+    }
+    return (density.x+density.y+density.z)/3.;
+}
 struct PathFreeFlight {
     float distance;
     float3 weight; // RGB transmittance divided by the sampled distance measure.
@@ -34,7 +42,7 @@ PathFreeFlight medium_free_flight(float3 extinction,float limit,float2 u,bool in
     // Uniform spectral-channel mixture, including zero-extinction channels.
     // Collision density and boundary survival are different measures.
     let density=result.event ? extinction*transmission : transmission;
-    let pdf=(density.x+density.y+density.z)/3.;
+    let pdf=medium_channel_mean(density);
     result.weight=pdf>0. ? transmission/pdf : float3(0.);
     return result;
 }

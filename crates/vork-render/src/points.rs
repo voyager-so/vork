@@ -61,38 +61,15 @@ pub(crate) fn cached_spheres(
 }
 
 fn decode(payload: &[u8]) -> Option<crate::geometry::Geometry> {
-    let header = payload.get(..16)?;
-    let vertices = usize::try_from(u64::from_ne_bytes(header[..8].try_into().ok()?)).ok()?;
-    let indices = usize::try_from(u64::from_ne_bytes(header[8..].try_into().ok()?)).ok()?;
-    let vertex_end =
-        16usize.checked_add(vertices.checked_mul(std::mem::size_of::<CachedVertex>())?)?;
-    let end = vertex_end.checked_add(indices.checked_mul(4)?)?;
-    if end != payload.len() || indices % 3 != 0 {
-        return None;
-    }
-    let vertices: Vec<Vertex> = payload[16..vertex_end]
-        .chunks_exact(std::mem::size_of::<CachedVertex>())
-        .map(|bytes| {
-            let v: CachedVertex = bytemuck::pod_read_unaligned(bytes);
-            Vertex {
-                POSITION: v.POSITION,
-                NORMAL: v.NORMAL,
-                TEXCOORD_0: v.TEXCOORD_0,
-                TEXCOORD_1: [0.; 2],
-                pad: [0.; 2],
-                COLOR_0: [1.; 4],
-                TANGENT: [0.; 4],
-            }
-        })
-        .collect();
-    let indices: Vec<u32> = payload[vertex_end..]
-        .chunks_exact(4)
-        .map(bytemuck::pod_read_unaligned)
-        .collect();
-    if indices.iter().any(|&i| i as usize >= vertices.len()) {
-        return None;
-    }
-    Some(crate::geometry::Geometry::new(vertices, indices, 1))
+    crate::geometry::decode_cached_mesh(payload, 1, |v: CachedVertex| Vertex {
+        POSITION: v.POSITION,
+        NORMAL: v.NORMAL,
+        TEXCOORD_0: v.TEXCOORD_0,
+        TEXCOORD_1: [0.; 2],
+        pad: [0.; 2],
+        COLOR_0: [1.; 4],
+        TANGENT: [0.; 4],
+    })
 }
 
 pub(crate) fn spheres(positions: &[[f32; 3]], widths: &[f32], sides: usize) -> Result<crate::geometry::Geometry> {
@@ -102,7 +79,7 @@ pub(crate) fn spheres(positions: &[[f32; 3]], widths: &[f32], sides: usize) -> R
     );
     ensure!(
         positions.len() == widths.len(),
-        "point widths count must match positions"
+        "expected {} widths to match POSITION, found {}", positions.len(), widths.len()
     );
     ensure!(
         positions.iter().flatten().all(|v| v.is_finite())

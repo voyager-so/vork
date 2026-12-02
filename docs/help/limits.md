@@ -2,10 +2,15 @@ LIMITS
 Run vork setup to check the adapter. Supported: Apple Silicon Metal (macOS 15+),
 recent NVIDIA Vulkan (Windows/Linux) and Linux AMD Vulkan with ray queries and storage buffer arrays
 (tested: Mesa RADV, RDNA3). Intel GPUs are unsupported. CPU mode is opt-in below.
-Install scripts: Windows x64 install.ps1, macOS/Linux install.sh (release assets).
+Install scripts for GitHub releases: install.sh for macOS/Linux and install.ps1
+for Windows x64.
 See README.md (Install).
 
 Device-limit errors name the failing resource, limit and remedy.
+<!-- generated-limits:start -->
+Scene JSON allows up to 2127 nested arrays and objects. This supports node hierarchies 1000 levels deep.
+The audio mixer accepts windows up to 3600 seconds.
+<!-- generated-limits:end -->
 
 Canvas nodes support transform, bounds and screen. Canvas text and paths support size and length.
 A canvas inside a canvas cannot set viewBox or preserveAspectRatio.
@@ -20,11 +25,14 @@ indirect contribution to mean absolute RGB 10 by uniform RGB scaling; direct
 contributions are unclamped. The clamp matches Cycles’ brightness measure and preserves
 hue, but bright indirect light can lose energy.
 Path transport refuses `render.root` and reachable `image.render.root` subtree
-renders on every device, including CPU Vulkan. Use `--profile std/final` with depth of
-field and path-only effects disabled for subtree rendering, or render the
-selected content in a separate scene without `root`. Computed attributes and their time/seek updates
-do not have a separate CPU restriction.
-Non-finite camera/light samples mark affected pixels magenta; output metadata lists their coordinates.
+renders on every device, including CPU Vulkan. For a subtree render without
+physical-aperture depth of field, disable depth of field (`use_dof:false`) and
+use a raster profile such as `--profile std/final`. To render the selected
+content with physical-aperture depth of field, put it in a separate scene and
+render with `--profile std/path` without `root`. Computed attributes and their
+time/seek updates do not have a separate CPU restriction.
+Non-finite camera/light samples mark affected pixels magenta. Output metadata
+records the count and up to 32 coordinates per rendered view per frame.
 Final's rough glass shadows follow straight connections: roughness does not spread
 transmitted shadows, light off-axis receivers, or test scattered-direction blockers.
 
@@ -46,22 +54,18 @@ limit even when total free VRAM is sufficient. Follow the error's resolution/pro
 advice or simplify scene buffers. Scene import support does not guarantee rendering
 at any size.
 
-vork setup builds the shared path engine (the same few pipelines across scenes) and warms the std/final starter. Without
-setup, renders use scene kernels when needed without building the shared engine.
-Without setup on an NVIDIA L4: first path render ~8 s with shipped shaders, ~40 s
-when compiling; repeats 1–3 s.
-With a warm engine, supported scenes render while scene kernels compile in a
-detached background process; delivery and exit do not wait. A path-traced world inside a canvas starts no background compile. Authored programs,
-media, AOVs, splats, points, hair and cameras other than one std/camera can need
-their own scene kernels. Uncovered layouts compile on first use (can take minutes).
-Required GPU/tool checks fail on error or timeout. Default GPU shader warming can defer at
-10 minutes or on interruption (e.g. a driver crash) without failing setup. Reruns keep completed cache
-entries. --skip-warmup checks only; --all warms bundled programs/profiles and
-built-in descriptors with no shader time limit.
+vork setup warms the std/final starter and shared path shaders. Path renders use the staged engine and
+compile missing shader units on first use. Later renders reuse cached units.
+Required GPU/tool checks fail on error or timeout. Shader warmup failures,
+including driver compiler crashes, exit 4 and report the adapter and driver.
+Default hardware warmup can defer compilation at its 10-minute time limit and
+still exit successfully. Reruns keep completed cache entries. --skip-warmup checks
+only. --all warms bundled programs/profiles and built-in descriptors with no
+shader time limit.
 
 Hair displacement and lit stages are ignored with a warning. Curved propagation
-selects path transport automatically; motion channels are zero with a warning,
-while sampled shutter blur remains available.
+needs path transport (raster refuses it); motion channels are zero with a warning,
+while sampled shutter blur remains available. Path-only features: vork help profiles.
 
 Unsupported geometry effects refuse with the node and an authoring alternative.
 Approximate effects can warn and render.
@@ -69,6 +73,11 @@ Spatial legacy environments evaluate at the origin. Unsupported light masks warn
 and are ignored. Environments sampling render images use the light colour. Check
 WARNING: REQUESTED EFFECT DROPPED and the structured warnings in meta.json and
 SDK results; see vork help outputs.
+
+The `subsurface_walk_cap` warning reports how many subsurface walks reached
+the 4096-segment limit with residual weight. Their remaining transport was
+approximated or discarded. The render receipt includes the affected walk count,
+total walk count, and affected fraction across the render.
 
 ## Opt-in CPU rendering
 

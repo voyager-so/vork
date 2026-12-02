@@ -13,7 +13,7 @@ use vork_scene::{Node, NodeKind, Scene, v2};
 /// The renderer's CPU inputs, with no material installation or device resources.
 pub(super) struct CpuScene {
     pub opened: crate::footage::Opened,
-    pub scene: Scene,
+    pub scene: Arc<Scene>,
     pub base: PathBuf,
     pub buffers: buffers::SceneBuffers,
     pub nodes: Vec<EvalNode>,
@@ -40,8 +40,9 @@ pub(super) struct Pose {
     pub render: v2::Render,
 }
 
-fn flatten(input: &[Node], parent: Option<usize>, out: &mut Vec<EvalNode>) {
-    for source in input {
+fn flatten(input: &[Node], resources: &[Node], parent: Option<usize>, out: &mut Vec<EvalNode>,
+    assets: &mut Vec<(usize, String)>) {
+    for (source, resource) in input.iter().zip(resources) {
         let index = out.len();
         let world = parent.map_or(Mat4::IDENTITY, |p| out[p].world) * source.transform.matrix();
         let mut node = source.without_children();
@@ -65,39 +66,35 @@ fn flatten(input: &[Node], parent: Option<usize>, out: &mut Vec<EvalNode>) {
             camera: None,
             embedded: None,
         });
-        flatten(&source.children, Some(index), out);
+        if let NodeKind::Asset { file, .. } = &resource.kind {
+            assets.push((index, file.clone()));
+        }
+        flatten(&source.children, &resource.children, Some(index), out, assets);
     }
 }
 
-pub(super) fn load(path: &Path, base: &Path) -> Result<Scene> {
-    let bytes = std::fs::read(path).with_context(|| format!("read scene {}", path.display()))?;
-    let mut document = v2::diagnostics::read_document(&bytes)?;
-    let authored = serde_json::to_vec(&document)?;
-    vork_std::expand_scene(&mut document, base)?;
-    Scene::from_json_for_export(&serde_json::to_vec(&document)?, &authored, None)
+pub(super) fn load(path: &Path) -> Result<Scene> {
+    let scene = crate::load_scene_document(path)?;
+    scene.validate_content(false).map_err(|error| scene.authored_error(error))?;
+    Ok(scene)
 }
 
 impl CpuScene {
-    pub fn new(mut scene: Scene, base: &Path, opened: crate::footage::Opened) -> Result<Self> {
+    pub fn new(mut scene: Arc<Scene>, base: &Path, opened: crate::footage::Opened, resources: Option<&Scene>) -> Result<Self> {
         ensure!(!scene.is_canvas(), "ask: answers about a 2D canvas are not built yet");
-        let buffers = buffers::SceneBuffers::decode(&scene, base)?;
+        // Keep authored fields in query answers. Only I/O uses the bound paths.
+        let resources = resources.unwrap_or(&scene);
+        let buffers = buffers::SceneBuffers::decode(resources, base)?;
         let mut nodes = Vec::new();
-        flatten(&scene.nodes, None, &mut nodes);
-        let mut animation = animation::Plan::compile_in(&scene, base, Some(&buffers.data), &opened)?;
+        let mut files = Vec::new();
+        flatten(&scene.nodes, &resources.nodes, None, &mut nodes, &mut files);
+        let mut animation = animation::Plan::compile_in(resources, base, Some(&buffers.data), &opened)?;
         let mut assets = Vec::new();
         let mut imports = Vec::new();
         let mut cache = animation::SourceCache::default();
-        let authored_nodes = nodes.len();
-        for root in 0..authored_nodes {
-            let NodeKind::Asset {
-                file,
-                nodes: overrides,
-                ..
-            } = &nodes[root].node.kind
-            else {
-                continue;
-            };
-            let path = base.join(file);
+        for (root, file) in files {
+            let NodeKind::Asset { nodes: overrides, .. } = &nodes[root].node.kind else { unreachable!() };
+            let path = base.join(&file);
             if crate::splats::is_file(&path) {
                 ensure!(overrides.is_empty(), "Gaussian splat assets have no imported nodes; transform the asset node instead");
                 crate::splats::inspect(&path)?;
@@ -107,7 +104,7 @@ impl CpuScene {
             let payload = import::buffers(&gltf.document, path.parent(), gltf.blob)?;
             let clips: Vec<_> = animation.clips_for_asset(&nodes[root].node.name).collect();
             let asset =
-                animation::Asset::cached(&gltf.document, &payload, &clips, base, file, &mut cache)?;
+                animation::Asset::cached(&gltf.document, &payload, &clips, base, &file, &mut cache)?;
             let asset = asset.register_native(
                 &mut animation,
                 &gltf.document,
@@ -125,7 +122,7 @@ impl CpuScene {
                 &nodes[root].node.name,
                 overrides,
                 &mut embedded,
-                &mut scene.materials,
+                &mut Arc::make_mut(&mut scene).materials,
             )?;
             let mut special: HashMap<_, _> = embedded
                 .into_iter()
@@ -212,7 +209,7 @@ impl CpuScene {
             let material = &scene.materials[name];
             let mut storage = None;
             let mut enum_tokens = None;
-            let default = if material.program == "std/openpbr" {
+            let default = if material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
                 let p = v2::OpenPbrParam::find(input).context("unknown OpenPBR input")?;
                 match material.inputs.get(input) {
                     Some(v2::Input::Number(v)) => animation::Sample::numeric(vec![*v]),

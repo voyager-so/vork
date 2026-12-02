@@ -29,6 +29,7 @@ mod render_command;
 mod timestamp_writes;
 mod transfer;
 mod transition_resources;
+mod path_trace;
 
 use alloc::{borrow::ToOwned as _, boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::convert::Infallible;
@@ -1219,6 +1220,9 @@ impl CommandEncoder {
                     ArcCommand::BuildAccelerationStructures { blas, tlas } => {
                         ray_tracing::build_acceleration_structures(&mut state, blas, tlas)?;
                     }
+                    ArcCommand::TracePath { launches, groups } => {
+                        path_trace::encode(&mut state, launches, groups)?;
+                    }
                     ArcCommand::TransitionResources {
                         buffer_transitions,
                         texture_transitions,
@@ -1571,6 +1575,10 @@ impl WebGpuError for EncoderStateError {
 #[derive(Clone, Debug, Error)]
 #[non_exhaustive]
 pub enum CommandEncoderError {
+    #[error("native Vulkan path traces cannot be recorded in a portable trace")]
+    NativePathTrace,
+    #[error(transparent)]
+    PathBinding(#[from] crate::binding_model::BindError),
     #[error(transparent)]
     State(#[from] EncoderStateError),
     #[error(transparent)]
@@ -1635,6 +1643,8 @@ impl CommandEncoderError {
 impl WebGpuError for CommandEncoderError {
     fn webgpu_error_type(&self) -> ErrorType {
         match self {
+            Self::NativePathTrace => ErrorType::Validation,
+            Self::PathBinding(e) => e.webgpu_error_type(),
             Self::Device(e) => e.webgpu_error_type(),
             Self::InvalidResource(e) => e.webgpu_error_type(),
             Self::DebugGroupError(e) => e.webgpu_error_type(),

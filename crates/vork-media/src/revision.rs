@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 /// An open file's native identity, or a per-open identity on filesystems that
@@ -46,11 +46,122 @@ impl MediaBinding {
     }
 }
 
+/// The first video and audio streams selected by the pixel reader and mixer.
+pub struct Streams {
+    pub video: Option<serde_json::Value>,
+    pub audio: Option<serde_json::Value>,
+    pub format_duration: Option<String>,
+    #[cfg(vork_avformat)]
+    pub(crate) video_parameters: Option<crate::native::VideoParameters>,
+    clean_aperture: Mutex<Option<ApertureFrame>>,
+    pub portable_crop_unknown: bool,
+}
+
+#[derive(Clone)]
+pub struct ApertureFrame {
+    pub size: [u32; 2],
+    pub pixel_format: String,
+    pub has_container_crop: Option<bool>,
+}
+
+impl Streams {
+    pub(crate) fn new(
+        video: Option<serde_json::Value>,
+        audio: Option<serde_json::Value>,
+        format_duration: Option<String>,
+    ) -> Self {
+        Self {
+            video,
+            audio,
+            format_duration,
+            #[cfg(vork_avformat)]
+            video_parameters: None,
+            clean_aperture: Mutex::default(),
+            portable_crop_unknown: false,
+        }
+    }
+
+    /// Only the pixel decoder can measure some container crops. Keep its
+    /// successful dimensions and pixel format. A later reader can retry a failure.
+    pub fn clean_aperture(&self, measure: impl FnOnce() -> Option<ApertureFrame>)
+        -> Option<ApertureFrame>
+    {
+        let mut aperture = self.clean_aperture.lock().unwrap();
+        if aperture.is_none() {
+            *aperture = measure();
+        }
+        aperture.clone()
+    }
+
+    /// Borrow the optional native decoder setup for the duration of its open.
+    pub fn video_parameters(&self) -> *const std::ffi::c_void {
+        #[cfg(vork_avformat)]
+        if let Some(params) = &self.video_parameters {
+            return params.as_ptr();
+        }
+        std::ptr::null()
+    }
+
+    pub fn video(&self) -> Result<&serde_json::Value> {
+        self.video.as_ref().context("video width missing")
+    }
+
+    pub fn video_size(&self) -> Result<[u32; 2]> {
+        let video = self.video()?;
+        Ok([video["width"].as_u64().context("video width missing")?.try_into()?,
+            video["height"].as_u64().context("video height missing")?.try_into()?])
+    }
+}
+
+/// The selected pixel tool's build and runtime library capabilities.
+pub(crate) struct PixelTool {
+    pub(crate) versions: (u32, u32),
+    #[cfg(vork_avformat)]
+    pub(crate) configuration: String,
+}
+
+pub(crate) fn pixel_tool() -> Option<&'static PixelTool> {
+    static PIXEL_TOOL: OnceLock<Option<PixelTool>> = OnceLock::new();
+    PIXEL_TOOL.get_or_init(|| {
+        let output = vork_inputs::tool_output("ffmpeg", &["-version"]).ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let versions = String::from_utf8_lossy(&output.stdout);
+        let version = |library: &str| {
+            let line = versions.lines().find_map(|line| line.strip_prefix(library))?;
+            let (_, runtime) = line.split_once('/')?;
+            let mut parts = runtime.trim().split('.').map(|part| part.trim().parse::<u8>().ok());
+            let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
+            Some(u32::from_be_bytes([0, major, minor, patch]))
+        };
+        Some(PixelTool {
+            versions: (version("libavformat")?, version("libavcodec")?),
+            #[cfg(vork_avformat)]
+            configuration: versions.lines()
+                .find_map(|line| line.trim_start().strip_prefix("configuration: "))?
+                .to_owned(),
+        })
+    }).as_ref()
+}
+
+#[derive(Default)]
+struct Inspection {
+    streams: Option<Arc<Streams>>,
+    #[cfg(vork_avformat)]
+    native_selected: bool,
+    #[cfg(vork_avformat)]
+    native: Option<crate::native::Inspection>,
+    clock: Option<Arc<crate::PictureIndex>>,
+    first_pts: Option<i64>,
+}
+
 pub struct MediaRevision {
     binding: MediaBinding,
     original: PathBuf,
     file: Arc<File>,
     signal: Option<vork_inputs::FileSignal>,
+    inspection: Mutex<Inspection>,
 }
 
 #[cfg(unix)]
@@ -134,6 +245,7 @@ impl MediaRevision {
         let revision = Self {
             binding,
             original: path.into(),
+            inspection: Mutex::default(),
             signal: vork_inputs::FileSignal::held(path, file.clone()),
             file,
         };
@@ -244,9 +356,140 @@ impl MediaRevision {
         ))
     }
 
-    /// The file publication protects the input and the worker owns the decoder installation.
-    pub fn probe(&self, args: &'static [&'static str]) -> Result<std::process::Output> {
-        Ok(self.attach(vork_inputs::tool_command("ffprobe").args(args))?.output()?)
+    /// Metadata follows this pin through admission, installation and queries.
+    pub fn streams(&self) -> Result<Arc<Streams>> {
+        let mut state = self.inspection.lock().unwrap();
+        self.inspect_streams(&mut state)
+    }
+
+    fn inspect_streams(&self, state: &mut Inspection) -> Result<Arc<Streams>> {
+        if let Some(streams) = &state.streams {
+            return Ok(streams.clone());
+        }
+        #[cfg(vork_avformat)]
+        if crate::native::available()
+            && let Some(mut native) = crate::native::Inspection::open(self, None)?
+        {
+            let streams = Arc::new(native.streams(self)?);
+            state.native_selected = true;
+            if streams.video.is_some() {
+                state.native = Some(native);
+            }
+            state.streams = Some(streams.clone());
+            return Ok(streams);
+        }
+        let streams = Arc::new(self.external_streams()?);
+        state.streams = Some(streams.clone());
+        Ok(streams)
+    }
+
+    fn external_streams(&self) -> Result<Streams> {
+        let fields = concat!(
+            "stream=codec_type,codec_name,pix_fmt,width,height,time_base,duration,avg_frame_rate,",
+            "color_transfer,color_primaries,color_space,channels:stream_tags=alpha_mode:",
+            "stream_side_data=side_data_type,rotation:stream_disposition=attached_pic:format=format_name,duration"
+        );
+        let mut cmd = vork_inputs::tool_command("ffprobe");
+        cmd.args(["-v", "error", "-show_library_versions", "-show_entries", fields, "-of", "json"]);
+        let output = self.attach(&mut cmd)?.output()?;
+        ensure!(output.status.success(), "cannot probe {}: {}", self.original.display(),
+            String::from_utf8_lossy(&output.stderr).trim());
+        let probe: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let format = probe["format"]["format_name"].as_str().unwrap_or("");
+        self.check_format(format)?;
+        let all = probe["streams"].as_array().context("media has no streams")?;
+        let first = |kind: &str| all.iter().find(|s| s["codec_type"] == kind).cloned();
+        let mut streams = Streams::new(
+            first("video"),
+            first("audio"),
+            probe["format"]["duration"].as_str().map(str::to_owned),
+        );
+        // If independently installed tools disagree, an older FFprobe can
+        // omit crop metadata that the pixel decoder will apply.
+        if streams.video.is_some() && format.split(',').any(|name| matches!(name, "mov" | "matroska")) {
+            let probe_version = |library: &str| {
+                probe["library_versions"].as_array()?.iter()
+                    .find(|entry| entry["name"] == library)?["version"].as_u64()
+            };
+            const FRAME_CROPPING: u32 = u32::from_be_bytes([0, 61, 10, 100]);
+            streams.portable_crop_unknown = pixel_tool().is_some_and(|tool| {
+                let (format, codec) = tool.versions;
+                codec >= FRAME_CROPPING && (probe_version("libavformat") != Some(format.into())
+                    || probe_version("libavcodec") != Some(codec.into()))
+            });
+        }
+        Ok(streams)
+    }
+
+    /// Retain only the soundtrack origin until a picture reader needs the index.
+    pub fn first_picture_pts(&self) -> Result<i64> {
+        let mut state = self.inspection.lock().unwrap();
+        if let Some(index) = &state.clock {
+            return Ok(index.first_pts());
+        }
+        if let Some(pts) = state.first_pts {
+            return Ok(pts);
+        }
+        let streams = self.inspect_streams(&mut state)?;
+        let picture = self.first_picture(&mut state, &streams)?;
+        state.first_pts = Some(picture.pts);
+        Ok(picture.pts)
+    }
+
+    fn first_picture(&self, _state: &mut Inspection, _streams: &Streams) -> Result<crate::Picture> {
+        use crate::Probe;
+        #[cfg(vork_avformat)]
+        if let Some(mut cursor) = self.native_cursor(_state, _streams, None)? {
+            return cursor.next()?.context("video has no displayed frames");
+        }
+        let command = Probe::command(self, "frame=best_effort_timestamp", None)?;
+        Probe::spawn(command)?.next()?.context("video has no displayed frames")
+    }
+
+    /// Each pixel reader has a private decoder cursor but shares the exact clock.
+    pub fn picture_index(&self) -> Result<Arc<crate::PictureIndex>> {
+        let mut state = self.inspection.lock().unwrap();
+        if let Some(index) = &state.clock && !index.failed() {
+            return Ok(index.clone());
+        }
+        let streams = self.inspect_streams(&mut state)?;
+        let size = streams.video_size()?;
+        let raster = cfg!(target_os = "macos").then_some(size);
+        let index = Arc::new(crate::PictureIndex::open(self.index_reader(&mut state, &streams, raster)?)?);
+        state.clock = Some(index.clone());
+        Ok(index)
+    }
+
+    fn index_reader(
+        &self,
+        _state: &mut Inspection,
+        _streams: &Streams,
+        raster: Option<[u32; 2]>,
+    ) -> Result<crate::PictureReader> {
+        use crate::{PictureReader, Probe};
+        #[cfg(vork_avformat)]
+        if let Some(cursor) = self.native_cursor(_state, _streams, raster)? {
+            return Ok(PictureReader::Native(crate::native::PictureReader::start(cursor)?));
+        }
+        Ok(PictureReader::External(Probe::spawn(Probe::pictures(self, raster)?)?))
+    }
+
+    #[cfg(vork_avformat)]
+    fn native_cursor(
+        &self,
+        state: &mut Inspection,
+        streams: &Streams,
+        raster: Option<[u32; 2]>,
+    ) -> Result<Option<crate::native::PictureCursor>> {
+        if !state.native_selected {
+            return Ok(None);
+        }
+        let native = match state.native.take() {
+            Some(native) => native,
+            None => crate::native::Inspection::open(self, Some(streams))?
+                .context("probe displayed video frames failed: native media inspection is unavailable")?,
+        };
+        Ok(Some(native.pictures(raster)?))
     }
 
     /// Set stdin and append the decoder input operand (after -i for FFmpeg).
@@ -302,6 +545,77 @@ mod tests {
     }
 
     #[test]
+    fn transport_stream_discovers_tracks_added_by_a_later_program_map() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let segment = |name: &str, inputs: &[&str], options: &[&str]| -> Result<Vec<u8>> {
+            let path = dir.path().join(name);
+            let status = vork_inputs::tool_command("ffmpeg")
+                .args(["-v", "error"])
+                .args(inputs)
+                .args(["-c:a", "mp2", "-c:v", "libx264", "-threads", "1"])
+                .args(options)
+                .args(["-f", "mpegts"])
+                .arg(&path)
+                .status()?;
+            ensure!(status.success(), "create MPEG-TS segment {name}");
+            Ok(std::fs::read(path)?)
+        };
+        let audio = ["-f", "lavfi", "-i", "sine=r=48000"];
+        let video = ["-f", "lavfi", "-i", "testsrc2=s=160x96:r=25"];
+        let single = ["-t", "2"];
+        let later = ["-t", "3", "-map", "0", "-map", "1", "-tables_version", "1",
+            "-mpegts_flags", "+initial_discontinuity", "-output_ts_offset", "2"];
+        let a = segment("a.ts", &audio, &single)?;
+        let v = segment("v.ts", &video, &single)?;
+        let av = segment("av.ts", &[audio, video].concat(), &later)?;
+        let va = segment("va.ts", &[video, audio].concat(), &later)?;
+
+        let late_audio = dir.path().join("late-audio.ts");
+        std::fs::write(&late_audio, [v, va].concat())?;
+        let streams = MediaRevision::open(&late_audio)?.streams()?;
+        let audio = streams.audio.as_ref().context("missing late audio")?;
+        assert_eq!(audio["codec_name"], "mp2");
+        assert_eq!(audio["channels"], 1);
+
+        let late_video = dir.path().join("late-video.ts");
+        std::fs::write(&late_video, [a, av].concat())?;
+        let revision = MediaRevision::open(&late_video)?;
+        let streams = revision.streams()?;
+        assert_eq!(streams.video_size()?, [160, 96]);
+        assert_eq!(streams.video()?["avg_frame_rate"], "25/1");
+        assert_eq!(revision.first_picture_pts()?, revision.picture_index()?.first_pts());
+        Ok(())
+    }
+
+    #[test]
+    fn audio_first_movie_headers_do_not_start_the_picture_clock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audio-first.mov");
+        let status = Command::new("ffmpeg").args([
+            "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+            "-f", "lavfi", "-i", "color=s=32x16:r=4", "-t", "1",
+            "-map", "0:a:0", "-map", "1:v:0", "-c:a", "pcm_s16le", "-c:v", "libx264",
+            "-threads", "1",
+        ]).arg(&path).status()?;
+        ensure!(status.success(), "create audio-first movie");
+        let revision = MediaRevision::open(&path)?;
+        let streams = revision.streams()?;
+        assert_eq!(streams.audio.as_ref().unwrap()["channels"], 1);
+        assert_eq!(streams.video_size()?, [32, 16]);
+        assert!(revision.inspection.lock().unwrap().clock.is_none());
+        let origin = revision.first_picture_pts()?;
+        assert!(revision.inspection.lock().unwrap().clock.is_none());
+        assert_eq!(revision.first_picture_pts()?, origin);
+        let clock = revision.picture_index()?;
+        assert_eq!(clock.pts(0)?, Some(origin));
+        assert_eq!(revision.first_picture_pts()?, origin);
+        assert!(Arc::ptr_eq(&clock, &revision.picture_index()?));
+        assert!(clock.pts(3)?.is_some());
+        assert!(clock.pts(4)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn relative_lists_are_rejected_before_opening_members() -> Result<()> {
         let dir = tempfile::tempdir()?;
         for (format, contents) in [
@@ -333,6 +647,62 @@ mod tests {
         let error = MediaRevision::open_named(&backing, &name).err().context("accepted playlist")?;
         assert!(error.to_string().contains(name.to_str().unwrap()));
         assert!(!error.to_string().contains("private-copy"));
+        Ok(())
+    }
+
+    #[test]
+    fn independent_live_opens_own_separate_inspections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("plate.mp4");
+        let alias = dir.path().join("alias.mp4");
+        let changed = dir.path().join("changed.mp4");
+        let create = |path: &Path, input: &str| -> Result<()> {
+            let status = Command::new("ffmpeg").args([
+                "-v", "error", "-f", "lavfi", "-i", input,
+                "-frames:v", "3", "-c:v", "libx264", "-threads", "1",
+            ]).arg(path).status()?;
+            ensure!(status.success(), "create movie");
+            Ok(())
+        };
+        create(&live, "testsrc2=s=32x16:r=4")?;
+        std::fs::hard_link(&live, &alias)?;
+        let first = MediaRevision::open(&live)?;
+        let second = MediaRevision::open(&alias)?;
+        let index = first.picture_index()?;
+        assert_eq!(first.original(), live);
+        assert_eq!(second.original(), alias);
+        assert!(!Arc::ptr_eq(&first.streams()?, &second.streams()?));
+        assert!(!Arc::ptr_eq(&index, &second.picture_index()?));
+
+        create(&changed, "testsrc2=s=16x32:r=4")?;
+        #[cfg(windows)]
+        std::fs::remove_file(&live)?;
+        std::fs::rename(&changed, &live)?;
+        let replaced = MediaRevision::open(&live)?;
+        assert_ne!(first.binding(), replaced.binding());
+        assert_eq!(first.streams()?.video_size()?, [32, 16]);
+        assert_eq!(replaced.streams()?.video_size()?, [16, 32]);
+        assert!(!Arc::ptr_eq(&index, &replaced.picture_index()?));
+        Ok(())
+    }
+
+    #[test]
+    fn successful_header_retry_does_not_publish_under_the_failed_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let movie = dir.path().join("valid.mp4");
+        let status = Command::new("ffmpeg").args([
+            "-v", "error", "-f", "lavfi", "-i", "color=s=32x16",
+            "-frames:v", "1", "-c:v", "libx264", "-threads", "1",
+        ]).arg(&movie).status()?;
+        ensure!(status.success(), "create movie");
+        let live = dir.path().join("plate.mp4");
+        std::fs::write(&live, b"invalid")?;
+        let revision = MediaRevision::open(&live)?;
+        assert!(revision.streams().is_err());
+        std::fs::write(&live, std::fs::read(movie)?)?;
+        assert_eq!(revision.streams()?.video_size()?, [32, 16]);
+        std::fs::write(&live, b"invalid")?;
+        assert!(MediaRevision::open(&live)?.streams().is_err());
         Ok(())
     }
 

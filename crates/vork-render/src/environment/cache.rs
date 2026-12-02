@@ -75,7 +75,7 @@ impl Filtered {
             } else {
                 diffuse
             };
-            r.queue.write_texture(
+            r.uploads.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: target,
                     mip_level: if i < crate::constants::ENVIRONMENT_LEVELS as usize {

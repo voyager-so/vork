@@ -21,10 +21,15 @@ root = Path(__file__).resolve().parents[1]
 # Bound coverage by reachable scene configurations, not a material-feature
 # Cartesian product. These exercise the starter, imported textured/skinned
 # materials, mixed metal/transmission and explicit physical-camera links.
-scenes = [root / 'crates/vork-scene/src/starter.json']
+scenes = [
+    root / 'crates/vork-scene/src/starter.json',
+    # Surface (with a named attribute), coverage, emission, lit, medium,
+    # authored camera/sensor and camera-environment callables.
+    root / 'crates/vork-render/src/fixtures/path-callables.json',
+]
 # Small feature fixtures live in the private release checkout, not the public
 # source export. Its presence opts into the complete, checked fixture set.
-if (root / 'scenes').is_dir():
+if (root / 'scenes/release').is_dir():
     scenes += [root / name for name in (
         'examples/first-scene.json',
         'examples/orbit.json', # export-example-private: guarded by private scenes directory

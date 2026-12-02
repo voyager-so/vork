@@ -26,7 +26,7 @@ fn well_formed(iv: &[(f64, f64)]) {
 #[test]
 fn a_straight_open_path_gets_half_dashes_centred_on_its_ends() {
     // 100 long, 10 on / 10 off: five whole repeats fit, so nothing stretches.
-    let iv = aligned_dash_intervals(100.0, &[], false, &[10.0, 10.0]);
+    let iv = aligned_dash_intervals(100.0, &[], false, &[10.0, 10.0]).unwrap();
     well_formed(&iv);
     assert_eq!(iv.len(), 6, "{iv:?}");
     assert!(close(iv[0].0, 0.0) && close(iv[0].1, 5.0), "{iv:?}");
@@ -38,7 +38,7 @@ fn a_straight_open_path_gets_half_dashes_centred_on_its_ends() {
 fn lengths_stretch_or_squeeze_to_a_whole_number_of_repeats() {
     // Period 20: 110 is 5.5 repeats, rounded to 6 (squeezed); 90 is 4.5, rounded to 5; 7 is at least 1 (stretched).
     for (len, repeats) in [(110.0, 6.0), (90.0, 5.0), (7.0, 1.0)] {
-        let iv = aligned_dash_intervals(len, &[], false, &[10.0, 10.0]);
+        let iv = aligned_dash_intervals(len, &[], false, &[10.0, 10.0]).unwrap();
         well_formed(&iv);
         let k = len / (repeats * 20.0);
         assert!(close(iv[0].1, 5.0 * k), "{len}: {iv:?}");
@@ -54,7 +54,8 @@ fn lengths_stretch_or_squeeze_to_a_whole_number_of_repeats() {
 #[test]
 fn a_closed_square_gets_one_dash_centred_on_every_corner() {
     // Perimeter 400, corners at 0 / 100 / 200 / 300; 20 on / 10 off: 3 repeats per side (k = 100/90).
-    let iv = aligned_dash_intervals(400.0, &[0.0, 100.0, 200.0, 300.0], true, &[20.0, 10.0]);
+    let iv =
+        aligned_dash_intervals(400.0, &[0.0, 100.0, 200.0, 300.0], true, &[20.0, 10.0]).unwrap();
     well_formed(&iv);
     let half = 10.0 * 100.0 / 90.0;
     // The start corner's dash wraps the seam: its halves are the first and last intervals.
@@ -70,7 +71,7 @@ fn a_closed_square_gets_one_dash_centred_on_every_corner() {
 
 #[test]
 fn a_closed_path_without_corners_is_one_span_from_its_start() {
-    let iv = aligned_dash_intervals(314.0, &[], true, &[20.0, 10.0]);
+    let iv = aligned_dash_intervals(314.0, &[], true, &[20.0, 10.0]).unwrap();
     well_formed(&iv);
     assert!(close(iv[0].0, 0.0));
     assert!(close(iv[iv.len() - 1].1, 314.0), "the dash on the start wraps the seam: {iv:?}");
@@ -79,7 +80,7 @@ fn a_closed_path_without_corners_is_one_span_from_its_start() {
 #[test]
 fn a_closed_path_whose_start_is_not_a_corner_wraps_the_last_span() {
     // Corners at 50 and 250 of 400: the span 250 → 450 crosses the seam and is split there.
-    let iv = aligned_dash_intervals(400.0, &[50.0, 250.0], true, &[20.0, 10.0]);
+    let iv = aligned_dash_intervals(400.0, &[50.0, 250.0], true, &[20.0, 10.0]).unwrap();
     well_formed(&iv);
     for c in [50.0, 250.0] {
         let d = iv.iter().find(|(a, b)| *a < c && c < *b).expect("a dash on the corner");
@@ -110,13 +111,14 @@ fn corners_are_where_the_direction_turns() {
 #[test]
 fn intervals_become_a_walk_that_draws_exactly_them() {
     let segs = vec![line([0.0, 0.0], [100.0, 0.0])];
-    let iv = aligned_dash_intervals(100.0, &[], false, &[10.0, 10.0]);
+    let iv = aligned_dash_intervals(100.0, &[], false, &[10.0, 10.0]).unwrap();
     let walked = walk_path_by_arc_length(&segs, &intervals_as_walk_pattern(&iv, 100.0));
-    let pieces = dash_pieces(&walked, false, [0.0, 0.0], [100.0, 0.0]);
-    assert_eq!(pieces.len(), iv.len());
-    for (p, (a, b)) in pieces.iter().zip(&iv) {
-        let last = p.points[p.points.len() - 1];
-        assert!(close(p.points[0][0], *a) && close(last[0], *b), "{p:?} vs {a}..{b}");
+    assert_eq!(walked.len(), 2 * iv.len());
+    for (run, (a, b)) in walked.chunks_exact(2).zip(&iv) {
+        let [WalkCmd::Move(start), WalkCmd::Line(end)] = run else {
+            panic!("expected a single line run, got {run:?}");
+        };
+        assert!(close(start[0], *a) && close(end[0], *b), "{run:?} vs {a}..{b}");
     }
     // No intervals draw nothing.
     assert!(walk_path_by_arc_length(&segs, &intervals_as_walk_pattern(&[], 100.0)).is_empty());

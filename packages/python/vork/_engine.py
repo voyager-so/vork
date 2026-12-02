@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from ._version import VERSION
+from ._version import VERSION, WINDOWS_FALLBACK_VERSION
 
 
 def engine():
@@ -39,9 +39,20 @@ def engine():
         raise RuntimeError(f'Cannot verify vork renderer {executable!r}: {error}') from error
     identity = re.fullmatch(r'vork (\S+) \(commit [^;\s]+; API v2\)', result.stdout.strip())
     if result.returncode or identity is None or identity[1] != VERSION:
+        advice = 'Install the matching renderer release.'
+        if sys.platform == 'win32' and WINDOWS_FALLBACK_VERSION:
+            advice = (
+                'Install the matching Windows renderer with npm:\n'
+                f'npm.cmd install -g @voyager-so/vork@{VERSION}\n'
+                "In PowerShell, run vork.cmd because Restricted blocks npm's vork.ps1 shim.\n"
+                'If the older renderer is still selected, run this in PowerShell before starting Python:\n'
+                '$env:VORK_BIN = (Get-Command vork.cmd -ErrorAction Stop).Source\n'
+                'To keep the renderer from install.ps1, pin the SDK instead:\n'
+                f'pip install vork=={WINDOWS_FALLBACK_VERSION}'
+            )
         raise RuntimeError(
             f'vork renderer {executable!r} does not match SDK {VERSION}: '
-            f'{result.stdout.strip()!r}. Install the matching renderer release.'
+            f'{result.stdout.strip()!r}. {advice}'
         )
     return executable
 

@@ -188,7 +188,7 @@ fn library(executable: &Path) -> Result<PathBuf> {
         executable.display()
     )
 }
-const FILESYSTEM_PROTOCOL: u64 = 2;
+const FILESYSTEM_PROTOCOL: u64 = 3;
 
 struct Adapter;
 impl vork_inputs::Query for Adapter {
@@ -267,6 +267,7 @@ fn adapter_path() -> Result<PathBuf> {
 /// shared between concurrent workers. Dropping the thread kills the companion.
 struct Worker {
     child: std::process::Child,
+    idle: Option<crate::compile_memory::Idle>,
     input: std::io::BufWriter<std::process::ChildStdin>,
     output: std::io::BufReader<std::process::ChildStdout>,
     stderr: std::sync::Arc<Mutex<Vec<u8>>>,
@@ -274,6 +275,7 @@ struct Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        drop(self.idle.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
         // This also runs from WORKER's TLS destructor. On Windows that holds
@@ -322,7 +324,7 @@ impl Worker {
                 sink.lock().unwrap().extend_from_slice(&buffer[..n]);
             }
         });
-        let mut worker = Self { child, input, output, stderr, diagnostics: Some(diagnostics) };
+        let mut worker = Self { child, idle: None, input, output, stderr, diagnostics: Some(diagnostics) };
         ensure!(integer(&mut worker.output)? == FILESYSTEM_PROTOCOL, "unsupported Slang filesystem protocol");
         Ok(worker)
     }
@@ -335,6 +337,108 @@ pub(super) fn compile(
     command: &Command,
     observations: Option<&Observations>,
 ) -> Result<(std::process::Output, Observations)> {
+    compile_unit(command, observations, None)
+}
+
+/// Rust-side opt-in to the checked sessions described in checked_imports.md.
+#[derive(Clone, Copy)]
+pub(super) enum CheckedImport<'a> {
+    Identity,
+    Effects,
+    Wrapper,
+    Native(&'a str),
+    Engine,
+}
+
+pub(super) const PROGRAM_FILENAME: &str = "program.slang";
+pub(super) const EFFECTS_DECLARATION: &str = "RWStructuredBuffer<float> vork_effects;";
+
+impl<'a> CheckedImport<'a> {
+    pub(super) fn for_identity_request(
+        capture_code: bool,
+        identities: &'a BTreeMap<String, Vec<u8>>,
+        normalize_root: Option<bool>,
+        modules: &[(&str, &str)],
+    ) -> Option<Self> {
+        if capture_code && identities.len() == 1 {
+            return identities.keys().next().map(|name| Self::Native(name));
+        }
+        Self::identity(normalize_root, modules)
+    }
+
+    fn identity(normalize_root: Option<bool>, modules: &[(&str, &str)]) -> Option<Self> {
+        (normalize_root == Some(true)
+            && !modules.iter().any(|(_, source)| {
+                source.contains("__FILE") || source.contains("__BASE_FILE")
+            }))
+        .then_some(Self::Identity)
+    }
+
+    pub(super) fn codegen(probe: bool, precise: bool, optimize: bool, expected: Option<&InputIdentity>, source: &str) -> Option<Self> {
+        if probe || precise || optimize || !expected.is_some_and(InputIdentity::supplied_only) {
+            return None;
+        }
+        Some(if source.contains(EFFECTS_DECLARATION) { Self::Effects } else { Self::Wrapper })
+    }
+
+    fn wire_name(self) -> &'a str {
+        match self {
+            Self::Identity => "@identity",
+            Self::Effects => "@effects",
+            Self::Wrapper => "@wrapper",
+            Self::Native(module) => module,
+            Self::Engine => "@engine",
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ORDINARY_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CHECKED_ROUTE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn ordinary_only<T>(run: impl FnOnce() -> T) -> T {
+    ORDINARY_ONLY.set(true);
+    let result = run();
+    ORDINARY_ONLY.set(false);
+    result
+}
+
+#[cfg(test)]
+pub(super) fn checked_route<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Vec<u8>)> {
+    CHECKED_ROUTE.with(|route| {
+        assert!(route.replace(Some(Vec::new())).is_none());
+        let result = run();
+        let completed = route.take().unwrap();
+        ensure!(!completed.is_empty(), "missing checked-import route event");
+        Ok((result?, completed))
+    })
+}
+
+pub(super) fn compile_unit(
+    command: &Command, observations: Option<&Observations>, checked_import: Option<CheckedImport<'_>>,
+) -> Result<(std::process::Output, Observations)> {
+    match compile_admitted(command, observations, checked_import, false) {
+        Err(error) if error.downcast_ref::<crate::compile_memory::Pressure>()
+            .is_some_and(|pressure| pressure.concurrent) =>
+        {
+            compile_admitted(command, observations, checked_import, true)
+        }
+        first => first,
+    }
+}
+
+fn compile_admitted(
+    command: &Command,
+    observations: Option<&Observations>,
+    checked_import: Option<CheckedImport<'_>>,
+    alone: bool,
+) -> Result<(std::process::Output, Observations)> {
+    #[cfg(test)]
+    let checked_import = checked_import.filter(|_| !ORDINARY_ONLY.get());
+    let permit = crate::compile_memory::slang(command, observations, alone);
     let root = command
         .get_current_dir()
         .context("Slang request must have an owned working directory")?
@@ -391,14 +495,30 @@ pub(super) fn compile(
     let retained = WORKER.with(|slot| slot.borrow_mut().take());
     let mut worker = match retained {
         Some((previous, mut worker)) if Some(previous) == key => {
-            if worker.child.try_wait()?.is_none() { worker } else { Worker::start(command, &adapter)? }
+            // Unregister before try_wait can reap a reclaimed child.
+            let reusable = worker.idle.take().is_none_or(crate::compile_memory::Idle::resume);
+            if reusable && worker.child.try_wait()?.is_none() {
+                worker
+            } else {
+                drop(worker);
+                Worker::start(command, &adapter)?
+            }
         },
         _ => Worker::start(command, &adapter)?,
     };
+    let watch = permit.watch_child(worker.child.id());
     let input = &mut worker.input;
     let output = &mut worker.output;
     let exchange = (|| -> Result<i32> {
-        input.write_all(b"C")?;
+        if let Some(mode) = checked_import {
+            let tag = b"M";
+            #[cfg(test)]
+            let tag = if CHECKED_ROUTE.with(|route| route.borrow().is_some()) { b"T" } else { tag };
+            input.write_all(tag)?;
+            put(input, mode.wire_name().as_bytes())?;
+        } else {
+            input.write_all(b"C")?;
+        }
         put(input, compiler_path(&state.root).as_bytes())?;
         input.write_all(&(command.get_args().count() as u64).to_le_bytes())?;
         for arg in command.get_args() {
@@ -440,6 +560,8 @@ pub(super) fn compile(
                                 .or_default()
                                 .push(path(&String::from_utf8(bytes)?));
                         }
+                        #[cfg(test)]
+                        4 => { CHECKED_ROUTE.with(|route| route.replace(Some(bytes))); }
                         _ => bail!("unknown Slang output channel"),
                     }
                 }
@@ -448,6 +570,9 @@ pub(super) fn compile(
             }
         }
     })();
+    if let Some(pressure) = watch.pressure() {
+        return Err(pressure.into());
+    }
     if exchange.is_err() {
         let _ = worker.child.kill();
         let _ = worker.child.wait();
@@ -456,8 +581,13 @@ pub(super) fn compile(
     state.stderr.extend(std::mem::take(&mut *worker.stderr.lock().unwrap()));
     let status = exchange.with_context(|| format!(
         "Slang filesystem adapter: {}", String::from_utf8_lossy(&state.stderr)))?;
-    if status >= 0 {
-        if let Some(key) = key { WORKER.with(|slot| *slot.borrow_mut() = Some((key, worker))); }
+    // Large workers retain Slang allocator pages after the request. Reap
+    // before releasing the permit or handing the code to an in-process driver.
+    if status >= 0 && let Some(key) = key && let Some(idle) = crate::compile_memory::retain(worker.child.id()) {
+        worker.idle = Some(idle);
+        WORKER.with(|slot| *slot.borrow_mut() = Some((key, worker)));
+    } else {
+        drop(worker);
     }
     if status < 0 && state.stderr.is_empty() {
         state
@@ -566,8 +696,14 @@ mod tests {
         assert_eq!(first, build("0.25")?);
         assert_eq!(pid, WORKER.with(|slot| slot.borrow().as_ref().unwrap().1.child.id()));
         // A killed compiler must be replaced without retaining any request state.
-        WORKER.with(|slot| slot.borrow_mut().as_mut().unwrap().1.child.kill())?;
-        WORKER.with(|slot| slot.borrow_mut().as_mut().unwrap().1.child.wait())?;
+        WORKER.with(|slot| -> Result<()> {
+            let mut slot = slot.borrow_mut();
+            let worker = &mut slot.as_mut().unwrap().1;
+            drop(worker.idle.take());
+            worker.child.kill()?;
+            worker.child.wait()?;
+            Ok(())
+        })?;
         assert_eq!(first, build("0.25")?);
         assert_ne!(pid, WORKER.with(|slot| slot.borrow().as_ref().unwrap().1.child.id()));
         Ok(())

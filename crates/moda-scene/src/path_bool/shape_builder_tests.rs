@@ -61,6 +61,25 @@ fn region_at<'a>(rs: &'a [ShapeBuilderRegion], cover: &[usize]) -> &'a ShapeBuil
 }
 
 #[test]
+fn picks_on_both_sides_of_the_curved_face() {
+    let operands = [
+        op(vec![
+            PathPoint::Move { x: 0.0, y: 0.0 },
+            PathPoint::Quadratic { x: 1000.0, y: 0.0, cp: (500.0, 1000.0) },
+            PathPoint::Line { x: 0.0, y: 0.0 },
+        ]),
+        op(rect(1100.0, 50.0, 10.0, 10.0)),
+    ];
+    let pick = |y| shape_builder_build(
+        &operands, &[true, true], None, BuildMode::Remove, &[(31.25, y)],
+    ).unwrap();
+    let inside = pick(60.0).expect("inside the arch at y = 60.546875");
+    assert!(matches!(inside.operands[0], OperandResult::Removed));
+    assert!(matches!(inside.operands[1], OperandResult::Unchanged));
+    assert!(pick(61.0).is_none());
+}
+
+#[test]
 fn two_squares_make_three_regions_with_cover_source_and_samples() {
     let rs = regions(&squares(), &[true, true]);
     assert_eq!(rs.len(), 3);

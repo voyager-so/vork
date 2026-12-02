@@ -5,10 +5,11 @@ use super::*;
 
 fn bounds(v: &Value) -> Option<(f64, f64)> {
     let (mut a,mut b)=match *v {
+        Value::PossiblyNaN(ref value) => return bounds(value),
         Value::Integer(n) => (n as f64,n as f64),
         Value::IntegerRange(a,b) if a<=b => (a as f64,b as f64),
         Value::Number(n) if n.is_finite() => (n,n),
-        Value::NumberRange(a,b) if a.is_finite() && b.is_finite() && a<=b => (a,b),
+        Value::NumberRange(a,b) if a<f64::INFINITY && b>f64::NEG_INFINITY && a<=b => (a,b),
         _ => return None,
     };
     // Shader inputs and literal operands can flush too, before an operation.
@@ -17,14 +18,29 @@ fn bounds(v: &Value) -> Option<(f64, f64)> {
     Some((a,b))
 }
 
+// A bounded operation can still propagate NaN from an unknown operand.
+// Its numeric range is usable for extinction, but cannot select a branch.
+pub(super) fn possibly_nan(value: Value) -> Value {
+    match value {
+        Value::Number(_) | Value::NumberRange(..) => Value::PossiblyNaN(Box::new(value)),
+        Value::PossiblyNaN(_) => value,
+        Value::Parts(parts) => Value::Parts(parts.into_iter().map(possibly_nan).collect()),
+        _ => Value::Unknown,
+    }
+}
+
+fn may_be_nan(value: &Value) -> bool {
+    matches!(value, Value::PossiblyNaN(_)) || bounds(value).is_none()
+}
+
 fn enclosure(lo:f64,hi:f64)->Value {enclosure_ulps(lo,hi,1)}
 fn enclosure_ulps(lo: f64, hi: f64, ulps:usize) -> Value {
-    if !lo.is_finite() || !hi.is_finite() || lo>hi {return Value::Unknown;}
+    if lo.is_nan() || hi.is_nan() || lo>hi || lo==f64::INFINITY || hi==f64::NEG_INFINITY {return Value::Unknown;}
     // Round outward at every operation, including possible flush-to-zero. The
     // additional representable neighbour also covers f64 endpoint rounding.
     let mut a=lo as f32;let mut b=hi as f32;
     for _ in 0..ulps {a=a.next_down();b=b.next_up();}
-    if !a.is_finite() || !b.is_finite() {return Value::Unknown;}
+    if lo.is_finite() && !a.is_finite() || hi.is_finite() && !b.is_finite() {return Value::Unknown;}
     let lo=f64::from(a);let hi=f64::from(b);
     Value::NumberRange(if lo>0. && lo<f64::from(f32::MIN_POSITIVE) {0.}else{lo},
         if hi<0. && hi> -f64::from(f32::MIN_POSITIVE) {0.}else{hi})
@@ -35,6 +51,8 @@ pub(super) fn binary(op:naga::BinaryOperator,a:Value,b:Value) -> Value {
         (Value::Parts(a),Value::Parts(b)) if a.len()==b.len()=>Value::Parts(a.into_iter().zip(b).map(|(a,b)|binary(op,a,b)).collect()),
         (Value::Parts(a),b)=>Value::Parts(a.into_iter().map(|a|binary(op,a,b.clone())).collect()),
         (a,Value::Parts(b))=>Value::Parts(b.into_iter().map(|b|binary(op,a.clone(),b)).collect()),
+        (Value::PossiblyNaN(a), b) => possibly_nan(binary(op, *a, b)),
+        (a, Value::PossiblyNaN(b)) => possibly_nan(binary(op, a, *b)),
         (a,b)=> {
             let (Some((a,b)),Some((c,d)))=(bounds(&a),bounds(&b)) else {return Value::Unknown;};
             if a==b && c==d {
@@ -42,12 +60,40 @@ pub(super) fn binary(op:naga::BinaryOperator,a:Value,b:Value) -> Value {
             }
             if op==B::Multiply && ((a==0. && b==0.) || (c==0. && d==0.)) {return Value::Number(0.);}
             match op {
-                B::Add=>enclosure(a+c,b+d), B::Subtract=>enclosure(a-d,b-c),
+                B::Add => {
+                    let sum = enclosure(a+c,b+d);
+                    // IEEE addition cannot cross zero when both terms have the same sign.
+                    match sum {
+                        Value::NumberRange(lo,hi) if a>=0. && c>=0. => Value::NumberRange(lo.max(0.),hi),
+                        Value::NumberRange(lo,hi) if b<=0. && d<=0. => Value::NumberRange(lo,hi.min(0.)),
+                        _ => sum,
+                    }
+                }
+                B::Subtract=>enclosure(a-d,b-c),
                 B::Multiply | B::Divide=> {
                     if op==B::Divide && (c<=0. && d>=0. || c.abs().min(d.abs())<f64::from(f32::MIN_POSITIVE) || c.abs().max(d.abs())>2f64.powi(126)) {return Value::Unknown;}
-                    let values=if op==B::Multiply {[a*c,a*d,b*c,b*d]}else{[a/c,a/d,b/c,b/d]};
+                    let evaluate = |x: f64, y: f64| {
+                        match op {
+                            // Infinite interval endpoints stand for limits.
+                            B::Multiply if x == 0. || y == 0. => 0.,
+                            B::Multiply => x * y,
+                            _ => x / y,
+                        }
+                    };
+                    let values = [evaluate(a,c), evaluate(a,d), evaluate(b,c), evaluate(b,d)];
                     // Vulkan OpFDiv permits 2.5 ULP, not correctly rounded division.
-                    enclosure_ulps(values.into_iter().fold(f64::INFINITY,f64::min),values.into_iter().fold(f64::NEG_INFINITY,f64::max),if op==B::Divide {4}else{1})
+                    let range = enclosure_ulps(
+                        values.into_iter().fold(f64::INFINITY, f64::min),
+                        values.into_iter().fold(f64::NEG_INFINITY, f64::max),
+                        if op == B::Divide { 4 } else { 1 },
+                    );
+                    match range {
+                        Value::NumberRange(lo, hi) if (a >= 0. && c >= 0.) || (b <= 0. && d <= 0.) =>
+                            Value::NumberRange(lo.max(0.), hi),
+                        Value::NumberRange(lo, hi) if (a >= 0. && d <= 0.) || (b <= 0. && c >= 0.) =>
+                            Value::NumberRange(lo, hi.min(0.)),
+                        _ => range,
+                    }
                 },
                 B::Equal if a==b && c==d && a==c=>Value::Bool(true),
                 B::Equal if b<c || d<a=>Value::Bool(false),
@@ -68,30 +114,116 @@ fn extrema(a:Value,b:Value,maximum:bool)->Value {
         (Value::Parts(a),b)=>Value::Parts(a.into_iter().map(|a|extrema(a,b.clone(),maximum)).collect()),
         (a,Value::Parts(b))=>Value::Parts(b.into_iter().map(|b|extrema(a.clone(),b,maximum)).collect()),
         (a,b)=> {
-            let integers=matches!(a,Value::Integer(_)|Value::IntegerRange(..)) && matches!(b,Value::Integer(_)|Value::IntegerRange(..));
-            let (Some((a,b)),Some((c,d)))=(bounds(&a),bounds(&b)) else {return Value::Unknown;};
-            let (lo,hi)=if maximum {(a.max(c),b.max(d))}else{(a.min(c),b.min(d))};
-            if integers {
-                if lo==hi {Value::Integer(lo as i64)}else{Value::IntegerRange(lo as i64,hi as i64)}
-            }else if lo==hi {Value::Number(lo)}else{Value::NumberRange(lo,hi)}
+            let is_integer = |v: &Value| matches!(v, Value::Integer(_) | Value::IntegerRange(..));
+            if is_integer(&a) || is_integer(&b) {
+                // WGSL min/max operands share a type. An unknown integer
+                // still lies in the union of the signed/unsigned word domains.
+                let full = (f64::from(i32::MIN), f64::from(u32::MAX));
+                let (c, d) = bounds(&b).unwrap_or(full);
+                let (a, b) = bounds(&a).unwrap_or(full);
+                let (lo, hi) = if maximum { (a.max(c), b.max(d)) } else { (a.min(c), b.min(d)) };
+                return if lo == hi { Value::Integer(lo as i64) } else { Value::IntegerRange(lo as i64, hi as i64) };
+            }
+            let a_nan = may_be_nan(&a);
+            let b_nan = may_be_nan(&b);
+            let (c,d)=bounds(&b).unwrap_or((f64::NEG_INFINITY,f64::INFINITY));
+            let (a,b)=bounds(&a).unwrap_or((f64::NEG_INFINITY,f64::INFINITY));
+            let (mut lo,mut hi)=if maximum {(a.max(c),b.max(d))}else{(a.min(c),b.min(d))};
+            // Either floating operand can be selected when the other is NaN.
+            if a_nan { lo = lo.min(c); hi = hi.max(d); }
+            if b_nan { lo = lo.min(a); hi = hi.max(b); }
+            if lo==f64::NEG_INFINITY && hi==f64::INFINITY {Value::Unknown}
+            else {
+                let value = if lo==hi {Value::Number(lo)}else{Value::NumberRange(lo,hi)};
+                if a_nan || b_nan { possibly_nan(value) } else { value }
+            }
         }
     }
 }
 fn clamp(value:Value,lo:Value,hi:Value)->Value {
     match (&lo,&hi) {
         (Value::Parts(a),Value::Parts(b)) if a.len()==b.len()=> {
-            let Value::Parts(v)=value else {return Value::Unknown;};
-            if v.len()!=a.len() {return Value::Unknown;}
+            let v=match value {
+                Value::Parts(v) if v.len()==a.len()=>v,
+                Value::Parts(_)=>return Value::Unknown,
+                v=>vec![v;a.len()],
+            };
             Value::Parts(v.into_iter().zip(a.iter().zip(b)).map(|(v,(a,b))|clamp(v,a.clone(),b.clone())).collect())
         },
         _=> {
-            if !matches!((bounds(&lo),bounds(&hi)),(Some((_,a)),Some((b,_))) if a<=b) {return Value::Unknown;}
+            if may_be_nan(&lo) || may_be_nan(&hi) ||
+                !matches!((bounds(&lo),bounds(&hi)),(Some((_,a)),Some((b,_))) if a<=b) {
+                return Value::Unknown;
+            }
             extrema(extrema(value,lo,true),hi,false)
         }
     }
 }
+fn square(v: Value) -> Value {
+    match v {
+        Value::PossiblyNaN(v) => possibly_nan(square(*v)),
+        Value::Parts(parts) => Value::Parts(parts.into_iter().map(square).collect()),
+        // Keep the integer interpreter's overflow and wrapping rules.
+        v if floating(v.clone()) => {
+            let Some((lo, hi)) = bounds(&absolute(v)) else { return Value::Unknown; };
+            if lo == hi {
+                if let value @ Value::Number(_) = exact_f32(naga::BinaryOperator::Multiply, lo, hi) {
+                    return value;
+                }
+            }
+            match enclosure(lo * lo, hi * hi) {
+                Value::NumberRange(lo, hi) => Value::NumberRange(lo.max(0.), hi),
+                value => value,
+            }
+        }
+        _ => Value::Unknown,
+    }
+}
+
+// Equal intervals do not imply equal values. Two loads of the same
+// place agree within a single Naga Emit, which cannot contain a store.
+fn same_operand(
+    expressions: &naga::Arena<E>, emit: &std::ops::Range<u32>,
+    a: naga::Handle<E>, b: naga::Handle<E>,
+) -> bool {
+    if a == b { return true; }
+    match (&expressions[a], &expressions[b]) {
+        (E::AccessIndex {base: a, index: i}, E::AccessIndex {base: b, index: j}) =>
+            i == j && same_operand(expressions, emit, *a, *b),
+        (E::Load { pointer: x }, E::Load { pointer: y })
+            if emit.contains(&(a.index() as u32)) && emit.contains(&(b.index() as u32)) =>
+            same_operand(expressions, emit, *x, *y),
+        (E::LocalVariable(a), E::LocalVariable(b)) => a == b,
+        (E::FunctionArgument(a), E::FunctionArgument(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn trigonometric(v: Value, cosine: bool) -> Value {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    match v {
+        Value::PossiblyNaN(v) => possibly_nan(trigonometric(*v, cosine)),
+        Value::Parts(parts) => Value::Parts(parts.into_iter().map(|v| trigonometric(v, cosine)).collect()),
+        v => {
+            let (lo, hi) = bounds(&v).unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+            // Vulkan permits absolute error 2^-11 within [-pi, pi], which
+            // also covers Metal. Only use endpoint precision in that range.
+            const ERROR: f64 = 1. / 2048.;
+            if lo < -PI || hi > PI { return Value::Unknown; }
+            let f = if cosine { f64::cos } else { f64::sin };
+            let mut min = f(lo).min(f(hi));
+            let mut max = f(lo).max(f(hi));
+            let includes = |x| lo <= x && x <= hi;
+            if if cosine { includes(0.) } else { includes(FRAC_PI_2) } { max = 1.; }
+            if if cosine { includes(-PI) || includes(PI) } else { includes(-FRAC_PI_2) } { min = -1.; }
+            enclosure(min - ERROR, max + ERROR)
+        }
+    }
+}
+
 fn floor(v:Value)->Value {
     match v {
+        Value::PossiblyNaN(v) => possibly_nan(floor(*v)),
         Value::Parts(v)=>Value::Parts(v.into_iter().map(floor).collect()),
         v=>bounds(&v).map_or(Value::Unknown,|(a,b)| {
             let (a,b)=(a.floor(),b.floor());
@@ -101,6 +233,7 @@ fn floor(v:Value)->Value {
 }
 fn negate(v:Value)->Value {
     match v {
+        Value::PossiblyNaN(v) => possibly_nan(negate(*v)),
         Value::Parts(v)=>Value::Parts(v.into_iter().map(negate).collect()),
         v=>bounds(&v).map_or(Value::Unknown,|(a,b)|Value::NumberRange(-b,-a)),
     }
@@ -112,6 +245,7 @@ fn negate(v:Value)->Value {
 // https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#spirvenv-precision-operation
 fn square_root(v:Value)->Value {
     match v {
+        Value::PossiblyNaN(v) => possibly_nan(square_root(*v)),
         Value::Parts(v)=>Value::Parts(v.into_iter().map(square_root).collect()),
         v=> {
             let Some((a,b))=bounds(&v) else {return Value::Unknown;};
@@ -139,6 +273,7 @@ fn square_root(v:Value)->Value {
 fn exponential(v:Value)->Value {exponential_base(v,false)}
 fn exponential_base(v:Value,base_two:bool)->Value {
     match v {
+        Value::PossiblyNaN(v) => possibly_nan(exponential_base(*v, base_two)),
         Value::Parts(v)=>Value::Parts(v.into_iter().map(|v|exponential_base(v,base_two)).collect()),
         v=> {
             let Some((a,b))=bounds(&v) else {return Value::Unknown;};
@@ -157,6 +292,7 @@ fn exponential_base(v:Value,base_two:bool)->Value {
 }
 fn absolute(v:Value)->Value {
     match v {
+        Value::PossiblyNaN(v) => possibly_nan(absolute(*v)),
         Value::Integer(n)=>integer_result(n.checked_abs()),
         Value::IntegerRange(a,b)=> {
             let (Some(a_abs),Some(b_abs))=(a.checked_abs(),b.checked_abs()) else {return Value::Unknown;};
@@ -177,18 +313,22 @@ fn integer_float(lo:i64,hi:i64)->Value {
         if lo==hi {Value::Number(f64::from(a))}else{Value::NumberRange(f64::from(a),f64::from(b))}
     }else{enclosure(lo as f64,hi as f64)}
 }
-fn floating(v:Value)->bool {match v {Value::Number(_)|Value::NumberRange(..)=>true,Value::Parts(v)=>v.into_iter().any(floating),_=>false}}
-pub(super) fn operator(e:&E,get:&impl Fn(naga::Handle<E>)->Value)->Option<Value> {
+fn floating(v:Value)->bool {match v {Value::Number(_)|Value::NumberRange(..)|Value::PossiblyNaN(_)=>true,Value::Parts(v)=>v.into_iter().any(floating),_=>false}}
+pub(super) fn operator(expressions:&naga::Arena<E>,handle:naga::Handle<E>,emit:&std::ops::Range<u32>,get:&impl Fn(naga::Handle<E>)->Value)->Option<Value> {
     use naga::MathFunction as M;
-    Some(match *e {
+    Some(match expressions[handle] {
         E::As {expr,kind:naga::ScalarKind::Float,convert:Some(4)}=>match get(expr) {
             Value::Integer(n)=>integer_float(n,n),
             Value::IntegerRange(a,b)=>integer_float(a,b),
             _=>return None,
         },
+        E::Binary {op:naga::BinaryOperator::Multiply,left,right} if same_operand(expressions,emit,left,right) && floating(get(left)) => square(get(left)),
         E::Binary {op,left,right} if floating(get(left)) || floating(get(right))=>binary(op,get(left),get(right)),
         E::Unary {op:naga::UnaryOperator::Negate,expr} if floating(get(expr))=>negate(get(expr)),
         E::Swizzle {size,vector,pattern}=>Value::Parts(pattern[..size as usize].iter().map(|c|get(vector).part(*c as usize)).collect()),
+        E::Math {fun:M::Sin,arg,..}=>trigonometric(get(arg),false),
+        E::Math {fun:M::Cos,arg,..}=>trigonometric(get(arg),true),
+        E::Math {fun:M::Saturate,arg,..}=>clamp(get(arg),Value::Number(0.),Value::Number(1.)),
         E::Math {fun:M::Floor,arg,..}=>floor(get(arg)),
         E::Math {fun:M::Abs,arg,..}=>absolute(get(arg)),
         E::Math {fun:M::Sqrt,arg,..}=>square_root(get(arg)),
@@ -214,17 +354,18 @@ pub(super) fn failure(e:&E,v:&Value)->Option<String> {
     })
 }
 
-pub(super) fn majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],position:[[f32;2];3],times:[f32;2])->Result<f32> {
+pub(super) fn majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2])->Result<f32> {
     let (_,function)=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry)).context("medium coefficient bridge missing")?;
-    ensure!(position.iter().chain(std::iter::once(&times)).all(|[a,b]|a.is_finite() && b.is_finite() && a<=b),"invalid certification domain");
-    let p=Value::Parts(position.map(|[a,b]|Value::NumberRange(f64::from(a),f64::from(b))).to_vec());
+    ensure!(position.iter().chain(world.iter().flatten()).chain(std::iter::once(&times)).all(|[a,b]|a.is_finite() && b.is_finite() && a<=b),"invalid certification domain");
+    let coordinates=|position:[[f32;2];3]| Value::Parts(position.map(|[a,b]|Value::NumberRange(f64::from(a),f64::from(b))).to_vec());
     let time=Value::NumberRange(f64::from(times[0]),f64::from(times[1]));
     let words=words.iter().copied().collect();
-    let (value,state)=evaluate(module,function,&[p,time,Value::Integer(0),Value::Position],0,false,Some(words),None,true);
+    let ranges = (!ranges.is_empty()).then(|| std::sync::Arc::new(ranges.clone()));
+    let (value,state)=evaluate_mode(module,function,&[coordinates(position),time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),None,true,false,None,None,None,false,ranges);
     let mut maximum=0f32;
     for channel in 0..3 {
         let sigma=binary(naga::BinaryOperator::Add,value.part(0).part(channel),value.part(1).part(channel));
-        let (_,upper)=bounds(&sigma).with_context(|| {
+        let (_,upper)=bounds(&sigma).filter(|(_,hi)|hi.is_finite()).with_context(|| {
             let failures=state.proof_failures.lock().unwrap().iter().cloned().collect::<Vec<_>>();
             let reason=if failures.is_empty() {"unbounded dependency, resource read or unsupported shader expression".to_owned()}else{failures.join("; ")};
             format!("cannot prove finite extinction in channel {channel}: {reason}")
@@ -261,7 +402,7 @@ mod tests {
     fn prove(body:&str)->Result<f32> {
         let source=format!("struct Coefficients {{absorption:vec3<f32>,scattering:vec3<f32>,emission:vec3<f32>,phase:f32}}\nfn point(p:vec3<f32>,time:f32,base:u32,world:vec3<f32>)->Coefficients {{var m:Coefficients;{body} return m;}}");
         let module=naga::front::wgsl::parse_str(&source)?;
-        majorant(&module,"point",&[],[[-1.,1.];3],[0.,2.])
+        majorant(&module,"point",&[],&BTreeMap::new(),[[-1.,1.];3],None,[0.,2.])
     }
     #[test]
     fn integer_conversion_encloses_backend_rounding() -> Result<()> {
@@ -345,8 +486,54 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn bounded_operations_recover_from_unknown_inputs() -> Result<()> {
+        for (expression, expected) in [
+            ("clamp(world.x, 0.1, 2.)", 2.),
+            ("clamp(world, vec3(0.1), vec3(2.)).z", 2.),
+            ("min(world.x, 2.)", 2.),
+            ("0.5 * min(world.x, 2.)", 1.),
+            ("min(max(world.x, 0.1), 2.)", 2.),
+            ("saturate(world.x)", 1.),
+        ] {
+            let bound = prove(&format!("m.absorption=vec3({expression});"))?;
+            assert!(bound >= expected && bound < expected + 0.00001, "{expression}: {bound}");
+        }
+        let bound = prove("m.absorption=vec3(f32(clamp(i32(world.x),1,2)));")?;
+        assert!((2. .. 2.00001).contains(&bound));
+        let bound = prove("m.absorption=vec3(select(10., 1., clamp(world.x,0.,1.) >= 0.));")?;
+        assert!((10. .. 10.00001).contains(&bound));
+        let bound = prove("m.absorption=vec3(min(clamp(world.x,0.,1.),10.));")?;
+        assert!(bound >= 10.);
+        assert!(prove("m.absorption=vec3(max(world.x, 2.));").is_err());
+        Ok(())
+    }
+    #[test]
+    fn trig_encloses_interior_extrema_and_tightens_narrow_inputs() -> Result<()> {
+        for (expr, expected) in [
+            ("sin(p.x * .25)", 0.25f32.sin()),
+            ("cos(1. + p.x * .25)", 0.75f32.cos()),
+            ("sin(1.5 + p.x * .25)", 1.),
+            ("-sin(-1.5 + p.x * .25)", 1.),
+            ("cos(p.x * .25)", 1.),
+        ] {
+            let bound = prove(&format!("m.absorption=vec3({expr});"))?;
+            assert!(bound >= expected && bound < expected + 0.0005, "{expr}: {bound}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn squares_preserve_dependence_without_identifying_independent_operands() -> Result<()> {
+        let bound = prove("m.absorption=vec3(sqrt(p.x*p.x + p.y*p.y));")?;
+        assert!(bound >= 2f32.sqrt() && bound < 1.41422, "{bound}");
+        let bound = prove("let v=p*p; m.absorption=vec3(sqrt(v.x*v.x));")?;
+        assert!(bound >= 1. && bound < 1.00001, "{bound}");
+        assert!(prove("var x=p.x; let before=x; x=p.y; m.absorption=vec3(sqrt(before*x));").is_err());
+        assert!(prove("m.absorption=vec3(sqrt(p.x*p.y));").is_err());
+        Ok(())
+    }
+    #[test]
     fn singular_and_unsupported_operations_refuse() {
-        for expression in ["1./p.x","exp(1000.*p.x)","exp2(1000.*p.x)","sin(p.x)","world.x","clamp(p.x,1.,0.)"] {
+        for expression in ["1./p.x","exp(1000.*p.x)","exp2(1000.*p.x)","world.x","clamp(p.x,1.,0.)"] {
             let error=prove(&format!("m.absorption=vec3({expression});")).unwrap_err().to_string();
             assert!(error.contains("cannot prove finite extinction"),"{error}");
         }

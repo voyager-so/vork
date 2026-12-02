@@ -3,7 +3,9 @@ import std.hair_bsdf;
 import mesh_exit;
 import vork_constants;
 Hair unpack_hair(float4 a,float4 b) {Hair h;h.absorption_coefficient=a.xyz;h.roughness=a.w;h.radial_roughness=b.x;h.coat=b.y;h.ior=b.z;h.offset=b.w;return h;}
+public float strand_tt_density(float4 a,float4 b,float3 t,float3 n,float3 wo,float3 wi) {return hair_tt_density(unpack_hair(a,b),t,n,wo,wi);}
 public float3 strand_direct(float4 a,float4 b,float3 t,float3 n,float3 wo,float3 wi,out float pdf) {return hair_evaluate(unpack_hair(a,b),t,n,wo,wi,pdf);}
+public float3 strand_direct(float4 a,float4 b,float3 t,float3 n,float3 wo,float3 wi,out float pdf,out float reflection_pdf) {return hair_evaluate_with_order_pdf(unpack_hair(a,b),t,n,wo,wi,pdf,reflection_pdf);}
 struct StrandGeometry : IExitGeometry {
     uint2 base;
     __init(uint2 base) {this.base=base;}

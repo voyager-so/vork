@@ -256,6 +256,7 @@ pub type SubmittedWorkDoneClosure = Box<dyn FnOnce() + 'static>;
 ///   submission, to be freed when it completes
 #[derive(Debug)]
 pub enum TempResource {
+    PathTrace(Arc<dyn hal::PathTraceExecutable>),
     StagingBuffer(FlushedStagingBuffer),
     ScratchBuffer(ScratchBuffer),
     DestroyedBuffer(DestroyedBuffer),

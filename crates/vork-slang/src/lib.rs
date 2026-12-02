@@ -12,11 +12,17 @@
 #[path = "../../test_support.rs"]
 mod test_support;
 
+mod depfile;
+use depfile::depfile_paths;
 mod image_native;
 mod identity;
 mod filesystem;
+#[doc(hidden)]
+pub mod host_memory;
+#[doc(hidden)]
+pub mod compile_memory;
 pub use filesystem::{RevisionFiles, RevisionScope};
-pub use identity::{ClosedInputIdentity, InputIdentity, InstalledInputs, PreparedModules, PreparedProgram};
+pub use identity::{ClosedInputIdentity, InputIdentity, InstalledInputs, MissingDependency, PreparedModules, PreparedProgram};
 pub mod metal_source;
 pub mod spirv;
 
@@ -85,6 +91,7 @@ fn spawn_compiler(command: &mut Command) -> std::io::Result<std::process::Child>
 }
 
 mod effects;
+pub use effects::BoundaryFacts;
 mod input_values;
 mod trace;
 pub use trace::QueryFilter;
@@ -97,6 +104,7 @@ mod declarations;
 mod hair;
 pub use hair::{HAIR_VEC4S, hair_fields};
 mod openpbr;
+pub use openpbr::BLEND_LOBES;
 mod native_blend;
 mod native_value;
 /// Outline generated material functions with a value-only native boundary.
@@ -115,14 +123,14 @@ mod display;
 mod propagation;
 pub use propagation::PropagationProgram;
 mod camera;
-pub use camera::CameraProgram;
+pub use camera::{CameraProgram, CAMERA_CALIBRATION_FIELDS};
 mod environment;
 mod medium;
 pub use composite::CompositeProgram;
 pub use display::DisplayProgram;
 pub use environment::EnvironmentProgram;
 mod volume;
-pub use medium::{MEDIUM_FP_FLAGS, MEDIUM_VEC4S, MediumProgram};
+pub use medium::{MEDIUM_FP_FLAGS, MEDIUM_VEC4S, MediumInputRange, MediumProgram};
 
 /// Changes to reflection/bridge metadata invalidate the shared program artifact key.
 pub const ABI_VERSION: u32 = 43;
@@ -354,6 +362,10 @@ impl Abi {
     pub fn closure_vec4s(&self) -> usize {
         vec4s(&self.closure)
     }
+    /// Number of scalar lanes occupied before the final context vector is padded.
+    pub fn context_components(&self) -> usize {
+        slots(&self.context).len()
+    }
     /// Length of the packed context array a program receives.
     pub fn context_vec4s(&self) -> usize {
         vec4s(&self.context)
@@ -462,6 +474,7 @@ impl Abi {
         s.push_str("public struct Lighting { public float3 color; public float alpha; public float3 direct; };\n");
         s.push_str("public struct MediumContext { public float3 position; public float time; public float3 world_position; public float wavelength = 0.; };\n");
         s.push_str(include_str!("camera_context.slang"));
+        s.push_str(include_str!("camera_calibration.slang"));
         s.push_str(include_str!("propagation_context.slang"));
         s.push_str("public struct EnvironmentContext { public float3 origin; public float3 direction; public float time; public bool camera; };\n");
         // Display stage: unassociated scene-linear Rec.709 after the compositor.
@@ -748,7 +761,7 @@ fn from_f32_wgsl(ty: Type, v: &str) -> String {
 /// Conservative effects of an evaluated program closure. These are compiler
 /// facts consumed by scene installation, independent of input names; inputs
 /// are unknown, or an instance's material words (`EffectProbe::capabilities`).
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProgramCapabilities {
     /// `surface` returns a curves-only fibre closure.
     pub hair: bool,
@@ -783,22 +796,29 @@ pub struct ProgramCapabilities {
     /// The `lit` stage's closure may reflect light; otherwise it only emits.
     #[serde(default)]
     pub lit_reflects: bool,
+    /// The hook output is independent of total and direct lighting RGB.
+    #[serde(default)]
+    pub lit_ignores_rgb: bool,
     /// The material supplies an object-local displacement offset.
     pub displacement: bool,
     #[serde(default)]
     pub emission: bool,
+    #[serde(default)]
+    pub constant_emission: Option<[f32; 3]>,
     pub dependencies: ProgramDependencies,
 }
 
 /// Runtime inputs of a compiled material. False means proven absent; unknown
 /// resource effects retain their dependency. These are facts, not another cache.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramDependencies {
     /// Actual sample-time dependence, including resource addresses/coordinates.
     /// Reading a separately tracked camera, transform or image is not a clock read.
     pub time: bool,
     pub camera: bool,
     pub object_transforms: bool,
+    /// A reachable surface-gradient solve can consume the hit footprint.
+    pub surface_differentials: bool,
     pub attributes: bool,
     pub images: bool,
     /// A reachable geometric query reads the evaluated scene snapshot.
@@ -811,6 +831,7 @@ impl ProgramDependencies {
         self.time |= other.time;
         self.camera |= other.camera;
         self.object_transforms |= other.object_transforms;
+        self.surface_differentials |= other.surface_differentials;
         self.attributes |= other.attributes;
         self.images |= other.images;
         self.trace |= other.trace;
@@ -1319,7 +1340,12 @@ impl Compiler {
         }
         let depfile = work.0.join("out.d");
         command.arg("-depfile").arg(&depfile).arg("-o").arg(&output);
-        let (result, snapshot) = if self.expected.is_some() || self.captured.is_some() {
+        let (result, snapshot) = if main == "path_raygen" && entries == [("path_raygen", "raygeneration")] {
+            let (output, snapshot) = identity::capture_unit_command(
+                &work, &mut command, &depfile, Some(filesystem::CheckedImport::Engine),
+            )?;
+            (output, Some(snapshot))
+        } else if self.expected.is_some() || self.captured.is_some() {
             let (output, snapshot) = identity::capture_command(&work, &mut command, &depfile)?;
             (output, Some(snapshot))
         } else { (compiler_output(&mut command).context("run Slang compiler")?, None) };
@@ -1352,12 +1378,19 @@ impl Compiler {
         origin: &Path,
         tag: &str,
     ) -> Result<Program> {
+        self.compile_reflected_surface(abi, source, origin, tag, None)
+    }
+
+    pub fn compile_reflected_surface(
+        &self, abi: &Abi, source: &str, origin: &Path, tag: &str,
+        reflection: Option<(InputLayout, BTreeSet<String>)>,
+    ) -> Result<Program> {
         let mut ignored_stages = Vec::new();
         let mut is_hair = false;
         let mut capabilities = ProgramCapabilities::default();
         let capacity = std::cell::Cell::new(openpbr::BLEND_LOBES);
         let mut effects = String::new();
-        let compiled = self.compile_with_capacity(abi, source, origin, tag, Some(&capacity), false, false, false, |inputs, declarations| {
+        let compiled = self.compile_with_capacity(abi, source, origin, tag, Some(&capacity), false, false, false, reflection, |inputs, declarations| {
             ensure!(declarations.contains("compute") || inputs.fields.iter().all(|field|field.ty!=Type::Geometry),"Geometry inputs require a compute program; bind collider geometry on the geometry producer");
             (capabilities, effects) = self.surface_effects(abi, source, origin, declarations.contains("lit"), inputs)?;
             let needed = capabilities.blend_lobes.unwrap_or(openpbr::BLEND_LOBES).max(1);
@@ -1409,6 +1442,8 @@ impl Compiler {
                 "Closure c = vork_lobe(surface(ctx, inputs), lobe, u, weight, count);",
                 &format!("vork_begin_blend(0xffffffffu);\n    let selected=vork_lobe(surface(ctx, inputs), lobe, u, weight, count);\n    vork_begin_blend(selected.leaf);\n    [loop] while(!vork_blend_done()) {{surface(ctx, inputs);vork_continue_blend();}}\n    weight=vork_blend_weight();\n    Closure c=vork_replay_closure(selected.geometry_opacity);"),
             );
+            let wrapper = wrapper.replace("out float2 lobes", "out float4 lobes")
+                .replace("float2(weight, float(count))", "float4(weight, float(count), vork_picked_leaf())");
             outline_native_material_functions(&format!("#ifdef VORK_PATH_SLANG_OUTLINE\n[noinline]\n#endif\n{wrapper}"))
         } else { function };
         let function = if is_hair { function.replace("Closure c = surface(ctx, inputs);", "Hair c = surface(ctx, inputs);") } else { function };
@@ -1430,7 +1465,13 @@ impl Compiler {
         }
         capabilities.dependencies = effects::program_dependencies(&wgsl, &surface, abi)?;
         if capabilities.lit {
-            capabilities.dependencies.include(effects::program_dependencies(&wgsl, &format!("vork_lit_{tag}_0_{tag}"), abi)?);
+            let (dependencies, ignores_rgb) = effects::program_input_facts(&wgsl, &format!("vork_lit_{tag}_0_{tag}"), abi, Some(&format!("lit_0_{tag}")))?;
+            capabilities.dependencies.include(dependencies);
+            capabilities.lit_ignores_rgb = ignores_rgb;
+        }
+        if has_aov && !capabilities.dependencies.surface_differentials {
+            let aov = effects::program_dependencies(&wgsl, &format!("vork_aov_{tag}_0_{tag}"), abi)?;
+            capabilities.dependencies.surface_differentials = aov.surface_differentials;
         }
         if capabilities.dependencies.trace {
             effects::require_bounded_query_caller(&wgsl, &surface, abi)?;
@@ -1525,6 +1566,8 @@ impl Compiler {
         let mut includes = vec![work.0.clone()]; includes.extend(include_paths(origin));
         let field = |name: &str| if abi.closure.iter().any(|f| f.name == name) { format!("c.{name}") } else { "0.".into() };
         let opacity = if abi.closure.iter().any(|f| f.name == "geometry_opacity") { "1.-c.geometry_opacity" } else { "0." };
+        let coverage_slot = registry::EFFECT_SURFACE_OPACITY;
+        let coverage = if abi.closure.iter().any(|f| f.name == "geometry_opacity") { "c.geometry_opacity" } else { "1." };
         let surface_scattering=registry::EFFECT_SURFACE_SCATTERING;
         let surface_dispersion=registry::EFFECT_SURFACE_DISPERSION;
         let lit_dispersion=registry::EFFECT_LIT_DISPERSION;
@@ -1538,20 +1581,28 @@ impl Compiler {
         let lit_probe = if lit { format!("Closure l=lit(vork_context,inputs,vork_light); vork_effects[4]=vork_closure_scattering(l); vork_effects[{lit_weighted_ior}]=vork_weighted_ior_of(l); let lr=vork_response_of(l); vork_effects[9]=lr.x; vork_effects[10]=lr.y; vork_effects[{lit_coat_anisotropy}]=lr.w; vork_effects[{lit_dispersion}]=lr.z; vork_effects[{lit_wavelength}]=vork_wavelength_of(l); let lit_layers=vork_layers_of(l); vork_effects[14]=lit_layers.x; vork_effects[15]=lit_layers.y; vork_effects[16]=lit_layers.z;") } else { String::new() };
         let spatial = openpbr::spatial_subsurface(&abi.closure);
         let tint = if abi.closure.iter().any(|f| f.name == "specular_color") { "(c.specular_color.x-1.)*(c.specular_color.x-1.)+(c.specular_color.y-1.)*(c.specular_color.y-1.)+(c.specular_color.z-1.)*(c.specular_color.z-1.)" } else { "0." };
-        let probe = format!("{}\nfloat vork_scattering_of(Closure c) {{return vork_closure_scattering(c);}}\nfloat vork_scattering_of(Blend s) {{return vork_blend_scattering(s);}}\nfloat vork_scattering_of(Hair h) {{return 1.;}}\nfloat vork_weighted_ior_of(Closure c) {{return vork_closure_weighted_ior(c);}}\nfloat vork_weighted_ior_of(Blend s) {{return vork_blend_weighted_ior(s);}}\nfloat vork_weighted_ior_of(Hair h) {{return 1.;}}\nfloat vork_emission_of(Closure c) {{return vork_closure_emission(c);}}\nfloat vork_emission_of(Blend s) {{return vork_blend_emission(s);}}\nfloat vork_emission_of(Hair h) {{return 0.;}}\nfloat vork_wavelength_of(Closure c) {{return vork_closure_wavelength(c);}}\nfloat vork_wavelength_of(Blend s) {{return vork_blend_wavelength(s);}}\nfloat vork_wavelength_of(Hair h) {{return {hair_wavelength};}}\nfloat3 vork_layers_of(Closure c) {{return float3({coat},{fuzz},{tint});}}\nfloat3 vork_layers_of(Blend s) {{return vork_blend_layers(s);}}\nfloat3 vork_layers_of(Hair h) {{return float3(0.);}}\nfloat4 vork_response_of(Closure c) {{return float4({anisotropy},{film},{dispersion},{coat_anisotropy});}}\nfloat4 vork_response_of(Blend s) {{return vork_blend_response(s);}}\nfloat4 vork_response_of(Hair h) {{return float4(0.);}}\nfloat vork_spatial_of(Closure c) {{return {spatial};}}\nfloat vork_spatial_of(Blend s) {{return vork_blend_effects(s).w;}}\nfloat vork_spatial_of(Hair h) {{return 0.;}}\nfloat4 vork_effects_of(Closure c) {{ return float4({},{opacity},{},0.); }}\n\
+        let emission_rgb = if abi.closure.iter().any(|f|f.name=="emission_color") && abi.closure.iter().any(|f|f.name=="emission_luminance") {
+            "c.emission_color"
+        } else { "float3(0.)" };
+        let probe = format!("{}\nfloat3 vork_emission_rgb(Closure c) {{return {emission_rgb};}}\nfloat3 vork_emission_rgb(Blend s) {{return float3(0.);}}\nfloat3 vork_emission_rgb(Hair h) {{return float3(0.);}}\nfloat vork_emission_strength(Closure c) {{return {emission_strength};}}\nfloat vork_emission_strength(Blend s) {{return 0.;}}\nfloat vork_emission_strength(Hair h) {{return 0.;}}\nfloat vork_scattering_of(Closure c) {{return vork_closure_scattering(c);}}\nfloat vork_scattering_of(Blend s) {{return vork_blend_scattering(s);}}\nfloat vork_scattering_of(Hair h) {{return 1.;}}\nfloat vork_weighted_ior_of(Closure c) {{return vork_closure_weighted_ior(c);}}\nfloat vork_weighted_ior_of(Blend s) {{return vork_blend_weighted_ior(s);}}\nfloat vork_weighted_ior_of(Hair h) {{return 1.;}}\nfloat vork_emission_of(Closure c) {{return vork_closure_emission(c);}}\nfloat vork_emission_of(Blend s) {{return vork_blend_emission(s);}}\nfloat vork_emission_of(Hair h) {{return 0.;}}\nfloat vork_wavelength_of(Closure c) {{return vork_closure_wavelength(c);}}\nfloat vork_wavelength_of(Blend s) {{return vork_blend_wavelength(s);}}\nfloat vork_wavelength_of(Hair h) {{return {hair_wavelength};}}\nfloat3 vork_layers_of(Closure c) {{return float3({coat},{fuzz},{tint});}}\nfloat3 vork_layers_of(Blend s) {{return vork_blend_layers(s);}}\nfloat3 vork_layers_of(Hair h) {{return float3(0.);}}\nfloat4 vork_response_of(Closure c) {{return float4({anisotropy},{film},{dispersion},{coat_anisotropy});}}\nfloat4 vork_response_of(Blend s) {{return vork_blend_response(s);}}\nfloat4 vork_response_of(Hair h) {{return float4(0.);}}\nfloat vork_spatial_of(Closure c) {{return {spatial};}}\nfloat vork_spatial_of(Blend s) {{return vork_blend_effects(s).w;}}\nfloat vork_spatial_of(Hair h) {{return 0.;}}\nfloat vork_coverage(Closure c) {{return {coverage};}} float vork_coverage(Blend s) {{return 1.;}} float vork_coverage(Hair h) {{return 1.;}}\nfloat4 vork_effects_of(Closure c) {{ return float4({},{opacity},{},0.); }}\n\
             float4 vork_effects_of(Blend s) {{ let e=vork_blend_effects(s); return float4(e.x,e.y,e.z,1.); }}\n\
             float4 vork_effects_of(Hair h) {{ return float4(0.); }}\n\
             float vork_count_of(Closure c) {{return 1.;}} float vork_count_of(Hair h) {{return 1.;}} float vork_count_of(Blend s) {{return float(vork_blend_count(s));}}\n\
             float vork_is_hair(Closure c) {{ return 0.; }} float vork_is_hair(Blend s) {{ return 0.; }} float vork_is_hair(Hair h) {{ return 1.; }}\n\
             float vork_physical_of(Closure c) {{ return 0.; }} float vork_physical_of(Blend s) {{ return 0.; }} float vork_physical_of(Hair h) {{ return h.scattering ? 1. : 0.; }}\n\
-            ConstantBuffer<ShadingContext> vork_context; ConstantBuffer<Lighting> vork_light; RWStructuredBuffer<float> vork_effects; [shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {{ uint base=0u;\n{decode} let vork_s=surface(vork_context,inputs); vork_effects[{surface_scattering}]=vork_scattering_of(vork_s); vork_effects[{surface_weighted_ior}]=vork_weighted_ior_of(vork_s); vork_effects[{lit_weighted_ior}]=0.; vork_effects[{emission_effect}]=vork_emission_of(vork_s); vork_effects[17]=vork_physical_of(vork_s); vork_effects[18]=vork_spatial_of(vork_s); let response=vork_response_of(vork_s); vork_effects[7]=response.x; vork_effects[8]=response.y; vork_effects[{surface_coat_anisotropy}]=response.w; vork_effects[{lit_coat_anisotropy}]=0.; vork_effects[{surface_wavelength}]=vork_wavelength_of(vork_s); vork_effects[{lit_wavelength}]=0.; vork_effects[{surface_dispersion}]=response.z; vork_effects[{lit_dispersion}]=0.; vork_effects[9]=0.;vork_effects[10]=0.; let ll=vork_layers_of(vork_s); vork_effects[11]=ll.x;vork_effects[12]=ll.y;vork_effects[13]=ll.z;vork_effects[14]=0.;vork_effects[15]=0.;vork_effects[16]=0.; let e=vork_effects_of(vork_s); vork_effects[0]=e.x;vork_effects[1]=e.y;vork_effects[2]=e.z;vork_effects[3]=e.w; vork_effects[5]=vork_is_hair(vork_s); vork_effects[6]=vork_count_of(vork_s); {lit_probe} }}",
-            program_text(source,origin), field("subsurface_weight"), field("transmission_weight"), anisotropy=format!("({})+({})*({})",field("specular_roughness_anisotropy"),field("coat_weight"),field("coat_roughness_anisotropy")), coat_anisotropy=format!("({})*({})",field("coat_weight"),field("coat_roughness_anisotropy")), film=field("thin_film_weight"), dispersion=format!("({})*({})",field("transmission_weight"),field("transmission_dispersion_scale")), coat=field("coat_weight"), fuzz=field("fuzz_weight"), decode=inputs.slang_decode(), emission_effect=registry::EFFECT_SURFACE_EMISSION);
+            ConstantBuffer<ShadingContext> vork_context; ConstantBuffer<Lighting> vork_light; {effects_declaration} [shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {{ uint base=0u;\n{decode} let vork_s=surface(vork_context,inputs); vork_effects[{coverage_slot}]=vork_coverage(vork_s); vork_effects[{surface_scattering}]=vork_scattering_of(vork_s); vork_effects[{surface_weighted_ior}]=vork_weighted_ior_of(vork_s); vork_effects[{lit_weighted_ior}]=0.; let rgb=vork_emission_rgb(vork_s); vork_effects[{rgb_slot}]=rgb.x; vork_effects[{rgb_slot}+1u]=rgb.y; vork_effects[{rgb_slot}+2u]=rgb.z; vork_effects[{rgb_slot}+3u]=vork_emission_strength(vork_s); vork_effects[{emission_effect}]=vork_emission_of(vork_s); vork_effects[17]=vork_physical_of(vork_s); vork_effects[18]=vork_spatial_of(vork_s); let response=vork_response_of(vork_s); vork_effects[7]=response.x; vork_effects[8]=response.y; vork_effects[{surface_coat_anisotropy}]=response.w; vork_effects[{lit_coat_anisotropy}]=0.; vork_effects[{surface_wavelength}]=vork_wavelength_of(vork_s); vork_effects[{lit_wavelength}]=0.; vork_effects[{surface_dispersion}]=response.z; vork_effects[{lit_dispersion}]=0.; vork_effects[9]=0.;vork_effects[10]=0.; let ll=vork_layers_of(vork_s); vork_effects[11]=ll.x;vork_effects[12]=ll.y;vork_effects[13]=ll.z;vork_effects[14]=0.;vork_effects[15]=0.;vork_effects[16]=0.; let e=vork_effects_of(vork_s); vork_effects[0]=e.x;vork_effects[1]=e.y;vork_effects[2]=e.z;vork_effects[3]=e.w; vork_effects[5]=vork_is_hair(vork_s); vork_effects[6]=vork_count_of(vork_s); {lit_probe} }}",
+            program_text(source,origin), field("subsurface_weight"), field("transmission_weight"), effects_declaration=filesystem::EFFECTS_DECLARATION, anisotropy=format!("({})+({})*({})",field("specular_roughness_anisotropy"),field("coat_weight"),field("coat_roughness_anisotropy")), coat_anisotropy=format!("({})*({})",field("coat_weight"),field("coat_roughness_anisotropy")), film=field("thin_film_weight"), dispersion=format!("({})*({})",field("transmission_weight"),field("transmission_dispersion_scale")), coat=field("coat_weight"), fuzz=field("fuzz_weight"), decode=inputs.slang_decode(), emission_effect=registry::EFFECT_SURFACE_EMISSION,rgb_slot=registry::EFFECT_EMISSION_RGB,emission_strength=field("emission_luminance"));
         let output = self.run(&work, &probe, &includes, false)?;
         Ok((EffectProbe::parse(&output.wgsl, lit)?.capabilities(&[]), output.wgsl))
     }
 
     /// Reflect authorable Inputs without compiling a stage or choosing a backend.
     pub fn reflect_inputs(&self, abi: &Abi, source: &str, origin: &Path) -> Result<InputLayout> {
+        Ok(self.reflect_program(abi, source, origin)?.0)
+    }
+
+    /// The layout probe also checks module-level stage declarations.
+    pub fn reflect_program(&self, abi: &Abi, source: &str, origin: &Path) -> Result<(InputLayout, BTreeSet<String>)> {
         self.version()?;
         let work = Workspace::new()?;
         self.write_program_modules(&work, abi, source)?;
@@ -1561,7 +1612,7 @@ impl Compiler {
         let output = self.run(&work, &probe, &includes, true)?;
         let mut inputs = InputLayout::reflect(&output.reflection)?;
         enums::reflect(&work.0, &mut inputs)?;
-        Ok(inputs)
+        Ok((inputs, output.declarations))
     }
 
     /// Discover module-level stage declarations using the compiler AST, including imports.
@@ -1569,12 +1620,12 @@ impl Compiler {
     pub fn stages(&self, abi: &Abi, source: &str, origin: &Path) -> Result<(BTreeSet<String>, Vec<PathBuf>)> {
         self.version()?;
         let work = Workspace::new()?;
-        write_modules(&work, abi, source)?;
+        self.write_program_modules(&work, abi, source)?;
         let mut includes = vec![work.0.clone()];
         includes.extend(include_paths(origin));
         let probe = format!("{}\n[shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {{}}", program_text(source, origin));
         let mut output = self.run(&work, &probe, &includes, true)?;
-        let program_file = work.0.join("program.slang");
+        let program_file = work.0.join(filesystem::PROGRAM_FILENAME);
         output.dependencies.retain(|d| d != &program_file && !d.starts_with(&work.0));
         Ok((output.declarations, output.dependencies))
     }
@@ -1588,17 +1639,16 @@ impl Compiler {
         precise: bool,
         wrapper: impl FnOnce(&InputLayout, &BTreeSet<String>) -> Result<String>,
     ) -> Result<Compiled> {
-        self.compile_with_capacity(abi, source, origin, tag, None, false, false, precise, wrapper)
+        self.compile_with_capacity(abi, source, origin, tag, None, false, false, precise, None, wrapper)
     }
 
     // Keep imports, reflection and proof preparation on the same stage-specific ABI.
     fn write_program_modules(&self, work: &Workspace, abi: &Abi, source: &str) -> Result<()> {
         write_modules(work, abi, source)?;
-        if let Some((name, module)) = self.stage_module {
+        if let Some((_, module)) = self.stage_module {
             use std::io::Write;
-            fs::write(work.0.join(format!("{name}.slang")), module)?;
             let mut root = fs::OpenOptions::new().append(true).open(work.0.join("vork.slang"))?;
-            writeln!(root, "\n__exported import {name};")?;
+            writeln!(root, "\n{module}")?;
         }
         Ok(())
     }
@@ -1613,6 +1663,7 @@ impl Compiler {
         allow_workgroup: bool,
         optimize: bool,
         precise: bool,
+        reflection: Option<(InputLayout, BTreeSet<String>)>,
         wrapper: impl FnOnce(&InputLayout, &BTreeSet<String>) -> Result<String>,
     ) -> Result<Compiled> {
         ensure!(
@@ -1632,15 +1683,25 @@ impl Compiler {
         }
         let mut includes = vec![work.0.clone()];
         includes.extend(include_paths(origin));
-        let program = program_text(source, origin);
+        let program = if precise {
+            medium::program_text(source, origin)
+        } else {
+            program_text(source, origin)
+        };
         let entry = "[shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {}\n";
         let probe = format!("{program}ConstantBuffer<Inputs> vork_inputs;\n{entry}");
         // The probe's compiler AST decides optional stages before generating wrappers.
         // A declared stage with a bad signature must fail, never silently fall back.
-        let probe_output = self.run(&work, &probe, &includes, true)?;
-        let mut inputs = InputLayout::reflect(&probe_output.reflection)?;
-        enums::reflect(&work.0, &mut inputs)?;
-        let wrapper = wrapper(&inputs, &probe_output.declarations)?;
+        let (inputs, declarations) = match reflection {
+            Some(result) => result,
+            None => {
+                let output = self.run(&work, &probe, &includes, true)?;
+                let mut inputs = InputLayout::reflect(&output.reflection)?;
+                enums::reflect(&work.0, &mut inputs)?;
+                (inputs, output.declarations)
+            }
+        };
+        let wrapper = wrapper(&inputs, &declarations)?;
         if let Some(capacity) = capacity {
             fs::write(work.0.join("vork.slang"), openpbr::with_capacity(&abi.module(), &abi.closure, capacity.get()))?;
         }
@@ -1650,7 +1711,7 @@ impl Compiler {
         output.wgsl = isolate(&output.wgsl, tag, allow_workgroup)?;
         validate(&output.wgsl, abi)
             .with_context(|| format!("{}: Slang emitted invalid WGSL", origin.display()))?;
-        let program_file = work.0.join("program.slang");
+        let program_file = work.0.join(filesystem::PROGRAM_FILENAME);
         output
             .dependencies
             .retain(|d| d != &program_file && !d.starts_with(&work.0));
@@ -1658,7 +1719,7 @@ impl Compiler {
             native: format!("{program}{wrapper}"),
             inputs,
             output,
-            declarations: probe_output.declarations,
+            declarations,
         })
     }
 
@@ -1681,7 +1742,7 @@ impl Compiler {
         precise: bool,
     ) -> Result<Output> {
         let (input, wgsl, reflection, depfile) = (
-            work.0.join("program.slang"),
+            work.0.join(filesystem::PROGRAM_FILENAME),
             work.0.join("program.wgsl"),
             work.0.join("reflection.json"),
             work.0.join("program.d"),
@@ -1704,21 +1765,19 @@ impl Compiler {
                 vork_inputs::current_dir()?.join(include)
             });
         }
-        command
-            .args([
-                "-target",
-                "wgsl",
-                "-entry",
-                "vork_entry",
-                "-reflection-json",
-            ])
-            .arg(&reflection)
-            .arg("-depfile")
-            .arg(&depfile)
-            .arg("-o")
-            .arg(&wgsl);
+        command.args(["-target", "wgsl", "-entry", "vork_entry"]);
+        if probe {
+            command.arg("-reflection-json").arg(&reflection);
+        }
+        command.arg("-depfile").arg(&depfile).arg("-o").arg(&wgsl);
         let (output, snapshot) = if self.expected.is_some() || self.captured.is_some() {
-            let (output, snapshot) = identity::capture_command(work, &mut command, &depfile)?;
+            let mode = filesystem::CheckedImport::codegen(probe, precise, optimize, self.expected.as_ref(), source);
+            let (output, snapshot) = identity::capture_unit_command(work, &mut command, &depfile, mode)?;
+            let (output, snapshot) = if mode.is_some() && self.expected.as_ref().is_some_and(|expected| {
+                snapshot.receipt(work, Vec::new()).verify_proof(expected).is_err()
+            }) {
+                identity::capture_command(work, &mut command, &depfile)?
+            } else { (output, snapshot) };
             (output, Some(snapshot))
         } else { (compiler_output(&mut command).context("run Slang compiler")?, None) };
         let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -1735,7 +1794,7 @@ impl Compiler {
         }
         Ok(Output {
             wgsl: read_compiler_text(wgsl)?,
-            reflection: serde_json::from_slice(&fs::read(reflection)?)?,
+            reflection: if probe { serde_json::from_slice(&fs::read(reflection)?)? } else { Value::Null },
             dependencies,
             diagnostics,
             declarations: if probe {
@@ -1802,24 +1861,22 @@ mod reserved_tests {
 
 fn write_modules(work: &Workspace, abi: &Abi, source: &str) -> Result<()> {
     reject_reserved(source, "program")?;
-    fs::write(work.0.join("vork.slang"), abi.module())?;
-    for module in library_modules() {
-        let path = work.0.join(format!("{}.slang", module.name));
+    let root = abi.module();
+    let constants = renderer_registry::generate(true);
+    for (name, body) in program_modules(&root, &constants) {
+        let path = work.0.join(format!("{name}.slang"));
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, module.source)?;
+        fs::write(path, body)?;
     }
-    for (name, source) in KERNEL_MODULES {
-        fs::write(work.0.join(format!("{name}.slang")), source)?;
-    }
-    fs::write(
-        work.0.join("openpbr_core.slang"),
-        module_source("std/openpbr_core").unwrap(),
-    )?;
-    fs::write(
-        work.0.join("vork_openpbr_constants.slang"),
-        &renderer_registry::generate(true),
-    )?;
     Ok(())
+}
+
+fn program_modules<'a>(root: &'a str, constants: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    std::iter::once(("vork", root))
+        .chain(library_modules().map(|module| (module.name, module.source)))
+        .chain(KERNEL_MODULES.iter().copied())
+        .chain([("openpbr_core", module_source("std/openpbr_core").unwrap()),
+                ("vork_openpbr_constants", constants)])
 }
 
 /// A program's module text: the `vork` import, its source, then generated code.
@@ -2010,7 +2067,7 @@ mod ast_tests {
         let compiler = Compiler::new(exe);
         let before = compiler.toolchain()?;
         fs::write(&runtime, "other")?;
-        fs::File::open(&runtime)?.set_times(fs::FileTimes::new().set_modified(timestamp))?;
+        fs::OpenOptions::new().write(true).open(&runtime)?.set_modified(timestamp)?;
         assert_ne!(before, compiler.toolchain()?);
         Ok(())
     }
@@ -2354,38 +2411,6 @@ mod ast_tests {
     }
 }
 
-/// Makefile syntax `out: a b\ c`; spaces inside paths are backslash-escaped.
-fn depfile_paths(text: &str) -> Vec<PathBuf> {
-    let deps = text.split_once(": ").map_or("", |(_, d)| d);
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut chars = deps.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek().is_some_and(|c| matches!(c, ' ' | ':' | '#' | '[' | ']' | '\\')) => {
-                current.push(chars.next().unwrap());
-            }
-            '$' if chars.peek() == Some(&'$') => {
-                chars.next();
-                current.push('$');
-            }
-            '\\' if chars.peek() == Some(&'\n') => {
-                chars.next();
-            }
-            c if c.is_whitespace() => {
-                if !current.is_empty() {
-                    out.push(PathBuf::from(std::mem::take(&mut current)));
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        out.push(PathBuf::from(current));
-    }
-    out
-}
-
 /// Remove the probe entry point and tag every Slang-generated identifier
 /// (Slang suffixes all of them with `_<n>`), so programs never collide with
 /// each other or with kernel names. Kernel intrinsics carry no numeric suffix.
@@ -2438,6 +2463,10 @@ fn isolate(wgsl: &str, tag: &str, allow_workgroup: bool) -> Result<String> {
 /// Check a program in isolation, with stub kernel functions and structs, so a
 /// Slang/naga disagreement surfaces at install with the program's name.
 fn validated_module(wgsl: &str, abi: &Abi) -> Result<naga::Module> {
+    Ok(validated_program_source(wgsl, abi)?.0)
+}
+
+fn validated_program_source(wgsl: &str, abi: &Abi) -> Result<(naga::Module, usize)> {
     let mut module = abi.structs_wgsl();
     module.push_str(&coordinates::validation_stubs());
     module.push_str("fn vork_blend_overflow(count:u32,capacity:u32) {}\n");
@@ -2472,7 +2501,7 @@ fn validated_module(wgsl: &str, abi: &Abi) -> Result<naga::Module> {
             "program global {:?} must be initialized and read-only; use Inputs or compute buffers for mutable state; see vork help programs",
             variable.name);
     }
-    Ok(parsed)
+    Ok((parsed, module.len() - wgsl.len()))
 }
 
 fn validate(wgsl: &str, abi: &Abi) -> Result<()> {

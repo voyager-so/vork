@@ -1,3 +1,4 @@
+use alloc::string::ToString as _;
 use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
 use core::ptr::NonNull;
 use parking_lot::Mutex;
@@ -12,7 +13,7 @@ use objc2::{
 use objc2_foundation::{ns_string, NSArray, NSError, NSProcessInfo, NSRange, NSString, NSUInteger, NSURL};
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureInstanceOptions, MTLBinaryArchive,
-    MTLBinaryArchiveDescriptor, MTLBuffer,
+    MTLBinaryArchiveDescriptor, MTLBinaryArchiveDomain, MTLBinaryArchiveError, MTLBuffer,
     MTLCaptureManager, MTLCaptureScope, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCompileOptions, MTLComputePipelineDescriptor, MTLComputePipelineState,
     MTLCounterSampleBufferDescriptor, MTLCounterSet, MTLDepthClipMode, MTLDepthStencilDescriptor,
@@ -29,20 +30,64 @@ use objc2_metal::{
 use super::{compile_admission, conv, PassthroughShader, ShaderModuleSource};
 use crate::{auxil::map_naga_stage, TlasInstance};
 
+type MaterialUnits = Arc<[(String, String)]>;
+
+#[derive(Default)]
+pub(super) struct PendingMaterials {
+    threads: Mutex<std::collections::HashMap<std::thread::ThreadId, MaterialUnits>>,
+}
+
+impl PendingMaterials {
+    fn with<T>(&self, units: Vec<(String, String)>, create: impl FnOnce() -> T) -> T {
+        let thread = std::thread::current().id();
+        struct Clear<'a>(&'a PendingMaterials, std::thread::ThreadId);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.threads.lock().remove(&self.1);
+            }
+        }
+        // Registration covers one synchronous request, including any allocation retry.
+        match self.threads.lock().entry(thread) {
+            std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(units.into()); }
+            std::collections::hash_map::Entry::Occupied(_) => panic!("nested Metal material registration"),
+        }
+        let _clear = Clear(self, thread);
+        create()
+    }
+
+    fn current(&self) -> Option<MaterialUnits> {
+        self.threads.lock().get(&std::thread::current().id()).cloned()
+    }
+}
+
+// The native linker takes each function once. The visible table still has one
+// handle for every logical slot, including aliases of a previously linked unit.
+fn material_link_slots(units: &[(String, String)]) -> (Vec<usize>, Vec<usize>) {
+    let mut by_name = std::collections::HashMap::new();
+    let mut distinct = Vec::new();
+    let slots = units.iter().enumerate().map(|(slot, (name, _))| {
+        *by_name.entry(name).or_insert_with(|| {
+            let index = distinct.len();
+            distinct.push(slot);
+            index
+        })
+    }).collect();
+    (distinct, slots)
+}
+
 type DeviceResult<T> = Result<T, crate::DeviceError>;
 
 // Tier-2 argument buffers contain one 64-bit resource ID or device address per
 // declared slot, even when PARTIALLY_BOUND_BINDING_ARRAY supplies only a prefix.
 fn new_argument_buffer(
-    device: &ProtocolObject<dyn MTLDevice>,
     count: core::num::NonZeroU32,
-) -> Retained<ProtocolObject<dyn MTLBuffer>> {
-    device
-        .newBufferWithLength_options(
-            size_of::<MTLResourceID>() * count.get() as usize,
-            MTLResourceOptions::HazardTrackingModeUntracked | MTLResourceOptions::StorageModeShared,
-        )
-        .unwrap()
+    allocate: impl FnOnce(usize, MTLResourceOptions) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+) -> DeviceResult<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    allocate(
+        size_of::<MTLResourceID>() * count.get() as usize,
+        MTLResourceOptions::HazardTrackingModeUntracked | MTLResourceOptions::StorageModeShared,
+    )
+    .ok_or(crate::DeviceError::OutOfMemory)
 }
 
 fn fill_argument_buffer_tail<T: Copy>(contents: &mut [T], supplied: usize) {
@@ -251,32 +296,52 @@ fn through_archive<P>(
     }
     // Recording a pipeline in the archive is a compiler request too: it reuses
     // the binary just compiled only while the driver still holds it. Both run
-    // under one admission, and a retry repeats both.
+    // under one admission, but a recording failure leaves the pipeline usable.
     let pipeline = admission.compile(label, source_bytes, || {
+        use core::sync::atomic::Ordering;
         let pipeline = compile()?;
-        // An addition is counted only once it is in the archive or in the deferred queue.
-        // A serialization drains that queue under the lock, so a caller that reads the
-        // count and then serializes has written every addition the count included.
+        // Count additions in the archive or queued for recording. Serialization drains
+        // that queue under the lock, so it includes the successful additions in the count.
         // The lock is only tried: an admitted compilation never waits for it, which
         // is what lets a drain wait for admission while holding it.
-        let Some(_guard) = cache.files.try_lock() else {
+        let defer = |failure| {
             let (archive, add, gained) = (cache.archive.clone(), add.clone(), cache.gained.clone());
-            cache.deferred.lock().push(super::DeferredAddition(compile_admission::Deferred::new(label, source_bytes, move || {
+            let addition = compile_admission::Deferred::new(label, source_bytes, move || {
                 add(&archive).map_err(|error| compile_admission::Failure::new(&error, alloc::format!("{error:?}")))?;
-                gained.store(true, core::sync::atomic::Ordering::Release);
+                gained.store(true, Ordering::Release);
                 Ok(())
-            })));
-            additions.fetch_add(1, core::sync::atomic::Ordering::Release);
+            });
+            let addition = match failure {
+                Some(failure) => addition.after_interruption(failure),
+                None => addition,
+            };
+            cache.deferred.lock().push(super::DeferredAddition(addition));
+            additions.fetch_add(1, Ordering::Release);
+        };
+        if cache.serialization_failed.load(Ordering::Acquire) {
+            return Ok(pipeline);
+        }
+        let Some(_guard) = cache.files.try_lock() else {
+            defer(None);
             return Ok(pipeline);
         };
-        add(&cache.archive).map_err(|error| {
-            compile_admission::Failure::new(
-                &error,
-                alloc::format!("the pipeline compiled but the Metal binary archive refused it: {error:?}"),
-            )
-        })?;
-        cache.gained.store(true, core::sync::atomic::Ordering::Release);
-        additions.fetch_add(1, core::sync::atomic::Ordering::Release);
+        // Serialization may have failed between the first check and locking.
+        if !cache.serialization_failed.load(Ordering::Acquire) {
+            match add(&cache.archive) {
+                Ok(()) => {
+                    cache.gained.store(true, Ordering::Release);
+                    additions.fetch_add(1, Ordering::Release);
+                }
+                Err(error) => {
+                    let failure = compile_admission::Failure::new(&error, alloc::format!("{error:?}"));
+                    if failure.is_interrupted() {
+                        defer(Some(failure));
+                    } else {
+                        failure.warn_archive_refusal(label);
+                    }
+                }
+            }
+        }
         Ok(pipeline)
     })?;
     // The permit is released. Record what earlier pipelines deferred, each under
@@ -342,6 +407,29 @@ impl super::Device {
         descriptor.setStorageMode(mtl_storage_mode);
 
         descriptor
+    }
+
+    /// Scope the visible functions to this synchronous path pipeline request.
+    pub fn with_stage_materials<T>(&self, units: Vec<(String, String)>, create: impl FnOnce() -> T) -> T {
+        self.pending_materials.with(units, create)
+    }
+
+    fn material_function(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>, String> {
+        use objc2_metal::{MTLFunctionDescriptor, MTLFunctionOptions};
+        let library = self.compile_passthrough_msl(Some("separate material"), source)?;
+        let descriptor = MTLFunctionDescriptor::new();
+        descriptor.setName(Some(&NSString::from_str(name)));
+        descriptor.setOptions(MTLFunctionOptions::CompileToBinary);
+        // A device-wide binary archive also retains each added function's bitcode.
+        // Independently edited units belong to their linked tables.
+        compile_admission::service().compile(Some("material function"), source.len() as u64, || {
+            library.newFunctionWithDescriptor_error(&descriptor)
+                .map_err(|error| compile_admission::Failure::new(&error, format!("{error:?}")))
+        })
     }
 
     fn compile_passthrough_msl(&self, label: crate::Label<'_>, source: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
@@ -653,6 +741,8 @@ impl super::Device {
             shared: Arc::new(shared),
             features,
             counters: Default::default(),
+            material_functions: Default::default(),
+            pending_materials: Default::default(),
             archive_additions: Default::default(),
         }
     }
@@ -668,11 +758,10 @@ impl super::Device {
         &self.shared.device
     }
 
-    /// How many pipelines this device has added to a binary archive, or queued for it behind a
-    /// serialization. An owner with one pipeline cache on the device reads the count and then
-    /// serializes: that serialization holds every addition the count included. Seeing the same
-    /// count again, it knows the archive holds nothing new: every pipeline since was an archive
-    /// hit, and serializing again would only rewrite the same bytes.
+    /// How many pipelines this device has added to a binary archive or queued for recording.
+    /// An owner with one pipeline cache on the device reads the count and then serializes:
+    /// that serialization includes every successful addition in the count. Seeing the same
+    /// count again, it knows the archive holds nothing new.
     pub fn archive_additions(&self) -> usize {
         self.archive_additions.load(core::sync::atomic::Ordering::Acquire)
     }
@@ -1189,7 +1278,9 @@ impl crate::Device for super::Device {
                         let stages = conv::map_render_stages(layout.visibility);
                         let uses = conv::map_resource_usage(&layout.ty);
 
-                        let buffer = new_argument_buffer(&self.shared.device, declared_count);
+                        let buffer = new_argument_buffer(declared_count, |length, options| {
+                            self.shared.device.newBufferWithLength_options(length, options)
+                        })?;
 
                         let contents: &mut [MTLResourceID] = unsafe {
                             core::slice::from_raw_parts_mut(
@@ -1994,6 +2085,13 @@ impl crate::Device for super::Device {
             )?;
 
             descriptor.setComputeFunction(Some(&cs.function));
+            let units = if desc.stage.entry_point=="path_raygen" {
+                self.pending_materials.current()
+            } else { None };
+            if units.is_some() {
+                descriptor.setSupportAddingBinaryFunctions(true);
+                descriptor.setMaxCallStackDepth(2);
+            }
             let cs_source_bytes = cs.source_bytes;
 
             // https://developer.apple.com/documentation/metal/mtlpipelinebufferdescriptor/mutability
@@ -2045,13 +2143,94 @@ impl crate::Device for super::Device {
                     )
                 })?;
 
+            let (raw, material_table, material_slots) = if let Some(units) = units.filter(|u| !u.is_empty()) {
+                use objc2_metal::{MTLVisibleFunctionTable, MTLVisibleFunctionTableDescriptor};
+                let fail = |message: String| crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE, message);
+                let mut functions = Vec::new();
+                let start = std::time::Instant::now();
+                let mut cache = self.material_functions.lock();
+                // The table can contain aliases. Install each distinct miss once,
+                // then reconstruct the original slot order for the handles.
+                let (distinct, slots) = material_link_slots(&units);
+                let missing: Vec<_> = distinct.iter().map(|&i| &units[i])
+                    .filter(|(name, _)| !cache.contains_key(name)).collect();
+                let built = missing.len();
+                let jobs = parking_lot::Mutex::new(missing.into_iter());
+                let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(built);
+                let mut new_functions = std::collections::HashMap::new();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for _ in 0..workers {
+                        handles.push(scope.spawn(|| {
+                            let mut compiled = Vec::new();
+                            loop {
+                                let Some((name, source)) = jobs.lock().next() else { break };
+                                let function = autoreleasepool(|_| self.material_function(name, source))?;
+                                compiled.push((name.clone(), function));
+                            }
+                            Ok::<_, String>(compiled)
+                        }));
+                    }
+                    for handle in handles {
+                        new_functions.extend(handle.join().expect("material compiler panicked")?);
+                    }
+                    Ok::<_, String>(())
+                }).map_err(fail)?;
+                drop(jobs);
+                let mut link_bytes = cs_source_bytes;
+                for &index in &distinct {
+                    let (name, source) = &units[index];
+                    link_bytes = link_bytes.saturating_add(source.len() as u64);
+                    let function = cache.get(name).map(|entry| &entry.raw)
+                        .unwrap_or_else(|| &new_functions[name]);
+                    functions.push(function.clone());
+                }
+                let compiled = start.elapsed();
+                let additional = NSArray::from_retained_slice(&functions);
+                let linked = compile_admission::service().compile(desc.label, link_bytes, || {
+                    raw.newComputePipelineStateWithAdditionalBinaryFunctions_error(&additional)
+                        .map_err(|e| compile_admission::Failure::new(&e, format!("Metal material link: {e}")))
+                }).map_err(fail)?;
+                let descriptor = MTLVisibleFunctionTableDescriptor::new();
+                descriptor.setFunctionCount(slots.len());
+                let table = linked.newVisibleFunctionTableWithDescriptor(&descriptor).ok_or_else(|| fail("material table allocation failed".into()))?;
+                let handles = functions.iter().map(|function| {
+                    linked.functionHandleWithFunction(function).ok_or_else(|| fail("material handle unavailable".into()))
+                }).collect::<Result<Vec<_>, _>>()?;
+                for (slot, index) in slots.iter().copied().enumerate() {
+                    let handle = &handles[index];
+                    unsafe { table.setFunction_atIndex(Some(handle), slot) };
+                }
+                if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
+                    eprintln!("Metal material table {} slots, {} distinct functions, {built} newly compiled, compile {:?}, link and table {:?}", slots.len(), functions.len(), compiled, start.elapsed() - compiled);
+                }
+                // Publish only after every fallible link and table operation succeeds.
+                // Each slot keeps its function available to other installations.
+                cache.extend(new_functions.into_iter().map(|(name, raw)| {
+                    (name, super::MaterialFunction { raw, table_slots: 0 })
+                }));
+                let material_slots = units.iter().map(|(name, _)| {
+                    cache.get_mut(name).unwrap().table_slots += 1;
+                    name.clone()
+                }).collect();
+                (linked, Some(table), material_slots)
+            } else { (raw, None, Vec::new()) };
             self.counters.compute_pipelines.add(1);
-
-            Ok(super::ComputePipeline { raw, cs_info })
+            Ok(super::ComputePipeline { raw, cs_info, material_table, material_slots })
         })
     }
 
-    unsafe fn destroy_compute_pipeline(&self, _pipeline: super::ComputePipeline) {
+    unsafe fn destroy_compute_pipeline(&self, pipeline: super::ComputePipeline) {
+        if !pipeline.material_slots.is_empty() {
+            let mut cache = self.material_functions.lock();
+            for name in pipeline.material_slots {
+                let entry = cache.get_mut(&name).unwrap();
+                entry.table_slots -= 1;
+                if entry.table_slots == 0 {
+                    cache.remove(&name);
+                }
+            }
+        }
         self.counters.compute_pipelines.sub(1);
     }
 
@@ -2063,12 +2242,12 @@ impl crate::Device for super::Device {
             let segments = match desc.data {
                 Some(data) => {
                     if !super::archive_files_open() {
-                        return Err(crate::PipelineCacheError::Rejected(
+                        return Err(crate::PipelineCacheError::Unavailable(
                             "the process released its Metal binary archive files for exit".into(),
                         ));
                     }
                     super::archive_segments(data).ok_or_else(|| {
-                        crate::PipelineCacheError::Rejected("the data is not a set of Metal binary archives".into())
+                        crate::PipelineCacheError::Unavailable("the data is not a set of Metal binary archives".into())
                     })?
                 }
                 None => Vec::new(),
@@ -2082,7 +2261,7 @@ impl crate::Device for super::Device {
                     let path = archive_path();
                     files.lock().push(path.clone());
                     std::fs::write(&path, data).map_err(|error| {
-                        crate::PipelineCacheError::Rejected(alloc::format!(
+                        crate::PipelineCacheError::Unavailable(alloc::format!(
                             "cannot stage the Metal binary archive at {}: {error}",
                             path.display()
                         ))
@@ -2090,10 +2269,22 @@ impl crate::Device for super::Device {
                     descriptor.setUrl(Some(&file_url(&path)));
                 }
                 self.shared.device.newBinaryArchiveWithDescriptor_error(&descriptor).map_err(|error| {
-                    crate::PipelineCacheError::Rejected(alloc::format!(
+                    let reason = alloc::format!(
                         "Metal could not open the binary archive: {}",
                         error.localizedDescription()
-                    ))
+                    );
+                    // SAFETY: Metal links this domain and exposes it on supported OS versions.
+                    if source.is_some()
+                        && &*error.domain() == unsafe { MTLBinaryArchiveDomain }
+                        && matches!(
+                            MTLBinaryArchiveError(error.code() as usize),
+                            MTLBinaryArchiveError::InvalidFile | MTLBinaryArchiveError::UnexpectedElement
+                        )
+                    {
+                        crate::PipelineCacheError::Rejected(reason)
+                    } else {
+                        crate::PipelineCacheError::Unavailable(reason)
+                    }
                 })
             };
             let opened = segments.iter().map(|segment| open(Some(segment))).collect::<Result<Vec<_>, _>>().and_then(|loaded| Ok((loaded, open(None)?)));
@@ -2114,7 +2305,7 @@ impl crate::Device for super::Device {
                 lookup,
                 gained: Default::default(),
                 saved: Default::default(),
-                failed: Default::default(),
+                serialization_failed: Default::default(),
                 files,
                 deferred: Default::default(),
             })
@@ -2140,20 +2331,36 @@ impl crate::Device for super::Device {
                 return None;
             }
             cache.record_deferred(compile_admission::service());
-            if cache.failed.load(Ordering::Acquire) {
+            if cache.serialization_failed.load(Ordering::Acquire) {
                 return None;
             }
             let mut saved = cache.saved.lock();
             // Additions hold `files`, so none lands between this and the serialization.
-            if cache.gained.swap(false, Ordering::AcqRel) {
+            if cache.gained.load(Ordering::Acquire) {
                 let path = archive_path();
                 // Serialization rebinds the archive to this file.
-                files.push(path.clone());
-                if cache.archive.serializeToURL_error(&file_url(&path)).is_err() {
-                    cache.failed.store(true, Ordering::Release);
+                if let Err(error) = cache.archive.serializeToURL_error(&file_url(&path)) {
+                    if &*error.domain() == unsafe { MTLBinaryArchiveDomain }
+                        && error.code() == MTLBinaryArchiveError::UnexpectedElement.0 as isize {
+                        cache.serialization_failed.store(true, Ordering::Release);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    log::warn!("the Metal binary archive could not be serialized: {error:?}");
                     return None;
                 }
-                *saved = Some(path);
+                files.push(path.clone());
+                cache.gained.store(false, Ordering::Release);
+                if let Some(previous) = saved.replace(path) {
+                    // Metal now reads from the new backing file. An in-flight reader
+                    // that already opened the old file can finish after it is unlinked.
+                    match std::fs::remove_file(&previous) {
+                        // Keep it registered for another cleanup attempt at drop or exit.
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            log::warn!("could not remove the old Metal binary archive {}: {error}", previous.display());
+                        }
+                        _ => files.retain(|path| path != &previous),
+                    }
+                }
             }
             let segments = cache.loaded_files.iter().chain(saved.iter()).map(std::fs::read).collect::<Result<Vec<_>, _>>().ok()?;
             Some(super::join_archive_segments(&segments))
@@ -2175,7 +2382,7 @@ impl crate::Device for super::Device {
                         .shared
                         .device
                         .newBufferWithLength_options(size as usize, options)
-                        .unwrap();
+                        .ok_or(crate::DeviceError::OutOfMemory)?;
                     if let Some(label) = desc.label {
                         raw_buffer.setLabel(Some(&NSString::from_str(label)));
                     }
@@ -2190,7 +2397,7 @@ impl crate::Device for super::Device {
                     let device = &self.shared.device;
                     let destination_buffer = device
                         .newBufferWithLength_options(size as usize, MTLResourceOptions::empty())
-                        .unwrap();
+                        .ok_or(crate::DeviceError::OutOfMemory)?;
 
                     let csb_desc = MTLCounterSampleBufferDescriptor::new();
                     csb_desc.setStorageMode(MTLStorageMode::Shared);
@@ -2199,7 +2406,7 @@ impl crate::Device for super::Device {
                         csb_desc.setLabel(&NSString::from_str(label));
                     }
 
-                    let counter_sets = device.counterSets().unwrap();
+                    let counter_sets = device.counterSets().ok_or(crate::DeviceError::Unexpected)?;
                     let timestamp_counter = match counter_sets
                         .iter()
                         .find(|cs| &*cs.name() == ns_string!("timestamp"))
@@ -2217,6 +2424,12 @@ impl crate::Device for super::Device {
                             Ok(buffer) => buffer,
                             Err(err) => {
                                 log::error!("Failed to create counter sample buffer: {err:?}");
+                                if &*err.domain() == unsafe { objc2_metal::MTLCounterErrorDomain }
+                                    && err.code() == objc2_metal::MTLCounterSampleBufferError::OutOfMemory.0 {
+                                    return Err(crate::DeviceError::AllocationOutOfMemory(format!(
+                                        "Metal counter buffer {:?} ({} samples): {err:?}", desc.label, desc.count
+                                    )));
+                                }
                                 return Err(crate::DeviceError::Unexpected);
                             }
                         };
@@ -2419,8 +2632,125 @@ impl crate::Device for super::Device {
 }
 
 #[cfg(test)]
+mod compute_pipeline_tests {
+    use super::*;
+    use crate::Device as _;
+
+    #[test]
+    fn material_link_preserves_aliased_slot_order() {
+        let units = ["b", "a", "b", "c", "a"].map(|name| (name.to_owned(), String::new()));
+        let (distinct, slots) = material_link_slots(&units);
+        assert_eq!(distinct, [0, 1, 3]);
+        assert_eq!(slots, [0, 1, 0, 2, 1]);
+        for (slot, index) in slots.into_iter().enumerate() {
+            assert_eq!(units[distinct[index]].0, units[slot].0);
+        }
+    }
+
+    #[test]
+    fn failed_caller_releases_scoped_materials() {
+        let pending = PendingMaterials::default();
+        for entered_hal in [false, true] {
+            let result = pending.with(vec![("material".into(), "source".into())], || {
+                if entered_hal {
+                    assert_eq!(pending.current().unwrap()[0].0, "material");
+                }
+                Err::<(), _>("caller failed")
+            });
+            assert!(result.is_err());
+            assert!(pending.current().is_none(), "next table-free request inherited a material");
+        }
+    }
+
+    #[test]
+    fn failed_material_linkage_does_not_count_a_live_pipeline() {
+        let raw = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal GPU required");
+        let device = unsafe { super::super::Device::device_from_raw(raw, wgt::Features::empty()) };
+        let layout = unsafe {
+            device.create_pipeline_layout(&crate::PipelineLayoutDescriptor {
+                label: None,
+                flags: crate::PipelineLayoutFlags::empty(),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })
+        }.unwrap();
+        let module = unsafe {
+            device.create_shader_module(
+                &crate::ShaderModuleDescriptor {
+                    label: None,
+                    runtime_checks: wgt::ShaderRuntimeChecks::default(),
+                },
+                crate::ShaderInput::Msl {
+                    shader: "kernel void path_raygen() {}",
+                    num_workgroups: (1, 1, 1),
+                },
+            )
+        }.unwrap();
+        let descriptor = crate::ComputePipelineDescriptor {
+            label: None,
+            layout: &layout,
+            stage: crate::ProgrammableStage {
+                module: &module,
+                entry_point: "path_raygen",
+                constants: &Default::default(),
+                zero_initialize_workgroup_memory: false,
+            },
+            cache: None,
+        };
+        let live = &device.counters.compute_pipelines;
+        let before = live.read();
+        let bad_caller = unsafe {
+            device.create_shader_module(
+                &crate::ShaderModuleDescriptor { label: None, runtime_checks: Default::default() },
+                crate::ShaderInput::Msl { shader: "kernel void another_entry() {}", num_workgroups: (1, 1, 1) },
+            )
+        }.unwrap();
+        let caller_request = crate::ComputePipelineDescriptor {
+            stage: crate::ProgrammableStage { module: &bad_caller, ..descriptor.stage.clone() },
+            ..descriptor
+        };
+        let result = device.with_stage_materials(vec![("unexpected".into(), "#error stale unit".into())],
+            || unsafe { device.create_compute_pipeline(&caller_request) });
+        assert!(matches!(result, Err(crate::PipelineError::EntryPoint(naga::ShaderStage::Compute))), "{result:?}");
+        let plain = unsafe { device.create_compute_pipeline(&descriptor) }.unwrap();
+        assert!(plain.material_table.is_none());
+        unsafe { device.destroy_compute_pipeline(plain); device.destroy_shader_module(bad_caller); }
+
+        let result = device.with_stage_materials(vec![("broken_material".into(), "#error deliberate material test failure".into())],
+            || unsafe { device.create_compute_pipeline(&descriptor) });
+        assert!(matches!(
+            result,
+            Err(crate::PipelineError::Linkage(stages, ref message))
+                if stages == wgt::ShaderStages::COMPUTE && message.contains("deliberate material test failure")
+        ), "{result:?}");
+        assert_eq!(live.read(), before);
+
+        let pipeline = unsafe { device.create_compute_pipeline(&descriptor) }.unwrap();
+        let expected = wgt::HalCounters::default().compute_pipelines;
+        expected.add(1); // Counters only record deltas with wgpu-types/counters enabled.
+        assert_eq!(live.read(), before + expected.read());
+        unsafe {
+            device.destroy_compute_pipeline(pipeline);
+            device.destroy_shader_module(module);
+            device.destroy_pipeline_layout(layout);
+        }
+        assert_eq!(live.read(), before);
+    }
+}
+
+#[cfg(test)]
 mod argument_buffer_tests {
     use super::*;
+
+    #[test]
+    fn argument_buffer_allocation_failure_is_out_of_memory() {
+        let count = core::num::NonZeroU32::new(16).unwrap();
+        let result = new_argument_buffer(count, |length, _| {
+            assert_eq!(length, 16 * size_of::<MTLResourceID>());
+            None
+        });
+        assert!(matches!(result, Err(crate::DeviceError::OutOfMemory)));
+    }
     #[test]
     fn flexible_argument_tables_use_each_binding_capacity() {
         let source = r#"
@@ -2494,7 +2824,10 @@ kernel void check(constant Args& a [[buffer(0)]], device uint* out [[buffer(1)]]
                 let pipeline = device.newComputePipelineStateWithFunction_error(&function).unwrap();
                 for supplied in [1, 2, capacity] {
                     // Three contiguous arrays use the same production allocation/tail helper.
-                    let args = new_argument_buffer(&device, core::num::NonZeroU32::new(capacity * 3).unwrap());
+                    let args = new_argument_buffer(
+                        core::num::NonZeroU32::new(capacity * 3).unwrap(),
+                        |length, options| device.newBufferWithLength_options(length, options),
+                    ).unwrap();
                     assert_eq!(args.length(), capacity as usize * 3 * 8);
                     let slots = unsafe { core::slice::from_raw_parts_mut(args.contents().cast::<u64>().as_ptr(), capacity as usize * 3) };
                     for (kind, (array, handle)) in slots.chunks_exact_mut(capacity as usize).zip([
@@ -2539,8 +2872,10 @@ kernel void check(constant Args& a [[buffer(0)]], device uint* out [[buffer(1)]]
         // multiple supplied handles, plus the fully bound case.
         for capacity in [1024, 64, 16] {
             for supplied in [1, 2, capacity] {
-                let buffer =
-                    new_argument_buffer(&device, core::num::NonZeroU32::new(capacity).unwrap());
+                let buffer = new_argument_buffer(
+                    core::num::NonZeroU32::new(capacity).unwrap(),
+                    |length, options| device.newBufferWithLength_options(length, options),
+                ).unwrap();
                 assert_eq!(buffer.length(), capacity as usize * 8);
                 let contents = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -2573,6 +2908,60 @@ kernel void check(constant Args& a [[buffer(0)]], device uint* out [[buffer(1)]]
 mod binary_archive_tests {
     use super::*;
     use crate::Device as _;
+
+    #[test]
+    fn archive_add_failure_preserves_the_pipeline_and_later_saves() {
+        autoreleasepool(|_| {
+            let raw = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal GPU required");
+            let source = NSString::from_str("kernel void refused() {} kernel void saved(device uint* out [[buffer(0)]]) { *out = 17; }");
+            let library = raw.newLibraryWithSource_options_error(&source, None).unwrap();
+            let descriptor = |name| {
+                let descriptor = MTLComputePipelineDescriptor::new();
+                descriptor.setComputeFunction(Some(&library.newFunctionWithName(&NSString::from_str(name)).unwrap()));
+                descriptor
+            };
+            let refused = descriptor("refused");
+            let saved = descriptor("saved");
+            let create = |descriptor: &Retained<MTLComputePipelineDescriptor>| {
+                let descriptor = descriptor.clone();
+                let raw = &raw;
+                move |archives: Option<&NSArray<ProtocolObject<dyn MTLBinaryArchive>>>, options| {
+                    descriptor.setBinaryArchives(archives);
+                    raw.newComputePipelineStateWithDescriptor_options_reflection_error(&descriptor, options, None)
+                }
+            };
+            for deferred in [false, true] {
+                let device = unsafe { super::super::Device::device_from_raw(raw.clone(), wgt::Features::PIPELINE_CACHE) };
+                let cache = unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: None }) }.unwrap();
+                let add_attempts = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+                let attempts = add_attempts.clone();
+                let serializing = deferred.then(|| cache.files.lock());
+                let pipeline = through_archive(
+                    Some(&cache), &device.archive_additions, compile_admission::service(),
+                    Some("refused"), 0, create(&refused), move |_| {
+                        attempts.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        // SAFETY: The domain is a valid NSString and there is no user info.
+                        Err(unsafe {
+                            NSError::errorWithDomain_code_userInfo(ns_string!("ArchiveAddTest"), 1, None)
+                        })
+                    },
+                ).expect("archive recording must preserve the pipeline");
+                drop(serializing);
+                assert!(pipeline.maxTotalThreadsPerThreadgroup() > 0);
+                unsafe { device.pipeline_cache_get_data(&cache) }.expect("cache still readable after refused addition");
+                assert_eq!(add_attempts.load(core::sync::atomic::Ordering::Relaxed), 1);
+                let counted = device.archive_additions();
+                through_archive(
+                    Some(&cache), &device.archive_additions, compile_admission::service(),
+                    Some("saved"), 0, create(&saved), add(&saved),
+                ).unwrap();
+                assert_eq!(device.archive_additions(), counted + 1);
+                let data = unsafe { device.pipeline_cache_get_data(&cache) }.expect("saved after refused addition");
+                let reloaded = unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: Some(&data) }) }.unwrap();
+                assert!(create(&saved)(Some(&reloaded.lookup), MTLPipelineOption::FailOnBinaryArchiveMiss).is_ok());
+            }
+        });
+    }
 
     fn add(descriptor: &Retained<MTLComputePipelineDescriptor>) -> impl Fn(&ProtocolObject<dyn MTLBinaryArchive>) -> Result<(), Retained<NSError>> + Clone + 'static {
         let descriptor = descriptor.clone();
@@ -2713,9 +3102,20 @@ mod binary_archive_tests {
             create(&render, 3);
             create(&render, 4);
             let prepared = data(&render, "after preparation");
+            let previous = render.saved.lock().clone().expect("first writable snapshot");
+            assert!(previous.exists());
             held(&prepared, 5, "after preparation");
             create(&render, 5);
             let finished = data(&render, "after a later pipeline");
+            let current = render.saved.lock().clone().expect("second writable snapshot");
+            assert_ne!(previous, current);
+            assert!(!previous.exists(), "the superseded snapshot is still on disk");
+            assert_eq!(&*render.files.lock(), &[render.loaded_files.as_slice(), &[current]].concat());
+            assert!(render.loaded_files.iter().all(|path| path.exists()));
+            for (name, (lookup, _)) in &pipelines {
+                assert!(lookup(Some(&render.lookup), MTLPipelineOption::FailOnBinaryArchiveMiss).is_ok(),
+                    "the live cache lost the pipeline {name} after replacing its snapshot");
+            }
             held(&finished, 6, "after a later pipeline");
             for _ in 0..3 {
                 assert!(data(&render, "at the end") == finished, "an unchanged cache serialized differently");
@@ -2797,8 +3197,8 @@ mod binary_archive_tests {
 
             let rejected = unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: Some(b"not a metal archive") }) };
             match rejected {
-                Err(crate::PipelineCacheError::Rejected(reason)) => assert!(reason.contains("binary archive"), "{reason}"),
-                other => panic!("corrupt archive data must be a named rejection, got {other:?}"),
+                Err(crate::PipelineCacheError::Unavailable(reason)) => assert!(reason.contains("binary archive"), "{reason}"),
+                other => panic!("invalid archive framing must fail before driver admission, got {other:?}"),
             }
             // The OS build and GPU name key the archive; the key is stable within a process.
             assert_eq!(device.pipeline_cache_validation_key(), device.pipeline_cache_validation_key());
@@ -2851,7 +3251,7 @@ mod binary_archive_tests {
             assert!(warm.files.lock().is_empty());
             assert!(matches!(
                 unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: Some(&data) }) },
-                Err(crate::PipelineCacheError::Rejected(_))
+                Err(crate::PipelineCacheError::Unavailable(_))
             ));
         });
     }

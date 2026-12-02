@@ -1,23 +1,31 @@
 [
   {
     "source": "LICENSE",
-    "destination": "LICENSE"
+    "destination": "LICENSE",
+    "registry_runtime": true
   },
   {
     "source": "NOTICE",
-    "destination": "NOTICE"
+    "destination": "NOTICE",
+    "registry_runtime": true
   },
   {
     "source": "README.md",
     "destination": "README.md"
   },
   {
+    "source": "benchmarks/2d-export.md",
+    "destination": "benchmarks/2d-export.md"
+  },
+  {
     "source": "dist/licenses",
-    "destination": "licenses"
+    "destination": "licenses",
+    "registry_runtime": true
   },
   {
     "source": "libraries/blender/filmic.exr",
-    "destination": "libraries/blender/filmic.exr"
+    "destination": "libraries/blender/filmic.exr",
+    "registry_runtime": true
   },
   {
     "source": "packages/ts/dist",

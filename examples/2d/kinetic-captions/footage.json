@@ -1,0 +1,170 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 960, 540]},
+  "render": {"resolution": [960, 540], "fps": 24, "duration": 4, "background": "#171e40"},
+  "nodes": [
+    {"name": "evening", "type": "path", "d": "M0 0h960v540h-960Z", "fill": "linear-gradient(to bottom, #171e40, #653f68 61%, #ed7667)"},
+    {"name": "sun", "type": "path", "d": "M607 153a74 74 0 1 0 148 0a74 74 0 1 0 -148 0Z", "fill": "#ffd280"},
+    {
+      "name": "ridge-far",
+      "type": "path",
+      "d": "M0 254L110 175L196 209L342 120L493 216L603 183L745 255L866 171L960 220V413H0Z",
+      "fill": "#4b4267"
+    },
+    {
+      "name": "ridge-near",
+      "type": "path",
+      "d": "M0 261L157 225L262 270L429 202L509 236L596 215L723 273L862 226L960 251V421H0Z",
+      "fill": "#343754"
+    },
+    {
+      "name": "city",
+      "type": "path",
+      "d": "M0 292h45v-48h32v26h19v-19h41v43h18v-13h65v-57h36v21h26v44h51v-18h29v18h56v-31h34v15h47v-25h52v31h55v-53h57v39h55v-37h28v41h42v-19h53v22h37v-49h51v37h41v108H0Z",
+      "fill": "#252b45"
+    },
+    {"name": "rail-bed", "type": "path", "d": "M0 402h960v138h-960Z", "fill": "#131d32"},
+    {
+      "name": "train",
+      "type": "node",
+      "children": [
+        {
+          "name": "train-shadow",
+          "type": "path",
+          "d": "M6 146h1226q12 0 12 12v3q0 12 -12 12h-1226q-12 0 -12 -12v-3q0 -12 12 -12Z",
+          "fill": "#111729"
+        },
+        {
+          "name": "front",
+          "type": "node",
+          "children": [
+            {
+              "name": "front-body",
+              "type": "path",
+              "d": "M15 0h264q15 0 15 15v134q0 15 -15 15h-264q-15 0 -15 -15v-134q0 -15 15 -15Z",
+              "fill": "linear-gradient(to bottom, #e9cec0, #b77971)"
+            },
+            {"name": "front-band", "type": "path", "d": "M0 99h294v14h-294Z", "fill": "#d14143"},
+            {
+              "name": "front-glazing",
+              "type": "path",
+              "d": "M22 26h251q8 0 8 8v51q0 8 -8 8h-251q-8 0 -8 -8v-51q0 -8 8 -8Z",
+              "fill": "linear-gradient(145deg, #16354c, #42637b)"
+            },
+            {"name": "front-window-dividers", "type": "path", "d": "M76 26h5v67h-5ZM146 26h5v67h-5ZM215 26h5v67h-5Z", "fill": "#24384b"},
+            {"name": "front-roof-light", "type": "path", "d": "M28 13H278V17H28Z", "fill": "#ffe3c8"},
+            {"name": "front-door-lines", "type": "path", "d": "M147 96h2v59h-2Z", "fill": "#a76868"}
+          ],
+          "translation": [0, 0, 0]
+        },
+        {
+          "name": "middle",
+          "type": "node",
+          "children": [
+            {
+              "name": "middle-body",
+              "type": "path",
+              "d": "M15 0h264q15 0 15 15v134q0 15 -15 15h-264q-15 0 -15 -15v-134q0 -15 15 -15Z",
+              "fill": "linear-gradient(to bottom, #e9cec0, #b77971)"
+            },
+            {"name": "middle-band", "type": "path", "d": "M0 99h294v14h-294Z", "fill": "#d14143"},
+            {
+              "name": "middle-glazing",
+              "type": "path",
+              "d": "M22 26h251q8 0 8 8v51q0 8 -8 8h-251q-8 0 -8 -8v-51q0 -8 8 -8Z",
+              "fill": "linear-gradient(145deg, #16354c, #42637b)"
+            },
+            {"name": "middle-window-dividers", "type": "path", "d": "M76 26h5v67h-5ZM146 26h5v67h-5ZM215 26h5v67h-5Z", "fill": "#24384b"},
+            {"name": "middle-roof-light", "type": "path", "d": "M28 13H278V17H28Z", "fill": "#ffe3c8"},
+            {"name": "middle-door-lines", "type": "path", "d": "M147 96h2v59h-2Z", "fill": "#a76868"}
+          ],
+          "translation": [306, 0, 0]
+        },
+        {
+          "name": "rear",
+          "type": "node",
+          "children": [
+            {
+              "name": "rear-body",
+              "type": "path",
+              "d": "M15 0h264q15 0 15 15v134q0 15 -15 15h-264q-15 0 -15 -15v-134q0 -15 15 -15Z",
+              "fill": "linear-gradient(to bottom, #e9cec0, #b77971)"
+            },
+            {"name": "rear-band", "type": "path", "d": "M0 99h294v14h-294Z", "fill": "#d14143"},
+            {
+              "name": "rear-glazing",
+              "type": "path",
+              "d": "M22 26h251q8 0 8 8v51q0 8 -8 8h-251q-8 0 -8 -8v-51q0 -8 8 -8Z",
+              "fill": "linear-gradient(145deg, #16354c, #42637b)"
+            },
+            {"name": "rear-window-dividers", "type": "path", "d": "M76 26h5v67h-5ZM146 26h5v67h-5ZM215 26h5v67h-5Z", "fill": "#24384b"},
+            {"name": "rear-roof-light", "type": "path", "d": "M28 13H278V17H28Z", "fill": "#ffe3c8"},
+            {"name": "rear-door-lines", "type": "path", "d": "M147 96h2v59h-2Z", "fill": "#a76868"}
+          ],
+          "translation": [612, 0, 0]
+        },
+        {
+          "name": "tail",
+          "type": "node",
+          "children": [
+            {
+              "name": "tail-body",
+              "type": "path",
+              "d": "M15 0h264q15 0 15 15v134q0 15 -15 15h-264q-15 0 -15 -15v-134q0 -15 15 -15Z",
+              "fill": "linear-gradient(to bottom, #e9cec0, #b77971)"
+            },
+            {"name": "tail-band", "type": "path", "d": "M0 99h294v14h-294Z", "fill": "#d14143"},
+            {
+              "name": "tail-glazing",
+              "type": "path",
+              "d": "M22 26h251q8 0 8 8v51q0 8 -8 8h-251q-8 0 -8 -8v-51q0 -8 8 -8Z",
+              "fill": "linear-gradient(145deg, #16354c, #42637b)"
+            },
+            {"name": "tail-window-dividers", "type": "path", "d": "M76 26h5v67h-5ZM146 26h5v67h-5ZM215 26h5v67h-5Z", "fill": "#24384b"},
+            {"name": "tail-roof-light", "type": "path", "d": "M28 13H278V17H28Z", "fill": "#ffe3c8"},
+            {"name": "tail-door-lines", "type": "path", "d": "M147 96h2v59h-2Z", "fill": "#a76868"}
+          ],
+          "translation": [918, 0, 0]
+        }
+      ],
+      "translation": [965, 273, 0]
+    },
+    {"name": "platform", "type": "path", "d": "M0 426h960v114h-960Z", "fill": "linear-gradient(to bottom, #2d3653, #171e34)"},
+    {"name": "platform-edge", "type": "path", "d": "M0 426h960v7h-960Z", "fill": "#ffc06b"},
+    {
+      "name": "platform-markings",
+      "type": "path",
+      "d": "M0 448H960",
+      "fill": "none",
+      "stroke": "#7d6559",
+      "stroke-width": 2,
+      "stroke-dasharray": [16, 8]
+    },
+    {"name": "left-post", "type": "path", "d": "M104 0h10v433h-10Z", "fill": "#181c30"},
+    {"name": "right-post", "type": "path", "d": "M846 0h10v433h-10Z", "fill": "#181c30"},
+    {"name": "station-roof", "type": "path", "d": "M0 0H960V21H900L839 42H118L57 21H0Z", "fill": "#15192d"},
+    {
+      "name": "sign",
+      "type": "path",
+      "d": "M130 73h159q4 0 4 4v30q0 4 -4 4h-159q-4 0 -4 -4v-30q0 -4 4 -4Z",
+      "fill": "#20273d",
+      "stroke": "#6b7190",
+      "stroke-width": 1
+    },
+    {
+      "name": "station",
+      "type": "text",
+      "content": "PLATFORM 04",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [141, 83, 0],
+      "fill": "#ffd58b",
+      "font-size": 17,
+      "letter-spacing": 2
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [{"path": ["nodes", "train", "translation"], "keys": [[0, [965, 273, 0]], [3.75, [-205, 273, 0]]], "interpolation": "CUBICSPLINE"}]
+    }
+  ]
+}

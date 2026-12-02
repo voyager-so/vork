@@ -1,6 +1,5 @@
 import vork_visibility;
 import hit_geometry;
-// One emitter-sampled visibility query, shared by surface and volume lighting.
 import vork_constants;
 import vork_prelude;
 import vork_sampling;
@@ -18,22 +17,10 @@ internal extern float3 shadow_ray_fields(RaytracingAccelerationStructure scene,R
 internal extern float3 shadow_ray_contained(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,bool all_casters,uint groups,uint sample_index);
 internal extern float3 shadow_ray_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 world_to_object,RayDesc ray,float distance,uint sample_index,uint sample_count);
 #endif
-// The view retains separate map-ray and camera offsets in one immutable table.
-public float2 ray_emitter_sample(StructuredBuffer<uint> sequence,uint parameters,uint2 pixel,uint light_index,uint sample_index,uint sample_count) {
-    if (sample_count<=1u) {return float2(.5);}
-    let seed=screen_ray_hash(pixel,0u,REG_SAMPLING_STREAM_SHADOW+light_index*REG_PIXEL_HASH_STREAM_STEP);
-    return sample_2d_precomputed(seed,sample_index,sample_count,sequence[parameters+2u+(seed>>16u)%sample_count],sequence[parameters+1u]);
-}
 import vork_ray_visibility;
-public float3 shared_ray_transmission(RaytracingAccelerationStructure scene,RayGeometry geometry,Frame f,LightValues light,uint light_index,uint flags,uint groups,float3 world,float3 normal,uint sample_index,float3 position_error,float2 u,bool fibre=false) {
-    if ((flags&REG_LIGHT_RAY_SHADOWED)==0u) {return 1.;}
-    let connection=emitter_sample_li<Unspecialized>(light,light_index,world,u,sample_index);
-    let receiver=Receiver(world,normal,position_error,0u,sample_index,uint(f.temporal.y)*max(f.sampling.w,1u),1u);
-    let policy=ConnectionPolicy(groups,(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u,REG_RAY_SHADOW,(flags&REG_LIGHT_RAY_OPAQUE)!=0u);
-    return ray_connection_transmittance(scene,geometry,receiver,connection,policy,fibre);
-}
 // Triangle representation consumes the connection without resampling its source.
-public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene,RayGeometry geometry,Receiver receiver,LightConnection connection,ConnectionPolicy policy,bool fibre=false) {
+public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene,RayGeometry geometry,Receiver receiver,LightConnection connection,ConnectionPolicy policy,out float blocker,bool fibre=false) {
+    blocker=-1.;
     let world=receiver.world;let normal=receiver.normal;let position_error=receiver.position_error;
     let direction=connection.direction;let distance=connection.distance;let sample_index=receiver.sample_index;
     let origin=ray_origin(world,normal,direction,position_error);
@@ -54,7 +41,10 @@ public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene
     fields=shadow_ray_fields(scene,geometry,ray,policy.groups,all_casters,sample_index);
 #endif
     if(!any(fields>float3(0.))) return float3(0.);
-    if (policy.proven_opaque) {return fields*select(opaque_shadow_hit(scene,origin,direction,ray.TMax,REG_RAY_SHADOW),0.,1.);}
+    if (policy.proven_opaque) {
+        blocker=opaque_shadow_distance(scene,origin,direction,ray.TMax,REG_RAY_SHADOW);
+        return fields*select(blocker>=0.,0.,1.);
+    }
     var result=ConnectionVisibility(fields,0u);
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(scene,ray_flags,policy.ray_mask,ray);
@@ -66,6 +56,10 @@ public float3 ray_connection_transmittance(RaytracingAccelerationStructure scene
 #else
         let transmission=float3(1.-ray_candidate_opacity(geometry.words,hit,shadow_ray_material(hit.instance_custom_data)));
 #endif
+        if(any(transmission<float3(1.))) {
+            let t=query.CandidateTriangleRayT();
+            blocker=blocker<0. ? t : min(blocker,t);
+        }
         result.transmittance*=transmission;
         if (!any(result.transmittance>float3(0.))) {return float3(0.);}
     }

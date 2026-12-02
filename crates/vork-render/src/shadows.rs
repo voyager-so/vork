@@ -1,11 +1,9 @@
-//! Shared ray sampling and retained lighting bindings.
+//! Retained raster lighting bindings.
 use crate::*;
 #[derive(Clone)]
 pub(crate) struct Persistent {
     _fibre: Option<std::sync::Arc<crate::fibre_transport::Storage>>,
     _probes: Option<std::sync::Arc<crate::probes::Storage>>,
-    pub(crate) sequence: wgpu::Buffer,
-    sequence_offsets: std::collections::BTreeMap<usize,u32>,
     pub(crate) changes: std::sync::Arc<std::sync::Mutex<values::LightingTracker>>,
 }
 impl Persistent {
@@ -15,39 +13,18 @@ impl Persistent {
         replacement.changes.lock().unwrap().invalidate_probes();
         replacement
     }
-    pub(crate) fn bytes(&self) -> u64 {self.sequence.size()}
-    pub(crate) fn new(s:&InstalledScene,r:&Renderer)->Result<Self> {
-        let mut counts = std::collections::BTreeSet::from([1usize]);
-        for render in std::iter::once(s.render.clone()).chain(
-            s.scene.images.values().filter_map(|i| i.resolved_render(&s.render))
-        ) {
-
-            counts.insert(render.settings.samples as usize); // One emitter ray per camera sample.
-
-            let (steps, spatial) = crate::plan::sampling_counts(&render, true);
-            let rounded = steps as usize * spatial as usize;
-            counts.insert(rounded);
-
+    pub(crate) fn new(s: &InstalledScene) -> Result<Self> {
+        let mut changes = values::LightingTracker::default();
+        if s.environment.animated() {
+            changes.changed(values::LightingKey::EnvironmentInputs, &s.environment.sample_key(0., 0.)?);
         }
-        // Finite-exposure sampling rows remain immutable across frame slots.
-        let mut words = Vec::new();
-        let mut sequence_offsets = std::collections::BTreeMap::new();
-        for count in counts {
-            sequence_offsets.insert(count, words.len() as u32);
-            words.extend(crate::sampling::sequence_parameters(count));
-        }
-
-        ensure!(words.len() as u64*4<=r.device.limits().max_storage_buffer_binding_size.min(r.device.limits().max_buffer_size),crate::gpu_memory::device_limit("shadow sampling rows", format_args!("{} bytes",words.len() as u64*4), format_args!("{} bytes",r.device.limits().max_storage_buffer_binding_size.min(r.device.limits().max_buffer_size)), "reduce shadow light count"));
-        let sequence=init(&r.device,"shadow sampling rows",bytemuck::cast_slice(&words),wgpu::BufferUsages::STORAGE);
-        let mut changes=values::LightingTracker::default();
-        if s.environment.animated() {changes.changed(values::LightingKey::EnvironmentInputs,&s.environment.sample_key(0.,0.)?);}
-        Ok(Self {_fibre:s.fibre.as_ref().map(|p|p.storage()),_probes:s.probes.as_ref().map(|p|p.storage()),sequence,sequence_offsets,changes:std::sync::Arc::new(std::sync::Mutex::new(changes))})
+        Ok(Self {
+            _fibre: s.fibre.as_ref().map(|p| p.storage()),
+            _probes: s.probes.as_ref().map(|p| p.storage()),
+            changes: std::sync::Arc::new(std::sync::Mutex::new(changes)),
+        })
     }
-    /// Camera-budget parameters live above the independent transport flag bits.
-    pub(crate) fn ray_sequence_word(&self, exposure: usize) -> u32 {
-        self.sequence_offsets[&exposure]<<vork_slang::registry::INTEGRATOR_RAY_SEQUENCE_SHIFT
-    }
-    /// Shared sampling and retained lighting bind alongside this slot's TLAS.
+    /// Retained lighting binds alongside this slot's TLAS.
     pub(crate) fn bind(
         &self,
         s: &InstalledScene,
@@ -55,8 +32,10 @@ impl Persistent {
         rays: Option<&crate::rt::FrameRays>,
     ) -> wgpu::BindGroup {
         let hit_buffers = rays.map(|r| r.hit_bindings()).unwrap_or_default();
-        let mut entries=vec![entry(0,self.sequence.as_entire_binding())];
         let empty=s.transients.buffer(d,"empty camera resource record",512,wgpu::BufferUsages::STORAGE);
+        // Vulkan passthrough uses dense descriptor numbers. Reserve binding 0
+        // with the existing empty record so the retained lighting ABI stays fixed.
+        let mut entries = vec![entry(0, empty.as_entire_binding())];
         if s.pipelines.ray_shadows {
             let rays=rays.expect("camera ray transport has frame acceleration structures");
             let installed=s.rays.as_ref().expect("camera ray transport is installed");
@@ -98,8 +77,3 @@ impl Persistent {
 
 #[cfg(all(test, vork_private_tests))]
 include!("shadows_tests_private.rs");
-
-/// Immutable finite-exposure sampling rows.
-pub(crate) fn sequence_entry() -> wgpu::BindGroupLayoutEntry {
-    pipelines::buffer_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage {read_only:true})
-}

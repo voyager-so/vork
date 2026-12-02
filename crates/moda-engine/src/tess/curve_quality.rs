@@ -6,19 +6,13 @@ use std::cell::Cell;
 /// canvas units — i.e. a fifth of a device pixel at every band.
 
 pub const OUTLINE_TOLERANCE_PX: f64 = 0.2;
-/// Zoom bands: `round(log2(px per unit))`, clamped. Below 1/16 the outline
-/// stops getting coarser (tolerance ≤ 3.2 units); above 512 it stops getting
-/// finer (≤ 0.0004 units). 512 device px per unit is the editor's top zoom,
-/// 25600%, on a 2× display, so curves stay within a fifth of a device pixel
-/// across the whole zoom range.
-
+/// Keep at least the 1/16× geometry for a zoomed-out view.
 pub const MIN_BAND: i32 = -4;
-pub const MAX_BAND: i32 = 9;
 /// True when any node strokes or fills curves (ellipses, curved or rounded
 /// paths, rounded shapes, connectors, curved or rounded line routes). Curve
 /// flattening follows the zoom band
 /// (`tessellator::flatness_tolerance`), so such scenes key camera plans on the
-/// band too (quantised: one plan per band, `MIN_BAND..=MAX_BAND`);
+/// band too (quantised: one plan per band, `one power-of-two scale per band`);
 /// straight-only scenes stay zoom-invariant.
 
 pub fn scene_has_curves(scene: &moda_scene::Scene) -> bool {
@@ -110,12 +104,12 @@ pub fn band_for_scale(px_per_unit: f64) -> i32 {
     if !(px_per_unit.is_finite() && px_per_unit > 0.0) {
         return 0;
     }
-    (px_per_unit.log2().round() as i32).clamp(MIN_BAND, MAX_BAND)
+    (px_per_unit.log2().ceil() as i32).max(MIN_BAND)
 }
 /// Fit / flattening tolerance (canvas units) at `band`.
 
 pub fn tolerance_for_band(band: i32) -> f64 {
-    OUTLINE_TOLERANCE_PX / 2f64.powi(band.clamp(MIN_BAND, MAX_BAND))
+    OUTLINE_TOLERANCE_PX * 2f64.powi(-band.max(MIN_BAND))
 }
 thread_local! {
     /// Camera frames: device px per canvas unit (zoom × dpr), set for the
@@ -173,12 +167,6 @@ pub fn view_band() -> i32 {
         .unwrap_or(1.0);
     band_for_scale(s)
 }
-/// Highest band a node's own scale takes it to: 2^16 device px per node-local
-/// unit. Outline fitting stays capped at [`MAX_BAND`] ([`tolerance_for_band`]
-/// clamps); curve flattening and round caps / joins follow the band up to
-/// here.
-
-pub const MAX_NODE_BAND: i32 = 16;
 thread_local! {
     /// The largest scale of the node being tessellated: its canvas affine's
     /// linear part (its own scale × its parents', animated values included),
@@ -219,8 +207,7 @@ pub fn affine_max_scale(affine: &moda_scene::types::Affine) -> f64 {
 }
 /// The band a node draws its curves at: the view's band raised by the node's
 /// own scale (`node_scale` canvas units per node-local unit) in the same
-/// power-of-two steps, `round(view_band + log2(node_scale))`, up to
-/// [`MAX_NODE_BAND`]. A small shape scaled up flattens for its on-screen
+/// power-of-two steps, `ceil(view_band + log2(node_scale))`. A small shape scaled up flattens for its on-screen
 /// size (within a device pixel), and a scale change within the same octave
 /// keeps its band and so its cached tessellation. A scale below 1 never lowers
 /// the view's band.
@@ -229,9 +216,26 @@ pub fn node_band(view_band: i32, node_scale: f64) -> i32 {
     if !(node_scale.is_finite() && node_scale > 1.0) {
         return view_band;
     }
-    let band = (f64::from(view_band) + node_scale.log2()).round();
-    (band as i32).clamp(view_band, MAX_NODE_BAND.max(view_band))
+    view_band.saturating_add(node_scale.log2().ceil() as i32)
 }
+/// Placement recipes can be checked outside the page or camera build scope.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct PathBands {
+    view: i32,
+    node: i32,
+}
+
+impl PathBands {
+    pub(crate) fn record(affine: &moda_scene::types::Affine) -> Self {
+        let view = view_band();
+        Self { view, node: node_band(view, affine_max_scale(affine)) }
+    }
+
+    pub(crate) fn matches(self, affine: &moda_scene::types::Affine) -> bool {
+        self.node == node_band(self.view, affine_max_scale(affine))
+    }
+}
+
 /// The camera band folded into plan keys (`None` outside a camera build or
 /// for a scene without outlines).
 

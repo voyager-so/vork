@@ -86,6 +86,11 @@ import vork_constants;
         reverse+=16777216.;
         values[27]=float4(sigma,bound,reverse,medium_majorant_add(0.,0.));
         values[28]=float4(medium_sample_majorant(float3(asfloat(1u)),float3(0.)),medium_phase(.999,1.),medium_phase(-.999,-1.),medium_phase(1.,1.));
+        let extreme=2e38;
+        let flight=medium_free_flight(float3(extreme),2.,float2(.5,.2));
+        values[29]=float4(medium_channel_mean(float3(extreme*.8))/extreme,
+            medium_channel_mean(float3(REG_FP32_MAX))/REG_FP32_MAX,
+            flight.weight.x*extreme, float(flight.event));
     }
     float gs[9]={-1.,-.999,-.6,-.000001,0.,.000001,.6,.999,1.};
     let g=gs[id.x];let sigma=id.x%3u==0u ? float3(0.) : id.x%3u==1u ? float3(.2,.8,1.3) : float3(0.,.7,1.2);
@@ -103,7 +108,7 @@ import vork_constants;
     values[id.x*3u+1u]=float4(collisions/24576.,0.);
     values[id.x*3u+2u]=float4(mean/8192.,second/8192.,norm/8192.,medium_phase_sample(g,.5).delta ? 1. : 0.);
 }"#;
-    let bytes=29*16;
+    let bytes=30*16;
     let output=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("path medium measures"),size:bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
     let readback=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:None,size:bytes,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
     let entries=[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})];
@@ -123,6 +128,10 @@ import vork_constants;
     let g=f64::from(0.999_f32);let peak=(1.+g)/(4.*std::f64::consts::PI*(1.-g).powi(2));
     for c in [1,2] {assert!((f64::from(values[28][c])/peak-1.).abs()<1e-5,"HG peak {:?} != {peak}",values[28]);}
     assert_eq!(values[28][3],0.); // Delta has no finite solid-angle density.
+    assert!((values[29][0]-0.8).abs()<1e-6,"extreme density: {:?}",values[29]);
+    assert_eq!(values[29][1],1.,"maximum finite density");
+    assert!((values[29][2]-1.).abs()<1e-5,"extreme flight weight: {:?}",values[29]);
+    assert_eq!(values[29][3],1.,"extreme flight must collide");
     for (i,g) in [-1_f32,-0.999,-0.6,-0.000001,0.,0.000001,0.6,0.999,1.].into_iter().enumerate() {
         let sigma=match i%3 {0=>[0_f32;3],1=>[0.2,0.8,1.3],_=>[0.,0.7,1.2]};
         for c in 0..3 {
@@ -371,10 +380,6 @@ fn decision_d_convex_slabs_match_beer_and_emission() -> Result<()> {
             let mut frame=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
             let collected=frame.collect(&r);
-            if work_limit==Some(0) {
-                expect_medium_work_refusal(collected)?;
-                continue;
-            }
             let output=collected?.linear_rgba.context("missing float output")?;
             if let Some(control)=&control {crate::test_linear::assert_linear_eq(control,&output);}
             else {control=Some(output);}
@@ -427,7 +432,7 @@ fn decision_d_packet_refusals() -> Result<()> {
         let mut frame=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
         frame.submit_outputs(&installed,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
         let collected=frame.collect(&r);
-        if let Some(expected)=expected_error {
+        if let Some(expected)=expected_error.filter(|_| limit != 0) {
             let error=collected.err().context("refused medium frame published an image")?;
             ensure!(format!("{error:#}").contains(expected),"{error:#}");
             let retry=frame.submit_outputs(&installed,&r,0.,ReadbackOutputs::default()).unwrap_err();
@@ -641,9 +646,6 @@ fn decision_d_height_world_beer_closure() -> Result<()> {
             let mut frame=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
             let collected=frame.collect(&r);
-            if work_limit==Some(0) {
-                expect_medium_work_refusal(collected)?;continue;
-            }
             let pixels=collected?.linear_rgba.context("missing height float output")?;
             if let Some(control)=&control {crate::test_linear::assert_linear_eq(control,&pixels);}
             for pixel in &pixels {for (c,sigma) in [0_f64,0.5,1.].into_iter().enumerate() {
@@ -656,15 +658,9 @@ fn decision_d_height_world_beer_closure() -> Result<()> {
     Ok(())
 }
 
-/// Rejected alpha candidates must spend the same invocation budget as accepted
-/// geometry; transparent cutouts cannot bypass the safety bound.
-#[test]
-#[ignore = "requires real GPU and pinned Slang"]
-fn fog_alpha_candidates_use_actual_work_reserve() -> Result<()> {
-    let mut r = crate::test_renderer()?;
-    r.test_gpu_segment_times=Some(Default::default());
+fn fog_cutout_stack(candidate_count: usize) -> Result<vork_scene::v2::Scene> {
     let mut positions=Vec::new();
-    for i in 0..4096 {
+    for i in 0..candidate_count {
         let z=-(i as f32)*0.001;
         positions.extend([[-10.,-10.,z],[10.,-10.,z],[0.,10.,z]]);
     }
@@ -675,23 +671,68 @@ fn fog_alpha_candidates_use_actual_work_reserve() -> Result<()> {
         "geometry":{"cutouts":{"attributes":{"POSITION":"positions"}}},
         "programs":{"constant-fog":{"source":include_str!("../tests/fixtures/fog-constant.slang")}},
         "materials":{
-            "fog":{"program":"constant-fog","inputs":{"absorption":[0.01,0.01,0.01],"scattering":[0,0,0]}},
+            "fog":{"program":"constant-fog","inputs":{"absorption":[0.01,0.01,0.01],"scattering":[0,0,0],"emission":[0.005,0.0025,0.01]}},
             "cutout":{"inputs":{"geometry_opacity":0.1,"alpha_cutoff":0.5}}
         },
-        "nodes":[{"type":"camera","translation":[0,0,2]},
+        "nodes":[{"type":"camera","translation":[0,0,2],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.1}}},
             {"type":"light","shape":"environment","medium":"fog"},
             {"type":"mesh","geometry":"cutouts","materials":["cutout"]}]
     });
-    let scene:vork_scene::v2::Scene=vork_scene::v2::from_test_value(value)?;
+    Ok(vork_scene::v2::from_test_value(value)?)
+}
+
+#[test]
+#[ignore = "requires real GPU and pinned Slang"]
+fn fog_finite_stack_completes_past_production_budget() -> Result<()> {
+    let r = crate::test_renderer()?;
+    // The first ray alone exhausted the former production allowance.
+    let scene = fog_cutout_stack(65537)?;
+    let installed = r.install_with_options(scene, Path::new("."), InstallOptions {
+        test_participating_media: false, ..Default::default()
+    })?;
+    let mut frame = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
+    frame.submit_outputs(&installed, &r, 0., ReadbackOutputs {
+        float: FloatOutputs { color: true, ..Default::default() }, ..Default::default()
+    })?;
+    let result = frame.collect(&r)?;
+    ensure!(result.timing.terminated_medium_paths == 0, "finite ray terminated");
+    let pixels = result.linear_rgba.context("missing float output")?;
+    ensure!(pixels.len() == 1, "expected one pixel");
+    // Rejected surfaces contribute nothing. An infinite homogeneous absorbing
+    // medium integrates to emission / absorption independently in each channel.
+    for (channel, expected) in [0.5, 0.25, 1.].into_iter().enumerate() {
+        ensure!((pixels[0][channel] - expected).abs() < 1e-5, "unexpected fog radiance {:?}", pixels[0]);
+    }
+    Ok(())
+}
+
+/// Rejected alpha candidates must spend the same invocation budget as accepted
+/// geometry; transparent cutouts cannot bypass the safety bound.
+#[test]
+#[ignore = "requires real GPU and pinned Slang"]
+fn fog_alpha_candidates_use_actual_work_reserve() -> Result<()> {
+    let mut r = crate::test_renderer()?;
+    r.test_gpu_segment_times=Some(Default::default());
+    let scene = fog_cutout_stack(4096)?;
     for limit in [96,97,131072] {
         let installed=r.install_with_options(scene.clone(),Path::new("."),InstallOptions {
             test_convex_media:true,test_convex_work_limit:Some(limit),..Default::default()
         })?;
         let mut frame=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
-        frame.submit_outputs(&installed,&r,0.,ReadbackOutputs::default())?;
+        frame.submit_outputs(&installed,&r,0.,ReadbackOutputs {
+            float: FloatOutputs {color:true,..Default::default()}, ..Default::default()
+        })?;
         let collected=frame.collect(&r);
-        if limit<131072 {expect_medium_work_refusal(collected)?;}
-        else {ensure!(collected?.timing.terminated_medium_paths==0,"finite cutout stack exhausted the reserve");}
+        {
+            let output=collected?;
+            ensure!(output.timing.terminated_medium_paths==0,"finite cutout stack exhausted the reserve");
+            let pixels=output.linear_rgba.context("missing cutout stack radiance")?;
+            ensure!(pixels.len()==1);
+            // The cutouts transmit. The infinite fog integrates to emission / absorption.
+            for (actual,expected) in pixels[0][..3].iter().zip([0.5,0.25,1.]) {
+                ensure!((actual-expected).abs()<1e-5,"unexpected cutout stack radiance {:?}",pixels[0]);
+            }
+        }
     }
     fog_admission_segment_witness(&r)?;
     Ok(())
@@ -699,12 +740,12 @@ fn fog_alpha_candidates_use_actual_work_reserve() -> Result<()> {
 
 #[test]
 #[ignore = "requires real GPU and pinned Slang"]
-fn fog_work_ceiling_refuses_queued_publications() -> Result<()> {
+fn fog_work_ceiling_follows_the_queued_transport() -> Result<()> {
     let r = crate::test_renderer()?;
     let value=serde_json::json!({"version":2,
         "render":{"resolution":[3,3],"settings":{"integrator":"path","samples":1,"denoiser":null}},
         "programs":{"fog":{"source":include_str!("../tests/fixtures/fog-constant.slang")}},
-        "materials":{"fog":{"program":"fog","inputs":{"absorption":[0.01,0.01,0.01],"scattering":[0,0,0]}}},
+        "materials":{"fog":{"program":"fog","inputs":{"absorption":[0.5,1,2],"scattering":[0,0,0],"emission":[1,0.5,0.25]}}},
         "nodes":[{"type":"camera"},{"type":"light","shape":"environment","energy":1,"medium":"fog"}]
     });
     let installed=r.install_with_options(vork_scene::v2::from_test_value(value)?,Path::new("."),InstallOptions {
@@ -712,18 +753,35 @@ fn fog_work_ceiling_refuses_queued_publications() -> Result<()> {
     })?;
     let mut first=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
     let mut successor=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
-    first.submit_outputs(&installed,&r,0.,ReadbackOutputs::ALL)?;
-    successor.submit_outputs(&installed,&r,1.,ReadbackOutputs::ALL)?;
-    expect_medium_work_refusal(successor.collect(&r))?;
-    expect_medium_work_refusal(first.collect(&r))?;
-    let error=successor.submit_outputs(&installed,&r,2.,ReadbackOutputs::ALL).unwrap_err();
-    ensure!(format!("{error:#}").contains("reinstall"),"{error:#}");
-    Ok(())
-}
-
-fn expect_medium_work_refusal(result:Result<FrameOutput>) -> Result<()> {
-    let error=result.err().context("work ceiling published an image")?;
-    ensure!(format!("{error:#}").contains("fog path exceeded the work limit; simplify the scene or render fog separately; frame refused"),"{error:#}");
+    let outputs = ReadbackOutputs {
+        float: FloatOutputs { color: true, ..Default::default() },
+        ..ReadbackOutputs::ALL
+    };
+    first.submit_outputs(&installed,&r,0.,outputs)?;
+    successor.submit_outputs(&installed,&r,1.,outputs)?;
+    {
+        // The world light is fully absorbed at infinity. Integrating the
+        // homogeneous emission along the ray gives emission / absorption.
+        let expected = [2.0, 0.5, 0.125];
+        let abs_tolerance = 1e-4;
+        let check = |frame: FrameOutput| -> Result<()> {
+            ensure!(frame.timing.terminated_medium_paths == 0);
+            let pixels = frame.linear_rgba.context("missing queued float output")?;
+            ensure!(pixels.len() == 9);
+            for pixel in pixels {
+                ensure!(
+                    pixel[..3].iter().zip(expected).all(|(actual, expected)|
+                        (actual - expected).abs() <= abs_tolerance),
+                    "queued radiance {pixel:?}, expected {expected:?} within {abs_tolerance}"
+                );
+            }
+            Ok(())
+        };
+        check(successor.collect(&r)?)?;
+        check(first.collect(&r)?)?;
+        successor.submit_outputs(&installed,&r,2.,outputs)?;
+        check(successor.collect(&r)?)?;
+    }
     Ok(())
 }
 
@@ -1006,9 +1064,7 @@ fn height_carriers_preserve_uncapped_radiance() -> Result<()> {
             let mut frame=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
             frame.submit_outputs(&installed,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
             let collected=frame.collect(&r);
-            if limit==Some(256) {
-                expect_medium_work_refusal(collected)?;
-            } else {
+            {
                 let output=collected?;
                 let image=output.linear_rgba.context("missing linear radiance")?;
                 ensure!(output.timing.terminated_medium_paths==0,"ordinary fog reached watchdog");
@@ -1087,7 +1143,8 @@ fn fog_containing_glass_and_liquid_preserve_light() -> Result<()> {
             value["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh",
                 "geometry":{"std":"rounded_box","radius":0,"size":[size,size,size]},"materials":[if n==0 {"liquid"} else {"glass"}]}));
         }
-        for profile in ["std/draft","std/final","std/path"] {
+        // Fog needs path transport; raster profiles refuse it.
+        for profile in ["std/path"] {
             let mut scene=crate::test_scene(value.clone(),Path::new("."))?;
             scene.render.settings=vork_scene::v2::Profile::load(profile)?.resolve(serde_json::json!({"samples":1,"denoise":false}).as_object().unwrap())?;
             let installed=r.install(scene,Path::new("."))?;

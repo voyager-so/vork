@@ -1,7 +1,30 @@
 // Nearest-surface selection shared by native output/control consumers.
 import vork_constants;
+import vork_prelude;
 import vork_visibility;
+import emitter_geometry;
 public struct RasterControls { public float4 depth; public uint4 ids; public float4 normals; public float4 ambient; public float4 motion; };
+
+public void resolve_emitter_controls(inout RasterControls controls,uint2 pixel,uint2 size,Frame f,
+    StructuredBuffer<Light> lights,StructuredBuffer<uint> words) {
+    if(f.shadow_links.w==0u) return;
+    let ndc=(float2(pixel)+.5)/float2(size)*float2(2.,-2.)+float2(-1.,1.);
+    float3 origin,direction;
+    camera_ray_line(ndc,f,origin,direction);
+    uint source;
+    let hit=camera_local_emitter(f,lights,words,origin,direction,
+        camera_clip_distance(f,origin,direction,f.params.x),camera_clip_distance(f,origin,direction,f.params.y),source);
+    if(source==~0u) return;
+    let clip=camera_world_clip(origin+hit.distance*direction,f);
+    let depth=clip.z/clip.w;
+    if(depth<controls.depth.x) {
+        // The transport depth still refers to the rasterized mesh sample.
+        controls.depth.x=depth;
+        controls.ids=0u;
+        controls.normals=0.;
+        controls.motion=0.;
+    }
+}
 // Slang emits the Load coordinate of a multisampled texture as int2 on Metal, whose
 // texture2d_ms::read takes uint2. Metal calls the member with the cast.
 #ifdef VORK_METAL

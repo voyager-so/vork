@@ -362,8 +362,12 @@ version = "0.3.2"
 features = [
     "std",
     "block2",
+    "objc2-core-foundation",
     "MTLAllocation",
     "MTLBinaryArchive",
+    "MTLFunctionDescriptor",
+    "MTLFunctionHandle",
+    "MTLVisibleFunctionTable",
     "MTLBlitCommandEncoder",
     "MTLBlitPass",
     "MTLBuffer",

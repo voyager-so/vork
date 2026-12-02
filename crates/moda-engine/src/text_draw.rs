@@ -22,7 +22,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use moda_scene::types::RawNode;
 use moda_scene::Scene;
-use moda_text::ops::{parse_gradient_stops, GradientSpec, TextNodeSpec};
+use moda_text::ops::{GradientSpec, TextNodeSpec};
 use moda_text::TextHost;
 use moda_scene::value::Value;
 
@@ -367,13 +367,13 @@ pub(crate) fn layout_is_local(scene: &Scene, node: &RawNode) -> bool {
     }
 }
 
-/// Bounds supplied by the host's actual drawing, for captures of externally laid-out text.
-pub fn host_text_bounds(node: &RawNode) -> Result<Option<[f64; 4]>> {
+/// The host draw used to measure both the matte bounds and its paint inputs.
+pub(crate) fn host_text_batch(node: &RawNode) -> Result<Option<Arc<TextQuadBatch>>> {
     let Some(build) = TEXT_BUILDER.with(|b| b.borrow().clone()) else { return Ok(None) };
     let identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
     match build(node, identity, 0., [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY], 1.)? {
         TextBuildOutcome::Item(item) => match *item {
-            crate::seams::DrawItem::Text(batch) => Ok(batch.local_bounds()),
+            crate::seams::DrawItem::Text(batch) => Ok(Some(batch)),
             _ => Ok(None),
         },
         _ => Ok(None),
@@ -435,7 +435,7 @@ fn extract_fill(node: &RawNode) -> (Option<String>, Option<GradientSpec>) {
                 start: (l.start.x, l.start.y),
                 end: (l.end.x, l.end.y),
                 rotation: 0.0,
-                stops: text_paint_stops(&l.stops, l.options.repeat),
+                stops: text_paint_stops(&l.stops),
                 flags: l.options.shader_flags(),
             }),
         ),
@@ -453,7 +453,7 @@ fn extract_fill(node: &RawNode) -> (Option<String>, Option<GradientSpec>) {
                     start: (r.center.x, r.center.y),
                     end: (r.radius_x, r.radius_y),
                     rotation,
-                    stops: text_paint_stops(&r.stops, r.options.repeat),
+                    stops: text_paint_stops(&r.stops),
                     flags: r.options.shader_flags(),
                 }),
             )
@@ -464,11 +464,8 @@ fn extract_fill(node: &RawNode) -> (Option<String>, Option<GradientSpec>) {
     }
 }
 
-fn text_paint_stops(stops: &[moda_scene::paint::GradientStop], repeat: Option<bool>) -> Vec<(f64, [f64; 4])> {
-    if repeat != Some(true) {
-        return parse_gradient_stops(Some(&moda_scene::paint::stops_to_flat(stops).iter().map(Value::to_json).collect()));
-    }
-    crate::paint::gradient::parse_repeating_stops(stops, repeat)
+fn text_paint_stops(stops: &[moda_scene::paint::GradientStop]) -> Vec<(f64, [f64; 4])> {
+    crate::paint::gradient::parse_paint_stops(stops)
         .iter()
         .map(|stop| (stop.offset, [stop.color.r, stop.color.g, stop.color.b, stop.color.a]))
         .collect()
@@ -649,8 +646,7 @@ fn vector_or_degraded(
 /// M4d: build the Degraded-tier raster batch for a fallback-class node.
 /// Placement mirrors the Canvas2D display quad
 /// (`richtext/transforms.ts:77-117`): quad = texture logical size, alignment
-/// offsets against the node box, opacity × the raster's uniform-alpha
-/// `fill_alpha`.
+/// offsets against the node box, and node opacity applied once to the raster.
 ///
 /// In a camera build ([`enter_degraded_camera`]) the raster is sized to the
 /// screen and text under about a pixel is skipped (`Empty`). Elsewhere (an export
@@ -670,7 +666,7 @@ fn build_degraded_batch(
     #[cfg(test)]
     crate::test_fonts();
     let engine = moda_text::degraded::engine().map_err(|e| anyhow!("degraded engine: {e}"))?;
-    Ok(match moda_text_draw::build_degraded_batch(&engine, spec, model_matrix, z, page_clip, render_scale)? {
+    Ok(match moda_text_draw::build_degraded_batch(&engine, spec, model_matrix, z, page_clip, render_scale, None)? {
         moda_text_draw::TextBuildOutcome::Item(batch) => TextBuildOutcome::Item(Box::new(DrawItem::Text(batch))),
         moda_text_draw::TextBuildOutcome::Empty => TextBuildOutcome::Empty,
         moda_text_draw::TextBuildOutcome::Degraded { reason } => TextBuildOutcome::Degraded { reason },
@@ -1022,6 +1018,7 @@ pub fn node_to_text_spec_in(scene: &Scene, node: &RawNode) -> TextNodeSpec {
 pub fn node_to_text_spec(node: &RawNode) -> TextNodeSpec {
     let (fill_override, gradient) = extract_fill(node);
     TextNodeSpec {
+        program: None,
         node_id: node.id().to_string(),
         html: node.str("htmlContent").unwrap_or("").into(),
         width: node.f64("width"),

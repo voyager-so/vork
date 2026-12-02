@@ -13,7 +13,7 @@ struct FilterParams { float4 settings; float4 sh[4]; float4 distribution_size; }
 [[vk::binding(3, 0)]] StructuredBuffer<float2> environment_distribution : register(t1);
 
 float3 half_vector(float2 x,float r) {
-    let a=specular_alpha(r);let c=sqrt((1.-x.y)/(1.+(a*a-1.)*x.y));let s=sqrt(max(0.,1.-c*c));
+    let a=specular_alpha(r);let t=normalize(float2(a*sqrt(x.y),sqrt(1.-x.y)));let s=t.x;let c=t.y;
     return float3(s*cos(2.*REG_PI*x.x),s*sin(2.*REG_PI*x.x),c);
 }
 // Dense near the minimum-alpha grazing transition; lookup uses its inverse.
@@ -71,10 +71,7 @@ void filter_main(uint3 id : SV_DispatchThreadID) {
             else {environment_density=environment_proposal_pdf(environment_distribution,uint2(params.distribution_size.xy),d);}
             let cosine=max(dot(n,d),0.);
             if (cosine>0.) {
-                let nh=sqrt(max(0.,(1.+cosine)*.5));
-                let a=specular_alpha(params.settings.x);let a2=a*a;
-                let denominator=nh*nh*(a2-1.)+1.;
-                let kernel=a2/(4.*REG_PI*denominator*denominator);
+                let kernel=.25*distribution(n,normalize(n+d),specular_alpha(params.settings.x));
                 let proposal=kernel;
                 let density=.5*(proposal+environment_density);
                 let w=kernel/max(density,REG_POSITIVE_EPSILON);

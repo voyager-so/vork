@@ -384,7 +384,7 @@ pub(crate) fn resources(
             for (slot, &i) in jobs.iter().enumerate() {
                 let (_, offset) = ranges[i].unwrap();
                 let size = mesh.output_size();
-                if mesh.point_vertices!=0 {r.queue.write_buffer(current,offset,bytemuck::cast_slice(&mesh.point_template));}
+                if mesh.point_vertices!=0 {r.uploads.write_buffer(current,offset,bytemuck::cast_slice(&mesh.point_template));}
                 let gpu_bounds=(mesh.point_vertices!=0).then(||gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
                     label:Some("point displacement bounds"),size:32,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
                 frames[i] = Some(Frame {

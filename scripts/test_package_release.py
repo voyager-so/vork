@@ -2,28 +2,31 @@
 """Exercise release archive contents with local fixture toolchains; no downloads."""
 import gzip
 import hashlib
-import lzma
 import json
 import lzma
 from pathlib import Path
+import runpy
 import subprocess
 import shutil
 import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 import sys
 from blake3 import blake3
-from shader_bundle import export, package
+from shader_bundle import (NOTARISED_DIST, dist_native_inventory, export, notarised_inventory, package,
+                           package_pipeline_seeds, seal_dist_archive, write_pipeline_seeds)
 from shader_compiler import preparation_identity
+from release_inventory import registry_runtime
 from runtime_platform import check_runtime_platform, macos_manifest, verify_macos_manifest
 import struct
 
 from test_support import write_executable
 
 PAYLOAD = b"compiled shader fixture"
-def envelope(name):
-    return blake3(b'vork-cache-entry-v2\0' + name.encode() + b'\0' + PAYLOAD).digest() + PAYLOAD
+def envelope(name, payload=PAYLOAD):
+    return blake3(b'vork-cache-entry-v2\0' + name.encode() + b'\0' + payload).digest() + payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -226,11 +229,102 @@ class PackageReleaseTests(unittest.TestCase):
             command, *scenes = json.loads(binary.with_suffix('.args').read_text())
             self.assertEqual(command, 'prepare-release-shaders')
             self.assertIn(str(ROOT / 'crates/vork-scene/src/starter.json'), scenes)
-            if (ROOT / 'scenes').is_dir():
+            if (ROOT / 'scenes/release').is_dir():
                 self.assertTrue({ROOT / 'examples/orbit.json', ROOT / 'examples/jitter-aa.json'} # export-example-private: guarded by private scenes directory
                                 .issubset(map(Path, scenes)))
             for scene in scenes:
                 self.assertIn('nodes', json.loads(Path(scene).read_text()))
+
+    def test_operator_finalization_and_notary_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'vork'
+            binary.write_bytes(b'signed fixture')
+            payload = root / 'data'
+            payload.write_bytes(b'original resource')
+            archive = root / 'vork-test-darwin-arm64.tar.gz'
+            with tarfile.open(archive, 'w:gz') as tar:
+                for path in (binary, payload):
+                    tar.add(path, arcname=path.name)
+            original = archive.read_bytes()
+            (root / 'package-build.json').write_text(json.dumps({
+                'run_id': 'fixture', 'archive_sha256': hashlib.sha256(original).hexdigest()}))
+            cache = root / 'cache'
+            cache.mkdir()
+            blob = 'a' * 64 + '.pipeline-v3.entry'
+            ledger = 'a' * 64 + '.pipeline-keys-v3.entry'
+            portable = 'b' * 64 + '.slang-variant-v1.entry'
+            (cache / blob).write_bytes(envelope(blob))
+            (cache / ledger).write_bytes(envelope(ledger, (cache / blob).read_bytes()[:32] + bytes(32)))
+            (cache / portable).write_bytes(envelope(portable))
+            seed, = write_pipeline_seeds(binary, cache, root / 'seeds')
+            output = root / 'output'
+            output.mkdir()
+            seal_dist_archive(archive, seed.parent, output)
+            candidate = output / archive.name
+            with tarfile.open(candidate) as tar:
+                self.assertEqual(dist_native_inventory(tar)[1], {seed.name: hashlib.sha256(seed.read_bytes()).hexdigest()})
+            self.assertEqual(gzip.decompress(candidate.read_bytes()), lzma.decompress(candidate.with_suffix('.xz').read_bytes()))
+            self.assertEqual(archive.read_bytes(), original)
+            receipt = root / 'notary-result.json'
+            receipt.write_text(json.dumps(dict(status='Accepted', submission_id='fixture',
+                                               archive_sha256=hashlib.sha256(original).hexdigest())))
+            self.assertEqual(list(notarised_inventory(receipt, archive, candidate)[1]), [seed.name])
+            raw = gzip.decompress(candidate.read_bytes())
+            def reject(changed):
+                candidate.write_bytes(gzip.compress(changed))
+                with self.assertRaises(ValueError):
+                    notarised_inventory(receipt, archive, candidate)
+
+            reject(raw.replace(b'original resource', b'modified resource'))
+            reject(raw.replace(b'signed fixture', b'edited fixture'))
+            reject(raw + b'unlisted data')
+            with tarfile.open(archive) as tar:
+                metadata = tar.getmember('data')
+            # Re-encode a valid tar header with an altered name or mode.
+            for field, value in [('name', 'renamed'), ('mode', 0o777)]:
+                with self.subTest(field=field):
+                    with tarfile.open(archive) as tar:
+                        member = tar.getmember('data')
+                    setattr(member, field, value)
+                    offset = member.offset
+                    header = member.tobuf()
+                    self.assertEqual(offset + len(header), member.offset_data)
+                    reject(raw[:offset] + header + raw[member.offset_data:])
+            # Drop an original member while keeping the executable and valid donor.
+            reject(raw[:metadata.offset] + raw[metadata.offset_data + 512:])
+            trailing = root / 'extra.tar'
+            trailing.write_bytes(raw)
+            with tarfile.open(trailing, 'a:') as tar:
+                tar.add(payload, arcname='extra')
+            reject(trailing.read_bytes())
+            candidate.write_bytes(gzip.compress(raw))
+
+            operator_path = ROOT / 'internal/release/prepare-native'
+            if not operator_path.exists():  # Private release tooling is excluded from the public export.
+                return
+            operator = runpy.run_path(str(operator_path))['main']
+            final = root / 'operator-final'
+
+            def return_donor(platform, runtime, directory):
+                self.assertEqual(platform, 'darwin-arm64')
+                self.assertEqual((runtime / 'vork').read_bytes(), binary.read_bytes())
+                archive.write_bytes(b'replaced while donor was running')
+                shutil.copytree(seed.parent, directory)
+
+            with patch.dict(operator.__globals__, donate=return_donor), patch.object(
+                    sys, 'argv', ['prepare-native', 'darwin-arm64', str(archive), str(final)]):
+                operator()
+            self.assertEqual((final / NOTARISED_DIST).read_bytes(), original)
+            self.assertEqual((final / receipt.name).read_bytes(), receipt.read_bytes())
+            self.assertEqual(list(notarised_inventory(final / receipt.name, final / NOTARISED_DIST,
+                                                     final / archive.name)[1]), [seed.name])
+            sha = hashlib.sha256((final / archive.name).read_bytes()).hexdigest()
+            self.assertEqual((final / archive.with_suffix('.xz').name).read_bytes(), candidate.with_suffix('.xz').read_bytes())
+            proof = json.loads((final / 'package-build.json').read_text())
+            self.assertEqual(proof['source_archive_sha256'], hashlib.sha256(original).hexdigest())
+            self.assertEqual(proof['archive_sha256'], sha)
+            self.assertIn(sha, (final / 'SHA256SUMS').read_text())
 
     def test_release_rejects_short_and_wrong_source_commits(self):
         version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
@@ -247,6 +341,29 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertIn('does not match full source commit', result.stderr)
                 self.assertFalse((root / 'out').exists())
 
+    def test_linux_receipt_uses_legacy_cfg_only_for_historical_builds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            messages = root / 'cargo.jsonl'
+            reader = {
+                'reason': 'build-script-executed',
+                'package_id': 'path+file:///src/crates/vork-render#0.6.2',
+                'cfgs': ['vork_nvdecode'],
+                'env': [],
+            }
+            messages.write_text(json.dumps(reader) + '\n')
+            binary = root / 'vork'
+            binary.write_bytes(b'fixture')
+            receipt = root / 'vork-build.json'
+            command = [sys.executable, str(ROOT / 'scripts/linux-build-receipt.py'),
+                       '--required-reader', 'nvdec:60', str(messages), str(binary), str(receipt)]
+            rejected = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn('Cargo built portable footage', rejected.stderr)
+            self.assertFalse(receipt.exists())
+            subprocess.run([*command, '--legacy-nvdec'], check=True)
+            self.assertEqual(json.loads(receipt.read_text())['native_footage_reader'], 'nvdec:60')
+
     def test_filmic_ships_beside_executable(self):
         with tempfile.TemporaryDirectory(prefix='vork-package-test-') as tmp:
             root = Path(tmp)
@@ -262,6 +379,20 @@ class PackageReleaseTests(unittest.TestCase):
             commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
             write(root / 'vork', f"#!/bin/sh\necho 'vork {version} (commit {commit}; API v2)'\n", True)
             write(root / 'vork-slang-filesystem', '#!/bin/sh\nexit 0\n', True)
+            messages = root / 'cargo.jsonl'
+            write(messages, json.dumps({
+                'reason': 'build-script-executed',
+                'package_id': 'path+file:///src/crates/vork-render#0.6.2',
+                'env': [['VORK_NATIVE_FOOTAGE_READER', 'nvdec:60']],
+            }) + '\n')
+            build_receipt = root / 'vork-build.json'
+            subprocess.run([sys.executable, str(ROOT / 'scripts/linux-build-receipt.py'),
+                            '--requirements', str(ROOT / 'dist/linux-build.json'),
+                            str(messages), str(root / 'vork'), str(build_receipt)], check=True)
+            self.assertEqual(json.loads(build_receipt.read_text()), {
+                'binary_sha256': hashlib.sha256((root / 'vork').read_bytes()).hexdigest(),
+                'native_footage_reader': 'nvdec:60',
+            })
             slang = root / 'slang'
             pin = json.loads((ROOT / 'dist/slang.json').read_text())['version']
             write(slang / 'bin/slangc', f'#!/bin/sh\necho {pin} >&2\n', True)
@@ -280,9 +411,33 @@ class PackageReleaseTests(unittest.TestCase):
             shader = 'a' * 64 + '.slang-variant-v1.entry'
             (cache / shader).write_bytes(envelope(shader))
             export(root / 'vork', [cache], root / 'shaders')
-            subprocess.run([sys.executable, str(ROOT / 'scripts/package-release'), '--binary', str(root / 'vork'),
-                            '--platform', 'linux-x64', '--output', str(root / 'out'),
-                            '--slang-toolchain', str(slang), '--oidn-toolchain', str(oidn)], check=True)
+            blob = 'b' * 64 + '.pipeline-v3.entry'
+            ledger = 'b' * 64 + '.pipeline-keys-v3.entry'
+            (cache / blob).write_bytes(envelope(blob, b'native fixture'))
+            (cache / ledger).write_bytes(envelope(ledger, (cache / blob).read_bytes()[:32] + bytes(range(32))))
+            path_blob = 'c' * 64 + '.queued-path.pipeline-v3.entry'
+            path_ledger = 'c' * 64 + '.queued-path.pipeline-keys-v3.entry'
+            (cache / path_blob).write_bytes(envelope(path_blob, b'path fixture'))
+            (cache / path_ledger).write_bytes(envelope(path_ledger, (cache / path_blob).read_bytes()[:32]))
+            seed, path_seed = write_pipeline_seeds(root / 'vork', cache, root / 'shaders/pipeline-seeds')
+            data = path_seed.read_bytes()
+            header_size = int.from_bytes(data[32:36], 'little')
+            manifest = json.loads(data[36:36 + header_size])
+            self.assertEqual([name for name, _ in manifest['entries']], [path_ledger, path_blob])
+            wrong = seed.with_name('d' * 64 + '.pipeline-v3.vorkseed')
+            seed.rename(wrong)
+            with self.assertRaisesRegex(ValueError, 'name and inventory disagree'):
+                package_pipeline_seeds(root / 'vork', root / 'shaders', root)
+            wrong.rename(seed)
+            command = [sys.executable, str(ROOT / 'scripts/package-release'), '--binary', str(root / 'vork'),
+                       '--platform', 'linux-x64', '--output', str(root / 'out'),
+                       '--slang-toolchain', str(slang), '--oidn-toolchain', str(oidn)]
+            saved_receipt = build_receipt.rename(root / 'receipt.saved')
+            missing_receipt = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(missing_receipt.returncode, 0)
+            self.assertIn('requires a build receipt', missing_receipt.stderr)
+            saved_receipt.rename(build_receipt)
+            subprocess.run(command, check=True)
             archive = next((root / 'out').glob('*.tar.gz'))
             # The .tar.xz is the same tar stream, and both are in SHA256SUMS.
             compact = archive.with_name(archive.name.removesuffix('.gz') + '.xz')
@@ -290,10 +445,17 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertEqual({row.split('  ')[1]: row.split('  ')[0] for row in (root / 'out/SHA256SUMS').read_text().splitlines()},
                              {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (archive, compact)})
             with tarfile.open(archive) as package:
+                benchmark = 'benchmarks/2d-export.md'
+                self.assertEqual(package.extractfile(benchmark).read(), (ROOT / benchmark).read_bytes())
                 self.assertIn('vork', package.getnames())
+                self.assertEqual(package.extractfile('vork-build.json').read(), build_receipt.read_bytes())
                 for name in ('SKILL.md', 'references/shot.md', 'references/assets.md'):
                     skill = 'skills/vork/' + name
                     self.assertEqual(package.extractfile(skill).read(), (ROOT / skill).read_bytes())
+                for snapshot in (seed, path_seed):
+                    member = package.getmember(f'shaders/pipeline-seeds/{snapshot.name}')
+                    self.assertEqual(package.extractfile(member).read(), snapshot.read_bytes())
+                    self.assertEqual(member.mode & 0o444, 0o444)
                 self.assertIn('vork-slang-filesystem', package.getnames())
                 sdk_metadata = json.loads(package.extractfile('sdk/package.json').read())
                 self.assertEqual(sdk_metadata['exports'], {
@@ -329,6 +491,16 @@ class PackageReleaseTests(unittest.TestCase):
                 path = 'libraries/blender/filmic.exr'
                 self.assertEqual(package.extractfile(path).read(), (ROOT / path).read_bytes())
                 self.assertNotIn('libraries/std/agx.exr', package.getnames())
+                tree = root / 'tree'
+                package.extractall(tree, filter='data')
+            runtime = registry_runtime(tree, 'linux-x64')
+            self.assertTrue({'vork', 'vork-slang-filesystem', 'vork-build.json', 'LICENSE', 'NOTICE', path,
+                             'shaders/' + shader + '.xz'}.issubset(runtime))
+            self.assertFalse(any(name == 'README.md' or name.startswith(
+                ('benchmarks/', 'examples/', 'skills/', 'sdk/', 'python/')) for name in runtime))
+            (tree / 'benchmarks/undeclared.md').touch()
+            with self.assertRaisesRegex(ValueError, 'unexpected release content: benchmarks/undeclared.md'):
+                registry_runtime(tree, 'linux-x64')
             # A hosted job must never silently produce a cold archive.
             shutil.rmtree(root / 'shaders')
             missing = subprocess.run([sys.executable, str(ROOT / 'scripts/package-release'),

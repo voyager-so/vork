@@ -326,12 +326,20 @@ impl WebGpuError for DeviceMismatch {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum DeviceError {
+    #[error("{0}")]
+    CreationFailed(String),
+    #[error("{0}")]
+    MissingPathSupport(String),
     #[error("Parent device is lost")]
     Lost,
+    #[error("Metal command buffer error {0}: {1}")]
+    MetalCommandBuffer(i64, String),
     #[error("Driver failed to create pipeline state")]
     PipelineInternal,
     #[error("Not enough memory left.")]
     OutOfMemory,
+    #[error("{0}")]
+    AllocationOutOfMemory(String),
     #[error(transparent)]
     DeviceMismatch(#[from] Box<DeviceMismatch>),
     /// A native binding limit was exceeded; the device remains valid.
@@ -343,9 +351,9 @@ impl WebGpuError for DeviceError {
     fn webgpu_error_type(&self) -> ErrorType {
         match self {
             Self::DeviceMismatch(e) => e.webgpu_error_type(),
-            Self::Lost => ErrorType::DeviceLost,
-            Self::OutOfMemory => ErrorType::OutOfMemory,
-            Self::PipelineInternal => ErrorType::Internal,
+            Self::Lost | Self::MetalCommandBuffer(..) => ErrorType::DeviceLost,
+            Self::OutOfMemory | Self::AllocationOutOfMemory(_) => ErrorType::OutOfMemory,
+            Self::CreationFailed(_) | Self::MissingPathSupport(_) | Self::PipelineInternal => ErrorType::Internal,
             Self::ResourceLimit(_) => ErrorType::Validation,
         }
     }
@@ -357,8 +365,12 @@ impl DeviceError {
     /// Use [`Device::handle_hal_error`] otherwise.
     pub fn from_hal(error: hal::DeviceError) -> Self {
         match error {
+            hal::DeviceError::CreationFailed(message) => Self::CreationFailed(message),
+            hal::DeviceError::MissingPathSupport(message) => Self::MissingPathSupport(message),
             hal::DeviceError::Lost | hal::DeviceError::LostWithReason(_) => Self::Lost,
+            hal::DeviceError::MetalCommandBuffer(code, message) => Self::MetalCommandBuffer(code, message),
             hal::DeviceError::OutOfMemory => Self::OutOfMemory,
+            hal::DeviceError::AllocationOutOfMemory(message) => Self::AllocationOutOfMemory(message),
             hal::DeviceError::Unexpected => Self::Lost,
             hal::DeviceError::ResourceLimit(limit) => Self::ResourceLimit(limit),
         }

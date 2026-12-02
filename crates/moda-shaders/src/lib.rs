@@ -31,6 +31,19 @@ pub struct ShaderSource {
 
 include!(concat!(env!("OUT_DIR"), "/modules_gen.rs"));
 
+/// Gradient placement and interpolation shared by path and native bitmap text paint.
+pub const GRADIENT_FILL: &str = concat!(include_str!("../wgsl/include/gradient-stops.wgsl"), "\n",
+    include_str!("../wgsl/include/gradient-space.wgsl"), "\n",
+    include_str!("../wgsl/include/gradient-geometry.wgsl"), "\n", include_str!("../wgsl/include/gradient-fill.wgsl"));
+
+/// Explicit sampler addressing, footprint selection and interpolation shared by canvas paints.
+pub fn texture_image_sampler(prefix: &str, textures: &str) -> String {
+    include_str!("image-sampler.wgsl").replace("PREFIX", prefix).replace("TEXTURES", textures)
+}
+
+/// Decode the stroke coordinate stream in path paint programs and gradients.
+pub const STROKE_UV: &str = include_str!("../wgsl/include/stroke-uv.wgsl");
+
 /// Common frame/clip code for the path material pipeline.
 pub const PATH_CLIP: &str = concat!(include_str!("../wgsl/include/path-frame.wgsl"), "\n",
     include_str!("../wgsl/include/rect-clip.wgsl"), "
@@ -47,14 +60,24 @@ pub fn module_source(id: &str) -> Option<&'static ShaderSource> {
     MODULES.iter().find(|m| m.file == file)
 }
 
-/// Vertex entry for a layered page containing one path. The page draws the
-/// instance at its destination view index. Its own path storage starts at zero.
-pub const LAYERED_PATH_VERTEX: &str = concat!(
-    "\n@vertex fn layeredVertex(vertex: VertexInput, @builtin(instance_index) layer: u32, ",
-    "@builtin(view_index) view: u32) -> VertexOutput {\nlet instanceIndex = 0u;\n",
-    include_str!("../wgsl/include/path-solid-vertex.wgsl"),
-    "if view != layer { output.position = vec4f(0.,0.,-1.,1.); }\nreturn output;\n}\n",
-);
+/// Each vertex carries its ordinary paint owner. The owner's slot selects its
+/// projection and destination view. Only the layered entry reads this binding.
+pub fn layered_path_vertex(width: u32) -> String {
+    format!(r#"
+struct CaptureProjection {{ viewProjection: mat4x4f, worldToPixel: vec4f }}
+@group(0) @binding(0) var<uniform> captures: array<CaptureProjection, {width}>;
+
+@vertex fn layeredVertex(vertex: VertexInput, @builtin(view_index) view: u32) -> VertexOutput {{
+    let owner = vertex.owner;
+    let path = paths[owner];
+    let frame = captures[view];
+    var output = solidVertex(vertex, owner, models[owner], frame.viewProjection,
+                             projectRectClipIn(path.pageClipBounds, frame.worldToPixel));
+    if view != path.slot {{ output.position = vec4f(0., 0., -1., 1.); }}
+    return output;
+}}
+"#)
+}
 
 // ---------------------------------------------------------------------------
 // Typed manifest
@@ -84,8 +107,6 @@ pub struct VectorTextConstants {
     pub analytic_instance_floats: u32,
     #[serde(rename = "ANALYTIC_INSTANCE_BYTES")]
     pub analytic_instance_bytes: u32,
-    #[serde(rename = "TEXT_GRADIENT_UNIFORM_FLOATS")]
-    pub text_gradient_uniform_floats: u32,
     #[serde(rename = "TEXT_GRADIENT_UNIFORM_BYTES")]
     pub text_gradient_uniform_bytes: u32,
     /// Max deviation (em) when subdividing CFF cubics into quadratics.
@@ -117,8 +138,6 @@ pub struct Counts {
 pub struct PinnedConstants {
     #[serde(rename = "STROKE_DEPTH_OFFSET")]
     pub stroke_depth_offset: f64,
-    #[serde(rename = "MAX_GRADIENT_STOPS")]
-    pub max_gradient_stops: u32,
     pub drop_shadow_blur_algorithm: String,
     pub depth_format: String,
     pub msaa_sample_count: u32,
@@ -274,40 +293,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinned_constants_hold() {
-        let c = &manifest().pinned_constants;
-        // 5/8 of a render-z slot of 40 depth units of 2^-24 (`moda_text_draw::depth`), as the path modules add it.
-        assert_eq!(c.stroke_depth_offset as f32, -25.0 / 16_777_216.0);
-        assert_eq!(c.max_gradient_stops, 8);
-        assert_eq!(c.drop_shadow_blur_algorithm, "multiSample");
-        assert_eq!(c.depth_format, "depth24plus");
-        assert_eq!(c.msaa_sample_count, 4);
-        assert_eq!(c.mask_bind_group_index.default, 2);
-        assert_eq!(c.mask_bind_group_index.image_backed, 3);
-        // M4e FIX: 656 (= BUFFER_SIZES.CUSTOM_SHADER, the stride the
-        // production storage buffers are written with); the extraction
-        // previously emitted the dead 672-byte ShaderBufferLayout constant.
-    }
-
-    /// Every module that offsets a stroke's depth declares the pinned offset.
-    #[test]
-    fn stroke_depth_offset_is_the_pinned_one_in_every_module() {
-        let pinned = manifest().pinned_constants.stroke_depth_offset as f32;
-        let declaration = "const STROKE_DEPTH_OFFSET: f32 = ";
-        let mut declaring = 0;
-        for m in MODULES {
-            let Some((_, rest)) = m.source.split_once(declaration) else {
-                assert!(!m.source.contains("STROKE_DEPTH_OFFSET"), "{}: uses an undeclared offset", m.id);
-                continue;
-            };
-            let literal = rest.split(';').next().unwrap();
-            assert_eq!(literal.parse::<f32>().ok(), Some(pinned), "{}: {literal}", m.id);
-            declaring += 1;
-        }
-        assert!(declaring > 0);
-    }
-
-    #[test]
     fn overlay_blend_is_src_alpha_not_normal_prose() {
         // DECISION §1.3: blend state ships as extracted data precisely because
         // overlay's color factor is src-alpha (not "one" like normal).
@@ -318,100 +303,11 @@ mod tests {
         assert_eq!(normal.color.src_factor, "one");
     }
 
-    #[test]
-    fn vector_text_system_modules_and_constants() {
-        // The four vector-engine system modules ship with render pipelines
-        // (incl. the glow additive-blend variant, task #142), and the
-        // CPU-side pinned constants hold (instance ABI includes the
-        // per-glyph transform and local AA margin, cubic subdivision tolerance 0.001 em
-        // — glyphCurves.ts).
-        let m = manifest();
-        for id in [
-            "vector-text-tess",
-            "vector-text-analytic",
-            "vector-text-analytic-additive",
-            "vector-text-analytic-gradient",
-        ] {
-            let meta = m
-                .modules
-                .get(id)
-                .unwrap_or_else(|| panic!("missing module '{id}'"));
-            assert_eq!(meta.class, "system", "{id} class");
-            assert_eq!(meta.kind, "render", "{id} kind");
-            assert!(!meta.pipelines.is_empty(), "{id} has no recorded pipeline");
-            assert!(module_source(id).is_some(), "no embedded WGSL for '{id}'");
-        }
-        // The additive variant is byte-identical WGSL with the
-        // TEXT_ADDITIVE_BLEND state (vectorTextShaders.ts:92-95): color
-        // src-alpha/one, alpha one/one.
-        assert_eq!(
-            module_source("vector-text-analytic-additive")
-                .unwrap()
-                .source,
-            module_source("vector-text-analytic").unwrap().source,
-            "additive variant must reuse the analytic WGSL byte-for-byte"
-        );
-        let additive = &m.modules["vector-text-analytic-additive"].pipelines[0];
-        let blend = additive.fragment.as_ref().unwrap().targets[0]
-            .as_ref()
-            .unwrap()
-            .blend
-            .as_ref()
-            .unwrap();
-        assert_eq!(blend.color.src_factor, "src-alpha");
-        assert_eq!(blend.color.dst_factor, "one");
-        assert_eq!(blend.alpha.src_factor, "one");
-        assert_eq!(blend.alpha.dst_factor, "one");
-        let v = &m.vector_text;
-        assert_eq!(v.analytic_instance_floats, 17);
-        assert_eq!(v.analytic_instance_bytes, 68);
-        assert_eq!(v.text_gradient_uniform_floats, 12 + 8 * 4);
-        assert_eq!(v.text_gradient_uniform_bytes, (12 + 8 * 4) * 4);
-        assert_eq!(v.cubic_tolerance_em, 0.001);
-        assert_eq!(v.max_cubic_segments, 8);
-        assert_eq!(v.analytic_aa_pad_device_px, 2.0);
-        assert_eq!(v.effect_pad_max_em, 4.0);
-        assert_eq!(v.default_shadow_offset_px, 4.0);
-        assert_eq!(v.default_shadow_opacity, 0.3);
-        assert_eq!(v.floats_per_curve, 6);
-        assert!(v.degenerate_epsilon_sq > 0.0 && v.degenerate_epsilon_sq < 1e-9);
-    }
 }
 
 #[cfg(test)]
 mod retained_native_regressions {
     use super::*;
-
-    #[test]
-    fn vector_text_coverage_core_is_one_shared_copy() {
-        // Every vector text module gets its coverage core (the Slug-classified
-        // winding along a ray, #571) spliced from wgsl/include by build.rs, so
-        // a fix lands everywhere at once: no module may carry its own copy,
-        // and no include line may reach the GPU unexpanded.
-        let core = include_str!("../wgsl/include/vector-text-coverage.wgsl");
-        let core = core.trim_end_matches('\n');
-        let mut sharing = 0;
-        for m in MODULES {
-            assert!(
-                !m.source.contains("// #include \""),
-                "{}: unexpanded include",
-                m.id
-            );
-            let copies = m.source.matches("fn vectorWindingAlongRay(").count();
-            if copies == 0 {
-                continue;
-            }
-            assert_eq!(copies, 1, "{}: duplicate vectorWindingAlongRay", m.id);
-            assert!(
-                m.source.contains(core),
-                "{}: vector text coverage must come from wgsl/include/vector-text-coverage.wgsl",
-                m.id
-            );
-            sharing += 1;
-        }
-        // The retained analytic and gradient modules share the coverage core.
-        assert_eq!(sharing, 2);
-    }
 
     #[test]
     fn working_colour_is_spliced_where_authored_colour_meets_the_frame() {

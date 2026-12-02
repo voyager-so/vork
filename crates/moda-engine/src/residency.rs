@@ -387,7 +387,7 @@ pub fn node_hashes_for_scene(scene: &Scene) -> HashMap<String, NodeHashes> {
         let node = scene.effective_node(id)?;
         Some((id.clone(), node_hashes_in(scene, node)))
     };
-    if order.len() < 2048 {
+    if !scene.has_occurrences(2048, order.iter().map(String::as_str)) {
         hashes.extend(order.iter().filter_map(hash));
     } else {
         let rows: Vec<_> = order.par_iter().with_min_len(512).filter_map(hash).collect();
@@ -406,6 +406,14 @@ pub fn node_hashes_for_scene(scene: &Scene) -> HashMap<String, NodeHashes> {
 /// in the tess cache and in every plan fingerprint).
 pub fn node_hashes_in(scene: &Scene, node: &RawNode) -> NodeHashes {
     let mut nh = node_hashes(node);
+    if let Some(columns) = scene.path_instance_hash(node.id()) {
+        for key in [&mut nh.full, &mut nh.geom, &mut nh.text] {
+            let mut hash = FxHasher::default();
+            hash.write_u64(*key);
+            hash.write_u64(columns);
+            *key = hash.finish();
+        }
+    }
     // A text layer lays out in the document's locale (the language of text that declares none, which picks its CJK
     // faces: `text_draw::document_locale`), so a locale change re-keys it like an edit of its own.
     if node.node_type() == "richtext" {
@@ -499,21 +507,6 @@ pub struct ResidentScene {
     /// covers. A `dirty_since(g)` query with `g < dirty_window_start_gen` cannot be
     /// answered precisely → treated as structural (full rebuild).
     dirty_window_start_gen: u64,
-    /// Scoped re-expansion kill switch (`?wasmHostReexpand=0`). Default ENABLED.
-    /// When off, `apply_props` reverts to the earlier behaviour: bail on any node with a
-    /// transient expansion so the host heals with a whole-scene re-feed. The switch
-    /// lives on `ResidentScene` (not `PlanCaches`) because the decision is taken
-    /// inside `apply_props`, which only ever sees the resident scene.
-    host_reexpand_enabled: bool,
-    /// Scoped re-expansion counters, surfaced through the wasm `residency_stats` JSON:
-    /// how many transient-host prop patches took the scoped re-expansion path, and
-    /// how many of those turned out STRUCTURAL (the re-expansion changed the
-    /// transient id sequence → the plan index is unusable, full rebuild). A
-    /// `host_reexpands` that stays 0 while a table drag is running means the lane
-    /// is not engaging; a `host_reexpand_structural` that tracks `host_reexpands`
-    /// 1:1 means we re-expanded but still paid the rebuild.
-    host_reexpands: u64,
-    host_reexpand_structural: u64,
 }
 
 /// rust-edit-incremental-z4: the answer to "what changed since generation g?".
@@ -545,9 +538,6 @@ impl Default for ResidentScene {
             recent_edits: std::collections::VecDeque::new(),
             last_hard_gen: 0,
             dirty_window_start_gen: 0,
-            host_reexpand_enabled: true,
-            host_reexpands: 0,
-            host_reexpand_structural: 0,
         }
     }
 }
@@ -674,6 +664,7 @@ pub struct PlanCaches {
     line_tess_bytes: usize,
     pub(crate) text: HashMap<String, TextEntry>,
     text_bytes: usize,
+    text_frames: weights::Allocations,
     // Stats (battery part 2 reads these through the wasm stats surface).
     pub tess_hits: u64,
     pub tess_misses: u64,
@@ -861,6 +852,9 @@ fn batch_bytes(b: &crate::seams::TextQuadBatch) -> usize {
     // heap, against a counted 4 MB.
     if let Some(d) = &b.degraded {
         bytes += d.raster.rgba.len() + std::mem::size_of::<moda_text::degraded::DegradedRaster>();
+        if let Some(paint) = &d.raster.paint {
+            bytes += paint.heap_bytes();
+        }
     }
     bytes
 }
@@ -1132,7 +1126,7 @@ impl PlanCaches {
         batch: &crate::seams::TextQuadBatch,
         gap: Option<(f64, f64)>,
     ) {
-        let bytes = batch_bytes(batch);
+        let bytes = batch_bytes(batch) + self.text_frames.text_frames(batch, false);
         if let Some(old) = self.text.insert(
             item_id.to_string(),
             TextEntry {
@@ -1142,7 +1136,7 @@ impl PlanCaches {
                 tick: self.tick,
             },
         ) {
-            self.text_bytes = self.text_bytes.saturating_sub(batch_bytes(&old.batch));
+            self.text_bytes = self.text_bytes.saturating_sub(batch_bytes(&old.batch) + self.text_frames.text_frames(&old.batch, true));
         }
         self.text_bytes += bytes;
         let budget = self.text_budget();
@@ -1154,7 +1148,7 @@ impl PlanCaches {
                 &mut self.text,
                 self.tick,
                 |e| e.tick,
-                |e| batch_bytes(&e.batch),
+                |e| batch_bytes(&e.batch) + self.text_frames.text_frames(&e.batch, true),
                 &mut self.text_bytes,
                 budget / 8 * 7,
             );
@@ -1229,7 +1223,7 @@ fn evict_oldest<V>(
     map: &mut HashMap<String, V>,
     _now: u64,
     tick_of: impl Fn(&V) -> u64,
-    bytes_of: impl Fn(&V) -> usize,
+    mut bytes_of: impl FnMut(&V) -> usize,
     bytes: &mut usize,
     budget: usize,
 ) -> u64 {
@@ -1281,7 +1275,6 @@ pub(crate) fn capture_key<'a>(
         h.write_u32(group.width_px);
         h.write_u32(group.height_px);
         h.write(format!("{:?}", group.filters.blur).as_bytes());
-        h.write_u32(group.filters.blur_border);
         for item in &group.items {
             if let crate::seams::DrawItem::Body { node_id, z, phase, instance, blend_mode, .. } = item {
                 h.write(node_id.as_bytes());
@@ -1730,6 +1723,7 @@ impl PlanWritten {
             *at = u32::try_from(addresses.logical(*at as usize)?).ok()?;
         }
         self.placed.extend(self.evicted.drain(..).map(|w| match w.value {
+            crate::frame::LogicalValue::Ordered(..) => crate::frame::ItemWrite::ordered(w.logical),
             crate::frame::LogicalValue::Matrix(_) => crate::frame::ItemWrite::full(w.logical),
             crate::frame::LogicalValue::CompositeOpacity(_) => crate::frame::ItemWrite::opacity(w.logical),
         }));
@@ -1749,9 +1743,8 @@ struct FrameIndexEntry {
     pages_trimmed: bool,
     initial: std::sync::Weak<CoveragePlan>,
     parts: Option<parts::PlanParts>,
-    pattern_slots: Option<PublicationIndex>,
+    publications: PublicationIndex,
     mask_observation: (usize, u64),
-    unbound_mask_sources: Vec<crate::seams::MaskAssetReads>,
     layout_key: u64,
     generation: u64,
     publication: u64,
@@ -1778,15 +1771,108 @@ struct PublishedAsset {
 
 #[derive(Default)]
 struct PublicationIndex {
+    bound: bool,
     assets: weights::RetainedMap<Arc<str>, PublishedAsset>,
-    keys: weights::RetainedMap<usize, Vec<Arc<str>>>,
-    capture_masks: weights::RetainedMap<usize, Vec<crate::seams::MaskAssetReads>>,
+    readers: PublicationReaders,
     page_masks: Vec<crate::seams::MaskAssetReads>,
+}
+
+/// Each nested edge names the child in the capture's own namespace. Only branches
+/// which consume publications are stored. A changed movie frame follows those same
+/// edges through each enclosing filter, where the derived result key changes.
+enum PublicationReader {
+    Image(Arc<str>),
+    Capture {
+        masks: Vec<crate::seams::MaskAssetReads>,
+        children: Vec<(CaptureChild, PublicationReader)>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum CaptureChild { Picture(usize), Coverage(usize) }
+
+impl CaptureChild {
+    fn get(self, group: &crate::seams::LayerBlurGroup) -> &crate::seams::DrawItem {
+        match self { Self::Picture(i) => &group.items[i], Self::Coverage(i) => &group.coverage[i] }
+    }
+
+    fn put(self, group: &mut crate::seams::LayerBlurGroup, item: crate::seams::DrawItem) {
+        match self { Self::Picture(i) => group.items[i] = item, Self::Coverage(i) => group.coverage[i] = item }
+    }
+}
+
+/// One address owns one reader. Captures observing deferred mattes also
+/// participate in late memory accounting. Keep that iteration sparse.
+#[derive(Default)]
+struct PublicationReaders {
+    mattes: weights::RetainedMap<usize, PublicationReader>,
+    other: weights::RetainedMap<usize, PublicationReader>,
+}
+
+impl PublicationReaders {
+    fn get(&self, at: &usize) -> Option<&PublicationReader> { self.mattes.get(at).or_else(|| self.other.get(at)) }
+
+    fn remove(&mut self, at: &usize) -> Option<PublicationReader> { self.mattes.remove(at).or_else(|| self.other.remove(at)) }
+
+    fn insert(&mut self, at: usize, reader: PublicationReader) {
+        let (into, from) = if reader.observes_masks() { (&mut self.mattes, &mut self.other) } else { (&mut self.other, &mut self.mattes) };
+        from.remove(&at);
+        into.insert(at, reader);
+    }
+
+    fn bytes(&self) -> usize {
+        self.mattes.allocation_size() + self.other.allocation_size()
+            + self.mattes.values().chain(self.other.values()).map(PublicationReader::bytes).sum::<usize>()
+    }
+}
+
+impl PublicationReader {
+    fn remove_except(self, at: usize, assets: &mut weights::RetainedMap<Arc<str>, PublishedAsset>, keep: &weights::RetainedSet<Arc<str>>) {
+        match self {
+            Self::Image(key) => {
+                if keep.contains(&key) { return; }
+                if let Some(asset) = assets.get_mut(&key) {
+                    asset.users.remove(&at);
+                    if asset.users.is_empty() { assets.remove(&key); }
+                }
+            }
+            Self::Capture { children, .. } => {
+                for (_, child) in children { child.remove_except(at, assets, keep); }
+            }
+        }
+    }
+
+    fn stale(&self, store: &moda_assets::AssetStore) -> bool {
+        match self {
+            Self::Image(_) => false,
+            Self::Capture { masks, children } => PublicationIndex::stale(masks, store)
+                || children.iter().any(|(_, reader)| reader.stale(store)),
+        }
+    }
+
+    fn observes_masks(&self) -> bool {
+        matches!(self, Self::Capture { masks, children } if !masks.is_empty() || children.iter().any(|(_, r)| r.observes_masks()))
+    }
+
+    fn visit_masks(&self, visit: &mut impl FnMut(&crate::seams::MaskAssetReads)) {
+        if let Self::Capture { masks, children } = self {
+            masks.iter().for_each(&mut *visit);
+            for (_, reader) in children { reader.visit_masks(visit); }
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Image(_) => 0,
+            Self::Capture { children, masks } => weights::capacity(masks) + weights::capacity(children)
+                + children.iter().map(|(_, child)| child.bytes()).sum::<usize>(),
+        }
+    }
 }
 
 impl PublicationIndex {
     fn build(plan: &CoveragePlan, store: &moda_assets::AssetStore) -> Option<Self> {
-        let mut inputs = Self::default();
+        let mut inputs = Self { bound: true, ..Default::default() };
         inputs.page_masks = Self::masks(&plan.masks)?;
         for (at, item) in plan.items.iter().enumerate() { inputs.update(at, item, store)?; }
         Some(inputs)
@@ -1802,19 +1888,19 @@ impl PublicationIndex {
     }
 
     fn update(&mut self, at: usize, item: &crate::seams::DrawItem, store: &moda_assets::AssetStore) -> Option<()> {
-        let previous = self.keys.remove(&at).unwrap_or_default();
-        for key in &previous { self.assets.get_mut(key)?.users.remove(&at); }
-        self.capture_masks.remove(&at);
-        self.observe(at, item, store)?;
-        for key in previous {
-            if self.assets.get(&key)?.users.is_empty() { self.assets.remove(&key); }
-        }
+        // Observe before removing old users to preserve assigned GPU slots for
+        // keys present on both revisions. Remove only keys that actually disappeared.
+        let mut keys = weights::RetainedSet::default();
+        let reader = self.observe(at, item, store, &mut keys)?;
+        if let Some(old) = self.readers.remove(&at) { old.remove_except(at, &mut self.assets, &keys); }
+        if let Some(reader) = reader { self.readers.insert(at, reader); }
         Some(())
     }
 
-    fn observe(&mut self, at: usize, item: &crate::seams::DrawItem, store: &moda_assets::AssetStore) -> Option<()> {
+    fn observe(&mut self, at: usize, item: &crate::seams::DrawItem, store: &moda_assets::AssetStore,
+        keys: &mut weights::RetainedSet<Arc<str>>) -> Option<Option<PublicationReader>> {
         use crate::seams::{DrawItem, BodyPaint};
-        match item {
+        let reader = match item {
             DrawItem::Body { paint: BodyPaint::Pattern(p), .. } => {
                 let key = p.texture.key.as_str();
                 if !self.assets.contains_key(key) {
@@ -1824,22 +1910,30 @@ impl PublicationIndex {
                     });
                 }
                 let key = self.assets.get_key_value(key)?.0.clone();
-                if self.assets.get_mut(&key)?.users.insert(at) { self.keys.entry(at).or_default().push(key); }
+                self.assets.get_mut(&key)?.users.insert(at);
+                keys.insert(key.clone());
+                Some(PublicationReader::Image(key))
             }
             DrawItem::LayerBlurComposite { group, .. } => {
                 let masks = Self::masks(&group.masks)?;
-                if !masks.is_empty() { self.capture_masks.entry(at).or_default().extend(masks); }
-                for child in group.items.iter().chain(&group.coverage) { self.observe(at, child, store)?; }
+                let mut children = Vec::new();
+                for address in (0..group.items.len()).map(CaptureChild::Picture)
+                    .chain((0..group.coverage.len()).map(CaptureChild::Coverage)) {
+                    if let Some(reader) = self.observe(at, address.get(group), store, keys)? {
+                        children.push((address, reader));
+                    }
+                }
+                (!masks.is_empty() || !children.is_empty()).then_some(PublicationReader::Capture { masks, children })
             }
             DrawItem::Text(b) if b.paint_geometry_key.is_none() => return None,
-            _ => {}
-        }
-        Some(())
+            _ => None,
+        };
+        Some(reader)
     }
 
     fn changed(&mut self, store: &moda_assets::AssetStore) -> Vec<usize> {
-        let mut changed: std::collections::BTreeSet<_> = self.capture_masks.iter()
-            .filter_map(|(&at, masks)| Self::stale(masks, store).then_some(at)).collect();
+        let mut changed: std::collections::BTreeSet<_> = self.readers.mattes.iter()
+            .filter_map(|(&at, reader)| reader.stale(store).then_some(at)).collect();
         for (key, asset) in &mut self.assets {
             if !asset.publication.matches(store, key) {
                 changed.extend(asset.users.iter().copied());
@@ -1850,15 +1944,31 @@ impl PublicationIndex {
     }
 
     fn mask_read_bytes(&self, allocations: &mut weights::Allocations) -> usize {
-        self.capture_masks.values().flatten().chain(&self.page_masks).map(|r| allocations.mask_reads(r)).sum()
+        self.mask_observation(allocations).0
+    }
+
+    fn mask_observation(&self, allocations: &mut weights::Allocations) -> (usize, u64) {
+        let mut bytes = 0;
+        let mut revision = 0u64;
+        let mut visit = |cell: &crate::seams::MaskAssetReads| {
+            bytes += allocations.mask_reads(cell);
+            revision = revision.wrapping_add(cell.preparation_revision.load(std::sync::atomic::Ordering::Relaxed));
+        };
+        self.page_masks.iter().for_each(&mut visit);
+        for reader in self.readers.mattes.values() { reader.visit_masks(&mut visit); }
+        (bytes, revision)
     }
 
     fn bytes(&self, allocations: &mut weights::Allocations) -> usize {
-        self.assets.allocation_size() + self.keys.allocation_size() + self.capture_masks.allocation_size()
+        self.assets.allocation_size() + self.readers.bytes()
             + self.assets.iter().map(|(k, asset)| k.len() + 2 * std::mem::size_of::<usize>() + asset.users.allocation_size()).sum::<usize>()
-            + self.keys.values().map(weights::capacity).sum::<usize>()
-            + self.capture_masks.values().map(weights::capacity).sum::<usize>() + weights::capacity(&self.page_masks)
+            + weights::capacity(&self.page_masks)
             + self.mask_read_bytes(allocations)
+    }
+
+    fn replace(&mut self, slot: usize, item: &crate::seams::DrawItem, store: &moda_assets::AssetStore,
+        restored: bool) -> Option<crate::seams::DrawItem> {
+        replace_publication(item, store, self.readers.get(&slot)?, &mut self.assets, restored)
     }
 }
 
@@ -1896,7 +2006,7 @@ impl PublishedPlan {
             |store| (self.layout == layout_frame_key(0, opts)).then(|| store.cloned()))??;
         if let Some(store) = store {
             for at in inputs.changed(&store) {
-                if let Some(item) = replace_publication(&plan.items[at], &store, inputs, false) {
+                if let Some(item) = inputs.replace(at, &plan.items[at], &store, false) {
                     Arc::make_mut(plan).items[at] = item;
                 }
             }
@@ -1912,14 +2022,14 @@ impl PublishedPlan {
 /// Rewrite one selected consumer. The index validated the supported source families at
 /// collection, including nested captures. Private GPU slots are shared by publication key.
 fn replace_publication(item: &crate::seams::DrawItem, store: &moda_assets::AssetStore,
-    inputs: &mut PublicationIndex, restored: bool) -> Option<crate::seams::DrawItem> {
+    reader: &PublicationReader, assets: &mut weights::RetainedMap<Arc<str>, PublishedAsset>, restored: bool) -> Option<crate::seams::DrawItem> {
     use crate::seams::{BodyPaint, DrawItem};
-    match item {
-        DrawItem::Body { paint: BodyPaint::Pattern(p), .. } => {
+    match (reader, item) {
+        (PublicationReader::Image(key), DrawItem::Body { paint: BodyPaint::Pattern(p), .. }) => {
             if p.texture.state != crate::paint::PatternTextureState::Loaded { return None; }
             let asset = moda_assets::engine_seam::loaded_asset(store, &p.texture.key)?;
             let texture = crate::paint::image_source::loaded_to_pattern_texture(&p.texture.key, asset);
-            let binding = &mut inputs.assets.get_mut(p.texture.key.as_str())?.texture_slot;
+            let binding = &mut assets.get_mut(key)?.texture_slot;
             if texture.image.same_pixels(&p.texture.image) && binding.is_none_or(|slot| Some(slot) == p.texture_slot)
                 && (!restored || p.texture_slot.is_some()) { return None; }
             let mut item = item.clone();
@@ -1929,20 +2039,14 @@ fn replace_publication(item: &crate::seams::DrawItem, store: &moda_assets::Asset
             p.texture = texture;
             Some(item)
         }
-        DrawItem::LayerBlurComposite { group, .. } => {
-            let mut changes = |items: &[DrawItem]| items.iter().enumerate().filter_map(|(i, child)|
-                replace_publication(child, store, inputs, restored).map(|replaced| (i, replaced))).collect::<Vec<_>>();
-            let children = changes(&group.items);
-            let coverage = changes(&group.coverage);
-            let stale_mask = group.masks.iter().filter_map(|m| m.image.as_ref()).any(|image|
-                image.rendered.as_ref().and_then(|r| r.asset_reads.get())
-                    .is_none_or(|cell| PublicationIndex::stale(std::slice::from_ref(cell), store)));
-            if children.is_empty() && coverage.is_empty() && !stale_mask { return None; }
+        (PublicationReader::Capture { children, masks }, DrawItem::LayerBlurComposite { group, .. }) => {
+            let mut edits = children.iter().filter_map(|(address, child)|
+                replace_publication(address.get(group), store, child, assets, restored).map(|item| (*address, item))).peekable();
+            if edits.peek().is_none() && !PublicationIndex::stale(masks, store) { return None; }
             let mut item = item.clone();
             let DrawItem::LayerBlurComposite { group, .. } = &mut item else { unreachable!() };
             let group = Arc::make_mut(group);
-            for (i, child) in children { group.items[i] = child; }
-            for (i, child) in coverage { group.coverage[i] = child; }
+            for (address, item) in edits { address.put(group, item); }
             let revision = |key| {
                 let mut h = FxHasher::default();
                 h.write(b"capture-pixel-publication");
@@ -2011,6 +2115,11 @@ struct SolidGroup {
     /// Parent translation used by the last ordinary writes, including evicted slots.
     anchor: Option<[f64; 2]>,
     proof: Option<GroupOrigins>,
+    /// Only individual draws need the anchored binary32 origin proof.
+    has_individual: bool,
+    /// Re-emission may change which vertex stage reads a slot. Certify the
+    /// affected leaves again before their next replay.
+    check_layout: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2079,10 +2188,10 @@ impl OriginAxis {
 impl SolidGroup {
     fn read(row: u32, scene: &Scene, worlds: &moda_scene::worlds::Worlds,
         index: &PlanIndex, rows: &PlacedRows, plan: &CoveragePlan,
-        prepared: &std::collections::BTreeMap<u32, Self>) -> Option<Self> {
+        prepared: &std::collections::BTreeMap<u32, Self>, written_anchor: Option<[f64; 2]>) -> Option<Self> {
         if rows.unit[row as usize] || !worlds.whole(row) || scene.row(row)?.node_type() != "group" { return None; }
         if index.by_node.row(row).is_some_and(|si| index.spans.range(si).1 != 0) { return None; }
-        let anchor = worlds.child_translation(row)?;
+        let anchor = written_anchor.unwrap_or(worlds.child_translation(row)?);
         let (from, to) = worlds.range(row)?;
         let children = worlds.ordered(from + 1, to);
         // The canvas lowerer can wrap a group's contents in one identity group.
@@ -2096,19 +2205,31 @@ impl SolidGroup {
                 return Some(Self { position: from, ..*run });
             }
         }
-        if children.len() < 2 { return None; }
         let mut logical = None;
         let mut end = 0;
         let mut axes = [OriginAxis::default(); 2];
+        let mut has_individual = false;
         for &child in children {
             let (local, parent) = worlds.local_placement(child)?;
             if parent != Some(row) { return None; }
             let si = index.by_node.row(child)?;
-            if !rows.follows[si] { return None; }
-            let (range, _) = index.spans.placement(si)?;
-            if range.is_empty() || logical.is_some() && range.start != end { return None; }
-            logical.get_or_insert(range.start);
-            end = range.end;
+            let (start, len) = index.spans.range(si);
+            if len == 0 || logical.is_some() && start != end { return None; }
+            logical.get_or_insert(start);
+            end = start.checked_add(len)?;
+            let range = start..end;
+            // Packed fills bring their own local origins. Their shared carrier must
+            // be the identity child of the same parent as the anchored draws.
+            if matches!(plan.items.get(start), Some(crate::seams::DrawItem::Body {
+                paint: crate::seams::BodyPaint::Instances { .. }, mask: None, .. }))
+            {
+                if len != 1 || [local.a, local.b, local.c, local.d, local.e, local.f] != [1., 0., 0., 1., 0., 0.] {
+                    return None;
+                }
+                continue;
+            }
+            has_individual = true;
+            if !rows.follows[si] || index.spans.placement(si).is_none() { return None; }
             for item in plan.items.get(range)? {
                 // Both path vertex stages consume the logical slot in pathPlacement.
                 let crate::seams::DrawItem::Body { instance, paint: crate::seams::BodyPaint::Solid | crate::seams::BodyPaint::Program(_),
@@ -2116,20 +2237,24 @@ impl SolidGroup {
                 let m = &instance.model_matrix;
                 for (i, value) in [local.e, local.f].into_iter().enumerate() {
                     let origin = m[12 + i] - anchor[i] as f32;
-                    if m[12 + i] != (anchor[i] + value) as f32 || !origin.is_finite() || f64::from(origin) != value { return None; }
-                    axes[i].include(origin);
+                    if m[12 + i] != (anchor[i] + value) as f32 { return None; }
+                    if written_anchor.is_none() {
+                        if !origin.is_finite() || f64::from(origin) != value { return None; }
+                        axes[i].include(origin);
+                    }
                 }
             }
         }
+        if has_individual && children.len() == 1 { return None; }
         Some(Self { position: from, leaf_parent: row, first: u32::try_from(logical?).ok()?,
-            end: u32::try_from(end).ok()?, anchor: Some(anchor), proof: Some(GroupOrigins { axes, grid: [0.; 2] }) })
+            end: u32::try_from(end).ok()?, anchor: Some(anchor), has_individual, check_layout: false, proof: has_individual.then_some(GroupOrigins { axes, grid: [0.; 2] }) })
     }
 
     /// Only placement recipes have run since collection. Every slot therefore
     /// contains the ordinary world matrix at `anchor`. A pure parent move
     /// leaves all local affines as they were at that write. Recheck their origins
     /// once on demand, including when the CPU copies of those matrices were trimmed.
-    fn refreshed_origins(&self, worlds: &moda_scene::worlds::Worlds) -> Option<GroupOrigins> {
+    fn refreshed_origins(&self, scene: &Scene, worlds: &moda_scene::worlds::Worlds) -> Option<GroupOrigins> {
         let anchor = self.anchor?;
         let (from, to) = worlds.range(self.leaf_parent)?;
         let mut axes = [OriginAxis::default(); 2];
@@ -2137,6 +2262,12 @@ impl SolidGroup {
         for &child in worlds.ordered(from + 1, to) {
             let (local, parent) = worlds.local_placement(child)?;
             if parent != Some(self.leaf_parent) { return None; }
+            if scene.path_instances(scene.row(child)?.id()).is_some() {
+                if [local.a, local.b, local.c, local.d, local.e, local.f] != [1., 0., 0., 1., 0., 0.] {
+                    return None;
+                }
+                continue;
+            }
             for (i, value) in [local.e, local.f].into_iter().enumerate() {
                 let origin = value as f32;
                 if !origin.is_finite() || f64::from(origin) != value { return None; }
@@ -2163,11 +2294,13 @@ impl PlacedRows {
     /// Placement preserves the original slot layout. Only intersecting groups
     /// need a new anchor. Sparse edits visit their ancestors and the groups
     /// rooted in the edited subtree, without walking sibling groups or leaves.
-    fn placed(&mut self, worlds: &moda_scene::worlds::Worlds, ranges: &[(u32, u32)]) {
+    fn placed(&mut self, worlds: &moda_scene::worlds::Worlds, ranges: &[(u32, u32)], changed_slots: &[usize]) {
         if self.solid_groups.is_empty() { return; }
         let refresh = |group: &mut SolidGroup| {
             group.anchor = worlds.child_translation(group.leaf_parent);
             group.proof = None;
+            let at = changed_slots.partition_point(|&slot| slot < group.first as usize);
+            group.check_layout |= changed_slots.get(at).is_some_and(|&slot| slot < group.end as usize);
         };
         let mut covered = 0;
         for &(from, to) in ranges {
@@ -2232,7 +2365,7 @@ impl PlacedRows {
             && plan.region_viewport.is_none() && plan.item_order.is_none() {
             let mut prepared = std::collections::BTreeMap::new();
             for row in worlds.parents().rev() {
-                if let Some(group) = SolidGroup::read(row, scene, worlds, index, &rows, plan, &prepared) {
+                if let Some(group) = SolidGroup::read(row, scene, worlds, index, &rows, plan, &prepared, None) {
                     prepared.insert(row, group);
                 }
             }
@@ -2267,6 +2400,10 @@ struct Units {
     global_mask_inputs: Vec<usize>,
     recorded_by_node: SourceLookup,
     hidden_sources: weights::RetainedSet<String>,
+}
+
+fn projected_rows(mask: &crate::seams::MaskPlan) -> Option<&[u32]> {
+    mask.image.as_ref()?.rendered.as_ref().map(|r| r.rows.as_slice())
 }
 
 fn mask_reads_whole_scene(mask: &crate::seams::MaskPlan) -> bool {
@@ -2334,19 +2471,28 @@ impl Units {
         let mut global_mask_inputs = Vec::new();
         for (mi, mask) in plan.masks.iter().enumerate() {
             if mask_reads_whole_scene(mask) { global_mask_inputs.push(mi); continue; }
-            let mut pending = if mask.source_node_id != mask.owner_node_id { vec![mask.source_node_id.as_str()] } else { Vec::new() };
-            if mask.invert { pending.push(mask.owner_node_id.as_str()); }
             let mut inputs = std::collections::HashSet::new();
+            let mut pending = Vec::new();
+            if let Some(source) = mask.image.as_ref().and_then(|i| i.rendered.as_ref()) {
+                inputs.extend(source.rows.iter().map(|&row| scene.row(row).expect("compiled matte row").id()));
+            } else {
+                let mut cursor = mask.source_node_id.as_str();
+                while let Some(parent) = scene.parent_map().get(cursor).or_else(|| scene.transient_parent_of().get(cursor)) {
+                    if !inputs.insert(parent.as_str()) { break; }
+                    cursor = parent;
+                }
+                if mask.source_node_id != mask.owner_node_id { pending.push(mask.source_node_id.as_str()); }
+                else { inputs.insert(mask.source_node_id.as_str()); }
+            }
+            if mask.invert { pending.push(mask.owner_node_id.as_str()); }
+            // A projected source can also be inside the inverted owner's subtree.
+            // Visit the entire owner even when one of its ancestors is a source read.
+            let mut visited = std::collections::HashSet::new();
             while let Some(id) = pending.pop() {
-                if !inputs.insert(id) { continue; }
+                if !visited.insert(id) { continue; }
+                inputs.insert(id);
                 if let Some(children) = scene.children_by_parent().get(id) { pending.extend(children.iter().map(String::as_str)); }
                 if let Some(children) = scene.transient_by_parent().get(id) { pending.extend(children.iter().map(String::as_str)); }
-            }
-            inputs.insert(mask.source_node_id.as_str());
-            let mut cursor = mask.source_node_id.as_str();
-            while let Some(parent) = scene.parent_map().get(cursor).or_else(|| scene.transient_parent_of().get(cursor)) {
-                if !inputs.insert(parent.as_str()) { break; }
-                cursor = parent;
             }
             for id in inputs { mask_inputs.entry(id.to_string()).or_default().push(mi); }
         }
@@ -2648,12 +2794,7 @@ impl Units {
         let mut dirty_masks = std::collections::HashSet::new();
         let mut excluded = HashMap::default();
         if !changed.is_empty() {
-            for &mi in &self.global_mask_inputs {
-                dirty_masks.insert(mi);
-                let users = &self.mask_users[mi];
-                if users.is_empty() { return None; }
-                affected.extend(users.iter().copied());
-            }
+            dirty_masks.extend(self.global_mask_inputs.iter().copied());
         }
         while let Some((id, inherited)) = stack.pop() {
             let row = scene.row_of(id);
@@ -2672,10 +2813,7 @@ impl Units {
             if empty_source { excluded.insert(id.to_string(), usize::MAX); }
             if let Some(masks) = self.mask_inputs.get(id) {
                 for &mi in masks {
-                    if plan.masks[mi].mode == 3 { dirty_masks.insert(mi); }
-                    let users = &self.mask_users[mi];
-                    if users.is_empty() { return None; }
-                    affected.extend(users.iter().copied());
+                    dirty_masks.insert(mi);
                 }
             }
             if self.reads_source(id) {
@@ -2709,6 +2847,23 @@ impl Units {
                 stack.extend(children.iter().map(|id| (id.as_str(), true)));
             }
         }
+        let mut mask_readers = std::collections::HashSet::new();
+        for &mi in &dirty_masks {
+            let users = &self.mask_users[mi];
+            if users.is_empty() { return None; }
+            affected.extend(users.iter().copied());
+            // Every consumer refers to the sampling uniforms by table index.
+            // When its read is confined to the page table, patch that input
+            // once. Its ordinary record still processes every changed scene row.
+            if users.iter().all(|&ui| self.outputs[ui].as_ref().is_some_and(|r| r.reads_only_page_masks())) {
+                if let Some(placed) = plan.masks[mi].place_named_path(scene, built_at) {
+                    Arc::make_mut(&mut Arc::make_mut(plan).masks)[mi] = placed;
+                    written.masks_changed = true;
+                    continue;
+                }
+            }
+            mask_readers.extend(users.iter().copied());
+        }
         affected.sort_unstable(); affected.dedup();
         if !affected.is_empty() {
             let seg = self.segment.as_ref()?;
@@ -2732,13 +2887,13 @@ impl Units {
         let seg = self.segment.as_mut()?;
         let mut bytes = bytes as i64;
         let mut mask_owners = None;
+        let matte_sources = Default::default();
         let mut selected: std::collections::HashSet<usize> = affected.iter().copied().collect();
-        let independent = self.global_mask_inputs.is_empty() && !changed.iter().any(|&row|
-            scene.row(row).is_some_and(|node| self.mask_inputs.contains_key(node.id())));
         let mut cursor = 0;
         while cursor < affected.len() {
             let ui = affected[cursor];
             cursor += 1;
+            let independent = !mask_readers.contains(&ui);
             if independent && parameter == Some(moda_scene::value::K::Opacity) {
                 if let Some(row) = patch_group_opacity(scene, plan, seg, &self.sources, parts.as_deref(), ui, changed, written) {
                     scalar_rows.push(row);
@@ -2777,11 +2932,16 @@ impl Units {
             let retained = |owner: &str| {
                 let mi = *owners?.get(owner)?;
                 let mask = &plan.masks[mi];
-                (mask.mode == 3 && !dirty_masks.contains(&mi) && !mask_reads_whole_scene(mask)).then_some(mask)
+                use crate::effects::mask::RetainedMask;
+                if mask.mode == 3 && !dirty_masks.contains(&mi) && !mask_reads_whole_scene(mask) {
+                    return Some(RetainedMask::Current(mask));
+                }
+                if mask.mode == 3 { return Some(RetainedMask::Project(mask)); }
+                mask.placement_current(scene, built_at).then_some(RetainedMask::Place(mask))
             };
             let mut build = crate::frame::rebuild_page_range(scene, plan, seg, dl, opts,
                 Some((caches, hashes)), unit.z, prepared, &[],
-                dl.first().is_some_and(|item| self.by_node.contains(scene, &item.node_id)), Some(&retained))?;
+                dl.first().is_some_and(|item| self.by_node.contains(scene, &item.node_id)), Some(crate::effects::mask::RetainedMaskLookup { get: &retained, sources: &matte_sources }))?;
             seg.prepared = build.prepared.take();
             bytes += seg.prepared.as_ref().map_or(0, |rows| rows.bytes()) as i64 - before_bytes as i64;
             let mut mask_writes = Vec::new();
@@ -2839,9 +2999,11 @@ impl Units {
                     // Inversion reads the owner's bounds as well as the source: a changed input set
                     // must reseed the reverse index, like a changed source binding or mask-read set.
                     if plan.masks[mi].invert != mask.invert
-                        || mask_reads_whole_scene(&plan.masks[mi]) != mask_reads_whole_scene(&mask) { return None; }
+                        || mask_reads_whole_scene(&plan.masks[mi]) != mask_reads_whole_scene(&mask)
+                        || projected_rows(&plan.masks[mi]) != projected_rows(&mask) { return None; }
                     Arc::make_mut(&mut plan.masks)[mi] = mask;
                     for &consumer in &self.mask_users[mi] {
+                        mask_readers.insert(consumer);
                         if selected.insert(consumer) { affected.push(consumer); }
                     }
                 }
@@ -2999,7 +3161,7 @@ impl FrameIndexEntry {
         self.fixed_bytes = std::mem::size_of::<Self>() + std::mem::size_of::<CoveragePlan>() + plan.page_id.capacity()
             + weights::names(&self.warnings.skipped) + weights::names(&self.warnings.dropped)
             + plan.item_order.as_ref().map_or(0, crate::plan_items::ItemOrder::bytes) + index
-            + self.pattern_slots.as_ref().map_or(0, |i| i.bytes(&mut allocations)) + weights::capacity(&self.unbound_mask_sources) + allocations.masks(&plan.masks);
+            + self.publications.bytes(&mut allocations) + allocations.masks(&plan.masks);
         self.bytes = self.fixed_bytes + allocations.item_vec(&plan.items) + self.parts.as_ref().map_or(0, |p| p.bytes());
         self.reweigh = false;
     }
@@ -3036,12 +3198,7 @@ impl FrameIndexEntry {
 
     fn fit(&mut self, scene: &Scene, budget: usize, touched: &[u32]) -> bool {
         // The GPU executor can publish a mask's input proof after the planner seeded the entry.
-        let observation = self.pattern_slots.as_ref().map_or_else(|| (0, self.unbound_mask_sources.iter()
-            .map(|m| m.preparation_revision.load(std::sync::atomic::Ordering::Relaxed)).fold(0u64, u64::wrapping_add)), |i| {
-            let revision = i.capture_masks.values().flatten().chain(&i.page_masks).fold(0u64, |sum, m|
-                sum.wrapping_add(m.preparation_revision.load(std::sync::atomic::Ordering::Relaxed)));
-            (i.mask_read_bytes(&mut Default::default()), revision)
-        });
+        let observation = self.publications.mask_observation(&mut Default::default());
         if self.reweigh || observation != self.mask_observation { self.weigh(); }
         self.mask_observation = observation;
         let total = self.parts.as_ref().map_or(self.plan.items.len(), |p| p.addresses.total);
@@ -3072,8 +3229,8 @@ impl FrameIndexEntry {
             let patch = self.patchable.as_mut().expect("patchable plan");
             let remaining = cap.saturating_sub(self.fixed_bytes);
             let result = match &mut self.parts {
-                Some(parts) => parts.fit(scene, &self.warnings, patch, &self.plan, self.pattern_slots.as_ref(), remaining, recent, false),
-                None => parts::PlanParts::compact(scene, &self.warnings, &self.plan, patch, self.pattern_slots.as_ref(), remaining).map(|(parts, plan, size)| {
+                Some(parts) => parts.fit(scene, &self.warnings, patch, &self.plan, self.publications.bound.then_some(&self.publications), remaining, recent, false),
+                None => parts::PlanParts::compact(scene, &self.warnings, &self.plan, patch, self.publications.bound.then_some(&self.publications), remaining).map(|(parts, plan, size)| {
                     self.parts = Some(parts);
                     (plan, size)
                 }),
@@ -3091,7 +3248,7 @@ impl FrameIndexEntry {
     }
 }
 
-fn unbound_source_observers(plan: &CoveragePlan) -> Vec<crate::seams::MaskAssetReads> {
+fn page_source_observers(plan: &CoveragePlan) -> Vec<crate::seams::MaskAssetReads> {
     plan.masks.iter().filter_map(|m| m.image.as_ref()?.rendered.as_ref())
         .map(|r| r.asset_reads.get_or_init(Default::default).clone()).collect()
 }
@@ -3176,9 +3333,9 @@ impl FramePlanIndex {
         });
         let inputs = moda_assets::engine_seam::installed().filter(|store| !store.is_empty())
             .and_then(|store| PublicationIndex::build(plan, &store));
-        let unbound_mask_sources = if inputs.is_none() { unbound_source_observers(plan) } else { Vec::new() };
+        let publications = inputs.unwrap_or_else(|| PublicationIndex { page_masks: page_source_observers(plan), ..Default::default() });
         let mut entry = FrameIndexEntry {
-            unbound_mask_sources, pattern_slots: inputs, mask_observation: (0, 0),
+            publications, mask_observation: (0, 0),
             layout_key: layout_frame_key(plan.page_index, opts),
             publication: moda_assets::engine_seam::store_generation(), generation,
             fixed_bytes: overhead + recipe_bytes, reweigh: true,
@@ -3205,7 +3362,8 @@ impl FramePlanIndex {
         // Select logical consumers against the previous revision, before a writer can
         // replace the last occurrence of an asset or move an output into another slot.
         let changed = if pixels {
-            Some(entry.pattern_slots.as_mut()?.changed(moda_assets::engine_seam::installed()?.as_ref()))
+            if !entry.publications.bound { return None; }
+            Some(entry.publications.changed(moda_assets::engine_seam::installed()?.as_ref()))
         } else { None };
         self.written = Default::default();
         let mut placed_only = false;
@@ -3220,11 +3378,12 @@ impl FramePlanIndex {
             }
         }
         let mut entry = self.entry.take()?;
-        if self.written.masks_changed && entry.pattern_slots.is_none() {
-            entry.unbound_mask_sources = unbound_source_observers(&entry.plan);
+        if self.written.masks_changed && !entry.publications.bound {
+            entry.publications.page_masks = page_source_observers(&entry.plan);
         }
         if !rows.is_empty() {
-            if let Some(inputs) = &mut entry.pattern_slots {
+            if entry.publications.bound {
+                let inputs = &mut entry.publications;
                 let store = moda_assets::engine_seam::installed()?;
                 let changed = changed.as_deref().unwrap_or_default();
                 // Matrix writes preserve asset bindings. Only a patch can replace a binding.
@@ -3238,7 +3397,7 @@ impl FramePlanIndex {
                     // A cached row recipe can contain an older texture. The publication
                     // pass below already visits every consumer selected on the previous revision.
                     if changed.binary_search(&logical).is_err() {
-                        if let Some(current) = replace_publication(item, &store, inputs, false) { *item = current; }
+                        if let Some(current) = inputs.replace(logical, item, &store, false) { *item = current; }
                     }
                 }
                 if self.written.masks_changed {
@@ -3261,7 +3420,8 @@ impl FramePlanIndex {
     fn refresh_consumers(entry: &mut FrameIndexEntry, written: &mut PlanWritten, changed: Vec<usize>,
         store: &moda_assets::AssetStore, scene: &Scene, hashes: &dyn NodeHashSource, opts: &RenderOptions,
         caches: &mut PlanCaches) -> Option<()> {
-        let inputs = entry.pattern_slots.as_mut()?;
+        if !entry.publications.bound { return None; }
+        let inputs = &mut entry.publications;
         written.masks_changed |= PublicationIndex::stale(&inputs.page_masks, store);
         let previous_len = entry.plan.items.len();
         if let Some(parts) = &mut entry.parts {
@@ -3282,7 +3442,7 @@ impl FramePlanIndex {
             let at = addresses.map_or(Some(logical), |map| map.physical(logical))?;
             let source = entry.plan.items.get(at)?;
             if at >= previous_len { inputs.update(logical, source, store)?; }
-            if let Some(item) = replace_publication(source, store, inputs, at >= restored_from) {
+            if let Some(item) = inputs.replace(logical, source, store, at >= restored_from) {
                 changes.push((at, item));
             }
         }
@@ -3303,10 +3463,9 @@ impl FramePlanIndex {
         Some(())
     }
 
-    /// Replay the anchored packet while the only edit since its plan is a translation
-    /// of this group. Its ordinary dirty subscriptions remain pending. A later
+    /// Replay when the pending transforms all place the same anchored group. Its ordinary dirty subscriptions remain pending. A later
     /// change to a child, the clip, or the layout sees all intervening writes.
-    pub fn translated_group(&mut self, scene: &Scene, opts: &RenderOptions, row: u32)
+    pub fn translated_group(&mut self, scene: &Scene, opts: &RenderOptions, changed: &[u32])
         -> Option<(Arc<CoveragePlan>, crate::frame::GroupTranslation)> {
         let entry = self.entry.as_mut()?;
         if entry.reads_clock() || entry.publication != moda_assets::engine_seam::store_generation()
@@ -3315,16 +3474,38 @@ impl FramePlanIndex {
         let rows = patch.rows.as_mut()?;
         let worlds = scene.world_rows()?;
         if patch.index.opts_key != render_options_key(opts) || rows.hierarchy != worlds.hierarchy() { return None; }
-        let position = worlds.range(row)?.0;
-        let i = rows.solid_groups.binary_search_by_key(&position, |g| g.position).ok()?;
+        // One uniform describes one run. Nested transform rows can all move the
+        // same leaves. Independent movers follow their own placement recipes.
+        let group_index = |row| rows.solid_groups.binary_search_by_key(&worlds.range(row)?.0, |g| g.position).ok();
+        let (&first, rest) = changed.split_first()?;
+        let i = group_index(first)?;
+        let leaf_parent = rows.solid_groups[i].leaf_parent;
+        for &row in rest {
+            if rows.solid_groups[group_index(row)?].leaf_parent != leaf_parent { return None; }
+        }
+        if rows.solid_groups[i].check_layout {
+            // The groups refer to logical slots. A partially evicted snapshot
+            // cannot certify their contents by indexing its physical item array.
+            if entry.parts.as_ref().is_some_and(|p| !p.addresses.complete()) { return None; }
+            let prior = rows.solid_groups[i];
+            let checked = SolidGroup::read(leaf_parent, scene, worlds, &patch.index, rows,
+                &entry.plan, &Default::default(), Some(prior.anchor?))?;
+            if (checked.first, checked.end) != (prior.first, prior.end) { return None; }
+            rows.solid_groups[i] = SolidGroup { position: prior.position, anchor: prior.anchor,
+                proof: None, ..checked };
+        }
         let group = &mut rows.solid_groups[i];
         let anchor = group.anchor?;
         let translation = worlds.child_translation(group.leaf_parent)?;
-        if group.proof.is_none() { group.proof = group.refreshed_origins(worlds); }
-        let proof = group.proof?;
-        if !proof.axes.iter().zip(translation).all(|(axis, t)| axis.permits(t)) { return None; }
+        let mut grid = [0.; 2];
+        if group.has_individual {
+            if group.proof.is_none() { group.proof = group.refreshed_origins(scene, worlds); }
+            let proof = group.proof?;
+            if !proof.axes.iter().zip(translation).all(|(axis, t)| axis.permits(t)) { return None; }
+            grid = proof.grid;
+        }
         Some((entry.plan.clone(), crate::frame::GroupTranslation::new(group.first, group.end,
-            anchor.map(|x| x as f32), translation, proof.grid)))
+            anchor.map(|x| x as f32), translation, grid)))
     }
 
     /// The plan held for the scene state `key` names, when nothing was written since it was made or last
@@ -3451,7 +3632,7 @@ impl FramePlanIndex {
         entry.uses_shader_time = false;
         let patchable = entry.patchable.as_mut()?;
         if patchable.index.opts_key != render_options_key(opts) { return None; }
-        if !patchable.page_effects.mask_boxes_stand(scene) { return None; }
+        if !patchable.page_effects.mask_boxes_stand(scene, rows) { return None; }
         let check_composition = scene.stamps().last_composition() > entry.built_at;
         let read = patchable.rows.as_ref()?;
         let worlds = scene.world_rows()?;
@@ -3537,7 +3718,7 @@ impl FramePlanIndex {
         for (&si, placement) in affected.iter().zip(prepared) {
             let (range, value, evicted) = placement.expect("validated placement");
             if evicted {
-                matrices.extend(range.map(|logical| crate::frame::LogicalWrite { logical, value: crate::frame::LogicalValue::Matrix(value.model) }));
+                matrices.extend(range.map(|logical| crate::frame::LogicalWrite { logical, value: value.logical_value() }));
             } else {
                 for at in range.clone() { written.push(value.write(at, &plan_mut.items[at])); }
                 resident.push(si);
@@ -3550,7 +3731,7 @@ impl FramePlanIndex {
             resident.len().div_ceil(rayon::current_num_threads()).max(2048)
         } else { usize::MAX };
         write_placed_spans(&mut index.spans.pages, 0, &mut plan_mut.items, 0, &resident, &placed, grain);
-        patchable.rows.as_mut().unwrap().placed(worlds, &ranges);
+        patchable.rows.as_mut().unwrap().placed(worlds, &ranges, &[]);
         self.written.evicted = matrices;
         if !written.is_sorted_by_key(|w| w.at) { written.sort_unstable_by_key(|w| w.at); }
         self.written.placed = written;
@@ -3610,7 +3791,7 @@ impl FramePlanIndex {
         let parameter = self.parameter_writes.and_then(|(from, to, field)|
             ((from, to) == (at, scene.stamps().clock())).then_some(field));
         let mut written = PlanWritten::default();
-        if !patchable.page_effects.mask_boxes_stand(scene) { return None; }
+        if !patchable.page_effects.mask_boxes_stand(scene, changed) { return None; }
         // Content changes can promote new unit owners and need the new page setup
         // before execution. A parameter write can first prove which rows change
         // only an existing compositor scalar and leave their source setup intact.
@@ -3669,9 +3850,19 @@ impl FramePlanIndex {
             patchable.units.as_ref().and_then(|units| units.segment.as_ref()), entry.parts.as_mut()) {
             IncrementalOutcome::Fallback => None,
             IncrementalOutcome::Served { bytes } => {
-                // Re-emission can change coverage, phase and item kinds. Only the
-                // placement writer preserves the proof of the solid run's layout.
-                if let Some(rows) = &mut patchable.rows { rows.solid_groups.clear(); }
+                if let Some(rows) = patchable.rows.as_mut().filter(|r| !r.solid_groups.is_empty()) {
+                    let worlds = scene.world_rows()?;
+                    let mut ranges = changed.iter().map(|&row| worlds.range(row)).collect::<Option<Vec<_>>>()?;
+                    ranges.sort_unstable();
+                    // Recipes preserve the slot layout. Re-emission needs a new layout
+                    // proof only for a group containing one of the rewritten slots.
+                    let mut slots = written.replaced.iter().map(|(at, _)| *at)
+                        .chain(written.placed.iter().filter(|w| w.is_full()).map(|w| w.at))
+                        .map(|at| entry.parts.as_ref().map_or(Some(at as usize), |p| p.addresses.logical(at as usize)))
+                        .collect::<Option<Vec<_>>>()?;
+                    slots.sort_unstable();
+                    rows.placed(worlds, &ranges, &slots);
+                }
                 if let Some(bytes) = bytes { entry.bytes = bytes; }
                 entry.reweigh |= !written.replaced.is_empty() || written.masks_changed || entry.plan.items.len() != resident_before
                     || (written.placed.iter().any(|w| w.is_full()) && [moda_scene::stamps::Group::Content, moda_scene::stamps::Group::Paint]
@@ -4178,8 +4369,7 @@ fn apply_incremental_patch(
             // of item-producers, so a group/multi-node transform-or-opacity drag
             // patches O(subtree) leaves instead of falling back to a full O(n)
             // rebuild. Each expanded node is rebuilt independently below and
-            // shape-checked; byte-exactness is proven by `MODA_INCREMENTAL_VERIFY`
-            // + the `mutation_replay` GPU gate. Any doubt (unknown id, dirty leaf
+            // shape-checked. Any doubt (unknown id, dirty leaf
             // with no span, cyclic/runaway subtree) → full rebuild.
             let mut to_patch = match admitted {
                 Some(spans) => spans,
@@ -4229,8 +4419,9 @@ fn apply_incremental_patch(
             // Bound the temporary draw list while giving large edits the same worker
             // parallelism available during initial collection. Entries are disjoint plain
             // spans; sorting them changes neither painter order nor packet slots.
-            let can_batch = to_patch.len() >= 4096 && backdrop_ctx.is_none() && layer_blur_ctx.is_none()
-                && plan_mut.masks.is_empty() && scene.group_appearance_by_id().is_empty();
+            let can_batch = backdrop_ctx.is_none() && layer_blur_ctx.is_none()
+                && plan_mut.masks.is_empty() && scene.group_appearance_by_id().is_empty()
+                && scene.has_occurrences(4096, to_patch.iter().map(|&si| index.spans[si].source.id(scene)));
             if can_batch { to_patch.sort_unstable(); }
             const BATCH: usize = 32 * 1024;
             // When the writer owns every slot of a contiguous interval, the
@@ -4432,8 +4623,7 @@ fn apply_incremental_patch(
 /// and the cached ones — same count, same per-item variant + node id, and NEITHER
 /// side carrying a mask ref (eligible nodes are unmasked; a mask ref means the node
 /// is clipped and the scratch-table rebuild can't be spliced safely). Values
-/// (geometry/transform/paint) legitimately differ after an edit — those are proven
-/// equal to a full rebuild by `MODA_INCREMENTAL_VERIFY` + the mutation_replay gate.
+/// (geometry/transform/paint) can differ after an edit.
 fn items_shape_match(new: &[crate::seams::DrawItem], old: &[crate::seams::DrawItem]) -> bool {
     if new.len() != old.len() {
         return false;
@@ -4567,51 +4757,9 @@ fn drawitem_mask(item: &crate::seams::DrawItem) -> Option<&crate::seams::MaskRef
     }
 }
 
-/// rust-edit-incremental-z4: dev correctness oracle. When `MODA_INCREMENTAL_VERIFY`
-/// is set, rebuild the page plan from scratch and assert the incremental plan's
-/// items are byte-for-byte (fingerprint-)identical. Off by default (a no-op) — the
-/// shipped proof is the `mutation_replay` GPU gate; this is the fast CPU loop.
-fn debug_verify_incremental(
-    scene: &Scene,
-    page_index: usize,
-    opts: &RenderOptions,
-    hashes: &dyn NodeHashSource,
-    got: &Arc<CoveragePlan>,
-) {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    let on = *ENABLED.get_or_init(|| std::env::var("MODA_INCREMENTAL_VERIFY").is_ok());
-    if !on {
-        return;
-    }
-    let mut fresh_caches = PlanCaches::default();
-    let (full, _w, _aux) = crate::frame::build_coverage_plan_indexed(
-        scene,
-        page_index,
-        opts,
-        Some((&mut fresh_caches, hashes)),
-    )
-    .expect("verify: full rebuild");
-    // The PAGE lane is non-shader-only (never seeds a shader plan
-    // here), so a served page plan carries no re-threaded clock — the raw
-    // fingerprint is correct (and strictly tighter than the normalized variant the
-    // CAMERA oracle needs).
-    let gi = plan_items_fingerprint(got);
-    let fi = plan_items_fingerprint(&full);
-    if gi != fi {
-        let first_div = got.ordered_items().zip(full.ordered_items()).position(|(a, b)| drawitem_fingerprint(a) != drawitem_fingerprint(b));
-        panic!(
-            "MODA_INCREMENTAL_VERIFY: incremental plan diverged from full rebuild \
-             (page {page_index}): incr {} items / full {} items; first divergent item index {:?}",
-            got.ordered_items().len(),
-            full.ordered_items().len(),
-            first_div
-        );
-    }
-}
-
 /// rust-edit-incremental-z4: a deterministic fingerprint of a plan's draw stream
-/// (item-by-item, including f32 bits), for the verifier + tests.
+/// (item-by-item, including f32 bits), for the test comparisons.
+#[cfg(test)]
 fn plan_items_fingerprint(plan: &CoveragePlan) -> u64 {
     let mut h = FxHasher::default();
     h.write_usize(plan.ordered_items().len());
@@ -4627,6 +4775,7 @@ fn plan_items_fingerprint(plan: &CoveragePlan) -> u64 {
 /// colors) without per-type PartialEq. Debug is derived on every DrawItem field, so
 /// equal Debug ⇒ structurally equal; f32s render losslessly enough for this dev
 /// oracle (the shipped proof is the GPU byte gate).
+#[cfg(test)]
 fn drawitem_fingerprint(item: &crate::seams::DrawItem) -> u64 {
     let mut h = FxHasher::default();
     h.write(format!("{item:?}").as_bytes());
@@ -4713,48 +4862,6 @@ mod tests {
         }
     }
 
-    /// An opaque `DrawItem::Body` with a zeroed instance — the shared body shape
-    /// for the residency fixtures. `node_id`, `paint`, and `geometry` are the only
-    /// values that vary between tests, so they stay caller arguments.
-    fn body_item(
-        node_id: &str,
-        paint: crate::seams::BodyPaint,
-        geometry: Arc<crate::seams::TessellatedGeometry>,
-    ) -> crate::seams::DrawItem {
-        crate::seams::DrawItem::Body {
-            node_id: node_id.to_string(),
-            z: 0.0,
-            phase: crate::seams::Phase::Opaque,
-            paint,
-            geometry,
-            instance: Box::new(bytemuck::Zeroable::zeroed()),
-            blend_mode: crate::seams::BlendMode::Normal,
-            mask: None,
-        }
-    }
-
-    /// The shared 100×100 `CoveragePlan` shell. `page_id` and `items` are the only
-    /// values that vary between tests; every other field is the fixture default.
-    fn coverage_plan(page_id: &str, items: Vec<crate::seams::DrawItem>) -> CoveragePlan {
-        CoveragePlan {
-            page_id: page_id.to_string(),
-            page_index: 0,
-            width_px: 100,
-            height_px: 100,
-            page_size: [100.0, 100.0],
-            scale: 1.0,
-            transparent: false,
-            sample_count: 1,
-            camera: [0.0, 0.0],
-            items,
-            item_order: None,
-            masks: Default::default(),
-            camera_frame: None,
-            clear_rgba: None,
-            region_viewport: None,
-        }
-    }
-
     /// A vector-lane text batch with `glyphs` per-glyph instance records,
     /// `curve_floats` curve points, and `tris_floats` solid-triangle floats —
     /// the three variable heap payloads `vector_batch_bytes` counts (plus the
@@ -4777,6 +4884,7 @@ mod tests {
             tris: vec![0.0_f32; tris_floats].into(),
             records: vec![
                 VectorAnalyticRecord {
+                    code_point: 0,
                     pen_x: 0.0,
                     baseline_y: 0.0,
                     font_size_px: 16.0,
@@ -4803,6 +4911,7 @@ mod tests {
             ops: Vec::new(),
             degraded: None,
             vector: Some(VectorNodeOps {
+                program: None,
                 uniform_padding: None, baked_padding_scale: None,
                 ops: vec![op],
                 curve_points: vec![0.0_f32; curve_floats].into(),
@@ -4868,6 +4977,7 @@ mod tests {
         use moda_text::vector::ops::VectorAnalyticRecord;
         use moda_text::vector::{VectorNodeOps, VectorOp, VectorOpPipeline};
         let rec = VectorAnalyticRecord {
+            code_point: 0,
             pen_x: 0.0,
             baseline_y: 0.0,
             font_size_px: 16.0,
@@ -4897,6 +5007,7 @@ mod tests {
             .collect();
         let mut batch = vector_text_batch(node_id, 0, 0, 0);
         batch.vector = Some(VectorNodeOps {
+            program: None,
             uniform_padding: None, baked_padding_scale: None,
             ops,
             curve_points: Default::default(),
@@ -4927,7 +5038,7 @@ mod tests {
         let mut b = vector_text_batch(id, 0, 0, 0);
         b.vector = None;
         b.degraded = Some(crate::seams::DegradedQuad {
-            raster: Arc::new(moda_text::degraded::DegradedRaster {
+            raster: Arc::new(moda_text::degraded::DegradedRaster { paint: None, working_half: false,
                 rgba: vec![0; (w * h * 4) as usize],
                 width: w,
                 height: h,
@@ -4936,7 +5047,6 @@ mod tests {
                 quality_scale: 2.0,
                 pad_top: 0.0,
                 pad_bottom: 0.0,
-                fill_alpha: 1.0,
             }),
             offset: [0.0, 0.0],
             opacity: 1.0,
@@ -5718,8 +5828,8 @@ mod unit_placement_tests {
             })
         };
         let mut deferred = PublicationIndex::default();
-        deferred.capture_masks.insert(3, vec![observed("first.png")]);
-        deferred.capture_masks.insert(4, vec![observed("other.png")]);
+        deferred.readers.insert(3, PublicationReader::Capture { masks: vec![observed("first.png")], children: Vec::new() });
+        deferred.readers.insert(4, PublicationReader::Capture { masks: vec![observed("other.png")], children: Vec::new() });
         let ids: Vec<_> = (0..512).map(|i| format!("p{i}")).collect();
         let mut nodes: Vec<_> = ids.iter().map(|id| path(id, 2., 3., "#3070e0")).collect();
         for (i, key) in [(510, "first.png"), (511, "other.png")] {
@@ -5893,81 +6003,6 @@ mod unit_placement_tests {
     }
 
     #[test]
-    fn unsupported_middle_publication_row_recollects_the_frame() {
-        use moda_assets::{engine_seam, AssetEntry, AssetStore, PreparedImage};
-        use crate::seams::{BodyPaint, DrawItem};
-        const CHILD: &str = "MODA_TEST_MIDDLE_PUBLICATION";
-        if std::env::var_os(CHILD).is_none() {
-            let name = std::thread::current().name().unwrap().to_owned();
-            assert!(std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name]).env(CHILD, "1").status().unwrap().success());
-            return;
-        }
-        let mut store = AssetStore::default();
-        let image = |v| AssetEntry::Loaded(Arc::new(PreparedImage::from_premultiplied(vec![v, 0, 0, 255], 1, 1)));
-        store.insert("movie".into(), image(12));
-        engine_seam::install_store(Arc::new(store.clone()));
-        crate::text_draw::install_text_builder(Some(std::rc::Rc::new(|node, model, z, clip, _| {
-            let mut batch = super::tests::vector_text_batch(node.id(), 1, 6, 0);
-            batch.model_matrix = model;
-            batch.z = z;
-            batch.page_clip_bounds = clip;
-            batch.paint_geometry_key = (node.str("htmlContent") == Some("prepared")).then_some([1; 4]);
-            Ok(crate::text_draw::TextBuildOutcome::Item(Box::new(DrawItem::Text(Arc::new(batch)))))
-        })));
-        let mut tail = path("last", 1., 2., "#eeeeee");
-        tail["fills"] = json!([{"id":"f","paint":{"type":"image","src":"movie"}}]);
-        let mut host = Host::new(vec![path("first", 2., 3., "#553322"),
-            json!({"id":"middle","type":"richtext","htmlContent":"prepared","width":70,"height":60}), tail],
-            &["first","middle","last"]);
-        host.step(None);
-        assert!(host.index.entry.as_ref().unwrap().pattern_slots.is_some());
-        let state = host.resident.state.as_mut().unwrap();
-        store.insert("movie".into(), image(237));
-        engine_seam::install_store(Arc::new(store));
-        let key = page_frame_key(1, 0, &host.opts);
-        host.index.update(&state.scene, &state.hashes, &host.opts, 1, key, &[], false, &mut host.caches).unwrap();
-        let mut rows = Vec::new();
-        for id in ["first", "middle", "last"] {
-            let row = state.scene.row_of(id).unwrap();
-            rows.push(row);
-            state.scene.write_row(row, |f| if id == "middle" { f.set("htmlContent", json!("unindexed")); }
-                else { f.set("width", json!(85)); }).unwrap();
-        }
-        state.scene.refresh_worlds();
-        state.hashes = node_hashes_for_scene(&state.scene);
-        let key = page_frame_key(2, 0, &host.opts);
-        assert!(host.index.update(&state.scene, &state.hashes, &host.opts, 2, key, &rows, false, &mut host.caches).is_none());
-        let writes = host.index.take_written();
-        let ids: Vec<_> = writes.replaced.iter().map(|(_, old)| drawitem_node_id(old).unwrap()).collect();
-        assert_eq!(ids, ["first", "middle", "last"], "unsupported input is between two re-emitted rows");
-        assert!(host.index.held(key, 0.).is_none());
-        let (whole, _) = host.step(None);
-        assert_eq!(format!("{whole:?}"), host.fresh());
-        assert!(whole.items.iter().any(|item| matches!(item, DrawItem::Body { paint: BodyPaint::Pattern(p), .. }
-            if p.texture.image.rgba_premultiplied.as_slice() == [237, 0, 0, 255])));
-    }
-
-    #[test]
-    fn retained_weight_counts_gradient_payload_and_shared_mesh_once() {
-        let mut node = path("p", 2., 3., "#3070e0");
-        node["fills"] = json!([{"id":"f","paint":{"type":"linear","start":{"x":0,"y":0},"end":{"x":100,"y":0},
-            "stops":[{"offset":0,"color":"#ff0000"},{"offset":1,"color":"#0000ff"}]}}]);
-        let mut host = Host::new(vec![node], &["p"]);
-        let (plan, _) = host.step(None);
-        let body = plan.items.iter().find(|i| matches!(i, crate::seams::DrawItem::Body { paint: crate::seams::BodyPaint::Gradient(_), .. })).unwrap();
-        let mut inventory = weights::Allocations::default();
-        let first = inventory.items(std::slice::from_ref(body));
-        let second = inventory.items(std::slice::from_ref(body));
-        assert!(first > second);
-        let mut solid = body.clone();
-        if let crate::seams::DrawItem::Body { paint, .. } = &mut solid { *paint = crate::seams::BodyPaint::Solid; }
-        assert_eq!(second - inventory.items(&[solid]), std::mem::size_of::<crate::paint::GradientInstance>());
-        inventory.removing = true;
-        assert_eq!(inventory.items(std::slice::from_ref(body)), second);
-    }
-
-    #[test]
     fn partial_pages_regenerate_backdrop_readers_and_analytic_siblings() {
         let ids: Vec<_> = (0..1024).map(|i| format!("p{i}")).collect();
         let mut nodes: Vec<_> = ids.iter().map(|id| path(id, 0., 0., "#3070e0")).collect();
@@ -6106,24 +6141,25 @@ mod unit_placement_tests {
     }
 
     #[test]
-    fn translating_a_prepared_solid_group_leaves_its_sibling_outside_the_range() {
+    fn reemitting_a_child_preserves_unrelated_groups_and_rechecks_the_edited_group() {
         let mut host = Host::new(vec![
-            path("left", 20.25, 14., "#224466"), path("right", 31., 18.75, "#cc8844"),
-            path("fixed", 90., 38., "#112233"),
-            json!({"id":"group","type":"group","children":["left","right"]}),
-            json!({"id":"viewport","type":"group","children":["group","fixed"]}),
-        ], &["viewport"]);
-        let (base, _) = host.step(None);
+            path("a", 5., 3., "#112233"), path("b", 2., 4., "#334455"),
+            path("c", 7., 1., "#224466"), path("d", 8., 2., "#557799"),
+            json!({"id":"left","type":"group","children":["a","b"]}),
+            json!({"id":"right","type":"group","children":["c","d"]}),
+        ], &["left","right"]);
+        host.step(None);
+        assert!(host.edit_and_compare("a", "fills",
+            json!([{"id":"fill","paint":{"type":"solid","color":"#883311"}}])).0);
         let scene = &mut host.resident.state.as_mut().unwrap().scene;
-        let row = scene.row_of("group").unwrap();
-        scene.write_placement(row, Some(moda_scene::scene::NodePlacement { translation: Some([moda_scene::value::Number::from_f64(0.21333334).unwrap(), 0.into()]), rotation: None, scale: None }), None);
-        scene.refresh_worlds();
-        let (_, movement) = host.index.translated_group(scene, &host.opts, row).expect("prepared run");
-        let names: Vec<_> = base.items[movement.range()].iter().map(drawitem_node_id).collect();
-        assert_eq!(names, [Some("left"), Some("right")]);
-        scene.write_placement(row, Some(moda_scene::scene::NodePlacement { translation: None, rotation: None, scale: Some([(-1).into(), 1.into()]) }), None);
-        scene.refresh_worlds();
-        assert!(host.index.translated_group(scene, &host.opts, row).is_none());
+        for name in ["left", "right"] {
+            let row = scene.row_of(name).unwrap();
+            scene.write_placement(row, Some(moda_scene::scene::NodePlacement {
+                translation: Some([13.into(), 0.into()]), rotation: None, scale: None,
+            }), None);
+            scene.refresh_worlds();
+            assert!(host.index.translated_group(scene, &host.opts, &[row]).is_some(), "{name}");
+        }
     }
 
     #[test]

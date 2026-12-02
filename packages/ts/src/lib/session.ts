@@ -46,6 +46,7 @@ export class Session {
   private queue: Promise<unknown> = Promise.resolve();
   private next = 1;
   private closed = false;
+  private terminalError?: string;
   constructor(options: SessionOptions = {}) {
     checkOptions(options, ['gpu']);
     const args = ['session', ...(options.gpu !== undefined ? ['--gpu', String(options.gpu)] : [])];
@@ -98,6 +99,7 @@ export class Session {
     this.child.stdin!.end();
   }
   private request(body: Record<string, unknown>, closing = false): Promise<Record<string, unknown>> {
+    if (this.terminalError && !closing) return Promise.reject(new Error(this.terminalError));
     if (this.closed && !closing) return Promise.reject(new Error('vork session is closed'));
     // The request is its wire bytes from this call on: the queue holds no reference to the
     // caller's scene or options, so changing them after the call changes nothing sent.
@@ -105,6 +107,11 @@ export class Session {
     const line = JSON.stringify({ id: this.next, ...body }) + '\n';
     const id = this.next++;
     const run = async (): Promise<Record<string, unknown>> => {
+      // The preceding queued render may have lost the GPU before this call starts.
+      if (this.terminalError) {
+        if (closing) return {};
+        throw new Error(this.terminalError);
+      }
       // Request-local handlers, removed when the request settles so a long
       // session does not accumulate listeners on the child.
       let onError!: (error: Error) => void;
@@ -113,7 +120,8 @@ export class Session {
         onError = error => { try { launchError(error); } catch (launch) { reject(launch); } };
         onExit = code => reject(new Error(`vork session ended (exit ${code}) before replying to ${op}`));
         this.child.once('error', onError);
-        this.child.once('exit', onExit);
+        // stdout may still contain the final GPU-loss reply when the process exits.
+        this.child.once('close', onExit);
       });
       exit.catch(() => {});
       try {
@@ -122,14 +130,17 @@ export class Session {
         });
         await Promise.race([written, exit]);
         const answer = await Promise.race([this.replies.next(), exit]);
-        if (answer.done) throw new Error(`vork session ended before replying to ${op}`);
+        if (answer.done) throw new Error(`vork session ended (exit ${this.child.exitCode ?? 'unknown'}) before replying to ${op}`);
         const reply = JSON.parse(answer.value) as Record<string, unknown>;
         if (reply.id !== id) throw new Error(`vork session replied out of order (expected ${id}, got ${reply.id})`);
-        if (reply.ok !== true) throw new Error(`${reply.kind}: ${reply.error}`);
+        if (reply.ok !== true) {
+          if (typeof reply.terminal_error === 'string') this.terminalError = `device: ${reply.terminal_error}`;
+          throw new Error(`${reply.kind}: ${reply.error}`);
+        }
         return reply;
       } finally {
         this.child.off('error', onError);
-        this.child.off('exit', onExit);
+        this.child.off('close', onExit);
       }
     };
     const result = this.queue.then(run, run);

@@ -128,28 +128,27 @@ pub(crate) const READBACK_POLL_TIMEOUT_RETRIES: u32 = 8;
 #[cfg(test)]
 pub(crate) const READBACK_POLL_TIMEOUT_RETRIES_FIRST: u32 = 24;
 
-/// Poll the device until the most recent submission completes, tolerating a
-/// bounded number (`retries`) of `PollError::Timeout`s (the GPU watchdog
-/// interrupting a slow frame). Any non-timeout poll error — or exhausting the
-/// retry budget — propagates. `wait_indefinitely`'s `None` timeout maps to a
-/// `u64::MAX` Vulkan fence wait, so each individual poll already blocks as long
-/// as the driver allows; the retries exist only for drivers whose watchdog cuts
-/// that wait short with `VK_TIMEOUT` rather than letting it run to completion.
+/// Wait using the host's completion policy when installed. On a standalone
+/// device, tolerate a bounded number (`retries`) of watchdog timeouts. Any
+/// non-timeout error or exhausted retry budget propagates.
 /// The first cold readback passes `READBACK_POLL_TIMEOUT_RETRIES_FIRST`;
 /// steady state passes [`READBACK_POLL_TIMEOUT_RETRIES`].
-pub(crate) fn poll_until_complete_with_budget(device: &wgpu::Device, retries: u32) -> Result<()> {
+pub(crate) fn poll_until_complete_with_budget(
+    device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>, retries: u32,
+) -> Result<()> {
     let mut timeouts = 0u32;
     loop {
-        match device.poll(wgpu::PollType::wait_indefinitely()) {
+        match moda_text_draw::device::wait(device, submission.clone()) {
             Ok(_) => return Ok(()),
-            Err(wgpu::PollError::Timeout) if timeouts < retries => {
+            Err(error) if timeouts < retries
+                && matches!(error.downcast_ref::<wgpu::PollError>(), Some(wgpu::PollError::Timeout)) => {
                 timeouts += 1;
                 eprintln!(
                     "moda-engine: warn: readback poll timed out (slow frame); \
                      retry {timeouts}/{retries}"
                 );
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -241,6 +240,29 @@ pub(crate) fn read_texture_rgba_staged(
     poll_retries: u32,
     max_staging_bytes: u64,
 ) -> Result<Vec<u8>> {
+    let mut out = read_texture_raw_staged(device, queue, texture, width, height, poll_retries, max_staging_bytes)?;
+    // Canonicalize a BGRA frame texture's texels to RGBA HERE — the
+    // single native readback seam — so every caller (export/PDF/goldens,
+    // un-premultiplication, comparisons) always sees canonical RGBA bytes no
+    // matter the engine's frame format. Applied once to the assembled image,
+    // so band count cannot affect it.
+    if texture.format() == wgpu::TextureFormat::Bgra8Unorm {
+        bgra8_to_rgba8_in_place(&mut out);
+    }
+    Ok(out)
+}
+
+/// Copy the stored texels unchanged so a planned host spill can restore them
+/// to the identical texture format.
+pub(crate) fn read_texture_raw_staged(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    poll_retries: u32,
+    max_staging_bytes: u64,
+) -> Result<Vec<u8>> {
     // A zero-dimension texture has no pixels to copy, and asking wgpu for the
     // zero-sized staging buffer it implies is a validation error. Banding made
     // the two degenerate axes disagree — a 0-height image now falls out of the
@@ -305,14 +327,15 @@ pub(crate) fn read_texture_rgba_staged(
             },
         );
         crate::scratch::flush();
-        queue.submit([encoder.finish()]);
+        anyhow::ensure!(!moda_text_draw::device::queue_lost(queue), "GPU was lost before readback");
+        let submission = queue.submit([encoder.finish()]);
 
         let slice = buffer.slice(..band_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        poll_until_complete_with_budget(device, poll_retries)
+        poll_until_complete_with_budget(device, Some(submission), poll_retries)
             .context("device poll during readback")?;
         rx.recv().context("map_async channel")??;
 
@@ -332,14 +355,6 @@ pub(crate) fn read_texture_rgba_staged(
         first_row += rows;
     }
 
-    // Canonicalize a BGRA frame texture's texels to RGBA HERE — the
-    // single native readback seam — so every caller (export/PDF/goldens,
-    // un-premultiplication, comparisons) always sees canonical RGBA bytes no
-    // matter the engine's frame format. Applied once to the assembled image,
-    // so band count cannot affect it.
-    if texture.format() == wgpu::TextureFormat::Bgra8Unorm {
-        bgra8_to_rgba8_in_place(&mut out);
-    }
     Ok(out)
 }
 

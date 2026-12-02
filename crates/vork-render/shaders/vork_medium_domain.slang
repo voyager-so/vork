@@ -12,14 +12,11 @@ internal extern Frame medium_frame();
 #ifdef VORK_MEDIUM_WORK_LIMIT
 internal extern bool medium_boundary_step();
 #endif
+#if defined(VORK_PATH_MEDIA) && !defined(VORK_MEDIUM_CONVEX) && !VORK_MEDIUM_WORLD_ONLY
+internal extern bool path_carrier_crossings(uint object,uint root,float3 origin,float3 direction,float after,float limit,out float2 boundary);
+#endif
 // The ray parameter remains metres in world space, including under nonuniform scale.
 public float3 volume_vec3(uint at) {return float3(asfloat(medium_word(at)),asfloat(medium_word(at+1u)),asfloat(medium_word(at+2u)));}
-// Advance boundary queries by a representable world distance.
-public float volume_interval_successor(float start) {
-    // Never a denormal: Metal flushes them to zero.
-    var next=max(screen_next_float(start,true),asfloat(0x00800000u));
-    return next;
-}
 // Slabs handle parallel axes explicitly: 0*infinity must not discard a ray
 // lying on a node face. Traverse to infinity because winding includes all future
 // crossings, even those beyond the integration endpoint.
@@ -65,17 +62,9 @@ public bool volume_crosses(float3 a,float3 b,float3 c,float3 o,float3 d) {
     let w=volume_edge(projected[0],projected[1]);
     return (u>0. && v>0. && w>0.) || (u<0. && v<0. && w<0.);
 }
-public float2 volume_boundary(uint at,float3 o,float3 d,float after,float limit,bool camera_ray=true) {
-    let base=medium_frame().medium.x;
-    let object=objects[medium_word(at)];
-    if ((camera_ray && (object.metadata.y&REG_RAY_CAMERA)==0u) || (object.metadata.y&REG_RAY_VOLUME)==0u) {return float2(limit,0.);}
-    var offset=0.;
-    let inverse=transpose(object_normal(medium_word(at)));
-    let origin=(mul(float4(o,1.),inverse)).xyz;let direction=(mul(float4(d,0.),inverse)).xyz;
-#ifdef VORK_MEDIUM_CONVEX
+float2 volume_convex_boundary(uint planes,float3 origin,float3 direction,float after,float limit) {
     // Internal Decision D admission guarantees a single convex interval, at most
     // 32 supporting faces. Local directions retain world-distance parameters.
-    let planes=base+medium_word(at+1u);
     let count=medium_word(planes+7u);
     var enter=0.;var exit=REG_FP32_MAX;
     for(uint face=0u;face<count;face++) {
@@ -95,9 +84,28 @@ public float2 volume_boundary(uint at,float3 o,float3 d,float after,float limit,
     if(after>=exit) {return float2(limit,0.);}
     if(after>=enter) {return float2(min(limit,exit),1.);}
     return float2(min(limit,enter),0.);
+}
+public float2 volume_boundary(uint at,float3 o,float3 d,float after,float limit,bool camera_ray=true) {
+    let base=medium_frame().medium.x;
+    let id=medium_word(at);
+    let object=objects[id];
+    if ((camera_ray && (object.metadata.y&REG_RAY_CAMERA)==0u) || (object.metadata.y&REG_RAY_VOLUME)==0u) {return float2(limit,0.);}
+    let root=base+medium_word(at+1u);
+#ifndef VORK_MEDIUM_CONVEX
+    let end_offset=medium_word(at+2u);
+#if defined(VORK_PATH_MEDIA) && !VORK_MEDIUM_WORLD_ONLY
+    float2 boundary;
+    if(end_offset!=0u && path_carrier_crossings(id,root,o,d,after,limit,boundary)) {return boundary;}
+#endif
+#endif
+    let inverse=transpose(object_normal(id));
+    let origin=mul(float4(o,1.),inverse).xyz;let direction=mul(float4(d,0.),inverse).xyz;
+#ifdef VORK_MEDIUM_CONVEX
+    return volume_convex_boundary(root,origin,direction,after,limit);
 #else
+    if(end_offset==0u) {return volume_convex_boundary(root,origin,direction,after,limit);}
     var nearest=REG_FP32_MAX;var winding=0.;
-    var node=base+medium_word(at+1u);let end=base+medium_word(at+2u);
+    var node=root;let end=base+end_offset;
     while(node<end) {
 #ifdef VORK_MEDIUM_WORK_LIMIT
         if(!medium_boundary_step()) {return float2(limit,0.);}
@@ -122,24 +130,24 @@ public float2 volume_boundary(uint at,float3 o,float3 d,float after,float limit,
         }
         node=escape;
     }
-    return float2(min(limit,nearest-offset),winding);
+    return float2(min(limit,nearest),winding);
 #endif
 }
 // Refraction has already found the next exit from its current solid. This
 // interval is inside that boundary; only overlapping boundaries need tracing.
-public float2 volume_interval_boundary(uint at,float3 o,float3 d,float after,float limit,uint inside_object) {
-    if(medium_word(at)==inside_object) {
+public float2 volume_interval_boundary(uint at,float3 o,float3 d,float after,float limit,uint inside_object,bool camera_ray) {
+    if(camera_ray && medium_word(at)==inside_object) {
         let object=objects[inside_object];
         if((object.metadata.y&REG_RAY_CAMERA)==0u || (object.metadata.y&REG_RAY_VOLUME)==0u) {return float2(limit,0.);}
         return float2(limit,1.);
     }
-    return volume_boundary(at,o,d,after,limit);
+    return volume_boundary(at,o,d,after,limit,camera_ray);
 }
 
 // A world is the final, identity-space instance in the same packed table.
 // Boundary descriptors contain geometry and a program binding, never transport.
 
-MediumInstance volume_instance_binding(uint index,bool occupied) {
+public MediumInstance volume_instance_binding(uint index,bool occupied) {
     let base=medium_frame().medium.x;let count=volume_domain_count();
     MediumInstance instance={};instance.program=0xffffffffu;instance.object=0xffffffffu;
     instance.context.inverse=float4x4(float4(1.,0.,0.,0.),float4(0.,1.,0.,0.),float4(0.,0.,1.,0.),float4(0.,0.,0.,1.));
@@ -160,27 +168,18 @@ MediumInstance volume_instance_binding(uint index,bool occupied) {
 #endif
     return instance;
 }
-public MediumInstance volume_instance(uint index,float3 o,float3 d,float after,float limit,uint inside_object,bool camera_ray=true) {
+public MediumInstance volume_instance(uint index,float3 o,float3 d,float after,float limit,uint inside_object,bool camera_ray,inout float interval_end) {
     var occupied=true;
 #if !VORK_MEDIUM_WORLD_ONLY
     if(index<volume_domain_count()) {
         let base=medium_frame().medium.x;let at=base+medium_word(base)+index*REG_MEDIUM_BOUND_WORDS;
-        let boundary=camera_ray ? volume_interval_boundary(at,o,d,after,limit,inside_object) : volume_boundary(at,o,d,after,limit,false);
+        let boundary=volume_interval_boundary(at,o,d,after,limit,inside_object,camera_ray);
+        interval_end=min(interval_end,boundary.x);
         occupied=boundary.y!=0.;
     }
 #endif
     return volume_instance_binding(index,occupied);
 }
-public float volume_interval_end(float3 o,float3 d,float after,float limit,uint inside_object,bool camera_ray=true) {
-    let base=medium_frame().medium.x;let count=volume_domain_count();var end=limit;
-    for(uint i=0u;i<count;i++) {
-        let at=base+medium_word(base)+i*REG_MEDIUM_BOUND_WORDS;
-        let boundary=camera_ray ? volume_interval_boundary(at,o,d,after,limit,inside_object) : volume_boundary(at,o,d,after,limit,false);
-        end=min(end,boundary.x);
-    }
-    return end;
-}
-
 // An empty boundary table is a structural proof, not another transport model.
 // Specialization keeps world-only shaders free of unreachable BVH traversal.
 public uint volume_domain_count() {

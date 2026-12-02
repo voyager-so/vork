@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Convert an assembled release tree to npm packages and wheels; never publishes.
 
-Run after platform signing/notarization. No stripping, patching or repair is allowed.
+Run on the final runtime tree after any platform signing or notarization.
+No stripping, patching or repair is allowed.
 """
 import argparse
 import base64
@@ -18,7 +19,8 @@ import tempfile
 import tomllib
 import zipfile
 
-from runtime_platform import check_runtime_platform, redundant_library_names, verify_macos_manifest
+from release_inventory import registry_runtime
+from runtime_platform import check_runtime_platform, verify_macos_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 # npm provenance (trusted publishing) requires the package's repository metadata
@@ -70,7 +72,7 @@ def wheel(output, name, version, tag, files):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--tree', type=Path, required=True, help='extracted complete, signed release archive')
+    p.add_argument('--tree', type=Path, required=True, help='extracted complete platform runtime')
     p.add_argument('--platform', choices=TARGETS, required=True)
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
@@ -79,10 +81,10 @@ def main():
         p.error('registry candidate must use a final numeric version; private registries isolate rehearsals')
     tree = a.tree.resolve()
     binary = 'vork.exe' if a.platform == 'windows-x64' else 'vork'
-    companion = 'vork-slang-filesystem.exe' if a.platform == 'windows-x64' else 'vork-slang-filesystem'
-    for name in [binary, companion, 'slang', 'oidn', 'shaders', 'LICENSE', 'NOTICE', 'licenses', 'libraries', 'sdk', 'python']:
-        if not (tree / name).exists():
-            p.error(f'incomplete release tree: missing {name}')
+    try:
+        runtime = registry_runtime(tree, a.platform)
+    except (ValueError, OSError) as error:
+        p.error(str(error))
     if json.loads((tree / 'sdk/package.json').read_text())['version'] != version:
         p.error('release SDK version does not match Cargo version')
     # The native executable owns immutable build identity; a version alone can
@@ -99,7 +101,10 @@ def main():
         p.error(f'cannot verify native runtime source identity: {error}')
     if native_commit != commit:
         p.error(f'native source {native_commit} does not match SDK source {commit}')
-    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--', 'packages/ts', 'packages/python', 'Cargo.toml', 'scripts/package-registries', 'scripts/registry-cli.cjs', 'packages/create-vork'], cwd=ROOT, text=True).strip():
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--',
+                                'packages/ts', 'packages/python', 'packages/create-vork', 'Cargo.toml',
+                                'scripts/package-registries', 'scripts/registry-cli.cjs', 'scripts/release_inventory.py',
+                                'dist/archive-inputs.json', 'dist/example-payload.txt'], cwd=ROOT, text=True).strip():
         p.error('registry packaging requires committed SDK and packaging sources')
     header = (tree / binary).read_bytes()
     if a.platform == 'linux-x64' and not (header[:5] == b'\x7fELF\x02' and struct.unpack_from('<H', header, 18)[0] == 62):
@@ -111,29 +116,6 @@ def main():
         if header[:2] != b'MZ' or header[pe:pe+6] != b'PE\0\0\x64\x86':
             p.error('expected an x86-64 PE engine')
     a.output.mkdir(parents=True, exist_ok=True)
-    # npm drops symlinks. Materialize internal links with identical target bytes;
-    # wheels do the same. Never follow a link outside the signed runtime tree.
-    # A shared library the tree names several ways through links is packaged
-    # once, under its SONAME: that is the name the engine and every other
-    # library ask the loader for. The archive keeps its links.
-    runtime = {}
-    for f in sorted(tree.rglob('*')):
-        rel = f.relative_to(tree)
-        if rel.parts[0] in ('sdk', 'python', 'examples', 'skills', 'README.md'):
-            continue
-        if rel.parts[0] not in (binary, companion, 'slang', 'oidn', 'shaders', 'LICENSE', 'NOTICE', 'licenses', 'libraries', 'macos-runtime.json'):
-            p.error(f'unexpected release content: {rel}')
-        if not f.resolve().is_relative_to(tree):
-            p.error(f'runtime symlink escapes tree: {rel}')
-        if f.is_symlink() and not f.is_file():
-            p.error(f'runtime link must target a regular file: {rel}')
-        if f.is_file():
-            runtime[rel.as_posix()] = f
-    try:
-        for name in redundant_library_names(runtime):
-            del runtime[name]
-    except ValueError as error:
-        p.error(str(error))
     os_name, cpu, tag, _ = TARGETS[a.platform]
     try:
         minimum = check_runtime_platform(runtime.values(), a.platform)
@@ -147,6 +129,7 @@ def main():
         stage = Path(tmp)
         native = stage / 'native'
         native.mkdir()
+        # Materialize internal links with identical target bytes for npm and wheels.
         for name, source in runtime.items():
             dest = native / 'runtime' / name
             dest.parent.mkdir(parents=True, exist_ok=True)

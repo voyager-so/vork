@@ -114,7 +114,11 @@ pub struct DeviceInfo {
     pub queue: wgpu::Queue,
     pub backend: Backend,
 }
+fn staged_video_name(prores: bool) -> &'static str {
+    if prores { "video.mov" } else { "video.mp4" }
+}
 pub struct Encoder {
+    health: gpu_memory::DeviceHealth,
     gpu: DeviceInfo,
     width: u32,
     height: u32,
@@ -122,7 +126,7 @@ pub struct Encoder {
     next: u64,
     sink: Sink,
     closed: bool,
-    staged_output: Option<tempfile::TempPath>,
+    staging: Option<tempfile::TempDir>,
     #[cfg(target_os = "linux")]
     diagnostics: bool,
 }
@@ -202,21 +206,24 @@ pub struct PreparedEncoder {
 }
 impl PreparedEncoder {
     #[cfg(target_os = "linux")]
-    fn prepare_nvidia(&self, device: &wgpu::Device) -> bool {
-        matches!(self.backend, Backend::Auto)
+    fn prepare_nvidia(&self, device: &wgpu::Device, health: &gpu_memory::DeviceHealth) -> Result<bool> {
+        health.check()?;
+        let available = matches!(self.backend, Backend::Auto)
             && !is_prores(&self.path)
             && nvidia::is_adapter(device)
             && self.nvidia.get_or_init(|| {
                 // NVIDIA's Vulkan ICD can enter CUDA during vkCreateDevice.
                 // Wait for the rendering device before calling cuInit ourselves.
-                match nvidia::Prepared::new() {
+                match nvidia::Prepared::new(&health.session) {
                     Ok(prepared) => Some(prepared),
                     Err(error) => {
-                        eprintln!("GPU NVENC unavailable; using readback: {error:#}");
+                        if !health.session.is_lost() { eprintln!("GPU NVENC unavailable; using readback: {error:#}"); }
                         None
                     }
                 }
-            }).is_some()
+            }).is_some();
+        health.check()?;
+        Ok(available)
     }
 
     /// Validate the selected FFmpeg codec and clock before replacing existing output.
@@ -224,13 +231,21 @@ impl PreparedEncoder {
     /// Supply the rendering device for Linux hardware selection; software-only
     /// preparation and native macOS preparation need no device.
     pub fn validate_fallback(&self, frames: u64, device: Option<&wgpu::Device>) -> Result<()> {
+        self.validate_fallback_with_health(frames, device, &Default::default())
+    }
+
+    pub fn validate_fallback_with_health(&self, frames: u64, device: Option<&wgpu::Device>, health: &gpu_memory::DeviceHealth) -> Result<()> {
+        health.check()?;
         if let Some(device) = device { validate_device(device, self.width, self.height)?; }
         #[cfg(target_os = "macos")]
         if self.metal.is_some() { return Ok(()); }
         #[cfg(target_os = "linux")]
-        if device.is_some_and(|device| self.prepare_nvidia(device)) { return ffmpeg::validate_mux_rate(self.fps); }
+        if let Some(device) = device && self.prepare_nvidia(device, health)? {
+            ffmpeg::validate_mux_rate(self.fps)?;
+            return ffmpeg::validate_fallback_clock(self.fps, frames, &self.path);
+        }
         if self.fallback_codec.get().is_none() {
-            let codec = readback_codec(self.backend, self.width, self.height, &self.path, device)?;
+            let codec = readback_codec(self.backend, self.width, self.height, &self.path, device, health)?;
             let _ = self.fallback_codec.set(codec);
         }
         ffmpeg::validate_fallback_clock(self.fps, frames, &self.path)
@@ -244,6 +259,12 @@ impl PreparedEncoder {
         frames: u64,
         ring_depth: usize,
     ) -> Result<Encoder> {
+        self.open_with_health(Default::default(), device, queue, frames, ring_depth)
+    }
+
+    pub fn open_with_health(self, health: gpu_memory::DeviceHealth, device: wgpu::Device,
+        queue: wgpu::Queue, frames: u64, ring_depth: usize) -> Result<Encoder> {
+        health.check()?;
         ensure!(
             ring_depth > 0 && ring_depth <= u32::MAX as usize,
             "invalid ring depth"
@@ -255,7 +276,7 @@ impl PreparedEncoder {
             "HardwareReadback is not supported for MOV; use Auto for native Mac ProRes or Readback for software ProRes"
         );
         #[cfg(target_os = "linux")]
-        let use_nvidia = self.prepare_nvidia(&device);
+        let use_nvidia = self.prepare_nvidia(&device, &health)?;
         let Self {
             backend,
             width,
@@ -270,6 +291,10 @@ impl PreparedEncoder {
             #[cfg(target_os = "linux")]
             nvidia,
         } = self;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let staging = tempfile::Builder::new().prefix(".vork-video-").tempdir_in(parent)
+            .with_context(|| format!("prepare video output {}", path.display()))?;
+        let staged_output = staging.path().join(staged_video_name(prores));
         let gpu = DeviceInfo {
             device,
             queue,
@@ -279,19 +304,22 @@ impl PreparedEncoder {
         if let Some(prepared) = nvidia.into_inner().flatten().filter(|_| use_nvidia) {
             match nvidia::Session::open(
                 &gpu,
+                health.clone(),
                 prepared,
                 width,
                 height,
                 fps,
+                frames,
                 settings.hardware_bitrate,
                 gop_frames,
                 settings.primaries.h273(),
-                &path,
+                &staged_output,
                 ring_depth,
             ) {
                 Ok(session) => {
                     eprintln!("Video encoder: native NVENC (GPU); FFmpeg muxing");
                     return Ok(Encoder {
+                        health,
                         gpu,
                         width,
                         height,
@@ -299,19 +327,26 @@ impl PreparedEncoder {
                         next: 0,
                         sink: Sink::Nvidia(session),
                         closed: false,
-                        staged_output: None,
+                        staging: Some(staging),
                         #[cfg(target_os = "linux")]
                         diagnostics: settings.diagnostics,
                     });
                 }
-                Err(error) => eprintln!("GPU NVENC unavailable; using readback: {error:#}"),
+                Err(error) => {
+                    health.observe_error(&error);
+                    health.check()?;
+                    if error.is::<wgpu::PollError>() { return Err(error); }
+                    eprintln!("GPU NVENC unavailable; using readback: {error:#}");
+                }
             }
         }
         #[cfg(target_os = "macos")]
         if let Some(mut session) = metal {
-            match session.attach(&path) {
+            session.monitor(health.session.clone());
+            match session.attach(&staged_output) {
                 Ok(()) => {
                     return Ok(Encoder {
+                        health,
                         gpu,
                         width,
                         height,
@@ -319,20 +354,23 @@ impl PreparedEncoder {
                         next: 0,
                         sink: Sink::Metal(session),
                         closed: false,
-                        staged_output: None,
+                        staging: Some(staging),
                         #[cfg(target_os = "linux")]
                         diagnostics: settings.diagnostics,
                     });
                 }
                 Err(error) => {
+                    health.observe_error(&error);
+                    health.check()?;
                     eprintln!("VideoToolbox output unavailable; using software encoding: {error:#}")
                 }
             }
         }
+        health.check()?;
         rate::validate_ffmpeg_rate(fps, &path)?;
         let codec = match fallback_codec.into_inner() {
             Some(codec) => codec,
-            None => readback_codec(gpu.backend, width, height, &path, Some(&gpu.device))?,
+            None => readback_codec(gpu.backend, width, height, &path, Some(&gpu.device), &health)?,
         };
         let conversion = if codec == "libx264" {
             yuv::Conversion::new(&gpu.device, width, height).map(std::sync::Arc::new)
@@ -341,17 +379,6 @@ impl PreparedEncoder {
         };
         let format = if conversion.is_some() { ffmpeg::Input::Yuv420p } else { ffmpeg::Input::Rgba };
         eprintln!("Video encoder: FFmpeg {codec} ({} readback)", format.pixel_format());
-        let mut staging = tempfile::Builder::new();
-        staging.prefix(".vork-video-").suffix(if prores { ".mov" } else { ".mp4" });
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Match normal FFmpeg output creation, including the caller's umask.
-            staging.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let staged_output = staging
-            .tempfile_in(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
-            .with_context(|| format!("prepare video output {}", path.display()))?.into_temp_path();
         let mut child = ffmpeg::readback_command(width, height, fps, frames, settings, codec, format, gop_frames, &staged_output)?
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
@@ -376,6 +403,7 @@ impl PreparedEncoder {
                 }
             };
         Ok(Encoder {
+            health,
             gpu,
             width,
             height,
@@ -388,7 +416,7 @@ impl PreparedEncoder {
                 stderr,
             },
             closed: false,
-            staged_output: Some(staged_output),
+            staging: Some(staging),
                         #[cfg(target_os = "linux")]
                         diagnostics: settings.diagnostics,
         })
@@ -397,22 +425,49 @@ impl PreparedEncoder {
 /// Test FFmpeg's NVENC against the installed driver, using the same initialization
 /// probe for setup and output selection. Native Linux NVENC has a separate ABI.
 pub fn probe_ffmpeg_nvenc(width: u32, height: u32) -> Result<()> {
+    probe_ffmpeg_nvenc_with_health(width, height, &Default::default())
+}
+
+fn probe_ffmpeg_nvenc_with_health(width: u32, height: u32, health: &gpu_memory::DeviceHealth) -> Result<()> {
+    health.check()?;
     // Driver limits depend on the requested dimensions, including at 8K.
     let output = vork_inputs::tool_command("ffmpeg")
         .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i",
             &format!("color=size={width}x{height}"),
             "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"])
         .stdin(Stdio::null()).output().context("start FFmpeg NVENC probe")?;
-    ensure!(output.status.success(), "FFmpeg h264_nvenc initialization failed ({}): {}",
-        output.status, String::from_utf8_lossy(&output.stderr).trim());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut first_status = None;
+    // FFmpeg can try more than one adapter. Observe each NVENC diagnostic even
+    // when a later adapter succeeds. The subprocess exposes the code only here.
+    for line in stderr.lines().filter(|line| line.starts_with("[h264_nvenc @")) {
+        if let Some((_, detail)) = line.split_once(" failed: ")
+            && let Some((description, _)) = detail.split_once(')')
+            && let Some((_, number)) = description.rsplit_once(" (")
+            && let Ok(code) = number.parse::<i32>()
+        {
+            let status = gpu_memory::NativeStatus::Nvenc(code);
+            health.session.observe_native(status);
+            health.check()?;
+            first_status.get_or_insert(status);
+        }
+    }
+    if !output.status.success() {
+        let message = format!("FFmpeg h264_nvenc initialization failed ({}): {}", output.status, stderr.trim());
+        if let Some(status) = first_status {
+            return Err(anyhow::Error::new(status).context(message));
+        }
+        anyhow::bail!(message);
+    }
     Ok(())
 }
 
-fn readback_codec(backend: Backend, width: u32, height: u32, path: &Path, device: Option<&wgpu::Device>) -> Result<&'static str> {
+fn readback_codec(backend: Backend, width: u32, height: u32, path: &Path, device: Option<&wgpu::Device>, health: &gpu_memory::DeviceHealth) -> Result<&'static str> {
     #[cfg(not(target_os = "linux"))]
     let _ = device;
     #[cfg(target_os = "macos")]
     let _ = (width, height);
+    health.check()?;
     let prores = is_prores(&path);
     #[allow(unused_mut)]
     let mut codec = if prores { "prores_ks" } else { "libx264" };
@@ -425,10 +480,11 @@ fn readback_codec(backend: Backend, width: u32, height: u32, path: &Path, device
     #[cfg(target_os = "linux")]
     if !prores && !matches!(backend, Backend::Readback) {
         if nvidia::is_adapter(device.context("hardware H.264 selection requires the rendering device")?) {
-            match probe_ffmpeg_nvenc(width, height) {
+            match probe_ffmpeg_nvenc_with_health(width, height, health) {
                 // The probe initialised the encoder; listing FFmpeg's encoders again only costs a process.
                 Ok(()) => return Ok("h264_nvenc"),
                 Err(error) => {
+                    health.check()?;
                     ensure!(!matches!(backend, Backend::HardwareReadback), "hardware H.264 unavailable: {error:#}");
                     eprintln!("Hardware H.264 unavailable; using software libx264: {error:#}");
                 }
@@ -442,9 +498,10 @@ fn readback_codec(backend: Backend, width: u32, height: u32, path: &Path, device
     }
     #[cfg(windows)]
     if !prores && !matches!(backend, Backend::Readback) {
-        match probe_ffmpeg_nvenc(width, height) {
+        match probe_ffmpeg_nvenc_with_health(width, height, health) {
             Ok(()) => codec = "h264_nvenc",
             Err(error) => {
+                health.check()?;
                 ensure!(!matches!(backend, Backend::HardwareReadback), "{error:#}");
                 eprintln!("FFmpeg NVENC unavailable; using software libx264: {error:#}");
             }
@@ -626,6 +683,7 @@ impl Encoder {
         surface: &mut Surface,
         submission: &wgpu::SubmissionIndex,
     ) -> Result<()> {
+        self.health.check()?;
         ensure!(!self.closed, "encoder closed");
         ensure!(
             index == self.next,
@@ -657,6 +715,8 @@ impl Encoder {
         );
         if let Err(error) = self.feed(&texture, surface, submission) {
             self.closed = true;
+            self.health.observe_error(&error);
+            self.health.check()?;
             return Err(error);
         }
         surface.submitted = Some(index);
@@ -684,6 +744,7 @@ impl Encoder {
     }
     /// Acquire a native encoder surface for rendering, if this backend supports it.
     fn acquire_output(&mut self) -> Result<Option<wgpu::Texture>> {
+        self.health.check()?;
         ensure!(!self.closed, "encoder closed");
         #[cfg(target_os = "macos")]
         if let Sink::Metal(session) = &mut self.sink {
@@ -796,6 +857,7 @@ impl Encoder {
     /// Release native GPU consumers before ring reuse. Portable pipe payloads
     /// are independent of staging and are reclaimed at the next push.
     pub fn release(&mut self, index: u64, surface: &mut Surface) -> Result<()> {
+        self.health.check()?;
         ensure!(
             surface.submitted == Some(index),
             "ring entry does not contain frame {index}"
@@ -842,6 +904,7 @@ impl Encoder {
             );
             // Flush deferred queue.write_texture/write_buffer uploads before native access.
             self.gpu.queue.submit([]);
+            self.health.check()?;
             // Both render and conversion use this queue: conversion precedes render-slot reuse.
             // Retain each native texture separately: overlapping as_hal guards can
             // deadlock behind a canvas worker waiting to destroy another resource.
@@ -946,6 +1009,13 @@ impl Encoder {
     /// Drop hardware encoders before std::process::exit/libc exit; only _exit
     /// may skip their drop without running driver exit hooks.
     pub fn finish(&mut self) -> Result<PathBuf> {
+        self.finish_with(|_| Ok(()))
+    }
+
+    /// Finish the video, allowing a caller to mux its soundtrack before publication.
+    #[doc(hidden)]
+    pub fn finish_with(&mut self, finalize: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+        self.health.check()?;
         ensure!(!self.closed, "encoder closed");
         ensure!(self.next > 0, "no frames");
         self.closed = true;
@@ -961,9 +1031,10 @@ impl Encoder {
             #[cfg(target_os = "macos")]
             Sink::Metal(session) => session.finish()?,
         }
-        if let Some(staged) = self.staged_output.take() {
-            staged.persist(&self.path).map_err(|error| error.error).context("publish completed video")?;
-        }
+        let staging = self.staging.take().expect("open encoder owns its staging directory");
+        let staged = staging.path().join(staged_video_name(is_prores(&self.path)));
+        finalize(&staged)?;
+        std::fs::rename(staged, &self.path).context("publish completed video")?;
         Ok(self.path.clone())
     }
 }
@@ -1013,7 +1084,11 @@ mod native {
             gop_frames: u32,
             prores: bool,
             primaries: u32,
+            status: *mut i32,
         ) -> *mut c_void;
+        fn enc_monitor(ctx: *mut c_void, loss: *mut c_void);
+        fn enc_visit_error(ctx: *mut c_void, out: *mut c_void,
+            visit: unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char, i64));
         fn enc_attach(ctx: *mut c_void, path: *const i8) -> i32;
         fn enc_acquire(ctx: *mut c_void, device: *mut c_void) -> *mut c_void;
         fn enc_push(
@@ -1042,25 +1117,43 @@ mod native {
             prores: bool,
             primaries: Primaries,
         ) -> Result<Self> {
-            let ptr = unsafe { enc_prepare(w, h, fps.numerator() as u32, fps.denominator() as u32, bitrate, gop_frames, prores, primaries.h273()) };
+            let mut status = 0;
+            let ptr = unsafe { enc_prepare(w, h, fps.numerator() as u32, fps.denominator() as u32, bitrate, gop_frames, prores, primaries.h273(), &mut status) };
+            if status != 0 { return Err(gpu_memory::NativeStatus::VideoToolbox(status).into()); }
             ensure!(!ptr.is_null(), "native VideoToolbox initialization failed");
             Ok(Self(ptr))
+        }
+        pub fn monitor(&mut self, loss: gpu_memory::SessionLoss) {
+            // The completion block can outlive this Rust owner on terminal shutdown.
+            unsafe { enc_monitor(self.0, Box::into_raw(Box::new(loss)).cast()) }
+        }
+
+        fn status(&self, operation: &str, status: i32) -> Result<()> {
+            if status == 0 { return Ok(()); }
+            unsafe extern "C" fn visit(out: *mut c_void, domain: *const std::ffi::c_char, code: i64) {
+                let domain = unsafe { std::ffi::CStr::from_ptr(domain) }.to_string_lossy().into_owned();
+                unsafe { *out.cast::<Option<gpu_memory::AppleError>>() = Some(gpu_memory::AppleError { domain, code }) };
+            }
+            let mut detail: Option<gpu_memory::AppleError> = None;
+            unsafe { enc_visit_error(self.0, std::ptr::from_mut(&mut detail).cast(), visit) };
+            if let Some(error) = detail {
+                return Err(anyhow::Error::new(error).context(format!("native {operation}")));
+            }
+            anyhow::bail!("native {operation} failed: {status}");
         }
         pub fn attach(&mut self, path: &Path) -> Result<()> {
             let path = CString::new(path.as_os_str().as_bytes())?;
             let status = unsafe { enc_attach(self.0, path.as_ptr()) };
-            ensure!(status == 0, "native output creation failed: {status}");
-            Ok(())
+            self.status("output creation", status)
         }
         pub fn acquire(&mut self, device: *mut c_void) -> Result<*mut c_void> {
             let raw = unsafe { enc_acquire(self.0, device) };
-            ensure!(!raw.is_null(), "native output surface allocation failed");
+            if raw.is_null() { self.status("output surface allocation", -1)?; }
             Ok(raw)
         }
         pub fn wait(&mut self, texture: *mut c_void) -> Result<()> {
             let status = unsafe { enc_wait(self.0, texture) };
-            ensure!(status == 0, "native ring release failed: {status}");
-            Ok(())
+            self.status("ring release", status)
         }
         pub fn push(
             &mut self,
@@ -1070,13 +1163,11 @@ mod native {
             index: u64,
         ) -> Result<()> {
             let s = unsafe { enc_push(self.0, texture, destination, queue, index) };
-            ensure!(s == 0, "native encode failed: {s}");
-            Ok(())
+            self.status("encode", s)
         }
         pub fn finish(&mut self) -> Result<()> {
             let s = unsafe { enc_finish(self.0) };
-            ensure!(s == 0, "native finish failed: {s}");
-            Ok(())
+            self.status("finish", s)
         }
     }
     impl Drop for Session {

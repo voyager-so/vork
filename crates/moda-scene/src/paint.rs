@@ -53,6 +53,27 @@ pub struct GradientStop {
     pub color: Value,
 }
 
+/// The GPU representation of an authored stop, matching gradient-stops.wgsl.
+pub type PackedGradientStop = [f32; 5];
+
+pub type GradientStops = std::sync::Arc<[PackedGradientStop]>;
+
+/// Word offset and stop count in a gradient storage buffer.
+pub type GradientStopRange = [u32; 2];
+
+pub fn pack_gradient_stops(stops: impl IntoIterator<Item = (f64, [f64; 4])>) -> GradientStops {
+    stops.into_iter().map(|(offset, [r, g, b, a])| {
+        [offset as f32, r as f32, g as f32, b as f32, a as f32]
+    }).collect()
+}
+
+pub fn append_gradient_stops(table: &mut Vec<PackedGradientStop>, stops: &[PackedGradientStop]) -> GradientStopRange {
+    let start = u32::try_from(table.len() * 5).expect("gradient table word offset");
+    let count = u32::try_from(stops.len()).expect("gradient stop count");
+    table.extend_from_slice(stops);
+    [start, count]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "SolidColor")]
 pub struct SolidPaint {
@@ -459,6 +480,44 @@ pub struct ImageAdjust {
     pub recolor: Option<ImageRecolor>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageWrap {
+    #[default]
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMagFilter {
+    Nearest,
+    #[default]
+    Linear,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMinFilter {
+    Nearest,
+    Linear,
+    NearestMipmapNearest,
+    LinearMipmapNearest,
+    NearestMipmapLinear,
+    #[default]
+    LinearMipmapLinear,
+}
+
+/// Sampling of an image independently of its placement and decoded pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ImageSampler {
+    pub wrap_s: ImageWrap,
+    pub wrap_t: ImageWrap,
+    pub mag_filter: ImageMagFilter,
+    pub min_filter: ImageMinFilter,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImagePaint {
@@ -467,6 +526,8 @@ pub struct ImagePaint {
     pub src: Option<String>,
     #[serde(default)]
     pub placement: ImagePlacement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<ImageSampler>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjust: Option<ImageAdjust>,
 }
@@ -886,7 +947,7 @@ pub fn node_text_fills(node: &RawNode) -> Vec<Paint> {
     }
     parse_fills(node.json_field("textFills"))
         .into_iter()
-        .filter(|f| shown(f.visible, f.opacity))
+        .filter(|f| evaluates(&f.paint, f.visible, f.opacity))
         .map(|f| f.paint)
         .collect()
 }
@@ -904,19 +965,24 @@ pub fn shown(visible: Option<bool>, opacity: Option<f64>) -> bool {
     visible != Some(false)
 }
 
+/// A visible paint program evaluates on its geometry before layer opacity.
+pub fn evaluates(paint: &Paint, visible: Option<bool>, opacity: Option<f64>) -> bool {
+    shown(visible, opacity) || (visible != Some(false) && matches!(paint, Paint::Program(_)))
+}
+
 /// The top visible layer of a fill stack.
 pub fn top_of_fills(fills: Vec<Fill>) -> Option<Fill> {
-    fills.into_iter().rev().find(|f| shown(f.visible, f.opacity))
+    fills.into_iter().rev().find(|f| evaluates(&f.paint, f.visible, f.opacity))
 }
 
 /// The node's top visible fill (what the renderers draw until P6).
 pub fn top_fill(node: &RawNode) -> Option<Fill> {
-    node_fills_shared(node).iter().rev().find(|f| shown(f.visible, f.opacity)).cloned()
+    node_fills_shared(node).iter().rev().find(|f| evaluates(&f.paint, f.visible, f.opacity)).cloned()
 }
 
 /// Whether any visible stroke has a positive width.
 pub fn strokes_visibly(node: &RawNode) -> bool {
-    node_strokes_shared(node).iter().any(|s| shown(s.visible, s.opacity) && s.width > 0.0)
+    node_strokes_shared(node).iter().any(|s| evaluates(&s.paint, s.visible, s.opacity) && s.width > 0.0)
 }
 
 /// The node's top visible stroke.
@@ -927,7 +993,7 @@ pub fn top_stroke(node: &RawNode) -> Option<Stroke> {
 /// `f` of the node's top visible stroke (by reference: no copy of it).
 pub fn with_top_stroke<T>(node: &RawNode, f: impl FnOnce(Option<&Stroke>) -> T) -> T {
     let all = node_strokes_shared(node);
-    f(all.iter().rev().find(|s| shown(s.visible, s.opacity)))
+    f(all.iter().rev().find(|s| evaluates(&s.paint, s.visible, s.opacity)))
 }
 
 /// The top visible fill's PAINT object as stored (borrowed JSON; the same
@@ -946,7 +1012,8 @@ pub fn top_fill_paint_json(node: &RawNode) -> Option<&Map> {
         .filter(|f| Fill::deserialize(*f).is_ok())
         .find(|f| {
             f.get("visible").and_then(Value::as_bool) != Some(false)
-                && f.get("opacity").and_then(Value::as_f64) != Some(0.0)
+                && (f.get("opacity").and_then(Value::as_f64) != Some(0.0)
+                    || f["paint"]["type"].as_str() == Some("program"))
         })
         .and_then(|f| f.get("paint"))
         .and_then(Value::as_object)
@@ -958,7 +1025,7 @@ pub fn top_stroke_of(map: &Map) -> Option<Stroke> {
     parse_strokes(map.get("strokes"))
         .into_iter()
         .rev()
-        .find(|s| shown(s.visible, s.opacity))
+        .find(|s| evaluates(&s.paint, s.visible, s.opacity))
 }
 
 /// The rich-text node's glyph override paint (the last `textFills` entry).
@@ -1109,7 +1176,7 @@ pub fn stroke_style_from<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> StrokeS
     parse_strokes(get("strokes"))
         .into_iter()
         .rev()
-        .find(|s| shown(s.visible, s.opacity))
+        .find(|s| evaluates(&s.paint, s.visible, s.opacity))
         .map(|s| s.style())
         .unwrap_or_default()
 }
@@ -1184,6 +1251,7 @@ pub fn set_image_fill(
         node,
         Paint::Image(ImagePaint {
             src: Some(src.to_string()),
+            sampler: None,
             // Stretched over the node's box: a Crop relative to that box.
             placement: ImagePlacement {
                 fit: Some("crop".into()),
@@ -1425,6 +1493,21 @@ pub fn map_paint_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradient_stop_encoding_preserves_channels_independently() {
+        let alphas = [1.0, 0.99999994, 0.0, 0.0000001, 0.123456789, 0.5, 1.0, 0.25];
+        for blue in 0..=255 {
+            let stops: [(f64, [f64; 4]); 64] = std::array::from_fn(|i| {
+                (i as f64 / 63.0, [0.12, 0.73, f64::from(blue) / 255.0, alphas[i % alphas.len()]])
+            });
+            let encoded = pack_gradient_stops(stops);
+            assert_eq!(encoded.len(), stops.len());
+            for (actual, (offset, [r, g, b, a])) in encoded.iter().zip(stops) {
+                assert_eq!(*actual, [offset as f32, r as f32, g as f32, b as f32, a as f32]);
+            }
+        }
+    }
 
     #[test]
     fn recolour_uses_parsed_alpha_and_preserves_each_layer() {

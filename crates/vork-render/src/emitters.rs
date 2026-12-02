@@ -20,11 +20,6 @@ pub(crate) fn has_sources(draws: &[install::Draw], instances: &[(usize,u32)], ma
 // the same current corners supply the shader solid-angle Jacobian.
 // Header: source count, total triangles, instance count; then instance -> source (or MAX), then
 // sources [instance, object, cumulative triangles]. Binary search is O(log N).
-pub(crate) fn emitter_topology(
-    draws: &[install::Draw], instances: &[(usize, u32)], materials: &[Material], physical: bool,
-) -> Result<Vec<u32>> {
-    emitter_topology_counts(draws,instances,materials,physical,|_,draw|draws[draw].count/3)
-}
 pub(crate) fn emitter_topology_counts(
     draws: &[install::Draw], instances: &[(usize,u32)], materials: &[Material], physical: bool,
     triangles: impl Fn(usize,usize)->u32,
@@ -46,10 +41,13 @@ pub(crate) fn emitter_topology_counts(
 
 // Same immutable membership policy as physical triangle emitters, but without
 // pretending the implicit draw's installation box is an emitting surface.
+pub(crate) fn field_source(material:&Material)->bool {
+    material.source_emission && !material.transparent && !material.zero_opacity
+}
 pub(crate) fn implicit_sources(draws:&[install::Draw],instances:&[(usize,u32)],materials:&[Material])->Vec<u32> {
     instances.iter().filter(|&&(draw,_)|draws[draw].implicit.is_some()).enumerate()
         .filter_map(|(field,&(draw,_))| {
             let material=&materials[draws[draw].material];
-            (material.source_emission && !material.transparent && !material.zero_opacity).then_some(field as u32)
+            field_source(material).then_some(field as u32)
         }).collect()
 }

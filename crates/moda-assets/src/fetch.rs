@@ -355,6 +355,7 @@ fn bounded_jobs<J: Sync, T: Send>(jobs: &[J], concurrency: usize, load: impl Fn(
 pub fn prefetch_canvas_rasters(
     requests: &std::collections::BTreeSet<String>,
     source: impl Fn(&str) -> (&str, bool, bool) + Sync,
+    published: impl Fn(&str, bool, bool) -> Result<Option<PreparedImage>> + Sync,
     read: impl Fn(&str) -> Result<Vec<u8>> + Sync,
     decode: impl Fn(&str, &[u8], bool, bool) -> Result<PreparedImage> + Sync,
 ) -> Result<AssetStore> {
@@ -362,8 +363,10 @@ pub fn prefetch_canvas_rasters(
     let keys: Vec<_> = requests.iter().collect();
     let results = bounded_jobs(&keys, config.concurrency, |&key| {
         let (src, natural, srgb) = source(key);
+        if let Some(image) = published(src, natural, srgb)? { return Ok((key, image)); }
         let bytes = if src.starts_with("data:") { fetch_bytes(&config, src)?.0 } else { read(src)? };
-        let mode = if srgb { RasterColor::Srgb } else { RasterColor::Described };
+        let limit = crate::constants::live_max_texture_dimension();
+        let mode = if srgb { RasterColor::Srgb(limit) } else { RasterColor::Described(limit) };
         cached_raster(&bytes, natural, mode, || decode(src, &bytes, natural, srgb))
             .map(|image| (key, image))
     });
@@ -516,7 +519,7 @@ fn decoded_raster(bytes: &[u8], natural: bool) -> Result<PreparedImage> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RasterColor { Imported, Described, Srgb }
+enum RasterColor { Imported, Described(u32), Srgb(u32) }
 
 fn cached_raster(bytes: &[u8], natural: bool, color: RasterColor, prepare: impl FnOnce() -> Result<PreparedImage>) -> Result<PreparedImage> {
     let key = (*blake3::hash(bytes).as_bytes(), natural, color);

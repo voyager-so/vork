@@ -206,8 +206,9 @@ impl Inputs {
                 }
             }
             buffers::apply_point_attributes(
+                scene,
+                geometry,
                 decoded,
-                shape,
                 attribute_names,
                 count,
                 1,

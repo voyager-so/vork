@@ -2,6 +2,7 @@
 
 struct VSOut { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) clip: vec4f };
 // #include "frame-uniform.wgsl"
+// #include "text-output.wgsl"
 // #include "rect-clip.wgsl"
 @group(0) @binding(1) var<uniform> model: mat4x4<f32>;
 @group(0) @binding(2) var<uniform> color: vec4f;
@@ -24,6 +25,6 @@ struct VSOut { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) cl
   // Straight alpha output, apply node opacity to alpha only (match MSDF pipeline semantics)
   // NOTE: Blur not supported for solid shapes (bullets, decorations) - would require geometry expansion
   let finalAlpha = color.a * params.y;
-  return vec4f(workingRgb(color.rgb), finalAlpha);
+  return nativeTextOutput(workingRgb(color.rgb), finalAlpha);
 }
     

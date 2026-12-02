@@ -194,13 +194,25 @@ pub(crate) fn subpath_cubics(sub: &[BlendPathPoint], closed: bool) -> Vec<Cubic>
 
 /// Flatten cubics into a polyline whose chords stay within `flat` of the curve.
 pub(crate) fn flatten(cubics: &[Cubic], flat: f64) -> Vec<V2> {
-    let mut out: Vec<V2> = Vec::new();
+    let mut out = Vec::new();
+    visit_flattened(cubics, flat, |p| {
+        out.push(p);
+        Ok::<(), std::convert::Infallible>(())
+    }).unwrap();
+    out
+}
+
+pub(super) fn visit_flattened<E>(
+    cubics: &[Cubic],
+    flat: f64,
+    mut emit: impl FnMut(V2) -> Result<(), E>,
+) -> Result<(), E> {
+    if let Some(first) = cubics.first() {
+        emit(first.0[0])?;
+    }
     for c in cubics {
-        if out.is_empty() {
-            out.push(c.0[0]);
-        }
         if c.is_chord(1e-9, 1e-9) {
-            out.push(c.0[3]);
+            emit(c.0[3])?;
             continue;
         }
         let [p0, p1, p2, p3] = c.0;
@@ -225,10 +237,10 @@ pub(crate) fn flatten(cubics: &[Cubic], flat: f64) -> Vec<V2> {
         parameters.sort_by(f64::total_cmp);
         parameters.dedup();
         for t in parameters {
-            out.push(c.eval(t));
+            emit(c.eval(t))?;
         }
     }
-    out
+    Ok(())
 }
 
 /// Points at most `step` apart along `poly` (every vertex kept), with arc lengths.

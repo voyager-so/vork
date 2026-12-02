@@ -50,7 +50,6 @@ pub(crate) enum Pass {
     SubsurfaceCompose,
     TransparentControls,
     Controls,
-    PathEnvironment,
     Path,
     Reflections,
     Ao,
@@ -67,7 +66,6 @@ impl Pass {
         matches!(
             self,
             Pass::SubsurfaceDiffuse | Pass::Controls
-                | Pass::PathEnvironment
                 | Pass::Path
                 | Pass::Reflections
                 | Pass::Ao
@@ -306,17 +304,10 @@ fn declare(b: &mut Builder, plan: &crate::plan::ScenePlan) {
         .run(Run::Color)
         .reads(&["visibility slots", "cluster light lists", "ray structures", "light probe volume", "refraction pyramid", "refraction receivers", "HDR resolved", "AOV resolved"])
         .writes(&["refraction pyramid", "HDR resolved", "AOV resolved", "reflection records", "reflection guides"]);
-    b.pass(PathEnvironment)
-        .when(e.path)
-        .run(if e.implicit {Run::Always} else {Run::Color})
-        .reads(&["render images", "path adaptive moments"])
-        // Each active sample's camera environment, left in its output pixel for
-        // transport to read and replace.
-        .writes(&["HDR resolved"]);
     b.pass(Path)
         .when(e.path)
         .run(if e.implicit {Run::Always} else {Run::Color})
-        .reads(&["ray structures", "mesh source areas", "render images", "path adaptive moments", "denoising guides", "HDR resolved"])
+        .reads(&["ray structures", "mesh source areas", "render images", "path adaptive moments", "denoising guides"])
         .writes(if e.implicit {&["HDR resolved", "path adaptive moments", "AOV resolved", "denoising guides", "catcher radiance sums", "packed PNG pixels", "resolved depth", "resolved normals", "resolved IDs"]} else {&["HDR resolved", "path adaptive moments", "AOV resolved", "denoising guides", "catcher radiance sums", "packed PNG pixels"]});
     b.pass(AovResolve).when(plan.aovs).run(Run::Color).reads(&["AOV resolved"]).writes(&["packed PNG pixels"]);
     b.pass(Reflections)
@@ -512,8 +503,7 @@ impl Graph {
                     },
                     Pass::Controls => d.enabled &= plan.effects.standalone_controls(Some(outputs)),
                     Pass::Shade => d.enabled &= outputs.beauty || outputs.aovs || outputs.catcher,
-                    // The camera environment pass exists only to feed transport.
-                    Pass::Path | Pass::PathEnvironment => {
+                    Pass::Path => {
                         d.enabled &= outputs.beauty || outputs.aovs || outputs.catcher || (plan.effects.implicit && outputs.controls());
                         if !plan.effects.denoise {d.reads.retain(|name|*name!="denoising guides");}
                     },
@@ -611,7 +601,9 @@ impl Graph {
                 if !pass.is_compute() { steps.push(Step {pass,run,work:Work::Encode}); }
             } else {
                 let spans:Vec<_>=nodes.iter().map(|node|node.span).collect();
+                let nested_path = pass == Pass::Path && spans.windows(2).any(|pair| pair[0] != pair[1]);
                 for (index,mut node) in nodes.into_iter().enumerate() {
+                    node.nested_path = nested_path;
                     // Expanded nodes with the same span share one interval.
                     // Distinct contiguous stages of a pass own separate pairs.
                     node.begin=index==0 || spans[index-1]!=node.span;
@@ -626,11 +618,264 @@ impl Graph {
     }
 }
 
+/// Only a zero closest queue in every band proves that the sample has finished.
+pub(crate) struct PathFeedback {
+    tiles: crate::passes::path::TileBudget,
+    pool_address: u64,
+    sample_batch: usize,
+    round_bytes: u64,
+    bands: Vec<(wgpu::Buffer, u64)>,
+    readback: wgpu::Buffer,
+    resolve: Option<wgpu::Buffer>,
+    state: std::sync::Mutex<PathFeedbackState>,
+}
+
+#[derive(Default)]
+struct PathFeedbackState {
+    drained: bool,
+    next_probe: usize,
+    sample_probe: usize,
+    /// The next leaf no chosen launch has covered, and whether the current
+    /// chunk was passed over because another launch covers its leaves.
+    covered: u32,
+    skipping: bool,
+    /// This frame has timed one whole image, so a block of contiguous leaves
+    /// may be sized from it.
+    image_timed: bool,
+    /// The worst cost per ray of any launch timed by this frame's live-queue
+    /// readbacks, as primary visibility and the bounces after it. Infinite
+    /// after an interval that could not be timed.
+    worst_ms: [f64; 2],
+    /// Interleaved leaves: the latest launch of the most rays, and the latest
+    /// launch of fewer rays than that.
+    largest: Option<TimedLaunch>,
+    smaller: Option<TimedLaunch>,
+    /// The bounces' estimate for the launch in flight, charged at round 1.
+    bounce_ms: f64,
+    /// The launch whose intervals are being summed, and its sums per ray so far.
+    launch: u32,
+    launch_ms: [f64; 2],
+    /// When the host last saw this frame's earlier GPU work finish: the
+    /// previous live-queue readback, or the frame's first launch. Work the
+    /// host waits on at a readback cannot have taken longer than the time
+    /// since.
+    since: Option<std::time::Instant>,
+}
+
+/// Test only: path blocks of more rays than `max_rays` are refused as if
+/// their estimate exceeded the budget. Every launch records its rays and the
+/// camera slots its round 0 published, read at its round-1 probe.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestPathLaunches { pub max_rays: u32, pub rays: Vec<u32>, pub published: Vec<u32> }
+
+#[cfg(test)]
+fn test_admits(r: &crate::Renderer, rays: u32) -> bool {
+    r.test_path_launches.as_ref().is_none_or(|test| rays <= test.lock().unwrap().max_rays)
+}
+#[cfg(not(test))]
+fn test_admits(_: &crate::Renderer, _: u32) -> bool { true }
+
+/// A launch timed this frame: its rays, and the milliseconds of primary
+/// visibility and of the bounces.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct TimedLaunch { launch: u32, rays: u32, ms: [f64; 2] }
+
+/// A secant may extrapolate past what the cost per ray of the largest timed
+/// launch allows, but never so far that the cost per ray, if it held after
+/// all, would put a part of the launch past this many budgets.
+const EXTRAPOLATION_LIMIT: f64 = 3.;
+
+impl PathFeedbackState {
+    /// Sum each launch's interval costs per ray. Its first interval is
+    /// primary visibility, the rest are its bounces, and its partial sums only
+    /// grow. Of equal interleaved launches the latest counts: the frame's
+    /// first one also pays one-time driver work (AMD's proprietary driver:
+    /// twice a later leaf), which would otherwise keep every later block from
+    /// fitting.
+    fn add_costs(&mut self, costs: Vec<(u32, u32, f64)>, interleaved: bool) {
+        for (launch, rays, ms) in costs {
+            let primary = launch != self.launch;
+            if primary { self.launch = launch; self.launch_ms = [0.; 2]; }
+            self.launch_ms[usize::from(!primary)] += ms;
+            let cost = self.launch_ms;
+            self.worst_ms = [self.worst_ms[0].max(cost[0]), self.worst_ms[1].max(cost[1])];
+            if !interleaved { continue; }
+            let timed = TimedLaunch { launch, rays, ms: cost.map(|ms| ms * f64::from(rays)) };
+            match self.largest {
+                Some(largest) if largest.launch == launch => self.largest = Some(timed),
+                _ if self.smaller.is_some_and(|smaller| smaller.launch == launch) => self.smaller = Some(timed),
+                Some(largest) if rays < largest.rays => self.smaller = Some(timed),
+                largest => {
+                    if largest.is_some_and(|largest| rays > largest.rays) { self.smaller = largest; }
+                    self.largest = Some(timed);
+                }
+            }
+        }
+    }
+
+    /// The milliseconds of primary visibility and of the bounces for a launch
+    /// of `rays`, and whether each part fits the budget. Interleaved launches
+    /// sample the same mix of pixels, and a launch also pays fixed per-round
+    /// costs, so its cost grows less than in proportion to its rays: a
+    /// launch larger than any timed follows the secant through the two latest
+    /// timed sizes, bounded by `EXTRAPOLATION_LIMIT`. Before any timing, or
+    /// for contiguous leaves, the worst cost per ray holds.
+    fn estimate(&self, tiles: &crate::passes::path::TileBudget, rays: u32) -> ([f64; 2], bool) {
+        let target = crate::raster_budget::TARGET_MS;
+        let n = f64::from(rays);
+        let (estimate, proportional) = match (self.largest, self.worst_ms[0].is_finite()) {
+            (Some(largest), true) if tiles.interleaved => {
+                let proportional = largest.ms.map(|ms| ms * n / f64::from(largest.rays));
+                let estimate = match self.smaller {
+                    Some(smaller) if rays > largest.rays => [0, 1].map(|part| {
+                        let slope = (largest.ms[part] - smaller.ms[part]).max(0.) / f64::from(largest.rays - smaller.rays);
+                        (largest.ms[part] + slope * (n - f64::from(largest.rays))).max(0.)
+                    }),
+                    _ => proportional,
+                };
+                (estimate, proportional)
+            }
+            _ => {
+                let estimate = [tiles.ray_ms(self.worst_ms[0]) * n, self.worst_ms[1] * n];
+                (estimate, estimate)
+            }
+        };
+        let fits = (0..2).all(|part| estimate[part] <= target && proportional[part] <= EXTRAPOLATION_LIMIT * target);
+        (estimate, fits)
+    }
+}
+
+/// A growing recording reads the timestamps of the intervals it just closed
+/// with the live-queue widths, in the submission the host already waits on,
+/// and those of earlier samples' steps that had no measured cost.
+const LIVE_PAIRS: u64 = 8;
+const LIVE_SPANS: u64 = 8;
+
+/// The cost per ray of each path interval a readback closed. The host time
+/// since the previous readback (`host_ms`) bounds all of this readback's work.
+/// If the readable pairs exceed that bound in total, charge every interval
+/// the full bound because the breakdown is unknown. Otherwise, charge each
+/// readable pair its duration and each unreadable pair the remaining time.
+/// This lets launches grow even when the driver fails to report timestamps.
+fn charge_intervals(read: Vec<(u32, u32, Option<f64>)>, host_ms: f64) -> Vec<(u32, u32, f64)> {
+    let read: Vec<_> = read.into_iter()
+        .map(|(launch, rays, ms)| (launch, rays, ms.filter(|ms| ms.is_finite() && *ms >= 0.)))
+        .collect();
+    let readable_ms = read.iter().filter_map(|(_, _, ms)| *ms).sum::<f64>();
+    let inconsistent = readable_ms > host_ms;
+    let rest = (host_ms - readable_ms).max(0.);
+    read.into_iter().map(|(launch, rays, ms)| {
+        let ms = if inconsistent { host_ms } else { ms.unwrap_or(rest) };
+        (launch, rays, if rays > 0 { ms / f64::from(rays) } else { 0. })
+    }).collect()
+}
+
+impl PathFeedback {
+    pub(crate) fn new(device: &wgpu::Device, bands: Vec<(wgpu::Buffer, u64)>, pool_address:u64, round_bytes:u64, sample_batch: usize, tiles: crate::passes::path::TileBudget) -> Self {
+        let widths = (bands.len() as u64 * 4).next_multiple_of(8);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live path widths"),
+            size: widths + if tiles.grows { (LIVE_PAIRS + LIVE_SPANS) * 16 } else { 0 },
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let resolve = tiles.grows.then(|| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live path interval timestamps"),
+            size: LIVE_PAIRS * 256,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }));
+        Self { tiles, pool_address, sample_batch, round_bytes, bands, readback, resolve, state: Default::default() }
+    }
+
+    /// Whether every band's closest queue is empty for this round, and the
+    /// launch, rays and cost per ray of each path interval closed since the
+    /// previous readback (see `charge_intervals`). Without a round only the
+    /// intervals are read.
+    fn all_drained(&self, round: Option<usize>, encoder: &mut wgpu::CommandEncoder,
+                   r: &crate::Renderer, segments: &mut crate::command_finish::Segments,
+                   since: &mut Option<std::time::Instant>) -> Result<(bool, Vec<(u32, u32, f64)>)> {
+        // Closest occupies the first indirect triple in each round header.
+        for (index, (buffer, header)) in self.bands.iter().enumerate() {
+            let Some(round) = round else { break };
+            let offset = header + round as u64 * self.round_bytes;
+            encoder.copy_buffer_to_buffer(buffer, offset, &self.readback, index as u64 * 4, 4);
+        }
+        let widths = (self.bands.len() as u64 * 4).next_multiple_of(8);
+        // Test only: round 0's camera width, in the one band's padding word.
+        #[cfg(test)]
+        if let (Some(_), Some(1), [(buffer, header)]) = (&r.test_path_launches, round, &self.bands[..]) {
+            encoder.copy_buffer_to_buffer(buffer, *header, &self.readback, 4, 4);
+        }
+        // A measured recording does not grow: its intervals are not read.
+        let mut intervals = segments.take_path_intervals();
+        if self.resolve.is_none() { intervals.clear(); }
+
+        if let Some(resolve) = &self.resolve {
+            for (slot, (queries, begin)) in intervals.iter().filter_map(|i| i.query.as_ref()).take(LIVE_PAIRS as usize).enumerate() {
+                encoder.resolve_query_set(queries, *begin..*begin + 2, resolve, slot as u64 * 256);
+                encoder.copy_buffer_to_buffer(resolve, slot as u64 * 256, &self.readback, widths + slot as u64 * 16, 16);
+            }
+        }
+        let spans_at = widths + LIVE_PAIRS * 16;
+        let spans = self.resolve.as_ref().and_then(|_| segments.take_pending_spans(LIVE_SPANS as usize));
+        if let Some((source, slots)) = &spans {
+            for (slot, (offset, _)) in slots.iter().enumerate() {
+                encoder.copy_buffer_to_buffer(source, *offset, &self.readback, spans_at + slot as u64 * 16, 16);
+            }
+        }
+        let (submission, _) = segments.interop(r, encoder, "after path queue feedback");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.readback.map_async(wgpu::MapMode::Read, .., move |status| { let _ = sender.send(status); });
+        r.wait(submission)?;
+        receiver.recv()??;
+        let now = std::time::Instant::now();
+        let host_ms = since.replace(now).map_or(f64::INFINITY, |since| (now - since).as_secs_f64() * 1000.);
+        let mapped = self.readback.get_mapped_range(..);
+        let drained = round.is_some() && mapped[..self.bands.len() * 4].iter().all(|&byte| byte == 0);
+        #[cfg(test)]
+        if let (Some(test), Some(1), 1) = (&r.test_path_launches, round, self.bands.len()) {
+            test.lock().unwrap().published.push(u32::from_le_bytes(mapped[4..8].try_into().unwrap()));
+        }
+        let period = r.queue.get_timestamp_period();
+        if let Some((_, slots)) = &spans {
+            let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&mapped[spans_at as usize..]);
+            for (pair, (_, span)) in ticks.chunks_exact(2).zip(slots) {
+                let cost = crate::timing::elapsed_ms(pair[0], pair[1], period)
+                    .unwrap_or(crate::raster_budget::TARGET_MS);
+                segments.record_live_span(*span, cost);
+            }
+        }
+        // A mapped range is only as aligned as its allocation; copy rather than cast.
+        let ticks: Vec<u64> = if intervals.is_empty() { Vec::new() }
+            else { bytemuck::pod_collect_to_vec(&mapped[widths as usize..spans_at as usize]) };
+        let mut pairs = ticks.chunks_exact(2);
+        let read = intervals.iter().map(|interval| {
+            let ms = interval.query.as_ref().and_then(|_| pairs.next())
+                .and_then(|pair| crate::timing::elapsed_ms(pair[0], pair[1], period));
+            (interval.launch, interval.rays, ms)
+        }).collect();
+        let costs = charge_intervals(read, host_ms);
+        drop(mapped);
+        self.readback.unmap();
+        Ok((drained, costs))
+    }
+}
+
 /// Fully bound compute work. Optional pipelines are resolved while recording;
 /// replay cannot request a pipeline that was not installed.
+#[cfg(target_os="macos")]
+pub(crate) type TraceVariant = crate::pipelines::Drawn<wgpu::ComputePipeline>;
+#[cfg(not(target_os="macos"))]
+pub(crate) type TraceVariant = crate::pipelines::Drawn<std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>>;
 #[derive(Clone)]
 pub(crate) struct Dispatch {
-    pipeline: wgpu::ComputePipeline,
+    #[cfg(target_os="macos")]
+    pub(crate) metal_args: Option<(wgpu::ComputePipeline, wgpu::BindGroup, wgpu::Buffer)>,
+    path_position: Option<(usize,u32,usize)>,
+    pipeline: Option<wgpu::ComputePipeline>,
+    trace: Option<TraceVariant>,
     variant: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
     bind: wgpu::BindGroup,
     groups: [u32; 3],
@@ -644,15 +889,72 @@ pub(crate) struct Dispatch {
     read_table: Option<wgpu::BindGroup>,
 }
 impl Dispatch {
+    pub(crate) fn path_trace(executable: TraceVariant,
+        bind: wgpu::BindGroup, material: wgpu::BindGroup, hits: wgpu::BindGroup, offset: u32, pixels: [u32; 3]) -> Self {
+        Self { #[cfg(target_os="macos")] metal_args:None, path_position:None, pipeline: None, variant: None, trace: Some(executable), bind, groups: pixels,
+            dynamic_offset: Some(offset), material: Some(material), hits: Some(hits), read_table: None, color_only: true }
+    }
+
+    fn encode_trace(&self, encoder: &mut wgpu::CommandEncoder, height: u32, specialized: bool) {
+        self.encode_trace_dims(encoder,[self.groups[0],height,self.groups[2]],specialized);
+    }
+    pub(crate) fn at_path_stage(mut self, round:usize, mode:u32, band:usize) -> Self {
+        self.path_position=Some((round,mode,band));
+        self
+    }
+    #[cfg(target_os="macos")]
+    fn encode_metal_stage(&self,pass:&mut wgpu::ComputePass<'_>,dims:[u32;3],specialized:bool) {
+        if let Some((pipeline,bind,_))=&self.metal_args {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0,bind,self.dynamic_offset.as_slice());
+            pass.dispatch_workgroups(1,1,1);
+        }
+        pass.set_pipeline(self.trace.as_ref().unwrap().current(specialized));
+        pass.set_bind_group(0,&self.bind,self.dynamic_offset.as_slice());
+        pass.set_bind_group(1,self.material.as_ref().unwrap(),&[]);
+        pass.set_bind_group(3,self.hits.as_ref().unwrap(),&[]);
+        if let Some((_,_,args))=&self.metal_args {
+            pass.dispatch_workgroups_indirect(args,0);
+        } else { pass.dispatch_workgroups(dims[0].div_ceil(crate::passes::path::GROUP_WIDTH),dims[1],dims[2]); }
+    }
+    fn encode_trace_dims(&self, encoder:&mut wgpu::CommandEncoder, dims:[u32;3], specialized:bool) {
+        #[cfg(target_os="macos")]
+        {
+            let mut pass=encoder.begin_compute_pass(&Default::default());
+            self.encode_metal_stage(&mut pass,dims,specialized);
+        }
+        #[cfg(not(target_os="macos"))]
+        unsafe {
+            encoder.trace_path(self.trace.as_ref().unwrap().current(specialized).clone(),
+                [&self.bind, self.material.as_ref().unwrap(), self.hits.as_ref().unwrap()],
+                self.dynamic_offset.unwrap(), dims);
+        }
+    }
+
     pub(crate) fn encode_packet(&self,encoder:&mut wgpu::CommandEncoder,specialized:bool) {
+        if self.trace.is_some() { self.encode_trace(encoder, self.groups[1], specialized); return; }
         let timestamps = moda_engine::gpu_profile::pass_timestamps();
         let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: moda_engine::gpu_profile::compute_writes(&timestamps) });
-        pass.set_pipeline(self.variant.as_ref().map_or(&self.pipeline,|p|p.current(specialized)));
-        pass.set_bind_group(0,&self.bind,self.dynamic_offset.as_slice());
-        if let Some(bind)=&self.material {pass.set_bind_group(1,bind,&[]);}
-        if let Some(bind)=&self.read_table {pass.set_bind_group(2,bind,&[]);}
-        if let Some(bind)=&self.hits {pass.set_bind_group(3,bind,&[]);}
+        self.bind_compute(&mut pass, specialized);
         let [x,y,z]=self.groups;pass.dispatch_workgroups(x,y,z);
+    }
+
+    pub(crate) fn workgroups(&self) -> u32 {
+        self.groups.into_iter().product()
+    }
+
+    pub(crate) fn encode_raster(&self, pass: &mut wgpu::ComputePass<'_>, specialized: bool) {
+        self.bind_compute(pass, specialized);
+        let [x, y, z] = self.groups;
+        pass.dispatch_workgroups(x, y, z);
+    }
+
+    fn bind_compute(&self, pass: &mut wgpu::ComputePass<'_>, specialized: bool) {
+        pass.set_pipeline(self.variant.as_ref().map_or(self.pipeline.as_ref().unwrap(), |p| p.current(specialized)));
+        pass.set_bind_group(0, &self.bind, self.dynamic_offset.as_slice());
+        if let Some(bind) = &self.material { pass.set_bind_group(1, bind, &[]); }
+        if let Some(bind) = &self.read_table { pass.set_bind_group(2, bind, &[]); }
+        if let Some(bind) = &self.hits { pass.set_bind_group(3, bind, &[]); }
     }
 
     pub(crate) fn new(
@@ -661,7 +963,10 @@ impl Dispatch {
         groups: [u32; 3],
     ) -> Self {
         Self {
-            pipeline: pipeline.clone(),
+            #[cfg(target_os="macos")] metal_args:None,
+            path_position: None,
+            pipeline: Some(pipeline.clone()),
+            trace: None,
             variant: None,
             bind,
             groups,
@@ -704,71 +1009,60 @@ impl Dispatch {
 pub(crate) struct Compute {
     label: &'static str,
     span: &'static str,
+    nested_path: bool,
     /// Binds the view's colour output as group 1.
     output: bool,
     dispatches: Vec<Dispatch>,
+    path_pilot: Option<Dispatch>,
+    raster_work: Option<crate::raster_budget::Work>,
     /// Maximum dispatches per submission segment; zero keeps the step together.
     separate: usize,
     /// Measured milliseconds per workgroup row for adaptive path bands.
-    time_budget: Option<std::sync::Mutex<f64>>,
+    feedback: Option<std::sync::Arc<PathFeedback>>,
     clear: Vec<wgpu::Buffer>,
     marker: Option<crate::timing::Marker>,
     begin: bool,
     end: bool,
 }
 impl Compute {
-    fn encode_time_budgeted(
-        &self, encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState,
-        r: &crate::Renderer, segments: &mut crate::command_finish::Segments,
-    ) -> Result<()> {
-        let mut row_ms=self.time_budget.as_ref().unwrap().lock().unwrap();
-        let at=timing::query(self.span);
-        let queries=r.device.create_query_set(&wgpu::QuerySetDescriptor {
-            label:Some("path dispatch budget"),ty:wgpu::QueryType::Timestamp,count:at+2,
+    // Diagnostic single-dispatch spans can recur in each tile. Read the live
+    // indirect dimensions before dispatch and its timestamps before reuse.
+    fn profile_path_stage(&self, encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState,
+        r: &crate::Renderer, segments: &mut crate::command_finish::Segments, feedback: &PathFeedback) -> Result<()> {
+        let dispatch = &self.dispatches[0];
+        let (round, mode, tile) = dispatch.path_position.unwrap();
+        let at = timing::query(self.span);
+        let resolve = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path stage timestamps"), size: 256, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
         });
-        let resolve=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
-            label:Some("path dispatch budget resolve"),size:256,
-            usage:wgpu::BufferUsages::QUERY_RESOLVE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false,
+        let readback = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path stage dimensions and timestamps"), size: 32, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         });
-        let readback=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
-            label:Some("path dispatch budget readback"),size:16,
-            usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false,
-        });
-        let marker=r.timestamp_marker.get_or_init(||timing::Marker::new(r));
-        marker.encode(encoder,&f.queries,at);
-        let mut begin=0;
-        let mut previous=if *row_ms>0. {self.dispatches.len()} else {1};
-        while begin<self.dispatches.len() {
-            let count=budget_rows(*row_ms,self.dispatches.len()-begin,previous);
-            let end=begin+count;
-            self.encode_range::<true>(encoder,&queries,&f.output_bind,f.color_enabled,
-                !f.variants_pending(),begin..end,true);
-            encoder.resolve_query_set(&queries,at..at+2,&resolve,0);
-            encoder.copy_buffer_to_buffer(&resolve,0,&readback,0,16);
-            let (submission,_)=segments.interop(r,encoder,"after timed path band");
-            let (tx,rx)=std::sync::mpsc::channel();
-            readback.map_async(wgpu::MapMode::Read,..,move |value|{let _=tx.send(value);});
-            r.wait(submission)?;
-            rx.recv()??;
-            let mapped=readback.get_mapped_range(..);
-            let ticks:&[u64]=bytemuck::cast_slice(&mapped);
-            let ms=timing::elapsed_ms(ticks[0],ticks[1],r.queue.get_timestamp_period())
-                .filter(|ms|ms.is_finite() && *ms>0.)
-                .ok_or_else(||anyhow::anyhow!("invalid GPU timestamps for path dispatch budget"))?;
-            drop(mapped);readback.unmap();
-            // Keep the high-water cost: a cheap sky band must not enlarge the
-            // following interior band. A new view starts with a cold pilot.
-            *row_ms=(*row_ms).max(ms/count as f64);
-            if std::env::var_os("VORK_PATH_DISPATCH_TIMES").is_some() {
-                eprintln!("path dispatch: sample={} rows={}..{} gpu_ms={ms:.6} budget_ms={}",
-                    f.sample_index,begin*8,(end*8).min(f.internal[1] as usize),constants::SAMPLE_GROUP_GPU_MS);
-            }
-            previous=count;
-            begin=end;
+        let [x,y,z] = dispatch.groups;
+        if z == 0 {
+            let address = u64::from(x) | (u64::from(y) << 32);
+            encoder.copy_buffer_to_buffer(&feedback.bands[0].0, address - feedback.pool_address, &readback, 16, 12);
         }
-        marker.encode(encoder,&f.queries,at+1);
+        self.encode::<true>(encoder,&f.queries,&f.output_bind,f.color_enabled,!f.variants_pending(),0..1);
+        encoder.resolve_query_set(&f.queries,at..at+2,&resolve,0);
+        encoder.copy_buffer_to_buffer(&resolve,0,&readback,0,16);
+        let (submission,_) = segments.interop(r,encoder,"after path stage profile");
+        let (tx,rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read,..,move |result| { let _ = tx.send(result); });
+        r.wait(submission)?;
+        rx.recv()??;
+        let bytes = readback.get_mapped_range(..);
+        let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes[..16]);
+        let read: Vec<u32> = if z == 0 { bytemuck::pod_collect_to_vec(&bytes[16..28]) } else { Vec::new() };
+        let dimensions: &[u32] = if z == 0 { &read } else { &dispatch.groups };
+        let items: u64 = dimensions.iter().map(|&n| u64::from(n)).product();
+        let ms = timing::elapsed_ms(ticks[0],ticks[1],r.queue.get_timestamp_period()).context("invalid path stage timestamps")?;
+        eprintln!("path stage profile sample={} tile={tile} round={round} mode={mode} items={items} gpu_ms={ms:.6}", f.sample_index);
         Ok(())
     }
+
     fn encode<const SEGMENT:bool>(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -778,19 +1072,51 @@ impl Compute {
         specialized: bool,
         range: std::ops::Range<usize>,
     ) {
-        self.encode_range::<SEGMENT>(encoder,queries,output,color_enabled,specialized,range,false);
-    }
-    fn encode_range<const SEGMENT:bool>(
-        &self, encoder: &mut wgpu::CommandEncoder, queries: &wgpu::QuerySet,
-        output: &wgpu::BindGroup, color_enabled: bool, specialized: bool,
-        range: std::ops::Range<usize>, merge_rows: bool,
-    ) {
         let first = range.start == 0;
         let begin = SEGMENT || (self.begin && first);
         let end = SEGMENT || (self.end && range.end == self.dispatches.len());
         let separate_begin=begin && !self.clear.is_empty();
         if separate_begin {self.marker.as_ref().expect("installed compositor timing marker").encode(encoder,queries,timing::query(self.span));}
         if first { for buffer in &self.clear { encoder.clear_buffer(buffer,0,None); } }
+        if self.dispatches.get(range.start).is_some_and(|d|d.trace.is_some()) {
+            let stamp=|encoder:&mut wgpu::CommandEncoder,index|{
+                if let Some(marker)=&self.marker {marker.encode(encoder,queries,index);}
+                else {encoder.write_timestamp(queries,index);}
+            };
+            if begin && !separate_begin {stamp(encoder,timing::query(self.span));}
+            let dispatches=&self.dispatches[range];
+            if dispatches.iter().all(|d|d.path_position.is_some()) {
+                // Bands own disjoint pixels and path storage. Finish the sequence
+                // for one band while its descriptors remain in scope.
+                let bands=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2+1)).max().unwrap_or(0);
+                let first_band=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2)).min().unwrap_or(0);
+                for band in first_band..bands {
+                    let mut sequence=dispatches.iter().filter(|d|d.path_position.unwrap().2==band && (!d.color_only || color_enabled)).peekable();
+                    if let Some(&first)=sequence.peek() {
+                        #[cfg(target_os="macos")]
+                        {
+                            let mut pass=encoder.begin_compute_pass(&Default::default());
+                            for dispatch in sequence {dispatch.encode_metal_stage(&mut pass,dispatch.groups,specialized);}
+                        }
+                        #[cfg(not(target_os="macos"))]
+                        {
+                        let groups=[&first.bind,first.material.as_ref().unwrap(),first.hits.as_ref().unwrap()];
+                        let launches=sequence.map(|d|wgpu::hal::PathTraceLaunch {
+                            pipeline:d.trace.as_ref().unwrap().current(specialized).clone(),
+                            offset:d.dynamic_offset.unwrap(),dimensions:d.groups,
+                        }).collect();
+                        unsafe {encoder.trace_path_sequence(groups,launches);}
+                        }
+                    }
+                }
+            } else {
+                for dispatch in dispatches {
+                    if !dispatch.color_only || color_enabled {dispatch.encode_trace(encoder,dispatch.groups[1],specialized);}
+                }
+            }
+            if end {stamp(encoder,timing::query(self.span)+1);}
+            return;
+        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(self.label),
             timestamp_writes: ((begin && !separate_begin) || end).then_some(wgpu::ComputePassTimestampWrites {
@@ -799,13 +1125,11 @@ impl Compute {
                 end_of_pass_write_index: end.then_some(timing::query(self.span) + 1),
             }),
         });
-        let merged_rows = if merge_rows {self.dispatches[range.clone()].iter().map(|d|d.groups[1]).sum::<u32>()} else {0};
-        let dispatches = if merge_rows { &self.dispatches[range.start..range.start+1] } else { &self.dispatches[range] };
-        for dispatch in dispatches {
+        for dispatch in &self.dispatches[range] {
             if dispatch.color_only && !color_enabled {
                 continue;
             }
-            pass.set_pipeline(dispatch.variant.as_ref().map_or(&dispatch.pipeline, |pipeline|pipeline.current(specialized)));
+            pass.set_pipeline(dispatch.variant.as_ref().map_or(dispatch.pipeline.as_ref().unwrap(), |pipeline|pipeline.current(specialized)));
             if self.output {
                 pass.set_bind_group(1, output, &[]);
             }
@@ -821,20 +1145,11 @@ impl Compute {
             }
 
             let [x, y, z] = dispatch.groups;
-            pass.dispatch_workgroups(x, if merge_rows {merged_rows} else {y}, z);
+            pass.dispatch_workgroups(x, y, z);
         }
     }
 }
 
-/// A 500 ms target with 2x headroom, shared by all backends. Unknown/cold
-/// shaders start at one workgroup row; growth is limited to fourfold so a
-/// cheap pilot cannot immediately launch the whole image.
-fn budget_rows(row_ms:f64,remaining:usize,previous:usize)->usize {
-    let measured=if row_ms.is_finite() && row_ms>0. {
-        (constants::SAMPLE_GROUP_GPU_MS/row_ms).floor().max(1.) as usize
-    } else {1};
-    measured.min(previous.saturating_mul(4)).min(remaining).max(1)
-}
 pub(crate) enum Work {
     /// Encoded by its pass module over the view's or slot's prebuilt objects.
     Encode,
@@ -847,15 +1162,32 @@ pub(crate) struct Step {
     pub work: Work,
 }
 impl Step {
+    pub(crate) fn path_needs_resize(&self) -> bool {
+        let Work::Compute(work) = &self.work else { return false };
+        work.feedback.as_ref().is_some_and(|f| f.tiles.needs_resize())
+    }
+    pub(crate) fn has_nested_path_spans(&self) -> bool {
+        matches!(&self.work, Work::Compute(work) if work.nested_path)
+    }
+    pub(crate) fn has_path_work(&self, sample: usize) -> bool {
+        let Work::Compute(work) = &self.work else { return true };
+        let Some(feedback) = &work.feedback else { return true };
+        let (_, mode, _) = work.dispatches[0].path_position.unwrap();
+        // A shared timing interval needs both boundary writes even when the
+        // queue drains before its first round. Vulkan waits on unwritten queries.
+        mode == 7 || (sample % feedback.sample_batch == 0
+            && (mode == 6 || work.begin != work.end || work.path_pilot.is_some()
+                || { let state = feedback.state.lock().unwrap(); !state.drained && !state.skipping }))
+    }
     pub(crate) fn needs_interop(&self)->bool {
-        matches!(&self.work,Work::Compute(work) if work.time_budget.is_some())
+        matches!(&self.work,Work::Compute(work) if work.feedback.is_some())
     }
     pub(crate) fn separates(&self) -> bool {
         matches!(&self.work, Work::Compute(work) if work.separate>0)
     }
     /// Only queries written by this recorded step may be resolved. Call after
     /// checking the step's run bit, using the same view as the encoder.
-    pub(crate) fn timestamp_mask(&self, view: &crate::view::ViewState) -> u64 {
+    pub(crate) fn timestamp_mask(&self, view: &crate::view::ViewState) -> u128 {
         if self.pass==Pass::Reflections && view.decoupled.as_ref().is_some_and(|v|v.packets) {return 0;}
         let mask = |name| crate::timing::mask(name);
         match &self.work {
@@ -871,7 +1203,6 @@ impl Step {
                 Pass::Visibility if view.decoupled.as_ref().is_some_and(|v|v.packets) => 0,
                 Pass::Visibility => mask("visibility"),
                 // Banded shading interleaves its stages: one "shade" span covers them.
-                Pass::Shade if crate::passes::decoupled::fused_active(view) => mask("shade"),
                 Pass::Shade if view.decoupled.as_ref().is_some_and(|v| v.packets || v.bands > 1) => mask("shade"),
                 Pass::Shade => mask("shade") | mask("material compose") | if view.decoupled.as_ref().is_some_and(crate::passes::decoupled::classified) {mask("material classify")} else {0},
                 Pass::Refraction => mask("refraction"),
@@ -898,7 +1229,7 @@ impl Recorder {
         output: bool,
         dispatches: Vec<Dispatch>,
     ) {
-        debug_assert!(pass.is_compute() && (matches!(pass, Pass::Compositor | Pass::Ao) || self.0.iter().all(|(p, _)| *p != pass)));
+        debug_assert!(pass.is_compute() && (matches!(pass, Pass::Compositor | Pass::Ao | Pass::Path) || self.0.iter().all(|(p, _)| *p != pass)));
         self.0.push((
             pass,
             Compute {
@@ -906,8 +1237,11 @@ impl Recorder {
                 span,
                 output,
                 separate: 0,
-                time_budget: None,
+                feedback:None,
+                path_pilot: None,
+                raster_work: None,
                 dispatches,
+                nested_path: false,
                 clear: Vec::new(),
                 marker: None,
                 begin: true,
@@ -915,9 +1249,30 @@ impl Recorder {
             },
         ));
     }
-    pub(crate) fn separate_last(&mut self) {self.separate_last_every(1);}
-    pub(crate) fn time_budget_last(&mut self) {
-        self.0.last_mut().expect("recorded compute step").1.time_budget=Some(std::sync::Mutex::new(0.));
+    pub(crate) fn compute_raster(
+        &mut self, pass: Pass, label: &'static str, span: &'static str, work: crate::raster_budget::Work,
+    ) {
+        self.compute(pass, label, span, false, Vec::new());
+        self.0.last_mut().unwrap().1.raster_work = Some(work);
+    }
+
+    pub(crate) fn feedback_last(&mut self, r:&crate::Renderer, feedback:Option<std::sync::Arc<PathFeedback>>) {
+        if r.adapter_info.backend==wgpu::Backend::Metal {
+            self.0.last_mut().unwrap().1.marker=Some(r.timestamp_marker.get_or_init(||timing::Marker::new(r)).clone());
+        }
+        self.0.last_mut().unwrap().1.feedback=feedback;
+    }
+    pub(crate) fn staged_path_pilot(&mut self, dispatch: Dispatch) {
+        // Reduce exactly the completed pilot exposure, before its next admission.
+        let (_, first) = self.0.iter_mut().rev().find(|(_, step)| {
+            step.dispatches.first().and_then(|d| d.path_position) == Some((0, 6, 0))
+        }).expect("staged path reset");
+        first.path_pilot = Some(dispatch);
+    }
+    pub(crate) fn path_pilot(&mut self, dispatch: Dispatch) {
+        let (pass, step) = self.0.last_mut().expect("recorded path step");
+        debug_assert_eq!(*pass, Pass::Path);
+        step.path_pilot = Some(dispatch);
     }
     pub(crate) fn separate_last_every(&mut self,dispatches:usize) {
         assert!(dispatches>0);
@@ -1191,6 +1546,14 @@ pub(crate) fn encode_view(
     segments: &mut crate::command_finish::Segments,
 ) -> Result<()> {
     if step.pass==Pass::Reflections && f.decoupled.as_ref().is_some_and(|v|v.packets) {return Ok(());}
+    if let Work::Compute(work) = &step.work {
+        if let Some(pilot) = &work.path_pilot {
+            let minimum = ((f.sample_count as f32).sqrt() as usize).max(16);
+            if f.sample_index == minimum && minimum < f.sample_count {
+                pilot.encode_packet(encoder, false);
+            }
+        }
+    }
     let split = step.separates();
     if split { crate::command_finish::submission_boundary(r, encoder, segments); }
     match (&step.work, step.pass) {
@@ -1223,8 +1586,101 @@ pub(crate) fn encode_view(
             }
             marker.encode(encoder,&f.queries,timing::query(work.span)+1);
         }
-        (Work::Compute(work), Pass::Path) if work.time_budget.is_some() => {
-            work.encode_time_budgeted(encoder,f,r,segments)?;
+        (Work::Compute(work), Pass::Path) if work.feedback.is_some() => {
+            let feedback = work.feedback.as_ref().unwrap();
+            let first = &work.dispatches[0];
+            let (round, mode, _) = first.path_position.unwrap();
+            let mut state = feedback.state.lock().unwrap();
+            let transport = f.sample_index % feedback.sample_batch == 0;
+            let index = first.path_position.unwrap().2;
+            let chunk = &feedback.tiles.chunks[index];
+            let tile_rays = || {
+                let planes = feedback.sample_batch.min(f.sample_count.saturating_sub(f.sample_index));
+                chunk.rays(planes as u32)
+            };
+            if transport && mode == 6 {
+                if state.covered >= feedback.tiles.leaves { state.image_timed = true; }
+                if index == 0 {
+                    state.covered = 0;
+                    // The frame's first launch learns the round its queue
+                    // drains by; later launches and samples probe there first.
+                    if f.sample_index == 0 {
+                        state.worst_ms = [0.; 2]; state.largest = None; state.smaller = None;
+                        state.image_timed = false;
+                        state.next_probe = 2;
+                        state.since = Some(std::time::Instant::now());
+                    }
+                }
+                // Interleaved leaves sample the whole image, so any timed launch
+                // may size a block; contiguous leaves wait for one whole image.
+                let runs = chunk.starts_at(state.covered) && (chunk.is_leaf()
+                    || ((feedback.tiles.interleaved || state.image_timed) && {
+                    // Time the previous launch's last rounds before sizing a block
+                    // from it. After a drained probe they hold no work: no readback.
+                    segments.end_path_tile(r, encoder);
+                    if state.drained { segments.take_path_intervals(); }
+                    else if segments.has_path_intervals() {
+                        let (_, costs) = feedback.all_drained(None, encoder, r, segments, &mut state.since)?;
+                        state.add_costs(costs, feedback.tiles.interleaved);
+                    }
+                    state.estimate(&feedback.tiles, tile_rays()).1 && test_admits(r, tile_rays())
+                }));
+                if runs { state.covered = chunk.end(); }
+                // An interleaved leaf past the last row covers no pixels.
+                state.skipping = !runs || tile_rays() == 0;
+                if !state.skipping {
+                    let rays = tile_rays();
+                    let ([primary, bounces], _) = state.estimate(&feedback.tiles, rays);
+                    state.bounce_ms = bounces;
+                    segments.begin_path_tile(r, encoder, &feedback.tiles.cost, primary / f64::from(rays), rays);
+                    state.drained = false;
+                    state.sample_probe = state.next_probe;
+                    // Read each launch's published camera width at its first
+                    // probe-able round: round 0's work begins with the reset.
+                    #[cfg(test)]
+                    if let Some(test) = &r.test_path_launches {
+                        test.lock().unwrap().rays.push(rays);
+                        state.sample_probe = 1;
+                    }
+                }
+            }
+            let closest = transport && !state.drained && !state.skipping && crate::passes::path::starts_closest_queue(mode)
+                && (!first.color_only || f.color_enabled);
+            // Time primary visibility apart from the bounces, and charge the
+            // bounces now: admission may give them their own submission, so a
+            // launch needs only each part, not their sum, to fit the budget.
+            if closest && round == 1 {
+                segments.end_path_tile(r, encoder);
+                segments.admit(r, encoder, state.bounce_ms);
+                segments.time_path_interval(r, encoder, &feedback.tiles.cost, tile_rays());
+            }
+            if closest && round == state.sample_probe {
+                // The live-queue readback submits and waits. Measure both GPU
+                // intervals independently so host idle time cannot shrink a tile.
+                segments.end_path_tile(r, encoder);
+                let (drained, costs) = feedback.all_drained(Some(round), encoder, r, segments, &mut state.since)?;
+                state.drained = drained;
+                state.add_costs(costs, feedback.tiles.interleaved);
+                segments.time_path_interval(r, encoder, &feedback.tiles.cost, tile_rays());
+                if !state.drained { state.next_probe = round.saturating_mul(2); }
+            }
+            if mode != 7 && (!transport || state.drained || state.skipping) {
+                if work.begin { timing::boundary(r, encoder, &f.queries, timing::query(work.span)); }
+                if work.end { timing::boundary(r, encoder, &f.queries, timing::query(work.span) + 1); }
+            } else if work.span.starts_with("profile stage ") {
+                work.profile_path_stage(encoder,f,r,segments,feedback)?;
+            } else {
+                work.encode::<false>(encoder, &f.queries, &f.output_bind, f.color_enabled,
+                                     !f.variants_pending(), 0..work.dispatches.len());
+            }
+        }
+        (Work::Compute(work), _) if work.raster_work.is_some() => {
+            let at = timing::query(work.span);
+            if work.begin { timing::boundary(r, encoder, &f.queries, at); }
+            if f.color_enabled {
+                work.raster_work.as_ref().unwrap().encode(r, encoder, segments, work.label, !f.variants_pending());
+            }
+            if work.end { timing::boundary(r, encoder, &f.queries, at + 1); }
         }
         (Work::Compute(work), _) if split && !work.dispatches.is_empty() => {
             for begin in (0..work.dispatches.len()).step_by(work.separate) {
@@ -1239,7 +1695,7 @@ pub(crate) fn encode_view(
         (Work::Encode, Pass::Forward) => passes::forward::encode(encoder, f, r),
         (Work::Encode, Pass::Visibility) => passes::decoupled::visibility(encoder, f, r, segments)?,
         (Work::Encode, Pass::Shade) => passes::decoupled::shade(encoder, f, r, segments)?,
-        (Work::Encode, Pass::Refraction) => passes::decoupled::refraction(encoder, f, r)?,
+        (Work::Encode, Pass::Refraction) => passes::decoupled::refraction(encoder, f, r, segments)?,
         (Work::Encode, Pass::AovResolve) => {if let Some(resolve)=&f.aov_resolve {resolve.encode(encoder);}},
 
         (Work::Encode, Pass::SubsurfaceCompose) => passes::subsurface::compose(encoder, f),
@@ -1256,42 +1712,96 @@ pub(crate) fn encode_view(
 mod tests {
     use super::*;
     #[test]
-    fn dispatch_budget_cold_growth_headroom_and_slow_rows() {
-        assert_eq!(budget_rows(0.,135,1),1);
-        assert_eq!(budget_rows(f64::NAN,135,1),1);
-        assert_eq!(budget_rows(1.,135,1),4);
-        assert_eq!(budget_rows(1.,135,4),16);
-        assert_eq!(budget_rows(10.,135,64),25);
-        assert_eq!(budget_rows(10.,3,64),3);
-        assert_eq!(budget_rows(1000.,135,64),1);
-        for previous in [1,4,16,64,256] {
-            for cost in [0.1,1.,3.,20.,250.] {
-                let rows=budget_rows(cost,135,previous);
-                assert!(rows>=1 && rows<=135 && rows<=previous*4);
-                assert!(rows as f64*cost<=constants::SAMPLE_GROUP_GPU_MS);
-            }
+    #[ignore = "requires a GPU and pinned Slang"]
+    fn refused_bounce_query_charges_the_launch() -> Result<()> {
+        use crate::raster_budget::{Budget, QUERY_PAIRS, REFUSE_NEXT_QUERY_PAGE, TARGET_MS};
+        let r = crate::test_renderer()?;
+        let tiles = crate::passes::path::TileBudget::cold_interleaved_for_tests();
+        let feedback = PathFeedback::new(&r.device, vec![], 0, 0, 1, tiles);
+        let mut segments = crate::command_finish::Segments::default();
+        let mut encoder = segments.encoder(&r, None);
+        let budget = Budget::default();
+        // Leave the last pair on the page for primary visibility.
+        for _ in 1..QUERY_PAIRS {
+            segments.time_path_interval(&r, &mut encoder, &budget, 8);
+            segments.end_path_tile(&r, &mut encoder);
         }
-    }
-    #[test]
-    fn contiguous_compute_stages_own_complete_timestamp_intervals() -> Result<()> {
-        let mut builder=Builder::default();
-        builder.pass(Pass::Ao).writes(&[VIEW_COLOUR]);
-        let graph=Graph::compile(builder,&[VIEW_COLOUR])?;
-        let mut recorder=Recorder::default();
-        for span in ["gi demand","gi pilots","gi pilots","gi beauty","gi beauty","gi reconstruction","gi reconstruction"] {
-            recorder.compute(Pass::Ao,"GI stage",span,false,Vec::new());
-        }
-        let recorded=graph.record(true,recorder)?;
-        let actual:Vec<_>=recorded.iter().map(|step| {
-            let Work::Compute(work)=&step.work else {panic!("compute stage")};
-            (work.span,work.begin,work.end)
-        }).collect();
-        assert_eq!(actual,vec![
-            ("gi demand",true,true),("gi pilots",true,false),("gi pilots",false,true),
-            ("gi beauty",true,false),("gi beauty",false,true),
-            ("gi reconstruction",true,false),("gi reconstruction",false,true),
-        ]);
+        segments.take_path_intervals();
+        segments.begin_path_tile(&r, &mut encoder, &budget, 0., 8);
+        segments.end_path_tile(&r, &mut encoder);
+        REFUSE_NEXT_QUERY_PAGE.set(true);
+        segments.time_path_interval(&r, &mut encoder, &budget, 8);
+        assert!(!REFUSE_NEXT_QUERY_PAGE.get());
+        let mut since = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let (_, costs) = feedback.all_drained(None, &mut encoder, &r, &mut segments, &mut since)?;
+        assert_eq!(costs.len(), 2);
+        let mut state = PathFeedbackState::default();
+        state.add_costs(costs, true);
+        let (estimate, fits) = state.estimate(&feedback.tiles, 16);
+        assert!(estimate[1] > TARGET_MS && !fits, "estimate {estimate:?}");
         Ok(())
+    }
+
+    #[test]
+    fn live_path_cost_sums_launches_and_follows_the_latest_sizes() {
+        let timed = |launch, rays, ms| Some(TimedLaunch { launch, rays, ms });
+        // Launch 1 (8 rays) arrives in two readbacks: its first interval is
+        // primary visibility, the rest its bounces.
+        let mut state = PathFeedbackState::default();
+        state.add_costs(vec![(1, 8, 0.25), (1, 8, 0.25)], true);
+        state.add_costs(vec![(1, 8, 0.5)], true);
+        assert_eq!((state.largest, state.smaller), (timed(1, 8, [2., 6.]), None));
+        // An equal launch replaces it, cheaper or not; a larger one keeps it as the smaller size.
+        state.add_costs(vec![(2, 8, 0.125), (2, 8, 0.125)], true);
+        assert_eq!((state.largest, state.smaller), (timed(2, 8, [1., 1.]), None));
+        state.add_costs(vec![(3, 16, 0.125), (3, 16, 0.0625)], true);
+        assert_eq!((state.largest, state.smaller), (timed(3, 16, [2., 1.]), timed(2, 8, [1., 1.])));
+        // A smaller launch replaces the smaller size only.
+        state.add_costs(vec![(4, 4, 0.25)], true);
+        assert_eq!((state.largest, state.smaller), (timed(3, 16, [2., 1.]), timed(4, 4, [1., 0.])));
+        assert_eq!(state.worst_ms, [0.25, 0.75]);
+    }
+
+    #[test]
+    fn live_path_intervals_charge_the_full_bound_for_inconsistent_timestamps() {
+        assert_eq!(charge_intervals(vec![(1, 4, Some(30.)), (1, 8, None)], 20.), vec![(1, 4, 5.), (1, 8, 2.5)]);
+        assert_eq!(charge_intervals(vec![(1, 4, Some(12.)), (1, 8, Some(10.)), (1, 4, None)], 20.),
+            vec![(1, 4, 5.), (1, 8, 2.5), (1, 4, 5.)]);
+    }
+
+    #[test]
+    fn live_path_intervals_charge_the_remainder_for_unreadable_timestamps() {
+        // An unreadable pair (zero, reversed or unresolved) costs the bound
+        // less the pairs that read, not an infinite cost that stops growth.
+        assert_eq!(charge_intervals(vec![(1, 4, None), (1, 4, Some(2.))], 10.), vec![(1, 4, 2.), (1, 4, 0.5)]);
+        assert_eq!(charge_intervals(vec![(2, 8, Some(f64::NAN)), (2, 0, None)], 4.), vec![(2, 8, 0.5), (2, 0, 0.)]);
+        assert_eq!(charge_intervals(vec![(3, 2, None)], 1.)[0].2, 0.5);
+    }
+
+    #[test]
+    fn live_path_estimate_follows_the_secant_within_a_bounded_extrapolation() {
+        use crate::passes::path::COLD_RAY_MS;
+        let target = crate::raster_budget::TARGET_MS;
+        let tiles = crate::passes::path::TileBudget::cold_interleaved_for_tests();
+        let mut state = PathFeedbackState::default();
+        // Cold: the cold cost per ray, no bounce charge.
+        assert_eq!(state.estimate(&tiles, 1000), ([1000. * COLD_RAY_MS, 0.], true));
+        // One size timed: proportional to rays.
+        state.largest = Some(TimedLaunch { launch: 1, rays: 10_000, ms: [3., 1.] });
+        assert_eq!(state.estimate(&tiles, 20_000), ([6., 2.], true));
+        assert!(!state.estimate(&tiles, 2_000_000).1);
+        // Two sizes: a fixed per-launch cost no longer scales, so the rest of
+        // a 1080p image fits after two small launches.
+        state.smaller = Some(TimedLaunch { launch: 0, rays: 5_000, ms: [2.5, 0.75] });
+        let (estimate, fits) = state.estimate(&tiles, 2_000_000);
+        assert!(fits && (estimate[0] - (3. + 1e-4 * 1_990_000.)).abs() < 1e-9);
+        // A flat secant never goes past the bounded proportional cost.
+        state.smaller = Some(TimedLaunch { launch: 0, rays: 5_000, ms: [3., 1.] });
+        assert!(state.estimate(&tiles, 3_990_000).1);
+        assert!(!state.estimate(&tiles, (EXTRAPOLATION_LIMIT * target / 3. * 10_000.) as u32 + 10_000).1);
+        // A shrinking secant never charges less than nothing.
+        state.smaller = Some(TimedLaunch { launch: 0, rays: 5_000, ms: [4., 2.] });
+        assert_eq!(state.estimate(&tiles, 20_000).0, [3., 1.]);
     }
 
     #[test]

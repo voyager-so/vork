@@ -107,7 +107,7 @@ float thin_diffuse_probability(Closure c) {
 }
 float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, float3 diffuse, float3 metal_compensation,float reflection_scale=1.) {
     let n=c.geometry_normal;
-    let nl=max(dot(n,light),0.);let nv=max(dot(n,view),.0001);
+    let nl=max(dot(n,light),0.);
     if (nl<=0.) {return float3(0.);}
 
     // The lobe mask is dynamic at shared hit-lighting call sites. Do not
@@ -115,11 +115,9 @@ float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, flo
     var specular=float3(0.);
     if((mask&REG_RAY_SPECULAR)!=0u) {
         let h=normalize(view+light);
-        let nh=max(dot(n,h),0.);let vh=max(dot(view,h),0.);
+        let vh=max(dot(view,h),0.);
         let f=compensated_surface_reflection(c,view,vh,metal_compensation);
-        specular=c.specular_roughness_anisotropy>0.
-            ? f*microfacet_distribution(c,h)*microfacet_visibility(c,view,light)
-            : ggx_reflection(f,nv,nl,nh,c.specular_roughness);
+        specular=f*microfacet_distribution(c,h)*microfacet_visibility(c,view,light);
     }
     return (select((mask&REG_RAY_DIFFUSE)!=0u,diffuse,float3(0.))+select((mask&REG_RAY_SPECULAR)!=0u,reflection_scale*specular,float3(0.)))*nl;
 }

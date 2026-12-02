@@ -45,4 +45,5 @@ Session.render results include revision, reuse, installs and provisional. Edit s
 vork help render.
 VORK_BIN selects the executable; in Python an installed native wheel takes precedence.
 Types: vork.types / TS Scene.
+`TextPaint` was renamed to `Paint` in 0.7.0 (text now takes material paints too); use `Paint`.
 Schema: sdk/scene.schema.json in the archive; packages/ts/scene.schema.json in source.

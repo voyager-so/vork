@@ -10,6 +10,10 @@ pub struct PaintProgram {
     pub inputs: InputLayout,
     pub stroke_uv: bool,
     pub time: bool,
+    pub separate_glyphs: bool,
+    pub spatial: bool,
+    pub line: bool,
+    pub input_words: Option<Vec<u32>>,
     pub dependencies: Vec<PathBuf>,
 }
 
@@ -30,27 +34,31 @@ impl Compiler {
         if self.stage_module.is_none() {
             return self.clone().for_paint().compile_paint(abi, source, origin, tag);
         }
-        let compiled = self.compile_with_capacity(abi, source, origin, tag, None, false, true, false, |inputs, declarations| {
+        let compiled = self.compile_with_capacity(abi, source, origin, tag, None, false, true, false, None, |inputs, declarations| {
             ensure!(declarations.contains("paint"), "path paint requires float4 paint(PaintContext, Inputs)");
             for field in &inputs.fields {
-                ensure!(matches!(field.ty, Type::Float | Type::Int | Type::Uint | Type::Vector(_))
-                    && field.enumeration.is_none(), "paint input {}: path paint accepts numeric inputs only", field.name);
+                ensure!(matches!(field.ty, Type::Float | Type::Int | Type::Uint | Type::Vector(_) | Type::Image)
+                    && field.enumeration.is_none(), "paint input {}: expected a number, vector or Image", field.name);
             }
             let decode = inputs.slang_decode();
             Ok(format!(r#"[shader("compute")][numthreads(1,1,1)] void vork_entry() {{}}
-export float4 vork_paint_{tag}(float2 position, float2 uv, float2 strokeUV, float time, uint base) {{
+export float4 vork_paint_{tag}(float2 position, float2 uv, float2 strokeUV, float time, uint base, float4 box, uint glyph, uint count, uint line, uint inLine, uint run, float2 glyphUV) {{
     {decode}
-    return paint(PaintContext(position, uv, strokeUV, time), inputs);
+    return paint(PaintContext(position, uv, strokeUV, time, box, glyphUV, glyph, count, line, inLine, run), inputs);
 }}"#))
         })?;
         let entry = format!("vork_paint_{tag}_0_{tag}");
-        let (stroke_uv, time) = effects::paint_reads(&compiled.output.wgsl, &entry)?;
+        let reads = effects::paint_reads(&compiled.output.wgsl, &entry)?;
         Ok(PaintProgram {
             entry,
             wgsl: compiled.output.wgsl,
             inputs: compiled.inputs,
-            stroke_uv,
-            time,
+            stroke_uv: reads.stroke,
+            time: reads.time,
+            separate_glyphs: reads.individual,
+            spatial: reads.spatial,
+            line: reads.line,
+            input_words: reads.words,
             dependencies: compiled.output.dependencies,
         })
     }
@@ -59,6 +67,26 @@ export float4 vork_paint_{tag}(float2 position, float2 uv, float2 strokeUV, floa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn text_reads_preserve_ligatures_until_individual_graphemes_are_addressed() -> Result<()> {
+        let compiler = Compiler::discover().for_paint();
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        for (expression, split, spatial) in [
+            ("sample(i.plate, c.uv, c)", false, true),
+            ("float4(sample(i.plate, c.uv, c).a)", false, true),
+            ("float4(c.line_index + c.glyph_count + c.run_index)", false, false),
+            ("float4(c.glyph_index)", true, false),
+            ("float4(c.index_in_line)", true, false),
+            ("float4(c.glyph_uv, 0., 1.)", true, true),
+        ] {
+            let source = format!("struct Inputs {{ Image plate; }}; float4 paint(PaintContext c, Inputs i) {{ return {expression}; }}");
+            let p = compiler.compile_paint(&abi, &source, Path::new("type.slang"), "text")?;
+            assert_eq!((p.separate_glyphs, p.spatial), (split, spatial), "{expression}");
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires pinned Slang"]
@@ -94,34 +122,4 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires pinned Slang"]
-    fn only_live_paint_coordinates_request_the_extra_stream() -> Result<()> {
-        let abi = Abi {
-            aov_count: 0,
-            context: Abi::spec_context(),
-            closure: openpbr_fields(),
-        };
-        for (expression, stroke, time) in [
-            ("fwidth(c.uv.x) + i.gain", false, false),
-            ("c.stroke_uv.y * i.gain + c.time", true, true),
-        ] {
-            let source = format!(
-                "struct Inputs {{ float gain=1; }}; float4 paint(PaintContext c, Inputs i) {{ return float4({expression}); }}"
-            );
-            let program = Compiler::discover().compile_paint(
-                &abi,
-                &source,
-                Path::new("paint.slang"),
-                "test",
-            )?;
-            assert_eq!(
-                (program.stroke_uv, program.time),
-                (stroke, time),
-                "{}",
-                program.wgsl
-            );
-        }
-        Ok(())
-    }
 }

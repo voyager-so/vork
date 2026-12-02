@@ -146,7 +146,12 @@ pub(crate) fn prepare(
     opened: &crate::footage::Opened,
     floating: bool,
 ) -> Result<Prepared> {
-    let (material, display) = scene.view_material()?;
+    prepare_composition(r, scene, scene.composition.as_ref(), base, target, opened, floating)
+}
+fn prepare_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2::Composition>, base: &Path,
+    target: crate::output_device::Target, opened: &crate::footage::Opened, floating: bool) -> Result<Prepared> {
+    let view = composition.map_or_else(|| scene.view(), v2::Composition::local_view);
+    let (material, display) = scene.resolve_view(view)?;
     let material = material.as_deref();
     let name = &display.program;
     let (source, origin) = match vork_slang::module_source(name) {
@@ -217,9 +222,14 @@ pub(crate) fn prepare(
                 v2::diagnostics::unknown("image", &binding.image, scene.images.keys().map(String::as_str))))?;
             let file = image.file.as_ref().with_context(|| format!("input {input}: image {} is a render image; display programs read file images", binding.image))?;
             let path = base.join(file);
-            let file = opened.files.source(&path);
-            let bytes = file.read().with_context(|| format!("read image {}", file.name.display()))?;
-            let path = file.name;
+            let source = opened.files.source(&path);
+            let bytes = source.read().map_err(|error| crate::source_error(error.into(),
+                || {
+                    let field = format!("{}.file", v2::diagnostics::member("images", &binding.image));
+                    v2::diagnostics::file_reference(&field, file, &source.name)
+                },
+                |error| error.context(format!("read image {}", source.name.display()))))?;
+            let path = source.name;
             ImageSource::File { image: Some(binding.image.clone()), path, bytes, srgb: image.is_srgb(), color_space: image.color_space }
         };
         sources.push(source);
@@ -229,18 +239,18 @@ pub(crate) fn prepare(
         Some(name) => programs::InputAnimation::with_discrete(scene, base, name, &program.inputs, &mut words, true, opened)?,
         None => None,
     };
-    Ok(Prepared::new(scene, target, floating, Some(program), words, animation, sources))
+    Ok(Prepared::new(composition, target, floating, Some(program), words, animation, sources))
 }
 impl Prepared {
     /// The stage's fixed facts: the composition's encoding and reference domain, and the display it encodes for.
-    fn new(scene: &v2::Scene, target: crate::output_device::Target, floating: bool, program: Option<DisplayProgram>, words: Vec<u32>,
+    fn new(composition: Option<&v2::Composition>, target: crate::output_device::Target, floating: bool, program: Option<DisplayProgram>, words: Vec<u32>,
         animation: Option<programs::InputAnimation>, sources: Vec<ImageSource>) -> Self {
         Self {
-            color_space: match scene.composition.as_ref().map(v2::Composition::working_space).unwrap_or(v2::WorkingColorSpace::LinearRec709) {
+            color_space: match composition.map(v2::Composition::working_space).unwrap_or(v2::WorkingColorSpace::LinearRec709) {
                 v2::WorkingColorSpace::LinearRec709 => 0, v2::WorkingColorSpace::LinearRec2020 => 1,
                 v2::WorkingColorSpace::ACEScg => 2, v2::WorkingColorSpace::Srgb => 3, v2::WorkingColorSpace::DisplayP3 => 4,
             },
-            domain: u32::from(scene.is_canvas()),
+            domain: u32::from(composition.is_some_and(|c| c.space == v2::Space::Canvas)),
             destination: match target.display {
                 v2::OutputDisplay::Srgb => 0, v2::OutputDisplay::DisplayP3 => 1,
                 v2::OutputDisplay::Rec2100Pq => 2, v2::OutputDisplay::Rec2100Hlg => 3,
@@ -264,12 +274,38 @@ impl Prepared {
     /// whose code values its encoding is (sRGB's for an sRGB canvas, Display P3's for a Display P3 canvas)
     /// runs no program. A canvas that blends in linear light is no display's code values: its view always runs.
     pub(crate) fn identity(scene: &v2::Scene, target: crate::output_device::Target) -> bool {
-        scene.composition.as_ref().is_some_and(|composition| composition.space == v2::Space::Canvas && composition.view.is_none()
+        Self::identity_composition(scene.composition.as_ref(), target)
+    }
+    pub(crate) fn identity_composition(composition: Option<&v2::Composition>, target: crate::output_device::Target) -> bool {
+        composition.is_some_and(|composition| composition.space == v2::Space::Canvas && composition.view.is_none()
             && composition.working_space().display() == Some(target.display))
     }
 }
 
-/// Follow the companion-tool layout: resolve data beside the canonical executable.
+/// The archive owns its libraries directory. A Cargo build without that
+/// directory uses the checkout it was built from, independent of cwd or target dir.
+pub(crate) fn library_roots(executable: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    let package = executable.parent().context("locate executable directory for library data")?.to_path_buf();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().ok();
+    Ok((package, source))
+}
+
+pub(crate) fn library_file(executable: &Path, relative: &str, files: &std::collections::BTreeMap<PathBuf, PathBuf>) -> Result<PathBuf> {
+    let (package, source) = library_roots(executable)?;
+    let packaged = package.join(relative);
+    let source = source.map(|root| root.join(relative));
+    // A session replay uses the original path even if an asset was moved or removed.
+    if files.contains_key(&packaged) {
+        return Ok(packaged);
+    }
+    if let Some(source) = source {
+        if files.contains_key(&source) || (!package.join("libraries").try_exists()? && source.is_file()) {
+            return Ok(source);
+        }
+    }
+    Ok(packaged)
+}
+
 #[cfg(test)]
 fn library_image(image: vork_scene::libraries::ProgramImage, executable: Option<&Path>) -> Result<ImageSource> {
     library_image_from(image, executable, &Default::default())
@@ -278,8 +314,7 @@ fn library_image_from(image: vork_scene::libraries::ProgramImage, executable: Op
     match image {
         vork_scene::libraries::ProgramImage::Embedded(bytes) => Ok(ImageSource::Library(bytes)),
         vork_scene::libraries::ProgramImage::File(relative) => {
-            let path = executable.context("locate executable for library image")?
-                .parent().context("locate executable directory for library image")?.join(relative);
+            let path = library_file(executable.context("locate executable for library image")?, relative, files)?;
             let bytes = std::fs::read(files.get(&path).unwrap_or(&path))
                 .with_context(|| format!("read library image {}", path.display()))?;
             Ok(ImageSource::File { image: None, path, bytes, srgb: false, color_space: Some(v2::ColorSpace::NonColor) })
@@ -371,18 +406,21 @@ mod tests {
 
     #[test]
     fn filmic_uses_companion_file_and_reports_expected_path() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("vork-filmic-data-{}", std::process::id()));
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
         let executable = root.join("vork");
         let path = root.join("libraries/blender/filmic.exr");
         let image = vork_scene::libraries::program_image("blender/filmic", "lut", v2::OutputDisplay::Srgb).unwrap().image;
+        let source = library_image(image, Some(&executable))?;
+        let original = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/blender/filmic.exr"))?;
+        assert!(matches!(source, ImageSource::File { path: source, bytes, .. } if source != path && bytes == original));
+        std::fs::create_dir_all(path.parent().unwrap())?;
         let error = library_image(image, Some(&executable)).err().unwrap();
         assert!(error.to_string().contains(&path.display().to_string()), "{error:#}");
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let original = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/blender/filmic.exr"))?;
         std::fs::write(&path, &original)?;
         let loaded = library_image(image, Some(&executable))?;
         match &loaded {
-            ImageSource::File { bytes, srgb, .. } => { assert_eq!(bytes, &original); assert!(!srgb); }
+            ImageSource::File { path: loaded, bytes, srgb, .. } => { assert_eq!(loaded, &path); assert_eq!(bytes, &original); assert!(!srgb); }
             _ => panic!("Filmic must load from disk"),
         }
         let decoded = loaded.decode(16384)?;
@@ -802,7 +840,7 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
                 );
                 if !r.release_preparation {
                     let pixels = image.texels.bytes()?;
-                    r.queue.write_texture(
+                    r.uploads.write_texture(
                         texture.as_image_copy(),
                         &pixels,
                         wgpu::TexelCopyBufferLayout {
@@ -884,41 +922,41 @@ pub(crate) fn refuse(code: u32) -> Result<()> {
 }
 /// The error word of one step over a canvas's picture (its view stage, its image graph): where the step
 /// records a result it cannot use when the picture is not drawn for a frame that collects its own diagnostics.
-pub(crate) struct ErrorWord {
+pub(crate) struct ErrorWord<const WORDS: usize = 1> {
     errors: wgpu::Buffer,
     readback: wgpu::Buffer,
 }
-impl ErrorWord {
+impl<const WORDS: usize> ErrorWord<WORDS> {
     pub(crate) fn new(r: &Renderer, label: &str) -> Self {
         let errors = crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
-            label: Some(label), size: 4,
+            label: Some(label), size: (4 * WORDS) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
         });
         let readback = crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
-            label: Some(label), size: 4,
+            label: Some(label), size: (4 * WORDS) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         Self { errors, readback }
     }
-    /// The word (four bytes): cleared by the step before it runs, copied by a frame that reads it with its
+    /// The words: cleared by the step before it runs, copied by a frame that reads it with its
     /// other results, in the same commands or before the step next clears it.
     pub(crate) fn buffer(&self) -> &wgpu::Buffer { &self.errors }
-    /// Wait for the step's last run and refuse an unusable result: for a picture with no collection point of its own.
-    pub(crate) fn check(&self, r: &Renderer) -> Result<()> {
-        refuse(self.read(r)?)
-    }
-    pub(crate) fn read(&self, r: &Renderer) -> Result<u32> {
+    pub(crate) fn read(&self, r: &Renderer) -> Result<[u32; WORDS]> {
         let mut encoder = r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("canvas picture check") });
-        encoder.copy_buffer_to_buffer(&self.errors, 0, &self.readback, 0, 4);
+        encoder.copy_buffer_to_buffer(&self.errors, 0, &self.readback, 0, self.errors.size());
         let submission = r.queue.submit([encoder.finish()]);
         let (sender, receiver) = std::sync::mpsc::channel();
         self.readback.map_async(wgpu::MapMode::Read, .., move |result| { let _ = sender.send(result); });
         r.wait(Some(submission))?;
         receiver.recv().context("canvas picture error readback")??;
-        let code = { let mapped = self.readback.get_mapped_range(..); u32::from_le_bytes(mapped[..4].try_into().expect("four bytes")) };
+        let code = { let mapped = self.readback.get_mapped_range(..); std::array::from_fn(|i| u32::from_le_bytes(mapped[4*i..4*i+4].try_into().expect("four bytes"))) };
         self.readback.unmap();
         Ok(code)
     }
+}
+
+impl ErrorWord {
+    pub(crate) fn check(&self, r: &Renderer) -> Result<()> { refuse(self.read(r)?[0]) }
 }
 
 /// A canvas's view over its drawn picture: the same view stage, reading the picture Moda drew as a texture
@@ -943,8 +981,12 @@ impl PictureStage {
     /// `target` is the display the stage encodes for: a render's `output.display`, or sRGB for a reader
     /// (`floating`: a world that reads the canvas, an EXR).
     pub(crate) fn new(r: &Renderer, scene: &v2::Scene, base: &Path, target: crate::output_device::Target, floating: bool, opened: &crate::footage::Opened) -> Result<Self> {
-        let mut prepared = if Prepared::identity(scene, target) { Prepared::new(scene, target, floating, None, Vec::new(), None, Vec::new()) }
-            else { prepare(r, scene, base, target, opened, floating)? };
+        Self::for_composition(r, scene, scene.composition.as_ref(), base, target, floating, opened)
+    }
+    pub(crate) fn for_composition(r: &Renderer, scene: &v2::Scene, composition: Option<&v2::Composition>, base: &Path,
+        target: crate::output_device::Target, floating: bool, opened: &crate::footage::Opened) -> Result<Self> {
+        let mut prepared = if Prepared::identity_composition(composition, target) { Prepared::new(composition, target, floating, None, Vec::new(), None, Vec::new()) }
+            else { prepare_composition(r, scene, composition, base, target, opened, floating)? };
         prepared.picture = true;
         let stage = prepared.install(r)?;
         Ok(Self { stage: std::sync::Arc::new(stage), floating, errors: ErrorWord::new(r, "canvas view errors"), size: scene.render.resolution, seed: scene.render.settings.seed })
@@ -967,6 +1009,10 @@ impl PictureStage {
     /// word, cleared here and read by `errors` or `check`.
     pub(crate) fn encode(&self, r: &Renderer, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture, destination: &wgpu::Texture,
         request: &vork_time::Request, errors: Option<&wgpu::Buffer>) -> Result<()> {
+        self.encode_in(r, encoder, source, destination, request, request, errors)
+    }
+    pub(crate) fn encode_in(&self, r: &Renderer, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture, destination: &wgpu::Texture,
+        request: &vork_time::Request, scene_request: &vork_time::Request, errors: Option<&wgpu::Buffer>) -> Result<()> {
         let time = request.numeric()?;
         // Moda's picture: float, or 8-bit when the stage encodes an 8-bit canvas for another display than its own.
         ensure!(matches!(source.format(), wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba8Unorm), "a canvas view reads the canvas's drawn picture");
@@ -983,7 +1029,7 @@ impl PictureStage {
         let uniform = init(&r.device, "canvas view context", bytemuck::bytes_of(&frame), wgpu::BufferUsages::UNIFORM);
         let inputs = self.stage.animation.as_ref().map(|animation| -> Result<_> {
             let mut words = self.stage.input_words.clone();
-            animation.words_request(request, time, &mut words)?;
+            animation.words_request(scene_request, scene_request.numeric()?, &mut words)?;
             Ok(init(&r.device, "canvas animated view inputs", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE))
         }).transpose()?;
         let output = r.device.create_bind_group(&wgpu::BindGroupDescriptor {

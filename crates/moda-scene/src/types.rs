@@ -304,6 +304,20 @@ impl RawNode {
         std::sync::Arc::unwrap_or_clone(self.0)
     }
 
+    pub(crate) fn mask_heap(&self, first: &mut impl FnMut(usize) -> bool) -> usize {
+        use std::mem::size_of;
+        let mut bytes = 0;
+        if first(std::sync::Arc::as_ptr(&self.0) as usize) {
+            bytes += 2 * size_of::<usize>() + size_of::<JsonMap>() + self.0.retained_heap(first);
+        }
+        if let Some(points) = &self.1 {
+            if first(std::sync::Arc::as_ptr(points) as usize) { bytes += 2 * size_of::<usize>() + std::mem::size_of_val(&**points) + points.heap_bytes(); }
+        }
+        bytes
+    }
+
+    pub(crate) fn clear_mask_memo(&mut self) { self.2 = PaintMemo::default(); }
+
     /// Immutable fields and geometry retained by deferred masks. Paint can be parsed again.
     pub fn mask_snapshot(&self) -> Self {
         Self(self.0.clone(), self.1.clone(), PaintMemo::default())
@@ -810,14 +824,7 @@ impl SceneDocument {
             + self.unknown_node_types.capacity() * size_of::<(String, String)>()
             + self.unknown_node_types.iter().map(|(id, ty)| id.capacity() + ty.capacity()).sum::<usize>();
         for page in &self.pages { bytes += page.0.retained_heap(first); }
-        for node in &self.nodes {
-            if first(std::sync::Arc::as_ptr(&node.0) as usize) {
-                bytes += 2 * size_of::<usize>() + size_of::<JsonMap>() + node.0.retained_heap(first);
-            }
-            if let Some(points) = &node.1 {
-                if first(std::sync::Arc::as_ptr(points) as usize) { bytes += 2 * size_of::<usize>() + std::mem::size_of_val(&**points) + points.heap_bytes(); }
-            }
-        }
+        bytes += self.nodes.iter().map(|node| node.mask_heap(first)).sum::<usize>();
         bytes
     }
 }

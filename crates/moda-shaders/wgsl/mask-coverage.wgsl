@@ -1,4 +1,12 @@
 // #include "working-color.wgsl"
+@group(0) @binding(1) var<storage, read> gradientWords: array<f32>;
+
+fn gradientWord(word: u32) -> f32 {
+  return gradientWords[word];
+}
+
+// #include "gradient-stops.wgsl"
+// #include "gradient-geometry.wgsl"
 
         // One coverage draw of a mask (E7.18): the mask's placement and source, then the draw's paint. The
         // fragment resolves the paint's straight RGBA, turns it into coverage by the mask type (alpha: a;
@@ -23,16 +31,14 @@
           luminance: u32,  // 1 = luminance mask
           // The draw's paint: a straight colour multiplier (a = layer x node opacity) and, for gradType > 0,
           // the path-gradient model (1 linear, 2 radial, 3 conic, 4 diamond; points in the 0-100 space of
-          // gradBounds, node-local [x, y, w, h]; stops packed as vec4(offset, r, g, floor(b*255) + a*0.99999)).
+          // gradBounds, node-local [x, y, w, h]).
           color: vec4<f32>,
           gradType: f32,
           gradRotation: f32,
           gradStart: vec2<f32>,
           gradEnd: vec2<f32>,
-          numStops: u32,
-          _pad: u32,
+          stopRange: vec2<u32>,
           gradBounds: vec4<f32>,
-          stops: array<vec4<f32>, 8>,
           pictureFromAtlas: vec4f, // scale and offset from coverage texels to output pixels
           program: vec4<u32>, // material input offset, local clock, diagnostic site, stroke flag
         }
@@ -60,65 +66,23 @@
           return out;
         }
 
-        fn unpackStop(stop: vec4<f32>) -> vec4<f32> {
-          let blue = clamp(floor(stop.w) / 255.0, 0.0, 1.0);
-          let alpha = clamp(fract(stop.w) / 0.99999, 0.0, 1.0);
-          return vec4<f32>(clamp(stop.y, 0.0, 1.0), clamp(stop.z, 0.0, 1.0), blue, alpha);
-        }
-
-        // The path-gradient WGSL's interpolateGradient: pad the end stops, mix straight colours.
+        // Extend the end stops and mix straight colours.
         fn gradientColor(t: f32) -> vec4<f32> {
-          let n = min(globals.numStops, 8u);
-          if (n == 0u) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
-          let first = globals.stops[0];
-          if (n == 1u || t <= first.x) { return unpackStop(first); }
-          let last = globals.stops[n - 1u];
-          if (t >= last.x) { return unpackStop(last); }
-          for (var i = 1u; i < n; i++) {
-            let curr = globals.stops[i];
-            let prev = globals.stops[i - 1u];
-            if (t <= curr.x) {
-              let span = curr.x - prev.x;
-              var localT = 0.0;
-              if (span > 0.001) {
-                localT = (t - prev.x) / span;
-              } else {
-                localT = select(0.0, 1.0, t > (prev.x + curr.x) * 0.5);
-              }
-              return mix(unpackStop(prev), unpackStop(curr), localT);
-            }
-          }
-          return unpackStop(last);
-        }
+          let base = globals.stopRange.x;
+          let n = globals.stopRange.y;
+          if (n == 0u) { return vec4<f32>(1.0); }
+          if (n == 1u) { return gradientColorAt(base, 0u); }
 
-        // The gradient's t at a node-local point (the path-gradient WGSL's calculate*T, with the box origin at
-        // gradBounds.xy).
-        fn gradientT(localPos: vec2<f32>) -> f32 {
-          let size = max(globals.gradBounds.zw, vec2<f32>(1.0, 1.0));
-          let p = localPos - globals.gradBounds.xy;
-          let start = clamp(globals.gradStart, vec2<f32>(-100000.0, -100000.0), vec2<f32>(100000.0, 100000.0));
-          let startLocal = start * 0.01 * size;
-          if (globals.gradType == 1.0) {
-            let endLocal = clamp(globals.gradEnd, vec2<f32>(-100000.0, -100000.0), vec2<f32>(100000.0, 100000.0)) * 0.01 * size;
-            let dir = endLocal - startLocal;
-            let lenSq = dot(dir, dir);
-            if (lenSq <= 0.01) { return 0.0; }
-            return dot(p - startLocal, dir) / lenSq;
-          }
-          if (globals.gradType == 3.0) {
-            let rel = p - startLocal;
-            let angle = atan2(rel.x, -rel.y) - globals.gradRotation;
-            return fract(angle / 6.28318530717958647692);
-          }
-          // Radial (2) and diamond (4): placed by center, radii and rotation.
-          let rel = p - startLocal;
-          let c = cos(-globals.gradRotation);
-          let s = sin(-globals.gradRotation);
-          let r = vec2<f32>(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
-          let radii = max(vec2<f32>(1.0, 1.0), clamp(globals.gradEnd, vec2<f32>(1.0, 1.0), vec2<f32>(100000.0, 100000.0)) * 0.01 * size);
-          let n = r / radii;
-          if (globals.gradType == 4.0) { return abs(n.x) + abs(n.y); }
-          return length(n);
+          let first = gradientOffset(base, 0u);
+          let last = gradientOffset(base, n - 1u);
+          if (t <= first) { return gradientColorAt(base, 0u); }
+          if (!(t < last)) { return gradientColorAt(base, n - 1u); }
+
+          let interval = gradientInterval(base, n, t, first, last);
+          let a = gradientColorAt(base, interval.upper - 1u);
+          let b = gradientColorAt(base, interval.upper);
+          let f = interval.fraction;
+          return vec4<f32>(mix(a.rgb, b.rgb, f), gradientMixAlpha(a.a, b.a, f));
         }
 
         @fragment fn fs_main(input: VSOut) -> @location(0) vec4<f32> {
@@ -153,7 +117,9 @@
             let inBounds = uvImg.x >= 0.0 && uvImg.x <= 1.0 && uvImg.y >= 0.0 && uvImg.y <= 1.0;
             paint = paint * select(vec4<f32>(0.0), texel, inBounds);
           } else if (globals.gradType > 0.0) {
-            paint = paint * gradientColor(gradientT(input.localPos));
+            let t = gradientBoxT(input.localPos - globals.gradBounds.xy, globals.gradBounds.zw,
+              globals.gradType, globals.gradStart, globals.gradEnd, globals.gradRotation);
+            paint = paint * gradientColor(t);
           }
 
           return maskCoverage(paint, maskAncestor(input.worldPos));

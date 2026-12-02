@@ -7,6 +7,8 @@ struct Params { uint count; uint samples; uint guide_alpha; uint width; uint spe
 [[vk::binding(3,0)]] RWStructuredBuffer<float4> shared : register(u3);
 [[vk::binding(4,0)]] RWStructuredBuffer<float4> output : register(u4);
 
+[[vk::binding(5,0)]] RWStructuredBuffer<uint> bounds : register(u5);
+
 float3 spectral_color(float3 rgb,bool inverse) {
     if(inverse) return float3(
         dot(rgb,float3(DENOISE_FROM_XYZ_00,DENOISE_FROM_XYZ_01,DENOISE_FROM_XYZ_02)),
@@ -23,6 +25,20 @@ float3 spectral_color(float3 rgb,bool inverse) {
 void pack(uint3 id : SV_DispatchThreadID) {
     if(id.x>=params.width) return;
     uint i=id.y*params.width+id.x; if(i>=params.count) return;
+    // Unpack consumes filtered RGB exactly where the surface guide is positive.
+    // Four maxima encode an exclusive bounding box; zero is the empty sentinel.
+    if ((id.x % DENOISE_GROUP) == 0u && params.channel == 0u) {
+        uint end = min(id.x + DENOISE_GROUP, params.width);
+        for (uint x = id.x; x < end; ++x) {
+            if (guides[2*(id.y*params.width+x)].a > 0.) {
+                InterlockedMax(bounds[0], params.width-id.x);
+                InterlockedMax(bounds[1], params.count/params.width-id.y);
+                InterlockedMax(bounds[2], end);
+                InterlockedMax(bounds[3], id.y+1u);
+                break;
+            }
+        }
+    }
     float4 p=accumulation[i]/float(params.samples);
     // The denoiser takes associated colour, as Cycles gives OIDN: radiance with
     // no coverage is denoised like any other, and coverage is not filtered.

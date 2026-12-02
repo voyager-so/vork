@@ -2,9 +2,10 @@
 use crate::*;
 use wgpu::util::DeviceExt;
 /// Retain one GI hit-shading specialization over every installed material.
-pub(crate) fn ray_pipeline(r: &Renderer, cached: &std::sync::Arc<crate::pipelines::CachedPipelines>, features: crate::forward_variant::FeatureMask, probes: bool, mode: &crate::pipelines::VariantCompile) -> Result<crate::pipelines::Drawn<wgpu::ComputePipeline>> {
-    let layout=crate::rt::gi_layout(&r.device,&cached.mat_layout,probes);
-    cached.install_hit(r, crate::pipelines::ProgramKernel::Gi { features }, mode, layout, "ray-traced diffuse indirect")
+pub(crate) fn ray_pipeline(r: &Renderer, cached: &std::sync::Arc<crate::pipelines::CachedPipelines>, features: crate::forward_variant::FeatureMask, mode: &crate::pipelines::VariantCompile) -> Result<crate::pipelines::Drawn<wgpu::ComputePipeline>> {
+    let kernel = crate::pipelines::ProgramKernel::Gi { features };
+    let layout = cached.compute_layout(&r.device, kernel, "ray-traced diffuse indirect");
+    cached.install_hit(r, kernel, mode, layout, "ray-traced diffuse indirect")
 }
 
 #[cfg(test)]
@@ -17,18 +18,18 @@ thread_local! {
 // Retain complete rows, reusing their records only after every ray batch finishes.
 fn accumulation_band(limits: &wgpu::Limits, width: u32, height: u32, budget: u32) -> Result<(u32, u64)> {
     let row = u64::from(width) * constants::GI_QUERY_BYTES;
-    gpu_memory::storage_binding(limits, "GI prepared queries: one row", row, "reduce resolution or choose --profile std/draft for a lower sample budget")?;
+    gpu_memory::storage_binding(limits, "GI prepared queries: one row", row, "reduce resolution or request fewer samples")?;
     let rows = (limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) / row)
         .min(u64::from(height)).min(u64::from((budget / width).max(1))) as u32;
     let bytes = row * u64::from(rows);
-    gpu_memory::storage_binding(limits, "GI prepared queries and accumulation", bytes, "reduce resolution or choose --profile std/draft for a lower sample budget")?;
+    gpu_memory::storage_binding(limits, "GI prepared queries and accumulation", bytes, "reduce resolution or request fewer samples")?;
     Ok((rows, bytes))
 }
 
 // Internal execution control: never changes scene sampling or estimator budgets.
 // Metal needs smaller command buffers; retain ordinary grouping elsewhere
 // unless the operator explicitly enables the same work limit.
-fn default_query_budget(backend: wgpu::Backend) -> Option<u32> {
+pub(super) fn default_query_budget(backend: wgpu::Backend) -> Option<u32> {
     (backend == wgpu::Backend::Metal).then_some(8192)
 }
 
@@ -61,9 +62,16 @@ fn query_tiles(width: u32, height: u32, budget: u32) -> Vec<[u32; 4]> {
 fn tiled_dispatches(
     d: &wgpu::Device, pipeline: &wgpu::ComputePipeline, label: &'static str,
     entries: &[wgpu::BindGroupEntry<'_>], binding: u32, prefix: &[u32],
-    extent: [u32; 2], budget: u32,
+    extent: [u32; 2], budget: u32, in_workgroups: bool,
 ) -> Vec<crate::graph::Dispatch> {
-    let tiles = query_tiles(extent[0], extent[1], budget);
+    let [width, height] = extent;
+    let tiles = if in_workgroups {
+        query_tiles(width.div_ceil(8), height.div_ceil(8), budget).into_iter().map(|[x, y, w, h]| {
+            [x*8, y*8, (w*8).min(width-x*8), (h*8).min(height-y*8)]
+        }).collect()
+    } else {
+        query_tiles(width, height, budget)
+    };
     let mut words = vec![0u32; tiles.len()*64];
     for (i,tile) in tiles.iter().enumerate() {
         words[i*64..i*64+prefix.len()].copy_from_slice(prefix);
@@ -109,6 +117,7 @@ impl Resources {
         material: &wgpu::BindGroup,
         visibility_samples: u32,
         enabled: bool,
+        retain_budget: bool,
         recorder: &mut crate::graph::Recorder,
     ) -> Result<Self> {
         let [w, h] = extent;
@@ -139,7 +148,6 @@ impl Resources {
         let incident = incident_image("hemisphere per-sample incident radiance");
         // Query selection is shared by both blur axes and every upsampling tap.
         let cell_receivers = image("AO selected receivers", aw, ah, wgpu::TextureFormat::Rgba32Float);
-        let mut dispatches = Vec::new();
         if enabled && s.plan.effects.indirect {
             let ao_view = image("AO filtered visibility depth normal", aw, ah, wgpu::TextureFormat::Rgba32Float);
             let incident_horizontal = incident_image("hemisphere incident radiance");
@@ -167,7 +175,7 @@ impl Resources {
             let (band_rows, accumulation_bytes) = accumulation_band(&limits, aw, ah, budget)?;
             let bands = ah.div_ceil(band_rows);
             let guide_bytes=u64::from(aw)*u64::from(ah)*32;
-            gpu_memory::storage_binding(&d.limits(),"GI independent pilot guide",guide_bytes, "reduce resolution or choose --profile std/draft for a lower sample budget")?;
+            gpu_memory::storage_binding(&d.limits(),"GI independent pilot guide",guide_bytes, "reduce resolution or request fewer samples")?;
             let guide=s.transients.buffer(d,"GI independent pilot guide",guide_bytes,wgpu::BufferUsages::STORAGE);
             let hits={
                 let accumulation=s.transients.buffer(d,"GI prepared queries and accumulation",accumulation_bytes,wgpu::BufferUsages::STORAGE);
@@ -196,11 +204,7 @@ impl Resources {
                 source_words[at..at+4].copy_from_slice(&[topology.emitters,topology.implicit[2],topology.implicit[3],0]);
                 source_words[at+4..at+8].copy_from_slice(&[0,band*band_rows,(ah-band*band_rows).min(band_rows),1]);
             }
-            let sources=d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label:Some("diffuse source topology"),
-                    contents:bytemuck::cast_slice(&source_words),
-                    usage:wgpu::BufferUsages::UNIFORM,
-            });
+            let sources=crate::init(d,"diffuse source topology",bytemuck::cast_slice(&source_words),wgpu::BufferUsages::UNIFORM);
             let visibility = {
                 let frame_rays = rays.context("ray GI needs the scene TLAS")?;
                 let tlas = &frame_rays.tlas;
@@ -264,39 +268,46 @@ impl Resources {
                 stages.push((reconstruction(s.pipelines.ao_blur_vertical_pipeline.get(),"GI vertical reconstruction",true,level as u64),false));
             }
             for ((pipeline, label, entries, material), pilot) in stages {
-              for band in 0..if material.is_some() {bands} else {1} {
-              for batch in 0..if material.is_some() && !pilot {batches} else {1} {
-                let mut entries=entries.clone();
-                if material.is_some() {
-                    entries.iter_mut().find(|e|e.binding==18).unwrap().resource=wgpu::BindingResource::Buffer(wgpu::BufferBinding {buffer:&sources,offset:u64::from(if pilot {bands*batches+band} else {band*batches+batch})*256,size:std::num::NonZeroU64::new(32)});
-                }
                 let pipeline = pipeline.context("incomplete installed AO plan")?;
-                let (binding, prefix, tile_extent) = if material.is_some() {
-                    let at = (if pilot {bands*batches+band} else {band*batches+batch}) as usize*64;
-                    (18, &source_words[at..at+8], [aw,(ah-band*band_rows).min(band_rows)])
+                if let Some(material) = material {
+                    let groups = (aw.div_ceil(8) * band_rows.div_ceil(8)).min(configured_budget.map_or(u32::MAX, |b| (b/64).max(1)));
+                    let budget = if retain_budget { s.gi_budget[usize::from(pilot)].clone() } else { Default::default() };
+                    let span = if pilot { "gi pilots" } else { "gi beauty" };
+                    let device = d.clone();
+                    let pipeline = pipeline.clone();
+                    let variant = s.gi.as_ref().unwrap().clone();
+                    let material = material.clone();
+                    let hits = hits.clone();
+                    let probes = s.plan.effects.ray_indirect.then(|| s.probes.as_ref().map(|p| p.read_bind(d))).flatten();
+                    let bindings = crate::raster_budget::Bindings::new(&entries);
+                    let sources = source_words.clone();
+                    let work = crate::raster_budget::Work::new(groups, budget, crate::raster_budget::GI_COLD_MS, configured_budget.is_some(), move |size| {
+                        let split = size < groups;
+                        let limit = if split { size } else { configured_budget.unwrap_or(u32::MAX) };
+                        let entries = bindings.entries();
+                        let mut dispatches = Vec::new();
+                        for band in 0..bands {
+                            let tile_extent = [aw, (ah-band*band_rows).min(band_rows)];
+                            for batch in 0..if pilot { 1 } else { batches } {
+                                let at = (if pilot { bands*batches+band } else { band*batches+batch }) as usize*64;
+                                let tiles = tiled_dispatches(&device, &pipeline, label, &entries, 18, &sources[at..at+8], tile_extent, limit, split);
+                                dispatches.extend(tiles.into_iter().map(|dispatch| dispatch
+                                    .with_pipeline(variant.clone()).with_hits(hits.clone())
+                                    .with_read_table(probes.clone()).with_material(&material)));
+                            }
+                        }
+                        dispatches
+                    });
+                    recorder.compute_raster(crate::graph::Pass::Ao, label, span, work);
                 } else {
-                    let offset = match entries.iter().find(|e|e.binding==7).unwrap().resource {
+                    let offset = match entries.iter().find(|e| e.binding == 7).unwrap().resource {
                         wgpu::BindingResource::Buffer(ref b) => b.offset as usize / 4,
                         _ => unreachable!(),
                     };
-                    (7, &scale_words[offset..offset+4], [aw,ah])
-                };
-                for mut dispatch in tiled_dispatches(d,pipeline,label,&entries,binding,prefix,tile_extent,budget) {
-                if material.is_some() {
-                    // Ray GI hits read the irradiance volume for further bounces.
-                    let probes = (s.plan.effects.ray_indirect).then(|| s.probes.as_ref().map(|p| p.read_bind(d))).flatten();
-                    dispatch = dispatch.with_pipeline(s.gi.as_ref().unwrap().clone()).with_hits(hits.clone()).with_read_table(probes);
+                    let dispatches = tiled_dispatches(d, pipeline, label, &entries, 7, &scale_words[offset..offset+4], [aw, ah], budget, false);
+                    recorder.compute(crate::graph::Pass::Ao, label, "gi reconstruction", false, dispatches);
+                    if configured_budget.is_some() { recorder.separate_last_every(1); }
                 }
-                dispatches.push(match material {
-                    Some(material) => dispatch.with_material(material),
-                    None => dispatch,
-                });
-                }
-              }
-              }
-              let span=if pilot {"gi pilots"} else if material.is_some() {"gi beauty"} else {"gi reconstruction"};
-              recorder.compute(crate::graph::Pass::Ao,label,span,false,std::mem::take(&mut dispatches));
-              if configured_budget.is_some() {recorder.separate_last_every(1);}
             }
         }
         Ok(Self {
@@ -353,7 +364,7 @@ fn demand_dispatches(
                 })),
             ];
         dispatches.extend(tiled_dispatches(d,pipeline,"GI exact consumer demand",&entries,6,&steps[i],
-            [extent[0].div_ceil(constants::GI_RESOLUTION_DIVISOR),extent[1].div_ceil(constants::GI_RESOLUTION_DIVISOR)],budget));
+            [extent[0].div_ceil(constants::GI_RESOLUTION_DIVISOR),extent[1].div_ceil(constants::GI_RESOLUTION_DIVISOR)],budget,false));
         ping=next;
     }
     (dispatches,ping)

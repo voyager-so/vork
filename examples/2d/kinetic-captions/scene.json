@@ -1,0 +1,53 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 960, 540]},
+  "render": {"resolution": [960, 540], "fps": 24, "duration": 4, "background": "#161e2d"},
+  "images": {"station": {"file": "station.mp4"}},
+  "nodes": [
+    {"name": "footage", "type": "path", "d": "M0 0h960v540h-960Z", "fill": {"image": "station", "fit": "cover"}},
+    {
+      "name": "caption-scrim",
+      "type": "path",
+      "d": "M0 354h960v186h-960Z",
+      "fill": "linear-gradient(to bottom, rgba(11, 15, 28, 0), rgba(11, 15, 28, 0.96))"
+    },
+    {
+      "name": "caption",
+      "type": "text",
+      "content": "",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [0, 453, 0],
+      "fill": "#fff3dc",
+      "font-size": 53,
+      "width": 960,
+      "text-align": "center"
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [
+        {
+          "path": ["nodes", "caption", "content"],
+          "keys": [[0, ""], [0.25, "Look up."], [1.25, "The next train"], [2.5, "is already here."], [3.75, ""]],
+          "interpolation": "STEP"
+        },
+        {
+          "path": ["nodes", "caption", "translation"],
+          "keys": [
+            [0, [0, 453, 0]],
+            [0.25, [0, 465, 0]],
+            [0.5, [0, 453, 0]],
+            ["29/24", [0, 453, 0]],
+            [1.25, [0, 465, 0]],
+            [1.5, [0, 453, 0]],
+            ["59/24", [0, 453, 0]],
+            [2.5, [0, 465, 0]],
+            [2.75, [0, 453, 0]],
+            [4, [0, 453, 0]]
+          ]
+        },
+        {"path": ["images", "station", "time"], "keys": [[0, 0], [3, 3], [4, 3.75]]}
+      ]
+    }
+  ]
+}

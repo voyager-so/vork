@@ -3,8 +3,7 @@
 use super::*;
 use vork_time::exact::Germ;
 
-/// A canvas's installed graph. Its entries are recorded once, over buffers and image textures that stay for
-/// the canvas's life; each draw publishes the frame's context, its animated inputs and the image inputs whose
+/// A canvas's installed graph. Its pipelines and binding recipes are installed once; each draw publishes the frame's context, its animated inputs and the image inputs whose
 /// source frame changed through one change tracker, as a world's frame slot does, then runs the recorded
 /// entries.
 ///
@@ -17,11 +16,10 @@ pub(crate) struct CanvasGraph {
     prepared: std::sync::Arc<CanvasGraphPrograms>,
     size: [u32; 2],
     fps: vork_time::Time,
-    /// The drawn picture as the graph's first image, written by `ingest` each draw.
-    pixels: wgpu::Buffer,
-    /// The last image: the graph's result at the picture's size.
-    output: wgpu::Buffer,
-    dispatches: Vec<graph::Dispatch>,
+    /// FP32 images needed together during this graph's final dispatch sequence.
+    stage_bytes: Vec<u64>,
+    output: usize,
+    dispatches: Vec<images::Pass>,
     /// This draw's context.
     uniform: wgpu::Buffer,
     /// Animated input words by material.
@@ -42,6 +40,7 @@ pub(crate) struct CanvasGraphPrograms {
     ingest: wgpu::ComputePipeline,
     publish: wgpu::ComputePipeline,
     files: Vec<(String, FileInput)>,
+    group_picture: bool,
 }
 
 enum FileInput {
@@ -67,7 +66,13 @@ const INGEST: &str = "@group(0) @binding(0) var source: texture_2d<f32>;
 impl CanvasGraph {
     /// The graph of canvas `scene`, or `None` when its composition authors none.
     pub(crate) fn new(r: &Renderer, scene: &Scene, base: &Path, opened: &crate::footage::Opened) -> Result<Option<Self>> {
-        let names = scene.compositor();
+        Self::for_composition(r, scene, None, base, opened)
+    }
+
+    pub(crate) fn for_composition(r: &Renderer, scene: &Scene, group: Option<&vork_scene::v2::Composition>, base: &Path,
+        opened: &crate::footage::Opened) -> Result<Option<Self>> {
+        let composition = group.or(scene.composition.as_ref()).context("canvas composition")?;
+        let names = &composition.compositor;
         if names.is_empty() { return Ok(None); }
         let [width, height] = scene.render.resolution;
         let bytes = u64::from(width) * u64::from(height) * constants::ACCUMULATION_PIXEL_BYTES;
@@ -75,7 +80,9 @@ impl CanvasGraph {
         ensure!(bytes <= u64::from(limits.max_storage_buffer_binding_size) && bytes <= limits.max_buffer_size,
             crate::gpu_memory::device_limit("canvas compositor picture", format_args!("{bytes} bytes"),
                 format_args!("storage binding={} bytes, buffer={} bytes", limits.max_storage_buffer_binding_size, limits.max_buffer_size), "reduce the canvas resolution"));
-        let programs = install_own(r, scene, base, opened)?;
+        let mut own = Vec::new();
+        instances(&mut own, "composition.compositor".into(), names);
+        let programs = install_instances(r, scene, base, opened, own)?;
         let pipeline = |label: &str, source: String| {
             let module = crate::timing::shader_module(&r.device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
             // Through the persistent pipeline cache; the compiler chooses `cache`.
@@ -99,7 +106,7 @@ impl CanvasGraph {
         // Each image a live entry reads: a file (the scene refuses a rendered image), a still as a sequence of
         // one frame. The colour decoder converts whatever the file or its declaration says into the encoding
         // the canvas blends in, and the texture keeps it.
-        let working = scene.composition.as_ref().map_or(vork_scene::v2::WorkingColorSpace::Srgb, vork_scene::v2::Composition::working_space);
+        let working = composition.working_space();
         let mut images = Vec::new();
         let mut views = std::collections::BTreeMap::new();
         let mut files = Vec::new();
@@ -110,7 +117,7 @@ impl CanvasGraph {
             let installed = (|| -> Result<_> {
                 let source = if crate::footage::is_media(&path) { opened.canvas_source(&path, image.color_space)? }
                     else { crate::footage::Source::Sequence { files: vec![path.clone()], fps: None, inputs: opened.files.clone() } };
-                crate::footage::Installed::from_source(r, &name, source, image.time.clone(), working, false, image.color_space, scene.render.fps)
+                crate::footage::Installed::from_canvas_source(r, &name, source, image.time.clone(), working, image.color_space, scene.render.fps)
             })().with_context(|| format!("composition.compositor: image {name} ({})", path.display()))?;
             let file = if crate::footage::is_media(&path) { FileInput::Media(installed.file_input()) }
                 else { FileInput::Still(installed.view.clone()) };
@@ -118,8 +125,22 @@ impl CanvasGraph {
             views.insert(name.clone(), (installed.view.clone(), images::associated_file(image)));
             images.push(ImageInput { name, installed });
         }
-        let prepared = std::sync::Arc::new(CanvasGraphPrograms { programs, ingest, publish, files });
-        Ok(Some(Self::bind(r, scene, prepared, images, views)?))
+        let prepared = std::sync::Arc::new(CanvasGraphPrograms { programs, ingest, publish, files, group_picture: group.is_some() });
+        Ok(Some(Self::bind(r, scene, names, prepared, images, views)?))
+    }
+
+    /// Repack a static instance through its installed reflection. Stage every occurrence
+    /// before publishing any bytes, so a failed open leaves the previous frame renderable.
+    pub(crate) fn stage_edit(&self, name: &str, material: &vork_scene::v2::Material,
+        writes: &mut Vec<(wgpu::Buffer, Vec<u32>)>) -> Result<bool> {
+        let Some(program) = self.prepared.programs.get(name) else { return Ok(true) };
+        if program.animation.is_some() { return Ok(false); }
+        let inputs = material.inputs.iter().map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
+            .collect::<Result<_>>()?;
+        let words = program.compiled.inputs.pack(&inputs, |key, _|
+            program.slots.get(key).copied().with_context(|| format!("unknown image binding {key:?}")))?;
+        if !words.is_empty() { writes.push((program.words.clone(), words)); }
+        Ok(true)
     }
 
     pub(crate) fn programs(&self) -> std::sync::Arc<CanvasGraphPrograms> {
@@ -142,12 +163,11 @@ impl CanvasGraph {
             };
             views.insert(name.clone(), (view, images::associated_file(image)));
         }
-        Self::bind(r, scene, prepared, images, views)
+        Self::bind(r, scene, scene.compositor(), prepared, images, views)
     }
 
-    fn bind(r: &Renderer, scene: &Scene, prepared: std::sync::Arc<CanvasGraphPrograms>, images: Vec<ImageInput>,
+    fn bind(r: &Renderer, scene: &Scene, names: &[vork_scene::v2::CompositeEntry], prepared: std::sync::Arc<CanvasGraphPrograms>, images: Vec<ImageInput>,
         views: std::collections::BTreeMap<String, (wgpu::TextureView, bool)>) -> Result<Self> {
-        let names = scene.compositor();
         let programs = &prepared.programs;
         let size = scene.render.resolution;
         let fps = scene.render.fps;
@@ -155,13 +175,50 @@ impl CanvasGraph {
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
             label: Some(label), size, usage, mapped_at_creation: false,
         });
-        let pixels = buffer("canvas compositor picture", bytes, wgpu::BufferUsages::STORAGE);
+        // Slot zero ingests the full canvas. Each other slot comes directly
+        // from the live-stage walk, including the final resample when present.
+        let mut stage_bytes = vec![bytes];
+        let pixels = images::Storage::Slot(0);
+        let mut live = std::collections::BTreeSet::<(usize, usize)>::new();
+        let mut free = std::collections::BTreeSet::<(u64, usize)>::new();
         let uniform = buffer("canvas compositor context", std::mem::size_of::<Uniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let inputs = FrameInputs::new(programs, r, names);
-        let (output, dispatches) = record_images(images::Sources::Canvas(&views), programs, r, &uniform, &pixels, names, &inputs.buffers, size,
-            Normalization::None, graph::Pass::Compositor, buffer)?;
-        Ok(Self { prepared, size, fps, pixels, output, dispatches, uniform, inputs, images, changes: Default::default(),
+        let (output, dispatches) = record_images(images::Sources::Canvas { images: &views, group_picture: prepared.group_picture }, programs, r, &uniform, &pixels, names, &inputs.buffers, size,
+            Normalization::None, |writer, last_reader, bytes| {
+                while let Some(&(reader, slot)) = live.first() {
+                    if reader >= writer { break; }
+                    live.pop_first();
+                    free.insert((stage_bytes[slot], slot));
+                }
+                // Reuse the smallest sufficient slot, or grow the largest
+                // free one. Only descriptors exist at installation time.
+                let choice = free.range((bytes, 0)..).next().or_else(|| free.last()).copied();
+                let slot = if let Some((capacity, slot)) = choice {
+                    free.remove(&(capacity, slot));
+                    stage_bytes[slot] = capacity.max(bytes);
+                    slot
+                } else {
+                    stage_bytes.push(bytes);
+                    stage_bytes.len() - 1
+                };
+                live.insert((last_reader, slot));
+                images::Storage::Slot(slot)
+            })?;
+        let images::Storage::Slot(output) = output else { unreachable!("canvas slot") };
+        Ok(Self { prepared, size, fps, stage_bytes, output, dispatches, uniform, inputs, images, changes: Default::default(),
             errors: crate::display_program::ErrorWord::new(r, "canvas compositor errors") })
+    }
+
+    pub(crate) fn stage_bytes(&self) -> &[u64] { &self.stage_bytes }
+
+    pub(crate) fn allocate_stage(r: &Renderer, bytes: u64) -> wgpu::Buffer {
+        crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+            label: Some("canvas compositor stage"), size: bytes, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+        })
+    }
+
+    pub(crate) fn image_names(&self) -> impl Iterator<Item = &str> {
+        self.images.iter().map(|image| image.name.as_str())
     }
 
     /// Run the graph over `source`, the canvas's drawn float picture, at the picture's local instant `request`,
@@ -171,10 +228,12 @@ impl CanvasGraph {
     /// drawing that made `source`, in its frame submission when a prefix is open. `errors`: the shader diagnostics of the frame the picture is drawn for, which
     /// that frame refuses where it is collected; without them the graph's own word, cleared here and read
     /// through `errors` or `check`.
-    pub(crate) fn draw(&self, r: &Renderer, source: &wgpu::Texture, request: &vork_time::Request, output_index: Option<u32>, instants: &[(String, Germ)],
-        errors: Option<&wgpu::Buffer>, prefix: Option<&mut moda_engine::scratch::FramePrefix>) -> Result<wgpu::Texture> {
+    /// Context follows the occurrence's local clock. Material tracks belong to
+    /// the scene that declares them and sample its original request.
+    pub(crate) fn draw_in(&self, r: &Renderer, stages: &[wgpu::Buffer], source: &wgpu::Texture, request: &vork_time::Request, scene_request: &vork_time::Request,
+        output_index: Option<u32>, instants: &[(String, Germ)], errors: Option<&wgpu::Buffer>, prefix: Option<&mut moda_engine::scratch::FramePrefix>) -> Result<wgpu::Texture> {
         let mut changes = self.changes.borrow_mut();
-        let drawn = self.record(r, source, request, output_index, instants, errors, &mut changes);
+        let drawn = self.record(r, stages, source, request, scene_request, output_index, instants, errors, &mut changes);
         // A failed draw submitted nothing: what it recorded as published is not on the GPU.
         if drawn.is_err() { *changes = Default::default(); }
         let (picture, commands) = drawn?;
@@ -185,7 +244,7 @@ impl CanvasGraph {
         }
         Ok(picture)
     }
-    fn record(&self, r: &Renderer, source: &wgpu::Texture, request: &vork_time::Request, output_index: Option<u32>, instants: &[(String, Germ)],
+    fn record(&self, r: &Renderer, stages: &[wgpu::Buffer], source: &wgpu::Texture, request: &vork_time::Request, scene_request: &vork_time::Request, output_index: Option<u32>, instants: &[(String, Germ)],
         errors: Option<&wgpu::Buffer>, changes: &mut crate::values::ChangeTracker) -> Result<(wgpu::Texture, wgpu::CommandBuffer)> {
         ensure!(source.format() == wgpu::TextureFormat::Rgba16Float && [source.width(), source.height()] == self.size,
             "a canvas compositor reads the canvas's float picture");
@@ -209,7 +268,7 @@ impl CanvasGraph {
         frame.composite_step = [0., 1., 1., 1.];
         changes.upload(&self.uniform, 0, bytemuck::bytes_of(&frame));
         // Sampled at the exact request, as the canvas's own tracks are.
-        self.inputs.publish(&self.prepared.programs, changes, |animation, words| animation.words_request(request, time, words))?;
+        self.inputs.publish(&self.prepared.programs, changes, |animation, words| animation.words_request(scene_request, scene_request.numeric()?, words))?;
         let picture = crate::gpu_memory::texture(&r.device, &wgpu::TextureDescriptor {
             label: Some("canvas composited picture"), size: source.size(), mip_level_count: 1, sample_count: 1,
             dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float,
@@ -236,14 +295,14 @@ impl CanvasGraph {
         let source = source.create_view(&Default::default());
         let ingest = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("canvas compositor ingest"), layout: &self.prepared.ingest.get_bind_group_layout(0),
-            entries: &[entry(0, wgpu::BindingResource::TextureView(&source)), entry(1, self.pixels.as_entire_binding())],
+            entries: &[entry(0, wgpu::BindingResource::TextureView(&source)), entry(1, stages[0].as_entire_binding())],
         });
         graph::Dispatch::new(&self.prepared.ingest, ingest, groups).encode_packet(&mut encoder, false);
-        for dispatch in &self.dispatches { dispatch.encode_packet(&mut encoder, false); }
+        for dispatch in &self.dispatches { dispatch.bind(&r.device, stages).encode_packet(&mut encoder, false); }
         let target = picture.create_view(&Default::default());
         let publish = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("canvas compositor publish"), layout: &self.prepared.publish.get_bind_group_layout(0),
-            entries: &[entry(0, self.output.as_entire_binding()), entry(1, wgpu::BindingResource::TextureView(&target)),
+            entries: &[entry(0, stages[self.output].as_entire_binding()), entry(1, wgpu::BindingResource::TextureView(&target)),
                 entry(2, errors.unwrap_or(self.errors.buffer()).as_entire_binding())],
         });
         graph::Dispatch::new(&self.prepared.publish, publish, groups).encode_packet(&mut encoder, false);
@@ -282,20 +341,24 @@ mod tests {
         let (graph, allocations) = crate::gpu_memory::test_buffer_allocations(||
             CanvasGraph::new(&r, &scene, Path::new("."), &Default::default()));
         let graph = graph?.unwrap();
-        // keep + two alternating full-size steps + one smaller step. The full-size
-        // resample may reuse an alternating step, but still binds keep read-only.
-        let images: Vec<_> = allocations.iter().filter(|label| label.starts_with("Compositor image ")).collect();
-        assert_eq!(images.len(), 4, "{images:?}");
+        // The named step stays live. Later stages and the final resample reuse
+        // the two other working slots even when their extents differ.
+        let images: Vec<_> = allocations.iter().filter(|s| s.starts_with("Compositor image ")
+            || matches!(s.as_str(), "canvas compositor stage" | "canvas compositor picture")).collect();
+        assert!(images.is_empty(), "{images:?}");
+        assert_eq!(graph.stage_bytes().len(), 4);
         let replica = CanvasGraph::from_programs(&r, &scene, graph.programs())?;
-        assert_ne!(replica.output, graph.output);
+        assert_eq!(replica.stage_bytes(), graph.stage_bytes());
 
         // Queue both graphs and then reuse the first graph before collecting any
         // picture. Each consumer sees its own frame even after scratch is rewritten.
         let source = texture(&r.device, "blank canvas", 16, 8, 1,
             wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING);
         let mut pictures = Vec::new();
+        let stages: Vec<_> = graph.stage_bytes().iter().map(|&bytes| CanvasGraph::allocate_stage(&r, bytes)).collect();
         for (index, instance) in [(1, &graph), (2, &replica), (3, &graph)] {
-            pictures.push((index, instance.draw(&r, &source, &vork_time::Request::Numeric(0.),
+            let request = vork_time::Request::Numeric(0.);
+            pictures.push((index, instance.draw_in(&r, &stages, &source, &request, &request,
                 Some(index), &[], None, None)?));
         }
         for (index, picture) in pictures.into_iter().rev() {

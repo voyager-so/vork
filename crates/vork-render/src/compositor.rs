@@ -16,6 +16,7 @@ impl Normalization {
 }
 pub(crate) struct Program {
     compiled: CompositeProgram,
+    reads: vork_scene::v2::CompositeReads,
     pub(crate) install_identity: vork_slang::InputIdentity,
     words: wgpu::Buffer,
     input_words: Vec<u32>,
@@ -55,52 +56,25 @@ impl Program {
 /// A replacement root kills its previous image, including unread earlier entries.
 pub(crate) fn dependencies(programs: &std::collections::HashMap<String, Program>, names: &[vork_scene::v2::CompositeEntry]) -> (Dependencies, Vec<Option<usize>>) {
     let mut result = Dependencies { color: true, ..Default::default() };
-    // None prunes the entry. Index names.len() consumes the final image (resample or publish).
-    let mut last_reader = vec![None; names.len()];
-    let mut previous = Some(names.len());
-    let mut named = std::collections::HashMap::new();
-    let mut next_dispatch = names.len();
-    for (index, entry) in names.iter().enumerate().rev() {
-        let named_reader = entry.name().and_then(|name| named.remove(name));
-        let Some(reader) = previous.max(named_reader) else { continue };
-        // Binding 1 is the previous *recorded* output, even across pruned entries and
-        // when the shader ignores its value. Its storage cannot also bind as writable.
-        last_reader[index] = Some(reader.max(next_dispatch));
-        next_dispatch = index;
-        let program = &programs[entry.material()];
-        previous = program.reads(0).then_some(index);
-        for (slot, channel) in program.channels.iter().enumerate() {
-            if !program.reads(slot as u32 + 1) { continue; }
-            match channel.as_str() {
-                "color" => result.beauty = true,
-                "depth" => result.depth = true,
-                "object_index" => result.ids = true,
-                "view_normal" => result.normals = true,
-                "motion" => result.motion = true,
-                "shadow_catcher" => result.catcher = true,
-                c if c.starts_with("aov:") => result.aovs = true,
-                c if c.starts_with("step:") => {
-                    // The optional final resample rebinds the last material's named
-                    // inputs. Keep them distinct from its destination through that call.
-                    let reader = if index + 1 == names.len() { names.len() } else { index };
-                    named.entry(&c[5..]).or_insert(reader);
-                }
-                c if c.starts_with("image:") => result.images = true,
-                _ => (),
-            }
+    let (last_reader, previous) = vork_scene::v2::trace_compositor(names, |name| &programs[name].reads, |channel| {
+        match channel {
+            "color" => result.beauty = true,
+            "depth" => result.depth = true,
+            "object_index" => result.ids = true,
+            "view_normal" => result.normals = true,
+            "motion" => result.motion = true,
+            "shadow_catcher" => result.catcher = true,
+            c if c.starts_with("aov:") => result.aovs = true,
+            c if c.starts_with("image:") => result.images = true,
+            _ => (),
         }
-    }
-    result.beauty |= previous.is_some();
+    });
+    result.beauty |= previous;
     (result, last_reader)
 }
 
 pub(crate) fn image_reads(programs:&std::collections::HashMap<String,Program>, names:&[vork_scene::v2::CompositeEntry]) -> std::collections::BTreeSet<String> {
-    let (_,live)=dependencies(programs,names);
-    names.iter().zip(live).filter(|(_,reader)|reader.is_some()).flat_map(|(entry,_)| {
-        let program=&programs[entry.material()];
-        program.channels.iter().enumerate().filter(|(i,_)|program.reads(*i as u32+1))
-            .filter_map(|(_,name)|name.strip_prefix("image:").map(str::to_owned))
-    }).collect()
+    vork_scene::v2::sampled_compositor_images(names, |name| &programs[name].reads)
 }
 /// Close the cross-view DAG as well as each view's compositor DAG. Unread
 /// render-image bindings never install captures or reserve their scene work.
@@ -129,6 +103,31 @@ pub(crate) fn image_plan(scene:&Scene,programs:&std::collections::HashMap<String
     let order:Vec<_>=scene.image_order(None)?.into_iter().filter(|name|needed.contains(name)).collect();
     main.images=!order.is_empty();
     Ok((main,order))
+}
+
+pub(crate) struct OutputPlan {
+    pub programs: std::collections::HashMap<String, Program>,
+    pub output_dependencies: Dependencies,
+    pub allocation_dependencies: Dependencies,
+    pub image_order: Vec<String>,
+}
+
+pub(crate) fn output_plan(r: &Renderer, scene: &Scene, base: &Path, options: &InstallOptions) -> Result<OutputPlan> {
+    let readback = options.readback;
+    let compositor = install(r, scene, base, &options.opened)?;
+    let (mut output_dependencies, _) = dependencies(&compositor, scene.compositor());
+    if !options.gpu_color && !readback.color && !readback.color16 && !readback.float.color {output_dependencies=Default::default();}
+    output_dependencies.depth |= readback.depth_ids || readback.float.depth;
+    output_dependencies.ids |= readback.depth_ids;
+    output_dependencies.normals |= readback.normals || readback.float.normals;
+    output_dependencies.motion |= readback.motion || readback.float.motion;
+    output_dependencies.aov_output = readback.aovs && !scene.render.aovs.is_empty();
+    output_dependencies.aovs |= output_dependencies.aov_output;
+    output_dependencies.catcher |= readback.aovs && crate::catcher::has_catchers(scene);
+    // Captures retain their own scene producers. File images need no scene passes.
+    output_dependencies.images &= scene.images.values().any(|i|i.render.is_some());
+    let (allocation_dependencies, planned_image_order)=image_plan(scene,&compositor,output_dependencies)?;
+    Ok(OutputPlan { programs: compositor, output_dependencies, allocation_dependencies, image_order: planned_image_order })
 }
 
 /// Animated words belong to a recorded view/ring slot; the common change tracker
@@ -206,17 +205,6 @@ pub(crate) fn install(
     }
     install_instances(r, scene, base, opened, all)
 }
-/// The programs of a composition's own graph alone: a canvas's, which renders no images.
-fn install_own(
-    r: &Renderer,
-    scene: &Scene,
-    base: &Path,
-    opened: &crate::footage::Opened,
-) -> Result<std::collections::HashMap<String, Program>> {
-    let mut own = Vec::new();
-    instances(&mut own, "composition.compositor".into(), scene.compositor());
-    install_instances(r, scene, base, opened, own)
-}
 fn install_instances(
     r: &Renderer,
     scene: &Scene,
@@ -229,111 +217,21 @@ fn install_instances(
         if result.contains_key(name) {
             continue;
         }
-        let material = scene
-            .materials
-            .get(name)
-            .context("unknown compositor material")?;
-        let (source, origin) = if let Some(source) = vork_slang::module_source(&material.program) {
-            (
-                source.to_owned(),
-                PathBuf::from(format!("{}.slang", material.program)),
-            )
-        } else {
-            programs::program_source(
-                base,
-                &material.program,
-                scene
-                    .programs
-                    .get(&material.program)
-                    .context("unknown compositor program")?,
-            )?
-        };
-        let mut inputs = std::collections::BTreeMap::new();
-        inputs.extend(
-            material
-                .inputs
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
-                .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
-        );
-        let abi = programs::abi();
-        let mut hash = blake3::Hasher::new();
-        // Explicit beauty bindings have their own slot; zero is implicit previous.
-        hash.update(b"composite-graph-4");
-        // Compilation needs slot aliases, not the names bound to those slots.
-        // Rebinding the same program to another graph image reuses its code.
-        let mut resources = std::collections::BTreeMap::new();
-        let mut aliases = std::collections::BTreeMap::new();
-        for (name, value) in inputs.iter().filter(|(_, value)| value.is_object()) {
-            use vork_scene::v2::Input;
-            let identity = match serde_json::from_value::<Input>(value.clone())? {
-                Input::Texture(v) => format!("image:{}", v.image),
-                Input::Step(v) => format!("step:{}", v.step),
-                Input::Aov(v) => format!("aov:{}", v.aov),
-                Input::Channel(v) => v.channel.token().to_owned(),
-                _ => anyhow::bail!("{path}: input {name} must bind an image"),
-            };
-            let next = resources.len() as u32 + 1;
-            let slot = *resources.entry(identity).or_insert(next);
-            aliases.insert(name, slot);
-        }
-        hash.update(&serde_json::to_vec(&aliases)?);
-        hash.update(abi.cache_identity()?.as_bytes());
-        hash.update(source.as_bytes());
-        hash.update(origin.to_string_lossy().as_bytes());
-        let key = hash.finalize();
-        let tag = key.to_hex();
-        let compiler = Compiler::discover();
-        let install_identity = programs::program_identity(&r.disk_cache, &compiler, &abi, &source, &origin)
-            .with_context(|| format!("{path}: material {name}, program {}", material.program))?;
-        let compiled = programs::cached(
-            r,
-            key,
-            &compiler.with_identity(&install_identity),
-            &abi, &source, &origin,
-            |compiler| {
-                compiler.compile_composite_bound(
-                    &abi,
-                    &source,
-                    &origin,
-                    &tag[..12],
-                    &inputs,
-                )
-            },
-        ).with_context(|| format!("{path}: material {name}, program {} (materials.{name}.inputs)", material.program))?;
-        let mut channels = Vec::new();
-        let mut slots = std::collections::BTreeMap::new();
-        let mut words = compiled.inputs.pack(&inputs, |name, value| {
-            // Internal image keys: a kernel channel token, "image:<name>" or "aov:<name>"; graph images use "step:<name>".
-            let channel = match serde_json::from_value::<vork_scene::v2::Input>(value.clone()) {
-                Ok(vork_scene::v2::Input::Texture(t)) if scene.images.contains_key(&t.image) => format!("image:{}", t.image),
-                Ok(vork_scene::v2::Input::Step(n)) => format!("step:{}", n.step),
-                Ok(vork_scene::v2::Input::Channel(c)) => c.channel.token().to_owned(),
-                Ok(vork_scene::v2::Input::Aov(a)) if scene.render.aovs.iter().any(|d| d.name == a.aov) => format!("aov:{}", a.aov),
-                _ => anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"image\": images name}}, {{\"channel\": ...}}, {{\"aov\": render.aovs name}}; got {value}"),
-            };
-            let channel = channel.as_str();
-            let slot = if let Some(index) = channels.iter().position(|c| c == channel) {
-                index as u32 + 1
-            } else {
-                channels.push(channel.to_owned());
-                channels.len() as u32
-            };
-            slots.insert(name.to_owned(), slot);
-            Ok(slot)
-        }).with_context(|| format!("{path}: material {name}, program {} (materials.{name}.inputs)", material.program))?;
+        let Reflected { compiled, install_identity, channels, slots, mut words, reads } =
+            reflect(&r.disk_cache, scene, base, name, &path)?;
         let animation = programs::InputAnimation::new_in(scene, base, name, &compiled.inputs, &mut words, opened)?;
         let input_words = words.clone();
         let words = init(
             &r.device,
             "compositor inputs",
             bytemuck::cast_slice(if words.is_empty() { &[0] } else { &words }),
-            wgpu::BufferUsages::STORAGE,
+            if scene.is_canvas() { wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST } else { wgpu::BufferUsages::STORAGE },
         );
         result.insert(
             name.clone(),
             Program {
                 compiled,
+                reads,
                 install_identity,
                 words,
                 input_words,
@@ -345,6 +243,151 @@ fn install_instances(
     }
     vork_slang::InputIdentity::verify_all(result.values().map(|program| &program.install_identity))?;
     Ok(result)
+}
+
+struct Reflected {
+    compiled: CompositeProgram,
+    install_identity: vork_slang::InputIdentity,
+    words: Vec<u32>,
+    channels: Vec<String>,
+    slots: std::collections::BTreeMap<String, u32>,
+    reads: vork_scene::v2::CompositeReads,
+}
+
+fn reflect(store: &disk_cache::Store, scene: &Scene, base: &Path, name: &str, path: &str) -> Result<Reflected> {
+    let material = scene
+        .materials
+        .get(name)
+        .context("unknown compositor material")?;
+    let (source, origin) = if let Some(source) = vork_slang::module_source(&material.program) {
+        (
+            source.to_owned(),
+            PathBuf::from(format!("{}.slang", material.program)),
+        )
+    } else {
+        programs::program_source(
+            base,
+            &material.program,
+            scene
+                .programs
+                .get(&material.program)
+                .context("unknown compositor program")?,
+        )?
+    };
+    let mut inputs = std::collections::BTreeMap::new();
+    inputs.extend(
+        material
+            .inputs
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
+    );
+    let abi = programs::abi();
+    let mut hash = blake3::Hasher::new();
+    // Explicit beauty bindings have their own slot; zero is implicit previous.
+    hash.update(b"composite-graph-4");
+    // Compilation needs slot aliases, not the names bound to those slots.
+    // Rebinding the same program to another graph image reuses its code.
+    let mut resources = std::collections::BTreeMap::new();
+    let mut aliases = std::collections::BTreeMap::new();
+    for (name, value) in inputs.iter().filter(|(_, value)| value.is_object()) {
+        use vork_scene::v2::Input;
+        let identity = match serde_json::from_value::<Input>(value.clone())? {
+            Input::Texture(v) => format!("image:{}", v.image),
+            Input::Step(v) => format!("step:{}", v.step),
+            Input::Aov(v) => format!("aov:{}", v.aov),
+            Input::Channel(v) => v.channel.token().to_owned(),
+            _ => anyhow::bail!("{path}: input {name} must bind an image"),
+        };
+        let next = resources.len() as u32 + 1;
+        let slot = *resources.entry(identity).or_insert(next);
+        aliases.insert(name, slot);
+    }
+    hash.update(&serde_json::to_vec(&aliases)?);
+    hash.update(abi.cache_identity()?.as_bytes());
+    hash.update(source.as_bytes());
+    hash.update(origin.to_string_lossy().as_bytes());
+    let key = hash.finalize();
+    let tag = key.to_hex();
+    let compiler = Compiler::discover();
+    let install_identity = programs::program_identity(store, &compiler, &abi, &source, &origin)
+        .with_context(|| format!("{path}: material {name}, program {}", material.program))?;
+    let compiled = programs::cached_proof(
+        store,
+        key,
+        &compiler.with_identity(&install_identity),
+        &abi, &source, &origin,
+        |compiler| {
+            compiler.compile_composite_bound(
+                &abi,
+                &source,
+                &origin,
+                &tag[..12],
+                &inputs,
+            )
+        },
+    ).with_context(|| format!("{path}: material {name}, program {} (materials.{name}.inputs)", material.program))?;
+    let mut channels = Vec::new();
+    let mut slots = std::collections::BTreeMap::new();
+    let words = compiled.inputs.pack(&inputs, |name, value| {
+        // Internal image keys: a kernel channel token, "image:<name>" or "aov:<name>"; graph images use "step:<name>".
+        let channel = match serde_json::from_value::<vork_scene::v2::Input>(value.clone()) {
+            Ok(vork_scene::v2::Input::Texture(t)) if scene.images.contains_key(&t.image) => format!("image:{}", t.image),
+            Ok(vork_scene::v2::Input::Step(n)) => format!("step:{}", n.step),
+            Ok(vork_scene::v2::Input::Channel(c)) => c.channel.token().to_owned(),
+            Ok(vork_scene::v2::Input::Aov(a)) if scene.render.aovs.iter().any(|d| d.name == a.aov) => format!("aov:{}", a.aov),
+            _ => anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"image\": images name}}, {{\"channel\": ...}}, {{\"aov\": render.aovs name}}; got {value}"),
+        };
+        let channel = channel.as_str();
+        let slot = if let Some(index) = channels.iter().position(|c| c == channel) {
+            index as u32 + 1
+        } else {
+            channels.push(channel.to_owned());
+            channels.len() as u32
+        };
+        slots.insert(name.to_owned(), slot);
+        Ok(slot)
+    }).with_context(|| format!("{path}: material {name}, program {} (materials.{name}.inputs)", material.program))?;
+    let sampled = |slot| compiled.image_reads.as_ref().is_none_or(|reads| reads.contains(&slot));
+    let reads = vork_scene::v2::CompositeReads {
+        previous: sampled(0),
+        channels: channels.iter().enumerate().filter(|(index, _)| sampled(*index as u32 + 1))
+            .map(|(_, channel)| channel.clone()).collect(),
+    };
+    Ok(Reflected { compiled, install_identity, words, channels, slots, reads })
+}
+
+/// Resolve only chains with bindings whose liveness can affect a media clock.
+/// CPU queries and GPU installation share the lowered program and its cache.
+pub(crate) fn resolve_media_reads(scene: &mut Scene, base: &Path) -> Result<()> {
+    use vork_scene::v2::{CompositeEntry, Input, Node, is_media_file};
+    scene.composite_reads.clear();
+    if !scene.images.values().any(|image| image.file.as_deref().is_some_and(is_media_file)) {
+        return Ok(());
+    }
+    let mut chains = vec![scene.compositor()];
+    fn collect<'a>(nodes: &'a [Node], chains: &mut Vec<&'a [CompositeEntry]>) {
+        for node in nodes {
+            if let Some(scope) = &node.composition { chains.push(&scope.compositor); }
+            collect(&node.children, chains);
+        }
+    }
+    collect(&scene.nodes, &mut chains);
+    chains.extend(scene.images.values().map(|image| image.compositor()));
+    let mut materials = std::collections::BTreeSet::new();
+    for chain in chains {
+        if chain.iter().filter_map(|entry| scene.materials.get(entry.material())).any(|material|
+            material.inputs.values().any(|input| matches!(input, Input::Texture(binding) if
+                scene.images.get(&binding.image).and_then(|i| i.file.as_deref()).is_some_and(is_media_file)))) {
+            materials.extend(chain.iter().map(|entry| entry.material().clone()));
+        }
+    }
+    let store = disk_cache::Store::host();
+    for name in materials {
+        let stage = reflect(&store, scene, base, &name, &format!("compositor material {name}"))?;
+        scene.composite_reads.insert(name, stage.reads);
+    }
+    Ok(())
 }
 
 pub(crate) fn record(
@@ -368,10 +411,28 @@ pub(crate) fn record(
         let (finished,dispatch)=crate::catcher::finish(s,r,uniform,targets,&source,size,accumulated)?;
         source=finished;dispatches.push(dispatch);accumulated=Normalization::None;
     }
-    let (finished, images) = record_images(images::Sources::World(s, targets), &s.compositor, r, uniform, &source, names,
-        &inputs.buffers, size, accumulated, stage, |label, bytes, usage| s.transients.buffer(&r.device, label, bytes, usage))?;
-    source = finished;
-    dispatches.extend(images);
+    // All step outputs are row-major FP32 storage buffers. Within this recording,
+    // equal byte lengths are interchangeable: logical extents are separate uniforms.
+    // Index by (last reader, writer) so even a wide fork finds a free buffer in log time.
+    let mut by_size = std::collections::HashMap::<u64, std::collections::BTreeMap<(usize, usize), wgpu::Buffer>>::new();
+    let working_image = |index: usize, last_reader: usize, bytes: u64| {
+        let slots = by_size.entry(bytes).or_default();
+        let image = if slots.first_key_value().is_some_and(|(&(reader, _), _)| reader < index) {
+            slots.pop_first().unwrap().1
+        } else {
+            // The world pool keys on label, size and usage across ordered views.
+            // Name a new slot by its ordinal at this size so a different chain
+            // can request the same backing even when its writer index differs.
+            let ordinal = slots.len();
+            s.transients.buffer(&r.device, &format!("{stage:?} image {ordinal}"), bytes, wgpu::BufferUsages::STORAGE)
+        };
+        slots.insert((last_reader, index), image.clone());
+        images::Storage::Bound(image)
+    };
+    let (finished, images) = record_images(images::Sources::World(s, targets), &s.compositor, r, uniform, &images::Storage::Bound(source), names,
+        &inputs.buffers, size, accumulated, working_image)?;
+    let images::Storage::Bound(source) = finished else { unreachable!("world storage") };
+    dispatches.extend(images.iter().map(|pass| pass.bind(&r.device, &[])));
     if !dispatches.is_empty() {
         recorder.compositor(stage, dispatches, Vec::new(), None);
     }
@@ -381,21 +442,20 @@ pub(crate) fn record(
 /// Record a graph's entries over `source` (associated RGBA, row-major, `size`): one dispatch per live entry,
 /// and a last one that resamples to `size` when the last entry works at another resolution. A world's and a
 /// canvas's graph are recorded here; `sources` is where the entries' world channels and image inputs come
-/// from, and `allocate` supplies new working storage when the live images need it.
+/// from, and `working_image` maps each writer and its last reader to a storage binding.
 #[allow(clippy::too_many_arguments)]
 fn record_images(
     sources: images::Sources<'_>,
     programs: &std::collections::HashMap<String, Program>,
     r: &Renderer,
     uniform: &wgpu::Buffer,
-    source: &wgpu::Buffer,
+    source: &images::Storage,
     names: &[vork_scene::v2::CompositeEntry],
     inputs: &std::collections::HashMap<String, wgpu::Buffer>,
     size: [u32; 2],
     accumulated: Normalization,
-    stage: graph::Pass,
-    mut allocate: impl FnMut(&str, u64, wgpu::BufferUsages) -> wgpu::Buffer,
-) -> Result<(wgpu::Buffer, Vec<graph::Dispatch>)> {
+    mut working_image: impl FnMut(usize, usize, u64) -> images::Storage,
+) -> Result<(images::Storage, Vec<images::Pass>)> {
     let mut source = source.clone();
     let mut dispatches = Vec::new();
     let original = source.clone();
@@ -403,24 +463,6 @@ fn record_images(
     let mut previous_size = size;
     let mut nodes = std::collections::BTreeMap::new();
     let (_, last_readers) = dependencies(programs, names);
-    // All step outputs are row-major FP32 storage buffers. Within this recording,
-    // equal byte lengths are interchangeable: logical extents are separate uniforms.
-    // Index by (last reader, writer) so even a wide fork finds a free buffer in log time.
-    let mut by_size = std::collections::HashMap::<u64, std::collections::BTreeMap<(usize, usize), wgpu::Buffer>>::new();
-    let mut working_image = |index: usize, last_reader: usize, bytes: u64| {
-        let slots = by_size.entry(bytes).or_default();
-        let image = if slots.first_key_value().is_some_and(|(&(reader, _), _)| reader < index) {
-            slots.pop_first().unwrap().1
-        } else {
-            // The world pool keys on label, size and usage across ordered views.
-            // Name a new slot by its ordinal at this size so a different chain
-            // can request the same backing even when its writer index differs.
-            let ordinal = slots.len();
-            allocate(&format!("{stage:?} image {ordinal}"), bytes, wgpu::BufferUsages::STORAGE)
-        };
-        slots.insert((last_reader, index), image.clone());
-        image
-    };
     for (index, entry) in names.iter().enumerate() {
         let Some(last_reader) = last_readers[index] else { continue };
         let name = entry.material();

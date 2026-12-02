@@ -30,6 +30,10 @@ pub fn to_vec_pretty<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 /// Serialize an existing JSON value with sorted keys without serializing and
 /// parsing an intermediate copy. Its numbers already own their JSON tokens.
+pub fn value_to_vec(value: &Value) -> Result<Vec<u8>> {
+    serde_json::to_vec(&SortedValue(value))
+}
+
 pub fn value_to_vec_pretty(value: &Value) -> Result<Vec<u8>> {
     serde_json::to_vec_pretty(&SortedValue(value))
 }
@@ -77,6 +81,7 @@ mod tests {
         let source = r#"{"z":[{"é":true,"a":null,"\n":"\\\""},-0.0,1.2300,123456789012345678901234567890,1e-1000],"a":{"z":0,"a":1}}"#;
         let mut value: Value = from_str(source).unwrap();
         for _ in 0..160 {
+            assert_eq!(value_to_vec(&value).unwrap(), to_vec(&value).unwrap());
             assert_eq!(value_to_vec_pretty(&value).unwrap(), to_vec_pretty(&value).unwrap());
             let mut object = Map::new();
             object.insert("z".into(), value);

@@ -151,7 +151,7 @@ pub fn report_json() -> String {
 pub fn sync(device: &wgpu::Device) {
     if on() && !std::thread::panicking() && std::env::var("MODA_RENDER_PROFILE").is_ok_and(|v| v == "sync") {
         crate::scratch::flush();
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = moda_text_draw::device::wait(device, None);
     }
 }
 

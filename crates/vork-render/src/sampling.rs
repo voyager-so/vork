@@ -39,9 +39,10 @@ fn lattice_step(count: usize) -> usize {
 /// contributes only its upper 16 bits to the coprime search.
 pub(crate) fn sequence_parameters(count: usize) -> Vec<u32> {
     let count = count.max(1);
-    let mut result = Vec::with_capacity(2 + count.min(65536));
+    let choices = count.min(vork_slang::registry::SAMPLE_PERMUTATION_CHOICES as usize);
+    let mut result = Vec::with_capacity(2 + choices);
     result.extend([count as u32, lattice_step(count) as u32]);
-    result.extend((0..count.min(65536)).map(|seed| coprime_step(count, 1 + seed) as u32));
+    result.extend((0..choices).map(|seed| coprime_step(count, 1 + seed) as u32));
     result
 }
 
@@ -122,10 +123,11 @@ pub(crate) fn sample_2d(pixel: [u32; 2], index: usize, count: usize, stream: u32
     let count=count.max(1);
     let spatial=sample_hash(pixel[0].wrapping_mul(vork_slang::registry::SAMPLE_HASH_MIX)^pixel[1]);
     let seed=sample_hash(spatial^sample_hash(stream));
-    let step=coprime_step(count,1+(seed>>16) as usize%count);
-    let order=((index%count)*step+(seed&65535) as usize)%count;
+    use vork_slang::registry::{SAMPLE_PERMUTATION_BITS, SAMPLE_PERMUTATION_CHOICES, SAMPLE_PERMUTATION_MASK};
+    let step=coprime_step(count,1+(seed>>SAMPLE_PERMUTATION_BITS) as usize%count);
+    let order=((index%count)*step+(seed&SAMPLE_PERMUTATION_MASK) as usize)%count;
     let point=sample_lattice(order,count);
-    let rotation=[(seed&65535) as f32/65536.,(sample_hash(seed)&65535) as f32/65536.];
+    let rotation=[(seed&SAMPLE_PERMUTATION_MASK) as f32/SAMPLE_PERMUTATION_CHOICES as f32,(sample_hash(seed)&SAMPLE_PERMUTATION_MASK) as f32/SAMPLE_PERMUTATION_CHOICES as f32];
     [(point[0]+rotation[0]).fract(),(point[1]+rotation[1]).fract()]
 }
 /// EEVEE film density: radial Gaussian (sigma 0.284 * 1.5 px), truncated
@@ -390,6 +392,7 @@ mod tests {
         let r = crate::test_renderer()?;
         let source = r#"
 import vork_sampling;
+import vork_openpbr_constants;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
 [[vk::binding(1,0)]] StructuredBuffer<uint> parameters;
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
@@ -402,7 +405,7 @@ import vork_sampling;
     let seed=screen_ray_hash(uint2(17u,53u),0u,2u);
     let base=parameters[row];let shadow_count=shadow_counts[row%3u];
     output[id.x]=float4(sample_2d(uint2(17u,53u),index,count,2u),
-        sample_2d_precomputed(seed,index,shadow_count,parameters[base+2u+(seed>>16u)%shadow_count],parameters[base+1u]));
+        sample_2d_precomputed(seed,index,shadow_count,parameters[base+2u+(seed>>REG_SAMPLE_PERMUTATION_BITS)%shadow_count],parameters[base+1u]));
 }"#;
         let pipeline = medium::test_pipeline(&r, source, &medium::Native::default(), &[
             pipelines::buffer_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage {read_only:false}),
@@ -537,7 +540,7 @@ import vork_constants;
 
     #[test]
     fn sampled_shadow_products_fit_u32_for_all_valid_budgets() {
-        let maximum=vork_scene::MAX_RENDER_SAMPLES as usize*4;
+        let maximum=vork_slang::registry::MAX_PRECOMPUTED_SHADOW_SAMPLES;
         // A coprime search beginning in 1..=count stops by count+1,
         // which is always coprime. This bounds both products and the offset
         // for every validated budget, without a shader fast/slow threshold.
@@ -547,7 +550,7 @@ import vork_constants;
 
     #[test]
     fn shared_sequence_stratifies_every_budget_and_stream() {
-        for count in 1..=4096 {
+        for count in vork_limits::MIN_RENDER_SAMPLES as usize..=vork_limits::MAX_RENDER_SAMPLES as usize {
             for stream in [0,2,7,31] {
                 let mut strata=[vec![false;count],vec![false;count]];
                 for index in 0..count {

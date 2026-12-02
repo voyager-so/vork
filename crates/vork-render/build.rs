@@ -1,6 +1,3 @@
-#[path = "../vork-slang/src/registry.rs"]
-#[allow(dead_code)]
-mod registry;
 #[path = "src/object_abi.rs"]
 #[allow(dead_code)]
 mod object_abi;
@@ -10,6 +7,8 @@ mod binding_abi;
 use std::{fs, path::Path};
 #[path = "build_slang.rs"]
 mod slang;
+#[path = "build_shader_cache.rs"]
+mod shader_cache;
 fn hash_tree(path: &Path, hash: &mut blake3::Hasher) {
     let mut entries: Vec<_> = fs::read_dir(path)
         .unwrap()
@@ -29,54 +28,22 @@ fn hash_tree(path: &Path, hash: &mut blake3::Hasher) {
         }
     }
 }
-// Local builds may use installed headers. Distribution builds supply their pinned tree.
-fn mac_ffmpeg(decoder: &mut cc::Build) -> Option<(Vec<std::path::PathBuf>, String)> {
-    if let Ok(av) = pkg_config::Config::new().range_version("60".."64")
-        .cargo_metadata(false).probe("libavformat")
-    {
-        let major = av.version.split('.').next().unwrap();
-        // Local-only. Distribution builds bypass pkg-config and never embed this prefix.
-        if let Ok(dir) = pkg_config::get_variable("libavformat", "libdir") {
-            decoder.define("VORK_LOCAL_AV_LIBDIR", Some(format!("{dir:?}").as_str()));
-            return Some((av.include_paths, format!("{major}:local-first")));
-        }
-        return Some((av.include_paths, major.to_owned()));
-    }
-    for prefix in ["/opt/homebrew/opt/ffmpeg", "/usr/local/opt/ffmpeg"] {
-        let prefix = Path::new(prefix);
-        let include = prefix.join("include");
-        let header = include.join("libavformat/version_major.h");
-        println!("cargo:rerun-if-changed={}", header.display());
-        let Ok(version) = fs::read_to_string(header) else { continue };
-        let major = version.lines().find_map(|line| {
-            let mut words = line.split_whitespace();
-            (words.next()? == "#define" && words.next()? == "LIBAVFORMAT_VERSION_MAJOR")
-                .then(|| words.next()?.parse::<u32>().ok()).flatten()
-        });
-        if let Some(major) = major.filter(|v| (60..64).contains(v)) {
-            return Some((vec![include], major.to_string()));
-        }
-    }
-    None
-}
+#[path = "../vork-media/build_avformat.rs"]
+mod avformat;
 fn build_hwdecode() {
+    println!("cargo:rerun-if-changed=../vork-media/native");
+    println!("cargo:rerun-if-changed=../vork-media/build_avformat.rs");
+    println!("cargo:rerun-if-changed=../vork-encode/native/gpu_status.h");
     println!("cargo:rustc-check-cfg=cfg(vork_nvdecode)");
     println!("cargo:rustc-check-cfg=cfg(vork_vtdecode)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=native/hwdecode");
         let mut decoder = cc::Build::new();
-        println!("cargo:rerun-if-env-changed=VORK_MAC_DIST_AV_HEADERS");
-        let avformat = if let Some(include) = std::env::var_os("VORK_MAC_DIST_AV_HEADERS") {
-            let major = "63";
-            decoder.include(include).define("VORK_DIST_AVFORMAT_MAJOR", major);
-            major.to_owned()
-        } else if let Some((includes, avformat)) = mac_ffmpeg(&mut decoder) {
-            decoder.includes(includes);
-            avformat
-        } else {
+        let Some(avformat) = avformat::configure(&mut decoder) else {
             println!("cargo:warning=FFmpeg headers unavailable, using portable footage reader");
             return;
         };
+        decoder.include("../vork-media/native");
         // The Metal compiler receives a string with no filesystem include path.
         let shader = include_str!("native/hwdecode/nv12.metal")
             .replace("#include \"nv12.h\"", include_str!("native/hwdecode/nv12.h"));
@@ -96,15 +63,16 @@ fn build_hwdecode() {
     println!("cargo:rerun-if-changed={dir}");
     // libav structures are versioned. A build without the tested headers keeps
     // the portable reader. The shared libraries are resolved at runtime.
-    let Ok(av) = pkg_config::Config::new().range_version("60".."61")
-        .cargo_metadata(false).probe("libavformat") else { return };
+    let mut decoder = cc::Build::new();
+    if avformat::configure(&mut decoder).is_none() { return; }
+    decoder.include("../vork-media/native");
     let ptx = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("nv12.ptx");
     let result = std::process::Command::new("clang++").args([
         "-O2", "-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib",
         "--cuda-gpu-arch=sm_75", "-S", "native/hwdecode/nv12.cu", "-o",
     ]).arg(ptx).status();
     if !result.is_ok_and(|s| s.success()) { return; }
-    cc::Build::new().includes(av.include_paths).file("native/hwdecode/reference.c").file("native/hwdecode/nvdec.c").compile("vork_nvdecode");
+    decoder.file("native/hwdecode/reference.c").file("native/hwdecode/nvdec.c").compile("vork_nvdecode");
     println!("cargo:rustc-cfg=vork_nvdecode");
     println!("cargo:rustc-env=VORK_NATIVE_FOOTAGE_READER=nvdec:60");
 }
@@ -186,6 +154,7 @@ fn main() {
     }
     println!("cargo:rustc-env=VORK_SHADER_ID={}", shaders.finalize());
     hash.update(slang.as_bytes());
+    hash.update(shader_sources.as_bytes());
     for file in [
         closure.as_str(),
         "build.rs",
@@ -233,6 +202,7 @@ fn main() {
         "../vork-encode/native",
         "../vork-encode/src",
         "../vork-media/src",
+        "../vork-media/native",
         "../vork-splat/src",
         "../vork-time/src",
     ] {

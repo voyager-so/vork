@@ -16,6 +16,15 @@ pub fn line(args: std::fmt::Arguments<'_>) -> anyhow::Result<()> {
     writeln!(std::io::stdout().lock(), "{args}").map_err(error)
 }
 
+/// The renderer's diagnostic; a raster refusal also names the profile that asks for
+/// path transport, in the caller's syntax (`--profile` on the command line, the
+/// render request's `profile` field in a session).
+pub fn diagnostic(error: &anyhow::Error, path_profile: &str) -> String {
+    let mut text = vork_render::failure::diagnostic(error);
+    if vork_render::failure::raster_refused(error) { text.push_str(&format!(", e.g. {path_profile}")); }
+    text
+}
+
 pub fn broken_pipe(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Stdout>().is_some() && error.chain().any(|cause| cause.downcast_ref::<std::io::Error>()
         .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe))

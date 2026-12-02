@@ -20,8 +20,6 @@
 //! Opaque page-bg shaders mask the divergence, which is why only the
 //! shape-grid family exposed it.
 
-use crate::value::Value;
-
 use crate::types::RawPage;
 
 /// `PAGE_DEFAULTS.backgroundColor` (`core/config/canvasDefaults.ts:147`).
@@ -72,7 +70,7 @@ pub fn page_render_fill(page: &RawPage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::json;
+    use crate::value::{json, Value};
 
     fn page(v: Value) -> RawPage {
         RawPage(v.as_object().unwrap().clone())

@@ -34,6 +34,11 @@ def width(socket):
     return 3 if socket.type in ('VECTOR', 'RGBA') else 1
 
 
+def reroute_link(node):
+    socket = node.inputs[0]
+    return socket.links[0] if socket.is_linked else None
+
+
 def convert(expression, source, destination):
     if source == destination:
         return expression
@@ -102,8 +107,26 @@ float4 blender_image(Image image,float2 uv,float2 x,float2 y,ShadingContext ctx)
 '''
 
 
+# Combine adjacent B-spline weights so four bilinear samples cover all 16 texels.
+CUBIC_IMAGE = """
+float4 blender_cubic_image(Image image,float2 size,float2 uv,ShadingContext ctx) {
+    float2 pixel=uv*size-.5;
+    float2 f=frac(pixel), t=1.-f;
+    float2 w0=t*t*t/6., w3=f*f*f/6.;
+    float2 w1=(4.-6.*f*f+3.*f*f*f)/6.;
+    float2 w2=(4.-6.*t*t+3.*t*t*t)/6.;
+    float2 low=w0+w1, high=w2+w3;
+    float2 center=floor(pixel)+.5;
+    float2 a=(center-1.+w1/low)/size, b=(center+1.+w3/high)/size;
+    float4 top=lerp(sample(image,a,ctx),sample(image,float2(b.x,a.y),ctx),high.x);
+    float4 bottom=lerp(sample(image,float2(a.x,b.y),ctx),sample(image,b,ctx),high.x);
+    return lerp(top,bottom,high.y);
+}
+"""
+
+
 class Compiler:
-    def __init__(self, material, image_input, engine="EEVEE", *, best_effort=False, bake_input=None, curve_input=None, available_attributes=None, attribute_images=None, medium=False):
+    def __init__(self, material, image_input, engine="EEVEE", *, best_effort=False, bake_input=None, curve_input=None, sky_input=None, available_attributes=None, attribute_images=None, medium=False):
         if engine not in ("EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "CYCLES"):
             raise UnsupportedMaterial(f'unsupported surface engine {engine!r}')
         self.engine = "CYCLES" if engine == "CYCLES" else "EEVEE"
@@ -113,6 +136,10 @@ class Compiler:
         self.bake_input = bake_input
         self.object_specific = False
         self.curve_input = curve_input
+        self.sky_input = sky_input
+        self.refraction = None
+        self.refraction_boundary = ''
+        self.uses_noise = False
         self.curve_bakes = []
         self.curve_lookup_names = set()
         self.best_effort = best_effort
@@ -134,6 +161,99 @@ class Compiler:
         # program inputs `base_color` and `roughness` (see preview_inputs).
         self.preview_constants = {}
         self.preview_images = {}
+
+    def prepare_refraction(self, surface):
+        """Admit a single refracting interface, optionally mixed with reflection and coverage."""
+        leaves = set()
+        pending = [(surface, ())]
+        visited = set()
+        while pending:
+            socket, frames = pending.pop()
+            if not socket.is_linked:
+                return
+            output = socket.links[0].from_socket
+            node = output.node
+            key = (node, output.identifier, frames)
+            if key in visited:
+                continue
+            visited.add(key)
+            if node.mute:
+                return
+            if node.type in ('MIX_SHADER', 'ADD_SHADER'):
+                pending.extend((inp, frames) for inp in node.inputs if inp.type == 'SHADER')
+            elif node.type == 'REROUTE':
+                pending.append((node.inputs[0], frames))
+            elif node.type in ('GROUP', 'GROUP_INPUT'):
+                if node.type == 'GROUP':
+                    if node.node_tree is None or node in frames:
+                        return
+                    owner = next((n for n in node.node_tree.nodes if n.type == 'GROUP_OUTPUT' and n.is_active_output), None)
+                    target_frames = (*frames, node)
+                else:
+                    owner = frames[-1] if frames else None
+                    target_frames = frames[:-1]
+                target = next((s for s in owner.inputs if s.identifier == output.identifier), None) if owner else None
+                if target is None:
+                    return
+                pending.append((target, target_frames))
+            else:
+                leaves.add((node, frames))
+        refracting = [leaf for leaf in leaves if leaf[0].type == 'BSDF_REFRACTION']
+        if len(refracting) != 1:
+            return
+        refraction, frames = refracting[0]
+        if len(leaves) > 1:
+            ior, color = (self.constant_input(refraction.inputs[name], frames) for name in ('IOR', 'Color'))
+            if ior is None or color is None:
+                return
+            for node, _ in leaves - {refracting[0]}:
+                if node.type == 'BSDF_TRANSPARENT':
+                    tint = node.inputs['Color']
+                    if tint.is_linked or tuple(tint.default_value[:3]) != (1., 1., 1.):
+                        return
+                elif node.type != 'BSDF_GLOSSY' or self.glossy_restriction(node):
+                    return
+            # Keep one volume descriptor even when sampling a reflection or coverage lobe.
+            self.refraction_boundary = (f'c.specular_ior={number(ior.default_value)};'
+                                        f'c.transmission_color={vector(color.default_value[:3])};')
+        self.refraction = refracting[0]
+
+    @staticmethod
+    def constant_input(socket, frames):
+        """Find an unlinked default through reroutes and same-type group input bindings."""
+        while socket.is_linked:
+            if getattr(socket, 'is_unavailable', False):
+                return None
+            link = socket.links[0]
+            visited = set()
+            while True:
+                output = link.from_socket
+                node = output.node
+                if node.mute or getattr(link, 'is_muted', False) or node in visited:
+                    return None
+                if node.type != 'REROUTE':
+                    break
+                visited.add(node)
+                link = reroute_link(node)
+                if link is None:
+                    return None
+            if node.type != 'GROUP_INPUT' or not frames or output.type != socket.type:
+                return None
+            target = next((s for s in frames[-1].inputs if s.identifier == output.identifier), None)
+            if target is None or target.type != output.type:
+                return None
+            socket, frames = target, frames[:-1]
+        return socket
+
+    @staticmethod
+    def glossy_restriction(node):
+        for name in ('Anisotropy', 'Rotation'):
+            value = node.inputs.get(name)
+            if value and (value.is_linked or value.default_value != 0):
+                return name, 'anisotropic Glossy is not translated yet'
+        if node.distribution not in ('GGX', 'MULTI_GGX', 'BECKMANN', 'ASHIKHMIN_SHIRLEY'):
+            return 'distribution', f'{node.distribution} Glossy is not translated'
+        return None
 
     def subsurface_transport_restriction(self):
         output = self.material.node_tree.get_output_node(self.engine)
@@ -192,16 +312,9 @@ class Compiler:
             except UnsupportedMaterial as error:
                 if not self.best_effort or desired in ('Closure', 'Blend'):
                     raise
-                self.object_specific = True
-                reason = str(error)
-                if self.bake_input is not None:
-                    try:
-                        expression = self.baked_value(link.from_socket, desired)
-                    except (UnsupportedMaterial, RuntimeError) as bake_error:
-                        reason += f'; value bake unavailable: {bake_error}'
-                    else:
-                        self.report(socket.node, socket.name, reason, 'object- and frame-specific CPU value texture bake')
-                        return expression
+                expression, reason = self.try_bake(link.from_socket, desired, socket, str(error))
+                if expression is not None:
+                    return expression
                 if socket.name in ('Normal', 'Coat Normal', 'Tangent') and socket.type == 'VECTOR':
                     field = 'TANGENT' if socket.name == 'Tangent' else 'NORMAL'
                     self.report(socket.node, socket.name, reason, f'use unperturbed shading {field.lower()}')
@@ -374,6 +487,18 @@ class Compiler:
             self.field_types[field] = 'float3' if source == 3 else 'float'
         return f'inputs.{fields[0]}'
 
+    def try_bake(self, source, desired, report_socket, reason):
+        # A fallback for this variant must not suppress a bake on another object.
+        self.object_specific = True
+        if self.bake_input is None:
+            return None, reason
+        try:
+            expression = self.baked_value(source, desired)
+        except (UnsupportedMaterial, RuntimeError) as error:
+            return None, f'{reason}; value bake unavailable: {error}'
+        self.report(report_socket.node, report_socket.name, reason, 'object- and frame-specific CPU value texture bake')
+        return expression, reason
+
     def baked_value(self, socket, desired):
         if self.available_attributes is not None and uv_attribute() not in self.available_attributes:
             raise UnsupportedMaterial('value baking requires an exported active render UV')
@@ -481,6 +606,14 @@ class Compiler:
                     'normalized imported rest bounds; Generated coordinates approximated')
         return 'float3 p=texture_coordinate(ctx,off).Generated;return float3(p.x,1.-p.z,p.y);', 3
 
+    def procedural_coordinates(self, node, socket):
+        if node.inputs['Vector'].is_linked:
+            return self.input(node.inputs['Vector'], 3)
+        body, _ = self.generated(node, socket)
+        helper = f'generated_{len(self.functions)}'
+        self.functions.append(f'float3 {helper}(ShadingContext ctx, Inputs inputs, float2 off) {{{body}}}')
+        return f'{helper}(ctx,inputs,off)'
+
     def lower(self, node, socket):
         get = lambda name, desired=None: self.input(node.inputs[name], desired)
         if node.mute:
@@ -493,12 +626,14 @@ class Compiler:
                 name, result = self.output(bypass.links[0].from_socket)
                 return f'return {name}(ctx,inputs,off);', result
             return f'return {self.input(bypass, width(socket))};', width(socket)
-        if self.medium and node.type in ('TEX_COORD','UVMAP','NEW_GEOMETRY','LAYER_WEIGHT','FRESNEL','NORMAL_MAP','BUMP','TEX_IMAGE'):
+        if self.medium and node.type in ('TEX_COORD','UVMAP','NEW_GEOMETRY','LAYER_WEIGHT','FRESNEL','NORMAL_MAP','BUMP','TEX_IMAGE','TEX_SKY'):
             self.fail(node, socket.name, 'surface context/image inputs are unavailable in numeric medium programs')
         if node.type == 'LIGHT_PATH' and self.best_effort:
             if socket.name in ('Is Camera Ray','Is Shadow Ray','Is Diffuse Ray','Is Glossy Ray','Is Singular Ray','Is Reflection Ray','Is Transmission Ray','Ray Depth','Diffuse Depth','Glossy Depth','Transparent Depth','Transmission Depth'):
-                self.report(node, socket.name, 'ray-kind context is not exposed to material programs', 'primary camera-ray value; secondary/shadow contexts approximated')
-                return 'return '+('1.' if socket.name == 'Is Camera Ray' else '0.')+';', 1
+                value = '1.' if socket.name == 'Is Camera Ray' else '0.'
+                self.report(node, socket.name, 'ray-kind and depth context is not exposed to surface programs',
+                            f'constant {value} (primary camera value) for every ray')
+                return f'return {value};', 1
         if node.type == 'GROUP':
             output = next((n for n in node.node_tree.nodes if n.type == 'GROUP_OUTPUT' and n.is_active_output), None)
             if output is None:
@@ -603,18 +738,39 @@ class Compiler:
                 body += 'result=clamp(result,min(a,b),max(a,b));'
             return body+'return result;', 1
         if node.type == 'REROUTE':
-            if not node.inputs[0].is_linked:
+            link = reroute_link(node)
+            if link is None:
                 self.fail(node, socket.name, 'unconnected reroute')
-            name, result = self.output(node.inputs[0].links[0].from_socket)
+            name, result = self.output(link.from_socket)
             return f'return {name}(ctx,inputs,off);', result
+        if node.type == 'TEX_NOISE' and socket.name in ('Color', 'Fac'):
+            if self.medium:
+                self.fail(node, socket.name, 'Noise Texture is translated only for surface programs')
+            reason = 'Blender Noise Texture uses a different gradient and channel seed sequence'
+            if not self.best_effort:
+                self.fail(node, socket.name, reason)
+            mode = {'FBM': 'FBM', 'MULTIFRACTAL': 'Multifractal',
+                    'HYBRID_MULTIFRACTAL': 'Hybrid_Multifractal', 'RIDGED_MULTIFRACTAL': 'Ridged_Multifractal',
+                    'HETERO_TERRAIN': 'Hetero_Terrain'}.get(node.noise_type)
+            dimensions = {'1D': 1, '2D': 2, '3D': 3, '4D': 4}.get(node.noise_dimensions)
+            if mode is None or dimensions is None:
+                self.fail(node, socket.name, 'unknown Noise Texture type or dimension')
+            result = 3 if socket.name == 'Color' else 1
+            baked, reason = self.try_bake(socket, result, socket, reason)
+            if baked is not None:
+                return f'return {baked};', result
+            coordinates = 'float3(0.)' if dimensions == 1 else self.procedural_coordinates(node, socket)
+            args = [coordinates, *(get(name, 1) for name in ('Scale', 'Detail', 'Roughness', 'Lacunarity', 'Distortion')),
+                    str(node.normalize and mode == 'FBM').lower(), f'NoiseType.{mode}', str(dimensions),
+                    get('W', 1) if dimensions in (1, 4) else '0.',
+                    get('Offset', 1) if mode in ('Hybrid_Multifractal', 'Ridged_Multifractal', 'Hetero_Terrain') else '0.',
+                    get('Gain', 1) if mode in ('Hybrid_Multifractal', 'Ridged_Multifractal') else '1.']
+            self.uses_noise = True
+            self.report(node, socket.name, reason, 'vork procedural fractal noise with source inputs and settings')
+            function = 'noise_color' if result == 3 else 'noise'
+            return f'return {function}({",".join(args)});', result
         if node.type == 'TEX_GRADIENT':
-            if node.inputs['Vector'].is_linked:
-                coordinates = f"float3 p={get('Vector', 3)};"
-            else:
-                body, _ = self.generated(node, socket)
-                helper = f'generated_{len(self.functions)}'
-                self.functions.append(f'float3 {helper}(ShadingContext ctx, Inputs inputs, float2 off) {{{body}}}')
-                coordinates = f'float3 p={helper}(ctx,inputs,off);'
+            coordinates = self.procedural_coordinates(node, socket)
             expressions = {
                 'LINEAR': 'p.x',
                 'QUADRATIC': 'max(p.x,0.)*max(p.x,0.)',
@@ -627,7 +783,7 @@ class Compiler:
             if node.gradient_type not in expressions:
                 self.fail(node, socket.name, 'unknown gradient type')
             value = 'float3(value)' if socket.name == 'Color' else 'value'
-            return (f'{coordinates}float value=saturate({expressions[node.gradient_type]});return {value};',
+            return (f'float3 p={coordinates};float value=saturate({expressions[node.gradient_type]});return {value};',
                     3 if socket.name == 'Color' else 1)
         if node.type == 'TEX_COORD':
             if socket.name == 'UV':
@@ -638,6 +794,10 @@ class Compiler:
                 return self.generated(node, socket)
             if socket.name in ('Object', 'Normal'):
                 return f'float3 p=texture_coordinate(ctx,off).{socket.name};return float3(p.x,-p.z,p.y);', 3
+            if socket.name == 'Reflection' and self.engine == 'CYCLES':
+                return ('float3 v=normalize(ctx.incoming+ctx.incoming_dx*off.x+ctx.incoming_dy*off.y);'
+                        'float3 n=normalize(ctx.NORMAL+ctx.unperturbed_normal_dx*off.x+ctx.unperturbed_normal_dy*off.y);'
+                        'float3 p=reflect(-v,n);return float3(p.x,-p.z,p.y);', 3)
             self.fail(node, socket.name, 'coordinate output is not translated')
         if node.type == 'UVMAP':
             return self.uv(node.uv_map or None, node)
@@ -664,6 +824,17 @@ class Compiler:
             if node.vector_type == 'NORMAL':
                 expression = f'normalize({expression})'
             return f'float3 p={get("Vector",3)};return {expression};', 3
+        if node.type == 'TEX_SKY':
+            if (self.engine != 'CYCLES' or self.sky_input is None or node.sky_type not in ('HOSEK_WILKIE', 'PREETHAM')
+                    or not node.inputs['Vector'].is_linked):
+                self.fail(node, socket.name, 'Sky Texture lookup supports Cycles Hosek/Wilkie and Preetham with an explicit direction')
+            direction = get('Vector', 3)
+            field = self.sky_input(node)
+            self.inputs[field] = {'image': field}
+            self.report(node, socket.name, 'analytic sky is sampled at export', 'scene-linear lat-long lookup at the source direction')
+            return (f'float3 p={direction};float3 d=normalize(float3(p.x,p.z,-p.y));'
+                    'float u=dot(d.xz,d.xz)>0. ? atan2(d.z,d.x)/6.283185307179586+0.5 : 0.5;'
+                    f'return sample(inputs.{field},float2(u,acos(clamp(d.y,-1.,1.))/3.141592653589793),ctx).rgb;', 3)
         if node.type == 'TEX_IMAGE':
             if node.image is None:
                 self.fail(node, socket.name, 'missing image')
@@ -696,15 +867,25 @@ class Compiler:
                 coordinate = f'{name}(ctx,inputs,off)'
             # Reevaluate the complete coordinate expression at the footprint neighbours.
             body = f'float3 p={coordinate};off.x+=1.;float3 px={coordinate};off.x-=1.;off.y+=1.;float3 py={coordinate};off.y-=1.;\n'
+            def sample_at(uv, dx, dy):
+                if node.interpolation == 'Cubic':
+                    if CUBIC_IMAGE not in self.functions:
+                        self.functions.append(CUBIC_IMAGE)
+                    width, height = node.image.size
+                    return f'blender_cubic_image(inputs.{field},float2({width},{height}),{uv},ctx)'
+                return f'blender_image(inputs.{field},{uv},{dx},{dy},ctx)'
+
             if node.projection == 'FLAT':
-                body += f'float4 value=blender_image(inputs.{field},float2(p.x,1.-p.y),float2(px.x,1.-px.y),float2(py.x,1.-py.y),ctx);'
+                lookup = sample_at('float2(p.x,1.-p.y)', 'float2(px.x,1.-px.y)', 'float2(py.x,1.-py.y)')
+                body += f'float4 value={lookup};'
             else:
+                lookup = sample_at('blender_box_uv(p,n,axis)', 'blender_box_uv(px,n,axis)', 'blender_box_uv(py,n,axis)')
                 body += f'''float3 normal=texture_coordinate(ctx,off).Normal;
 float3 n=float3(normal.x,-normal.z,normal.y);
 float3 weights=blender_box_weights(n,{number(node.projection_blend)});
 float4 value=float4(0.);
 for(int axis=0;axis<3;axis++) {{
-    if(weights[axis]>0.) value+=weights[axis]*blender_image(inputs.{field},blender_box_uv(p,n,axis),blender_box_uv(px,n,axis),blender_box_uv(py,n,axis),ctx);
+    if(weights[axis]>0.) value+=weights[axis]*{lookup};
 }}'''
             if encoding:
                 body += f'value.rgb=value.rgb*{vector(encoding["scale"])}+{vector(encoding["offset"])};'
@@ -766,8 +947,9 @@ return 1.-pow(facing,exponent);''',1
             if not color.is_linked and tuple(color.default_value[:3]) == (1., 1., 1.):
                 # Coverage passthrough preserves the incoming ray permissions and
                 # camera background, unlike a physical index-matched sheet.
-                return 'Closure c={};c.base_weight=0.;c.specular_weight=0.;c.geometry_opacity=0.;return c;', 'Closure'
-            reason = 'RGB Transparent preserves tint but its source ray classification is not represented'
+                boundary = self.refraction_boundary or 'c.specular_weight=0.;'
+                return 'Closure c={};c.base_weight=0.;c.geometry_opacity=0.;'+boundary+'return c;', 'Closure'
+            reason = 'RGB Transparent source ray classification requires a tinted null event, which the surface API cannot express'
             if not self.best_effort:
                 self.fail(node, 'Color', reason)
             self.report(node, 'Color', reason,
@@ -856,19 +1038,34 @@ return 1.-pow(facing,exponent);''',1
             body+='float metallic=c.base_metalness;Closure metal=c;metal.base_metalness=1.;metal.specular_weight=1.;metal.specular_color=float3(1.);c.base_metalness=0.;'
             body+='return blend(c,metal,metallic);'
             return body,'Blend'
-        if node.type == 'BSDF_GLASS':
-            if node.distribution not in ('GGX', 'MULTI_GGX', 'BECKMANN'):
-                self.fail(node, 'distribution', f'{node.distribution} Glass is not translated')
-            if self.engine == 'CYCLES' and node.distribution != 'GGX':
-                model = {'BECKMANN':'Beckmann','MULTI_GGX':'Multiscatter GGX'}[node.distribution]
+        if node.type in ('BSDF_GLASS', 'BSDF_REFRACTION'):
+            refraction = node.type == 'BSDF_REFRACTION'
+            if refraction:
+                reason = 'refraction without a Fresnel reflection lobe is not represented'
                 if not self.best_effort:
-                    self.fail(node, 'distribution', f'{model} Glass is not represented')
-                self.report(node, 'distribution', f'{model} Glass is not represented', 'single-scatter GGX reflection/refraction')
+                    self.fail(node, 'BSDF', reason)
+                if (node, tuple(self.frames)) != self.refraction:
+                    self.fail(node, 'BSDF', 'cannot lower Refraction without a shared solid interface for all lobes')
+                self.report(node, 'BSDF', reason, 'GGX dielectric with the source transmission colour, roughness, IOR and normal')
+            else:
+                if node.distribution not in ('GGX', 'MULTI_GGX', 'BECKMANN'):
+                    self.fail(node, 'distribution', f'{node.distribution} Glass is not translated')
+                if node.distribution == 'BECKMANN' or (self.engine == 'CYCLES' and node.distribution == 'MULTI_GGX'):
+                    model = {'BECKMANN':'Beckmann','MULTI_GGX':'Multiscatter GGX'}[node.distribution]
+                    reason = (f'{model} Glass is not represented' if self.engine == 'CYCLES'
+                              else f'EEVEE uses GGX for authored {model} Glass')
+                    if self.best_effort:
+                        self.report(node, 'distribution', reason, 'single-scatter GGX reflection/refraction')
+                    elif self.engine == 'CYCLES':
+                        self.fail(node, 'distribution', reason)
             normal = 'ctx.NORMAL'
             body = ''
             if node.inputs['Normal'].is_linked:
                 body = f'float3 n={get("Normal",3)};'
                 normal = 'float3(n.x,n.z,-n.y)'
+            if refraction:
+                return (body + f'Closure c=Glass_BSDF({get("Color",3)},{get("Roughness",1)},{get("IOR",1)},{normal},0.,1.);'
+                        'c.thin_film_weight=0.;return c;', 'Closure')
             body += f'Closure c=Glass_BSDF({get("Color",3)},{get("Roughness",1)},{get("IOR",1)},{normal},{get("Thin Film Thickness",1)},{get("Thin Film IOR",1)});'
             film = node.inputs['Thin Film Thickness']
             if not film.is_linked and film.default_value == 0.:
@@ -877,12 +1074,8 @@ return 1.-pow(facing,exponent);''',1
                 body += 'c.thin_film_weight=0.;'
             return body+'return c;', 'Closure'
         if node.type == 'BSDF_GLOSSY':
-            for name in ('Anisotropy', 'Rotation'):
-                value = node.inputs.get(name)
-                if value and (value.is_linked or value.default_value != 0):
-                    self.fail(node, name, 'anisotropic Glossy is not translated yet')
-            if node.distribution not in ('GGX', 'MULTI_GGX', 'BECKMANN', 'ASHIKHMIN_SHIRLEY'):
-                self.fail(node, 'distribution', f'{node.distribution} Glossy is not translated')
+            if restriction := self.glossy_restriction(node):
+                self.fail(node, *restriction)
             # OpenPBR has no constant-colour reflection: a dielectric whose IOR gives the colour's
             # brightest channel at normal incidence (specular_weight carries the rest of an HDR
             # colour), specular_color its hue; reflectance rises toward that hue at grazing angles.
@@ -892,11 +1085,17 @@ return 1.-pow(facing,exponent);''',1
                 approximation = f'{node.distribution} {approximation}'
             if not self.best_effort:
                 self.fail(node, 'BSDF', f'{approximation} is not represented')
-            self.report(node, 'BSDF', f'{approximation} is not represented',
-                        'GGX reflection with OpenPBR dielectric Fresnel matching the colour at normal incidence')
-            body = (f'Closure c={{}};c.base_weight=0.;float3 k=max({get("Color",3)},float3(0.));float p=max(k.x,max(k.y,k.z));'
-                    'float f0=min(p,.9999);float r=sqrt(f0);c.specular_ior=(1.+r)/(1.-r);'
-                    f'c.specular_weight=p>f0?p/f0:1.;c.specular_color=p>0.?k/p:float3(0.);c.specular_roughness={get("Roughness",1)};')
+            if self.refraction_boundary:
+                self.report(node, 'BSDF', f'{approximation} is not represented',
+                            'GGX reflection with the source colour at normal incidence and the shared dielectric boundary')
+                body = (f'Closure c={{}};c.base_color={get("Color",3)};c.base_metalness=1.;'
+                        f'c.specular_roughness={get("Roughness",1)};'+self.refraction_boundary)
+            else:
+                self.report(node, 'BSDF', f'{approximation} is not represented',
+                            'GGX reflection with OpenPBR dielectric Fresnel matching the colour at normal incidence')
+                body = (f'Closure c={{}};c.base_weight=0.;float3 k=max({get("Color",3)},float3(0.));float p=max(k.x,max(k.y,k.z));'
+                        'float f0=min(p,.9999);float r=sqrt(f0);c.specular_ior=(1.+r)/(1.-r);'
+                        f'c.specular_weight=p>f0?p/f0:1.;c.specular_color=p>0.?k/p:float3(0.);c.specular_roughness={get("Roughness",1)};')
             if node.inputs['Normal'].is_linked:
                 body += f'float3 n={get("Normal",3)};c.geometry_normal=float3(n.x,n.z,-n.y);'
             return body+'return c;', 'Closure'
@@ -1098,6 +1297,8 @@ return {name}_lookup(x,inputs,ctx).{suffix};
                     self.fail(output, channel, 'only surface graphs are translated')
                 self.report(output, channel, 'only surface graphs are translated',
                             f'omit {channel.lower()}; preserve surface')
+        if self.best_effort:
+            self.prepare_refraction(output.inputs['Surface'])
         self.preview_inputs(output)
         root, result = self.output(output.inputs['Surface'].links[0].from_socket)
         return self.finish(root, result)
@@ -1111,5 +1312,7 @@ return {name}_lookup(x,inputs,ctx).{suffix};
         fields = ''.join(f'{self.field_types.get(field) or ("Attribute<float2>" if field.startswith("uv_") else "Image")} {field};'
                          for field in self.inputs)
         source = 'import vork;import std.color;import blender.vector;import blender.texture_coordinate;import blender.color;import blender.nodes;\n'
+        if self.uses_noise:
+            source += 'import blender.procedurals;\n'
         source += f'struct Inputs {{{fields}}};\n' + PRELUDE + '\n'.join(self.functions)
         return source

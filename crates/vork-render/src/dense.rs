@@ -7,9 +7,11 @@ use crate::buffers::ProgramBuffers;
 pub(crate) struct Certificate {
     pub program: vork_slang::MediumProgram,
     pub words: Vec<Option<u32>>,
+    pub ranges: std::collections::BTreeMap<usize, vork_slang::MediumInputRange>,
     pub grids: Vec<(String, usize)>,
     pub destination: u32,
     pub bounds: (Vec3, Vec3),
+    pub world: Option<(Vec3, Vec3)>,
     pub times: [f32; 2],
 }
 pub(crate) struct Dense {
@@ -78,7 +80,11 @@ impl Dense {
         let (submission,_)=segments.interop(r,encoder,"after dense publication");
         let (tx,rx)=std::sync::mpsc::channel();
         self.readback.map_async(wgpu::MapMode::Read,..,move |result|{let _=tx.send(result);});
-        r.device.poll(wgpu::PollType::Wait {submission_index:submission,timeout:None})?;rx.recv()??;
+        if let Err(error) = r.wait(submission) {
+            self.readback.unmap();
+            return Err(error);
+        }
+        rx.recv()??;
         let ranges=bytemuck::cast_slice::<u8,u32>(&self.readback.get_mapped_range(..)).to_vec();
         self.readback.unmap();
         let decode=|ordered:u32|f32::from_bits(if ordered&0x80000000!=0 {ordered^0x80000000}else{!ordered});
@@ -96,7 +102,7 @@ impl Dense {
             for (name,slot) in &certificate.grids {
                 let range=values[name.as_str()];words[slot+4]=Some(range[0]);words[slot+5]=Some(range[1]);
             }
-            let bound=crate::medium::bound::certify(&certificate.program,&words,certificate.bounds,certificate.times)?;
+            let bound=crate::medium::bound::certify(&certificate.program,&words,&certificate.ranges,certificate.bounds,certificate.world,certificate.times)?;
             r.queue.write_buffer(table,u64::from(certificate.destination)*4,bytemuck::bytes_of(&bound));
         }
         Ok(())
@@ -122,6 +128,31 @@ fn reduce(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) g
 mod tests {
     use super::*;
     use vork_scene::v2;
+
+    #[test]
+    #[ignore = "requires the Vulkan wait-injection layer and a GPU"]
+    fn dense_readback_reports_hung_fence() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let scene = v2::from_test_value(serde_json::from_str(include_str!(
+            "../../../scenes/greenlight/scene/sim-grid-scalar.json"
+        ))?)?;
+        let installed = r.install(scene, Path::new("."))?;
+        let dense = installed.dense.as_ref().context("expected dense publication")?;
+        let table = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dense readback loss test"),
+            size: 4096,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        let mut segments = crate::command_finish::Segments::default();
+        std::fs::File::create("inject-wait-hang")?;
+        let error = dense.publish(&r, &mut encoder, &mut segments, &table)
+            .expect_err("the hung readback must fail");
+        assert!(error.is::<crate::failure::GpuLost>(), "{error:#}");
+        assert!(r.errors.health().session.is_lost());
+        Ok(())
+    }
     #[test]
     #[ignore="requires pinned Slang and a real GPU"]
     fn surface_dense_scalar_vector_publication_and_seek()->Result<()> {

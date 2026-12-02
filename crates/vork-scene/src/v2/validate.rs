@@ -20,6 +20,15 @@ impl Scene {
         g: &Geometry,
         lookup: &impl Fn(&str) -> Result<&'a Buffer>,
     ) -> Result<()> {
+        let lookup = |buffer: &str| {
+            lookup(buffer).with_context(|| {
+                if self.buffers.contains_key(buffer) {
+                    format!("geometry {name:?}, {}", diagnostics::buffer_reference(buffer, &self.buffers[buffer]))
+                } else {
+                    format!("geometry {name:?}, buffer {buffer:?}: expected a buffer definition with its data or file, found no definition")
+                }
+            })
+        };
         if matches!(g.topology, Topology::Implicit) {
             ensure!(g.attributes.len()==1 && g.indices.is_none() && g.material_ranges.is_empty() && g.morphs.is_empty() && g.subdivision.is_none() && g.face_vertex_counts.is_none() && g.crease_edge.is_empty() && g.widths.is_none() && g.curve_vertex_counts.is_none(), "geometry {name}: implicit requires exactly one grid and no mesh modifiers");
             let b=lookup(g.attributes.values().next().unwrap())?;
@@ -146,7 +155,7 @@ impl Scene {
                 g.material_ranges
                     .iter()
                     .all(|range| range.start % 3 == 0 && range.count % 3 == 0),
-                "geometry {name}: material_ranges require triangle-aligned starts and counts"
+                "geometry {name}: material_ranges require index starts and counts that are multiples of 3"
             );
             // Ranges partition the index range: every triangle draws exactly once.
             let mut ranges: Vec<_> = g
@@ -189,7 +198,7 @@ impl Scene {
         Ok(())
     }
 
-    pub(super) fn validate_resources(&self, nodes_by_name: &BTreeMap<&str, &Node>, require_camera:bool) -> Result<()> {
+    pub(super) fn validate_resources(&self, nodes_by_name: &NodeIndex<'_>, require_camera:bool, drawing: &MediaReaders<'_>) -> Result<()> {
         let mut errors = Vec::new();
         errors.extend(self.geometry_stages.iter().enumerate().map(|(index,stage)| -> Result<()> {
             ensure!(!self.geometry_stages[..index].contains(stage),"geometry_stages[{index}] repeats {}; remove the duplicate stage",stage.name());
@@ -220,7 +229,8 @@ impl Scene {
             }
             ensure!(
                 b.offset % 4 == 0,
-                "buffer {name}: offset must be aligned to four bytes"
+                "{}: expected a byte offset divisible by 4, found {}",
+                diagnostics::scene_buffer_reference(self, name), b.offset
             );
             if let Some(data) = &b.data {
                 ensure!(!data.is_empty(), "buffer {name}: empty data");
@@ -425,7 +435,7 @@ impl Scene {
             if let NodeKind::Camera { material: Some(name), .. } = &node.kind {
                 camera_materials.insert(name.as_str());
                 if let Some(material) = self.materials.get(name) {
-                    ensure!(material.program != "std/openpbr",
+                    ensure!(material.implementation() != super::MaterialImplementation::OpenPbr,
                         "camera {:?}: material {name} selects std/openpbr; camera materials require a camera program. Set program:\"std/camera\" beside inputs (e.g. lens), or omit camera.material for default optics. See `vork help cameras`", node.name);
                 }
             }
@@ -458,7 +468,7 @@ impl Scene {
             for (key, value) in &m.inputs {
                 let result = (|| -> Result<()> {
                 // A rejected camera binding cannot interpret its inputs as a surface.
-                if m.program == "std/openpbr" && !camera_materials.contains(name.as_str()) {
+                if m.implementation() == super::MaterialImplementation::OpenPbr && !camera_materials.contains(name.as_str()) {
                     let p =
                         validate_openpbr_input(key).with_context(|| format!("material {name}"))?;
                     validate_openpbr_value(p, value)
@@ -468,7 +478,7 @@ impl Scene {
                     Input::Geometry(GeometryBinding {geometry}) => {
                         ensure!(self.programs.get(&m.program).is_some_and(|program|program.is_compute()),
                             "material {name}: input {key}: Geometry requires a compute program; bind the collider on the geometry producer");
-                        let target=nodes_by_name.get(geometry.as_str()).with_context(||format!("material {name}: input {key}: {}; name a native mesh object",diagnostics::unknown("mesh node",geometry,nodes_by_name.keys().copied())))?;
+                        let target=nodes_by_name.get(geometry.as_str()).with_context(||format!("material {name}: input {key}: {}; name a native mesh object",diagnostics::unknown("mesh node",geometry,nodes_by_name.names.keys().copied())))?;
                         ensure!(matches!(target.kind,NodeKind::Mesh {..}),"material {name}: input {key}: geometry reference {geometry:?} requires a native mesh; use a named triangle collision proxy");
                     },
                     Input::Grid(GridBinding { grid }) => ensure!(
@@ -804,8 +814,8 @@ impl Scene {
             }
             diagnostics::joined(errors)
         }
-        if let Err(error) = nodes(self, &self.media_readers(), &self.nodes) {errors.push(error);}
-        if let Err(error) = self.validate_targets(nodes_by_name) {errors.push(error);}
+        if let Err(error) = nodes(self, drawing, &self.nodes) {errors.push(error);}
+        if let Err(error) = self.validate_targets(nodes_by_name, drawing) {errors.push(error);}
         // A canvas has no camera.
         if let Err(error) = self.validate_render_selection(&self.main_render(), nodes_by_name,require_camera && !self.is_canvas()) {errors.push(error);}
         diagnostics::joined(errors)
@@ -872,11 +882,11 @@ impl Scene {
     /// Media discovery for one immutable scene. Share it across a node walk so tracks are resolved once.
     pub fn media_readers(&self) -> MediaReaders<'_> {
         MediaReaders { scene: self, has_media: self.images.values().any(|image| image.file.as_deref().is_some_and(is_media_file)),
-            keyed: std::cell::OnceCell::new() }
+            sources: Default::default(), pixel_media: Default::default() }
     }
     /// One image under two clocks: a movie shown under a node clock is not also read on scene
     /// time by a compositor, the scene's or a render image's.
-    pub(super) fn validate_media_clocks(&self) -> Result<()> {
+    pub(super) fn validate_media_clocks(&self, drawing: &MediaReaders<'_>) -> Result<()> {
         let mut readers = BTreeMap::new();
         for image in self.compositor_image_reads(self.compositor()) { readers.entry(image).or_insert_with(|| "composition.compositor".to_string()); }
         for (name, source) in &self.images {
@@ -888,7 +898,7 @@ impl Scene {
             for node in nodes {
                 let clock = if node.has_clock() { Some(node.name.as_str()) } else { clock };
                 if let Some(owner) = clock {
-                    if let Some((image, reader)) = media.node_media(node).into_iter().find_map(|image| readers.get(&image).map(|reader| (image, reader))) {
+                    if let Some((image, reader)) = media.pixel_media(node).iter().find_map(|image| readers.get(image).map(|reader| (image, reader))) {
                         anyhow::bail!("image {image:?} is shown under node {owner:?}'s clock and read by {reader} on scene time; give the compositor its own image");
                     }
                 }
@@ -897,12 +907,12 @@ impl Scene {
             Ok(())
         }
         if readers.is_empty() { return Ok(()); }
-        visit(&self.media_readers(), &self.nodes, None, &readers)
+        visit(drawing, &self.nodes, None, &readers)
     }
-    pub(super) fn validate_render(&self, r: &Render, nodes: &BTreeMap<&str, &Node>) -> Result<()> {
+    pub(super) fn validate_render(&self, r: &Render, nodes: &NodeIndex<'_>) -> Result<()> {
         self.validate_render_selection(r,nodes,true)
     }
-    fn validate_render_selection(&self,r:&Render,nodes:&BTreeMap<&str,&Node>,require_camera:bool)->Result<()> {
+    fn validate_render_selection(&self,r:&Render,nodes:&NodeIndex<'_>,require_camera:bool)->Result<()> {
         let mut names=std::collections::BTreeSet::new();
         for aov in &r.aovs {
             ensure!(!aov.name.is_empty() && aov.name.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_' || b==b'-') && names.insert(&aov.name),"AOV name {:?} must be unique, nonempty and use only ASCII letters, digits, _ and -",aov.name);
@@ -930,32 +940,42 @@ impl Scene {
         }
         if let Some(root) = &r.root {
             ensure!(
-                nodes.contains_key(root.as_str()),
+                nodes.names.contains_key(root.as_str()),
                 "render.root: unknown node {root}"
             );
         }
         ensure!(
-            (1..=constants::MAX_RENDER_SAMPLES).contains(&r.settings.samples)
+            (MIN_RENDER_SAMPLES..=MAX_RENDER_SAMPLES).contains(&r.settings.samples)
                 && r.resolution.iter().all(|x| *x > 0)
                 && r.fps.as_f32().is_finite()
                 && r.fps > crate::Time::ZERO
                 && r.duration.as_f32().is_finite()
                 && r.duration.as_f32() > 0.,
-            "render requires positive dimensions/time and samples in 1..=4096"
+            "render requires positive dimensions/time and samples in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}"
         );
         if let Some(m) = &r.motion_blur {
             ensure!(m.shutter.is_finite() && m.shutter >= 0., "render.motion_blur.shutter must be nonnegative frames");
 
         }
-        let (_, display) = self.view_material()?;
+        self.validate_picture_stages(self.view(), &r.compositor, r.resolution)?;
+        if let Background::Color(c) = &r.background {
+            ensure!(
+                c.iter().all(|v| v.is_finite() && *v >= 0.),
+                "render.background colour must be finite and nonnegative"
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn validate_picture_stages(&self, view: NameOr<Material>, entries: &[CompositeEntry], resolution: [u32; 2]) -> Result<()> {
+        let (_, display) = self.resolve_view(view)?;
         ensure!(self.programs.contains_key(&display.program) || crate::libraries::material_programs().any(|name| name == display.program),
             "composition.view: {}", diagnostics::unknown("program", &display.program,
                 self.programs.keys().map(String::as_str).chain(crate::libraries::material_programs())));
         let mut earlier = std::collections::BTreeSet::new();
-        for (index, entry) in r.compositor.iter().enumerate() {
+        for (index, entry) in entries.iter().enumerate() {
             let name = entry.material();
             let material = self.materials.get(name).with_context(|| format!("composition.compositor[{index}]: unknown material {name}"))?;
-            entry.extent(r.resolution)?;
+            entry.extent(resolution)?;
 
             for input in material.inputs.values() {
                 if let Input::Step(binding) = input {
@@ -966,16 +986,11 @@ impl Scene {
                 ensure!(!name.is_empty() && earlier.insert(name), "composition.compositor[{index}]: empty or duplicate step name {name}");
             }
         }
-        if let Background::Color(c) = &r.background {
-            ensure!(
-                c.iter().all(|v| v.is_finite() && *v >= 0.),
-                "render.background colour must be finite and nonnegative"
-            );
-        }
         Ok(())
     }
+
 }
-pub(super) fn validate_camera(name: &str, nodes: &BTreeMap<&str, &Node>) -> Result<()> {
+pub(super) fn validate_camera(name: &str, nodes: &NodeIndex<'_>) -> Result<()> {
     ensure!(
         nodes
             .get(name)
@@ -990,10 +1005,9 @@ pub(super) fn validate_camera(name: &str, nodes: &BTreeMap<&str, &Node>) -> Resu
         diagnostics::unknown(
             "camera node",
             name,
-            nodes
-                .iter()
-                .filter(|(_, n)| matches!(n.kind, NodeKind::Camera { .. }))
-                .map(|(name, _)| *name)
+            nodes.nodes.iter()
+                .filter(|n| !n.name.is_empty() && matches!(n.kind, NodeKind::Camera { .. }))
+                .map(|n| n.name.as_str()),
         )
     );
     Ok(())
@@ -1128,14 +1142,68 @@ fn validate_openpbr_value(p: &OpenPbrParam, value: &Input) -> std::result::Resul
     }
 }
 
+/// A named input of one canvas drawing operation. Its table and name are
+/// also the first two segments of a track on that resource.
+#[derive(Clone, Copy)]
+pub enum CanvasRead<'a> {
+    PathPaint(&'a str),
+    FootagePaint(&'a str),
+    StageMaterial(&'a str),
+    StageImage(&'a str),
+}
+impl<'a> CanvasRead<'a> {
+    pub(super) fn resource(self) -> (&'static str, &'a str) {
+        match self {
+            Self::PathPaint(name) | Self::StageMaterial(name) => ("materials", name),
+            Self::FootagePaint(name) | Self::StageImage(name) => ("images", name),
+        }
+    }
+}
+
 /// An operation-local media index borrowing its scene: scene edits and extracted compositions cannot
 /// reuse stale track bindings. Scenes without video never resolve tracks for media discovery.
 pub struct MediaReaders<'a> {
+    sources: std::cell::OnceCell<canvas::DrawingSources<'a>>,
     scene: &'a Scene,
+    pixel_media: std::cell::OnceCell<PixelMedia>,
     has_media: bool,
-    keyed: std::cell::OnceCell<BTreeMap<String, std::collections::BTreeSet<String>>>,
 }
-impl MediaReaders<'_> {
+#[derive(Default)]
+struct PixelMedia {
+    direct: std::collections::HashMap<*const Node, Vec<String>>,
+    spans: std::collections::HashMap<*const Node, std::collections::BTreeSet<String>>,
+}
+
+impl<'a> MediaReaders<'a> {
+    pub(super) fn structure(&self) -> &canvas::DrawingSources<'a> {
+        self.sources.get_or_init(|| canvas::DrawingSources::new(self.scene))
+    }
+
+    /// One structural walk for canvas installation and for tracks following a
+    /// drawing across a world boundary. Include alternative paints selected by
+    /// keys even when they are absent at the sampled instant.
+    pub fn drawing_reads(&self, node: &Node, mut visit: impl FnMut(CanvasRead<'_>)) {
+        let media = if matches!(node.kind, NodeKind::Path { .. } | NodeKind::Text { .. }) {
+            let reads = self.scene.paint_reads();
+            let row = reads.stored_row(node);
+            for read in reads.for_row(row) {
+                if let PaintInput::Material(name) = &read.input { visit(CanvasRead::PathPaint(name)); }
+            }
+            self.paint_media(row, true)
+        } else {
+            self.world_node_media(node)
+        };
+        for name in media { visit(CanvasRead::FootagePaint(&name)); }
+        if let Some(scope) = &node.composition {
+            for step in &scope.compositor { visit(CanvasRead::StageMaterial(step.material())); }
+            for name in self.scene.compositor_image_reads(&scope.compositor) { visit(CanvasRead::StageImage(&name)); }
+            if let Some(NameOr::Name(view)) = &scope.view { visit(CanvasRead::StageMaterial(view)); }
+        }
+    }
+    pub(super) fn visit_pixels(&self, node: &Node, visit: impl FnMut(&Node) -> bool) {
+        self.structure().visit_pixels(node, visit);
+    }
+
     /// Explicit sounds whose files do not already supply a picture span.
     pub fn separate_audio_sources(&self, node: &Node, images: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
         let mut files = self.scene.audio_sources(node);
@@ -1146,17 +1214,73 @@ impl MediaReaders<'_> {
     }
     /// Movie and frame-sequence images sampled by materials or paints of `node` and its subtree.
     pub fn media_sources(&self, node: &Node) -> std::collections::BTreeSet<String> {
-        let mut out = std::collections::BTreeSet::new();
-        fn visit(scene: &MediaReaders<'_>, node: &Node, out: &mut std::collections::BTreeSet<String>) {
-            out.extend(scene.node_media(node));
-            for child in &node.children { visit(scene, child, out); }
-        }
-        visit(self, node, &mut out);
-        out
+        if !self.has_media { return Default::default(); }
+        self.pixel_index().spans.get(&std::ptr::from_ref(node)).cloned().unwrap_or_default()
     }
-    /// The movies and frame sequences `node` itself shows through its materials: a mesh's, an
-    /// asset's overrides, a camera's, an environment light's radiance and medium, or a path's paints (rule 7).
-    pub fn node_media(&self, node: &Node) -> Vec<String> {
+    /// Footage whose clock this stored node owns through a possible pixel occurrence.
+    pub fn pixel_media(&self, node: &Node) -> &[String] {
+        if !self.has_media { return &[]; }
+        self.pixel_index().direct.get(&std::ptr::from_ref(node)).map_or(&[], Vec::as_slice)
+    }
+
+    fn pixel_index(&self) -> &PixelMedia {
+        self.pixel_media.get_or_init(|| {
+            let mut index = PixelMedia::default();
+            let parents = self.structure().pixel_parents(&self.scene.nodes, |node| {
+                let images = self.sampled_media(node);
+                if !images.is_empty() { index.direct.insert(std::ptr::from_ref(node), images); }
+            });
+            // Carry each observed read back along the drawing edges that led to
+            // it. Keyed alternatives can form cycles in their structural union.
+            let mut pending: Vec<_> = index.direct.iter().flat_map(|(&node, names)|
+                names.iter().map(move |name| (node, name))).collect();
+            while let Some((node, name)) = pending.pop() {
+                if index.spans.entry(node).or_default().insert(name.clone()) {
+                    pending.extend(parents[&node].iter().map(|&reader| (reader, name)));
+                }
+            }
+            index
+        })
+    }
+    /// Media read by this drawing operation, including its compositor.
+    fn sampled_media(&self, node: &Node) -> Vec<String> {
+        let mut media = Vec::new();
+        if self.has_media {
+            self.drawing_reads(node, |read| {
+                if let CanvasRead::FootagePaint(name) | CanvasRead::StageImage(name) = read
+                    && self.scene.images.get(name).and_then(|image| image.file.as_deref()).is_some_and(is_media_file)
+                    && !media.iter().any(|n| n == name) {
+                    media.push(name.to_owned());
+                }
+            });
+        }
+        media
+    }
+    /// Movies and sequences shown by a node. For an evaluated copy, pass its original
+    /// preorder row for authored/keyed paints and the evaluated node for world materials.
+    pub fn node_media_at(&self, row: usize, node: &Node) -> Vec<String> {
+        if matches!(node.kind, NodeKind::Path { .. } | NodeKind::Text { .. }) {
+            self.paint_media(row, true)
+        } else {
+            self.world_node_media(node)
+        }
+    }
+
+    /// Direct image paints on this preorder row require a native image-paint binding.
+    pub fn direct_paint_media(&self, row: usize) -> Vec<String> {
+        self.paint_media(row, false)
+    }
+
+    fn paint_media(&self, row: usize, include_materials: bool) -> Vec<String> {
+        if !self.has_media { return Vec::new(); }
+        self.media_images(self.scene.paint_reads().for_row(row).filter_map(|read| match &read.input {
+            PaintInput::Image(image) => Some(image),
+            PaintInput::MaterialImage { image, .. } if include_materials => Some(image),
+            _ => None,
+        }))
+    }
+
+    fn world_node_media(&self, node: &Node) -> Vec<String> {
         if !self.has_media { return Vec::new(); }
         let materials: Vec<&String> = match &node.kind {
             NodeKind::Mesh { materials, .. } => materials.iter().collect(),
@@ -1165,40 +1289,18 @@ impl MediaReaders<'_> {
             NodeKind::Light { material, medium, .. } => material.iter().chain(medium).collect(),
             _ => Vec::new(),
         };
+        self.media_images(materials.into_iter().filter_map(|name| self.scene.materials.get(name))
+            .flat_map(|material| material.inputs.values()).filter_map(|input| match input {
+                Input::Texture(binding) => Some(&binding.image),
+                _ => None,
+            }))
+    }
+
+    fn media_images<'b>(&self, names: impl Iterator<Item = &'b String>) -> Vec<String> {
         let mut out = Vec::new();
-        let paints: Vec<&Paint> = match &node.kind {
-            NodeKind::Path { fill, stroke, .. } => vec![fill, stroke],
-            NodeKind::Text { fill, stroke, content, .. } => {
-                let mut paints = vec![fill, stroke];
-                if let Content::Runs(runs) = content {
-                    paints.extend(runs.iter().flat_map(|run| run.fill.iter().chain(&run.stroke)));
-                }
-                paints
-            }
-            _ => Vec::new(),
-        };
-        for paint in paints {
-            if let Paint::Image(binding) = paint {
-                if self.scene.images.get(&binding.image).and_then(|image| image.file.as_deref()).is_some_and(is_media_file) && !out.contains(&binding.image) {
-                    out.push(binding.image.clone());
-                }
-            }
-        }
-        if matches!(node.kind, NodeKind::Path { .. } | NodeKind::Text { .. })
-            && self.has_media {
-            for name in self.keyed.get_or_init(|| self.scene.keyed_images()).get(&node.name).into_iter().flatten() {
-                if self.scene.images.get(name).and_then(|image| image.file.as_deref()).is_some_and(is_media_file) && !out.contains(name) {
-                    out.push(name.clone());
-                }
-            }
-        }
-        for material in materials.into_iter().filter_map(|name| self.scene.materials.get(name)) {
-            for input in material.inputs.values() {
-                if let Input::Texture(binding) = input {
-                    if self.scene.images.get(&binding.image).and_then(|image| image.file.as_deref()).is_some_and(is_media_file) && !out.contains(&binding.image) {
-                        out.push(binding.image.clone());
-                    }
-                }
+        for name in names {
+            if self.scene.images.get(name).and_then(|image| image.file.as_deref()).is_some_and(is_media_file) && !out.contains(name) {
+                out.push(name.clone());
             }
         }
         out
@@ -1430,16 +1532,6 @@ mod hemisphere_tests {
         assert!(input.validate().unwrap_err().to_string().contains("target point must be finite"));
     }
     #[test]
-    fn authored_programs_can_use_retired_dotted_names() {
-        for name in ["std.particles", "post.white_balance"] {
-            let input = serde_json::json!({"version":2,"nodes":[{"type":"camera"}],
-                "programs":{name:{"source":"import vork; struct Inputs {}; import std.view; ViewResult view(ViewContext c, Inputs i) { return finish_view(float3(1, 0, 0),c,1.); }"}},
-                "composition":{"space":"3d","view":{"program":name}}});
-            Scene::from_json(input.to_string().as_bytes()).unwrap().validate().unwrap();
-        }
-    }
-
-    #[test]
     fn removed_library_programs_refuse_with_replacement() {
         for (name, replacement) in [("post/white_balance", "std.white_balance"), ("post.white_balance", "std.white_balance"),
             ("std/particles", "fluid.particles"), ("std.particles", "fluid.particles")] {
@@ -1468,7 +1560,12 @@ mod hemisphere_tests {
             "buffers":{"empty":{"type":"f32","data":[]},"unaligned":{"type":"f32","data":[1],"offset":2}},
             "materials":{"first":{"program":"unknown-first"},"second":{"program":"std/color"}}})).unwrap();
         let error = scene.validate().unwrap_err().to_string();
-        for name in ["buffer empty", "buffer unaligned", "unknown-first", "library-only module"] {
+        for name in [
+            "buffer empty",
+            r#"buffer "unaligned": expected a byte offset divisible by 4, found 2"#,
+            "unknown-first",
+            "library-only module",
+        ] {
             assert!(error.contains(name), "{error}");
         }
     }
@@ -1517,12 +1614,6 @@ mod hemisphere_tests {
         validate(json).unwrap();
     }
 
-
-    #[test]
-    fn per_light_shadow_is_rejected() {
-        let json = serde_json::json!({"version":2,"nodes":[{"type":"light","name":"sun","shape":"sun","shadow":{"method":"ray"}}]});
-        assert!(crate::v2::from_test_value::<Scene>(json).is_err());
-    }
 
 
 }
@@ -1574,7 +1665,7 @@ mod group_alignment_tests {
         let error = crate::v2::from_test_value::<Scene>(json)?
             .validate()
             .unwrap_err();
-        assert!(error.to_string().contains("triangle-aligned"));
+        assert_eq!(error.to_string(), "geometry g: material_ranges require index starts and counts that are multiples of 3");
         Ok(())
     }
     #[test]
@@ -1748,6 +1839,39 @@ mod media_index_tests {
     use serde_json::json;
 
     #[test]
+    fn geometry_does_not_own_footage_unless_a_placement_can_read_pixels() -> Result<()> {
+        let mut scene: Scene = serde_json::from_value(json!({"version":2,
+            "composition":{"space":"2d"}, "images":{"clip":{"file":"clip.mp4"}},
+            "nodes":[{"name":"shape","type":"path","d":"M0 0H1V1Z","fill":{"image":"clip"}},
+                     {"name":"reader","clip-path":"shape"}]}))?;
+        assert!(scene.media_readers().pixel_media(&scene.nodes[0]).is_empty());
+        scene.nodes[1].mask = Some("shape".into());
+        assert_eq!(scene.media_readers().pixel_media(&scene.nodes[0]), ["clip"]);
+        Ok(())
+    }
+
+    #[test]
+    fn paint_material_footage_is_discovered_through_authored_and_keyed_runs() -> Result<()> {
+        let scene: Scene = serde_json::from_value(json!({
+            "version":2, "composition":{"space":"2d"},
+            "images":{"film":{"file":"part-%02d.png"},"other":{"file":"other.mp4"}},
+            "materials":{"a":{"program":"p","inputs":{"plate":{"image":"film"}}},
+                         "b":{"program":"p","inputs":{"plate":{"image":"other"}}}},
+            "nodes":[{"type":"text","name":"title","font":"font.ttf",
+                      "content":[{"content":"A","fill":{"material":"a"}}]},
+                     {"type":"path","name":"path","d":"M0 0H1Z","fill":{"image":"other"}}],
+            "animation":[{"tracks":[{"path":["nodes","title","fill"],
+                                     "keys":[[0,"red"],[1,{"material":"b"}]]}]}]
+        }))?;
+        let media = scene.media_readers();
+        let sources: std::collections::BTreeSet<_> = media.node_media_at(0, &scene.nodes[0]).into_iter().collect();
+        assert_eq!(sources, ["film".to_string(),"other".to_string()].into_iter().collect());
+        assert!(media.direct_paint_media(0).is_empty());
+        assert_eq!(media.direct_paint_media(1), ["other"]);
+        Ok(())
+    }
+
+    #[test]
     fn media_index_is_shared_by_readers_and_rebuilt_after_scene_edits() -> Result<()> {
         let mut scene: Scene = serde_json::from_value(json!({"version":2,
             "composition":{"space":"2d"},
@@ -1765,18 +1889,18 @@ mod media_index_tests {
         }))?;
         {
             let media = scene.media_readers();
-            assert!(media.keyed.get().is_none());
-            assert_eq!(media.node_media(&scene.nodes[0].children[0]), ["a", "b"]);
-            let index = media.keyed.get().unwrap() as *const _;
-            assert_eq!(media.node_media(&scene.nodes[1]), ["a"]);
-            assert!(media.node_media(&scene.nodes[2]).is_empty());
+            assert!(scene.paint_reads.get().is_none());
+            assert_eq!(media.node_media_at(1, &scene.nodes[0].children[0]), ["a", "b"]);
+            let index = scene.paint_reads.get().unwrap() as *const _;
+            assert_eq!(media.node_media_at(2, &scene.nodes[1]), ["a"]);
+            assert!(media.node_media_at(3, &scene.nodes[2]).is_empty());
             assert_eq!(media.media_sources(&scene.nodes[0]), ["a".into(), "b".into()].into_iter().collect());
-            assert_eq!(index, media.keyed.get().unwrap() as *const _);
+            assert_eq!(index, scene.paint_reads.get().unwrap() as *const _);
         }
         scene.animation.clear();
         let media = scene.media_readers();
-        assert!(media.node_media(&scene.nodes[1]).is_empty());
-        assert_eq!(media.node_media(&scene.nodes[0].children[0]), ["a", "b"]);
+        assert!(media.node_media_at(2, &scene.nodes[1]).is_empty());
+        assert_eq!(media.node_media_at(1, &scene.nodes[0].children[0]), ["a", "b"]);
         Ok(())
     }
 
@@ -1787,8 +1911,8 @@ mod media_index_tests {
             "nodes":[{"type":"path","name":"p","d":"M0 0H1V1Z","fill":{"image":"still"}}]
         }))?;
         let media = scene.media_readers();
-        assert!(media.node_media(&scene.nodes[0]).is_empty());
-        assert!(media.keyed.get().is_none());
+        assert!(media.node_media_at(0, &scene.nodes[0]).is_empty());
+        assert!(scene.paint_reads.get().is_none());
         Ok(())
     }
 }

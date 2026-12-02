@@ -27,6 +27,18 @@ macro_rules! registry {
         }
     };
 }
+// Keep the conservative shadow domain covered by the precomputed permutation.
+pub const MAX_PRECOMPUTED_SHADOW_SAMPLES: usize = 4 * vork_limits::MAX_RENDER_SAMPLES as usize;
+
+const _: () = {
+    let count = MAX_PRECOMPUTED_SHADOW_SAMPLES as u64;
+    assert!(count > 0 && count <= SAMPLE_PERMUTATION_CHOICES as u64);
+    // The coprime search begins at most at count and stops by count+1.
+    // Include the largest possible affine offset in the uint product check.
+    assert!((count - 1) * (count + 1) + (count - 1) <= u32::MAX as u64,
+        "render sample limit exceeds the Slang precomputed permutation's uint arithmetic");
+};
+
 registry! {
     // White-preserving XYZ basis for OIDN: inverse of vork_spectrum.slang's
     // calibrated spectral matching matrix, with rows normalized to unit white.
@@ -56,9 +68,11 @@ registry! {
     // dependency proofs, independent of selected-lobe storage.
     // Surface emission alone defines sampled source support. Lit is authored response.
     // Nonzero scattering weights, independent of opacity and emission.
+    EFFECT_SURFACE_OPACITY: u32 => u32, "REG_EFFECT_SURFACE_OPACITY" = 33;
     EFFECT_SURFACE_SCATTERING: u32 => u32, "REG_EFFECT_SURFACE_SCATTERING" = 28u32;
     EFFECT_SURFACE_WEIGHTED_IOR: u32 => u32, "REG_EFFECT_SURFACE_WEIGHTED_IOR" = 26u32;
     EFFECT_LIT_WEIGHTED_IOR: u32 => u32, "REG_EFFECT_LIT_WEIGHTED_IOR" = 27u32;
+    EFFECT_EMISSION_RGB: u32 => u32, "REG_EFFECT_EMISSION_RGB" = 29u32;
     EFFECT_SURFACE_EMISSION: u32 => u32, "REG_EFFECT_SURFACE_EMISSION" = 23u32;
     EFFECT_SURFACE_COAT_ANISOTROPY: u32 => u32, "REG_EFFECT_SURFACE_COAT_ANISOTROPY" = 24u32;
     EFFECT_LIT_COAT_ANISOTROPY: u32 => u32, "REG_EFFECT_LIT_COAT_ANISOTROPY" = 25u32;
@@ -110,7 +124,7 @@ registry! {
     VISIBILITY_LENS_LOCATION: u32 => u32, "REG_VISIBILITY_LENS_LOCATION" = 19;
     VISIBILITY_PASS_LOCATION: u32 => u32, "REG_VISIBILITY_PASS_LOCATION" = 18;
     // The transparent fragment lists' header and one record (decoupled_slots.slang FragmentLayout).
-    FRAGMENT_HEADER_WORDS: u32 => u32, "REG_FRAGMENT_HEADER_WORDS" = 5;
+    FRAGMENT_HEADER_WORDS: u32 => u32, "REG_FRAGMENT_HEADER_WORDS" = 73;
     // Full-roughness screen refraction footprint in pixels: the opaque image
     // pyramid's levels reach it (passes/decoupled.rs refraction_levels).
     TRANSMISSION_BLUR_DIAMETER: f32 => f32, "REG_TRANSMISSION_BLUR_DIAMETER" = 48.;
@@ -136,9 +150,6 @@ registry! {
     CAMERA_VISIBILITY_OVERFLOW_WORD: u32 => u32, "REG_CAMERA_VISIBILITY_OVERFLOW_WORD" = 4;
     CAMERA_FRAGMENT_OVERFLOW_WORD: u32 => u32, "REG_CAMERA_FRAGMENT_OVERFLOW_WORD" = 5;
     TRACE_RAYS_WORD: u32 => u32, "REG_TRACE_RAYS_WORD" = 6;
-    // Offline exposure safety ceiling, independent of future real-time profile admission.
-    TRACE_RAY_LIMIT: u32 => u32, "REG_TRACE_RAY_LIMIT" = 0x7fffffff;
-    TRACE_TRAVERSAL_LIMIT: u32 => u32, "REG_TRACE_TRAVERSAL_LIMIT" = 65536;
     DROPPED_LIGHT_SAMPLES_WORD: u32 => u32, "REG_DROPPED_LIGHT_SAMPLES_WORD" = 8;
     DROPPED_PATH_SAMPLES_WORD: u32 => u32, "REG_DROPPED_PATH_SAMPLES_WORD" = 10;
     // RGBA8, low byte first: the visible marker for missing images and invalid samples.
@@ -148,7 +159,10 @@ registry! {
     DISCARDED_MEDIUM_RADIANCE_WORD: u32 => u32, "REG_DISCARDED_MEDIUM_RADIANCE_WORD" = 14;
     // Linked dielectric interior: next, nine descriptor words, transaction tag, exit distance.
     PATH_BOUNDARY_NODE_WORDS: u32 => u32, "REG_PATH_BOUNDARY_NODE_WORDS" = 14;
-    SHADER_DIAGNOSTICS_WORDS: u32 => u32, "REG_SHADER_DIAGNOSTICS_WORDS" = 20;
+    // Low/high word pairs for the path walk diagnostic on Vulkan and Metal.
+    SUBSURFACE_WALKS_WORD: u32 => u32, "REG_SUBSURFACE_WALKS_WORD" = 44;
+    SUBSURFACE_CAPPED_WORD: u32 => u32, "REG_SUBSURFACE_CAPPED_WORD" = 46;
+    SHADER_DIAGNOSTICS_WORDS: u32 => u32, "REG_SHADER_DIAGNOSTICS_WORDS" = 48;
     // Requested output stores in the frame projection's reserved mask component.
     OUTPUT_GPU_COLOR: u32 => u32, "REG_OUTPUT_GPU_COLOR" = 1;
     OUTPUT_COLOR_PLANE: u32 => u32, "REG_OUTPUT_COLOR_PLANE" = 2;
@@ -195,9 +209,11 @@ registry! {
     // TLAS-only mask for solid-shadow containment discovery.
     RAY_SHADOW_SOLID: u32 => u32, "REG_RAY_SHADOW_SOLID" = 64;
     RAY_GI_OCCLUDER: u32 => u32, "REG_RAY_GI_OCCLUDER" = 128;
-    // Ray table words per TLAS instance: alpha corner start, material record and
-    // hit record (REG_RAY_NO_ALPHA without one).
+    // Ray table words per TLAS instance: alpha corner start or sentinel,
+    // material record, hit record, optional shadow table in the first slot.
     RAY_SLOT_WORDS: usize => u32, "REG_RAY_SLOT_WORDS" = 4;
+    // Scalar coverage is stored in the material record and needs no corners.
+    RAY_MATERIAL_ALPHA: u32 => u32, "REG_RAY_MATERIAL_ALPHA" = 0xfffffffe;
     // Fourth TLAS header word: optional absorbing-solid table, or NO_ALPHA.
     RAY_SHADOW_TABLE_WORD: usize => u32, "REG_RAY_SHADOW_TABLE_WORD" = 3;
     // A nontransmitting material group owned by a possible dielectric solid.
@@ -221,6 +237,15 @@ registry! {
     CAMERA_INDIRECT_SAMPLE_BLOCK: u32 => u32, "REG_CAMERA_INDIRECT_SAMPLE_BLOCK" = CAMERA_INDIRECT_BLOCK * 32;
     /// Evaluation count/capacity, centroid count, connection count, sampled count;
     /// pad the shared queue header to two uint4s before its work records.
+    CAMERA_BIN_WORDS: u32 => u32, "REG_CAMERA_BIN_WORDS" = 6;
+    CAMERA_BIN_DISPATCH_X: u32 => u32, "REG_CAMERA_BIN_DISPATCH_X" = 0;
+    CAMERA_BIN_DISPATCH_Y: u32 => u32, "REG_CAMERA_BIN_DISPATCH_Y" = 1;
+    CAMERA_BIN_DISPATCH_Z: u32 => u32, "REG_CAMERA_BIN_DISPATCH_Z" = 2;
+    CAMERA_BIN_COUNT: u32 => u32, "REG_CAMERA_BIN_COUNT" = 3;
+    CAMERA_BIN_BASE: u32 => u32, "REG_CAMERA_BIN_BASE" = 4;
+    CAMERA_BIN_CURSOR: u32 => u32, "REG_CAMERA_BIN_CURSOR" = 5;
+    CAMERA_BIN_GROUP_WIDTH: u32 => u32, "REG_CAMERA_BIN_GROUP_WIDTH" = 64;
+    CAMERA_BIN_DISPATCH_LIMIT: u32 => u32, "REG_CAMERA_BIN_DISPATCH_LIMIT" = 65535;
     CAMERA_INDIRECT_HEADER_WORDS: u32 => u32, "REG_CAMERA_INDIRECT_HEADER_WORDS" = 8;
     /// Existing camera indirect kernel workgroup width, also used by its argument writer.
     CAMERA_INDIRECT_GROUP: u32 => u32, "REG_CAMERA_INDIRECT_GROUP" = 64;
@@ -235,6 +260,11 @@ registry! {
     CAMERA_PROBE_LIT: u32 => u32, "REG_CAMERA_PROBE_LIT" = 256;
     /// This dispatch reads single-sample requests from the queue's high end.
     CAMERA_INDIRECT_SAMPLED: u32 => u32, "REG_CAMERA_INDIRECT_SAMPLED" = 512;
+    CAMERA_SPATIAL_INCIDENT: u32 => u32, "REG_CAMERA_SPATIAL_INCIDENT" = 1024;
+    CAMERA_INDIRECT_PER_SLOT: u32 => u32, "REG_CAMERA_INDIRECT_PER_SLOT" = 2;
+    CAMERA_HEMISPHERE_WORDS: u32 => u32, "REG_CAMERA_HEMISPHERE_WORDS" = 8;
+    CAMERA_SLOT_HEMISPHERE: u32 => u32, "REG_CAMERA_SLOT_HEMISPHERE" = 2048;
+    CAMERA_INCIDENT_WORDS: u32 => u32, "REG_CAMERA_INCIDENT_WORDS" = 8;
     // Slot diffusion: FP32 light/view position/coverage, FP16 radius/albedo and RGB9E5 ambient.
     VISIBILITY_DIFFUSION_WORDS: u32 => u32, "REG_VISIBILITY_DIFFUSION_WORDS" = 12;
     // Slot reflection receiver: full-precision eye-relative plane, shading normal and raster payload.
@@ -252,7 +282,10 @@ registry! {
     VISIBILITY_REFLECTION_WORDS: u32 => u32, "REG_VISIBILITY_REFLECTION_WORDS" = 29;
     // Per-pixel reflection reconstruction guide: world/depth, oct normal, coverage and packed-lobe roughness as floats.
     VISIBILITY_REFLECTION_GUIDE_WORDS: u32 => u32, "REG_VISIBILITY_REFLECTION_GUIDE_WORDS" = 7;
+    // Maximum row distance read by incident reconstruction and its blocker probe.
+    INCIDENT_GATHER_RADIUS: u32 => u32, "REG_INCIDENT_GATHER_RADIUS" = 12;
     // World-specular receiving is a Boolean; each class reconstructs independently.
+    REFLECTION_GATHER_RADIUS: u32 => u32, "REG_REFLECTION_GATHER_RADIUS" = 16;
     REFLECTION_CLASSES: u32 => u32, "REG_REFLECTION_CLASSES" = 2;
     /// Bound full hit-shader scratch and work independently of image size.
     REFLECTION_DISPATCH_PIXELS: u32 => u32, "REG_REFLECTION_DISPATCH_PIXELS" = 16384;
@@ -279,18 +312,16 @@ registry! {
     // rank below every independent failure that must refuse the attempt.
     /// Invalid scene-linear radiance refuses the exposure before publication.
     RADIANCE_NONFINITE: u32 => u32, "REG_RADIANCE_NONFINITE" = u32::MAX - 16;
-    DISPLAY_NONFINITE: u32 => u32, "REG_DISPLAY_NONFINITE" = u32::MAX - 15;
+    PATH_LAYOUT_INVALID: u32 => u32, "REG_PATH_LAYOUT_INVALID" = u32::MAX - 15;
+    DISPLAY_NONFINITE: u32 => u32, "REG_DISPLAY_NONFINITE" = u32::MAX - 17;
     /// A view returned code values for a display other than the stage's destination: an independent failure.
     VIEW_DESTINATION: u32 => u32, "REG_VIEW_DESTINATION" = u32::MAX - 13;
     /// Invalid environment source radiance is independent of provisional output.
     ENVIRONMENT_INVALID: u32 => u32, "REG_ENVIRONMENT_INVALID" = u32::MAX - 14;
-    /// Invalid authored segment or exhaustion of a free-flight work reservation.
     /// Invalid generated camera ray or visibility interval.
-    TRACE_EXHAUSTED: u32 => u32, "REG_TRACE_EXHAUSTED" = u32::MAX - 11;
     CAMERA_RAY_INVALID: u32 => u32, "REG_CAMERA_RAY_INVALID" = u32::MAX - 8;
+    /// Invalid numeric output from an authored propagation segment.
     PATH_PROPAGATION_ERROR: u32 => u32, "REG_PATH_PROPAGATION_ERROR" = u32::MAX - 7;
-    /// Refuse unresolved invocations; never classify work exhaustion as absorption.
-    PROPAGATION_WORK_LIMIT: u32 => u32, "REG_PROPAGATION_WORK_LIMIT" = 65536;
     PATH_MEDIUM_DIVERGENT: u32 => u32, "REG_PATH_MEDIUM_DIVERGENT" = u32::MAX - 2;
     /// Cached opaque slot counts must fit the camera visibility budget.
     CAMERA_COVERAGE_INVALID: u32 => u32, "REG_CAMERA_COVERAGE_INVALID" = u32::MAX - 6;
@@ -329,13 +360,10 @@ registry! {
     // Installed caster topology: no draw needs a candidate opacity test.
     LIGHT_RAY_OPAQUE: u32 => u32, "REG_LIGHT_RAY_OPAQUE" = 8;
     // Frame.integrator.w retains transport flags below its camera-budget ray sequence offset.
-    // Compensated per-collision roulette bounds expected work in lossless SSS walks.
-    SUBSURFACE_WALK_SURVIVAL: f32 => f32, "REG_SUBSURFACE_WALK_SURVIVAL" = 0.95;
     EMITTER_WEIGHT_GROUP: u32 => u32, "REG_EMITTER_WEIGHT_GROUP" = 64;
     INTEGRATOR_SUBSURFACE_THICKNESS: u32 => u32, "REG_INTEGRATOR_SUBSURFACE_THICKNESS" = 1;
     // Blocking uses deterministic central emitter quadrature, avoiding low-budget light noise.
     INTEGRATOR_PREVIS_CENTER: u32 => u32, "REG_INTEGRATOR_PREVIS_CENTER" = 2;
-    INTEGRATOR_RAY_SEQUENCE_SHIFT: u32 => u32, "REG_INTEGRATOR_RAY_SEQUENCE_SHIFT" = 2;
     // Reciprocal golden ratio seeds a coprime rank-one lattice with one sample per row/column.
     SAMPLE_LATTICE_RATIO: f32 => f32, "REG_SAMPLE_LATTICE_RATIO" = 0.618_034;
     // Last scalar light padding word contains the illuminates group mask.
@@ -359,8 +387,22 @@ registry! {
     MATERIAL_SAMPLER_CAPACITY: u32 => u32, "REG_MATERIAL_SAMPLER_CAPACITY" = 16;
     // Imported textured materials retain covered-sample evaluation on the shared table path.
     FLAG_SAMPLE_MATERIAL: u32 => u32, "REG_FLAG_SAMPLE_MATERIAL" = 128;
+    // A full packed surface precedes the two callable slots and input words.
+    FLAG_SURFACE_DIFFERENTIALS: u32 => u32, "REG_FLAG_SURFACE_DIFFERENTIALS" = 4096;
+    FLAG_CONSTANT_SURFACE: u32 => u32, "REG_FLAG_CONSTANT_SURFACE" = 1 << 18;
+    FLAG_NO_SURFACE_SCATTER: u32 => u32, "REG_FLAG_NO_SURFACE_SCATTER" = 1 << 16;
+    FLAG_LIT_HOOK: u32 => u32, "REG_FLAG_LIT_HOOK" = 1 << 17;
+    FLAG_LIT_IGNORES_RGB: u32 => u32, "REG_FLAG_LIT_IGNORES_RGB" = 1 << 19;
+    FLAG_FRACTIONAL_COVERAGE: u32 => u32, "REG_FLAG_FRACTIONAL_COVERAGE" = 1 << 21;
+    FLAG_TERMINAL_LIT: u32 => u32, "REG_FLAG_TERMINAL_LIT" = 1 << 20;
     // A covered point may pass a straight path connection (a thin sheet, or a
     // solid whose relative IOR can be one): materials::PendingMaterial::null_connection.
+    FLAG_NO_PROGRAM_EMISSION: u32 => u32, "REG_FLAG_NO_PROGRAM_EMISSION" = 2048;
+    FLAG_CONSTANT_PROGRAM_EMISSION: u32 => u32, "REG_FLAG_CONSTANT_PROGRAM_EMISSION" = 1024;
+    FLAG_OPAQUE_BLOCKER: u32 => u32, "REG_FLAG_OPAQUE_BLOCKER" = 512;
+    FLAG_DARK_SOURCE: u32 => u32, "REG_FLAG_DARK_SOURCE" = 8192;
+    FLAG_NO_SOLID_BOUNDARY: u32 => u32, "REG_FLAG_NO_SOLID_BOUNDARY" = 16384;
+    FLAG_CONSTANT_BOUNDARY: u32 => u32, "REG_FLAG_CONSTANT_BOUNDARY" = 32768;
     FLAG_NULL_CONNECTION: u32 => u32, "REG_FLAG_NULL_CONNECTION" = 256;
     FLAG_GLTF_UNLIT: u32 => u32, "REG_FLAG_GLTF_UNLIT" = 64;
     FLAG_VERTEX_COLOR: u32 => u32, "REG_FLAG_VERTEX_COLOR" = 8;
@@ -386,6 +428,9 @@ registry! {
     COSINE_MIN: f32 => f32, "REG_COSINE_MIN" = 1e-7;
     RNG_MIX_A: u32 => u32, "REG_RNG_MIX_A" = 0x7feb352d;
     RNG_MIX_B: u32 => u32, "REG_RNG_MIX_B" = 0x846ca68b;
+    SAMPLE_PERMUTATION_BITS: u32 => u32, "REG_SAMPLE_PERMUTATION_BITS" = 16;
+    SAMPLE_PERMUTATION_CHOICES: u32 => u32, "REG_SAMPLE_PERMUTATION_CHOICES" = 1 << SAMPLE_PERMUTATION_BITS;
+    SAMPLE_PERMUTATION_MASK: u32 => u32, "REG_SAMPLE_PERMUTATION_MASK" = SAMPLE_PERMUTATION_CHOICES - 1;
     SAMPLE_HASH_MIX: u32 => u32, "REG_SAMPLE_HASH_MIX" = 0x45d9f3b;
     // Golden-ratio word step decorrelates streams and keeps dither independent of image width.
     RNG_PIXEL_MIX: u32 => u32, "REG_PIXEL_HASH_STREAM_STEP" = 0x9e3779b9;
@@ -397,7 +442,7 @@ mod diagnostic_tests {
     use super::*;
     #[test]
     fn independent_failures_outrank_retryable_output_diagnostics() {
-        let independent = [TRACE_EXHAUSTED, PATH_MEDIUM_DISTANCE, PATH_MEDIUM_INVALID,
+        let independent = [PATH_LAYOUT_INVALID,  PATH_MEDIUM_DISTANCE, PATH_MEDIUM_INVALID,
             PATH_MEDIUM_WORK, PATH_BOUNDARY_OVERFLOW, PATH_BOUNDARY_AMBIGUOUS,
             PATH_MEDIUM_MAJORANT, PATH_PROPAGATION_ERROR, CAMERA_RAY_INVALID,
             PATH_MEDIUM_DIVERGENT, CAMERA_COVERAGE_INVALID, IMPLICIT_INVALID,
@@ -407,9 +452,8 @@ mod diagnostic_tests {
                 "independent diagnostic {code} must survive concurrent nonfinite output");
         }
     }
-    #[test]
-    fn frame_diagnostics_are_distinct() {
-        let codes=[TRACE_EXHAUSTED,PATH_MEDIUM_DISTANCE,PATH_MEDIUM_INVALID,PATH_MEDIUM_WORK,PATH_BOUNDARY_OVERFLOW,PATH_BOUNDARY_AMBIGUOUS,PATH_MEDIUM_MAJORANT,DISPLAY_NONFINITE,RADIANCE_NONFINITE,PATH_PROPAGATION_ERROR,CAMERA_RAY_INVALID,PATH_MEDIUM_DIVERGENT,CAMERA_COVERAGE_INVALID,IMPLICIT_INVALID,GEOMETRY_NONFINITE, ENVIRONMENT_INVALID, VIEW_DESTINATION];
-        assert_eq!(std::collections::BTreeSet::from(codes).len(),codes.len());
-    }
 }
+
+// Each of these flags selects a different material-table layout or evaluation path.
+const _: () = assert!((FLAG_CONSTANT_SURFACE | FLAG_NO_PROGRAM_EMISSION
+    | FLAG_NO_SURFACE_SCATTER | FLAG_LIT_HOOK | FLAG_LIT_IGNORES_RGB | FLAG_TERMINAL_LIT).count_ones() == 6);

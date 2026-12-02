@@ -6,11 +6,13 @@ import stream;
 import material;
 import surface;
 import decoupled_slots;
+import decoupled_fragment_region;
 import transparent_opacity;
 import implicit_scene;
 import camera_ray;
 import implicit_camera;
 import hit;
+import emitter;
 import variant;
 #ifdef VORK_SOFTWARE_RASTER
 import software_surface;
@@ -22,6 +24,9 @@ import software_surface;
 #else
 [[vk::binding(0,2)]] public RWStructuredBuffer<uint> fragments;
 #endif
+public FragmentRegion fragment_layout() {
+    return decode_fragment_region(fragments);
+}
 public uint field_descriptor(uint object) {
     return fragment_draw_table[(fragment_object_draws[object]&0x7fffffffu)*REG_RAY_SLOT_WORDS+1u];
 }
@@ -46,12 +51,27 @@ public float field_depth(uint object,FieldHit hit) {
 }
 public struct VisibilityOutput {public uint2 key:SV_Target0;public float depth:SV_Depth;};
 
+public float camera_emitter_depth(uint sample,uint2 pixel) {
+    if(frame.shadow_links.w==0u) return 1.;
+    let size=uint2(fragments[3],fragments[4]);
+    let offset=asfloat(fragment_camera_samples[sample*2u+3u].zw);
+    float3 origin,direction;
+    camera_ray(sample_position(pixel,offset),size,camera_sample_lens(fragment_camera_samples,sample),origin,direction);
+    uint source;
+    let hit=camera_local_emitter(origin,direction,
+        camera_near_distance(origin,direction),camera_far_distance(origin,direction),source);
+    if(source==~0u) return 1.;
+    let clip=camera_world_clip(origin+hit.distance*direction,frame);
+    return clip.z/clip.w;
+}
+
 public void opaque_depth(uint sample,float4 position) {
+    if(frame.shadow_links.w!=0u && position.z>camera_emitter_depth(sample,uint2(position.xy))) discard;
     if(fragments[2]==0u) return;
 #ifndef VORK_SOFTWARE_RASTER
     if(frame.field_geometry.z==0u) return;
 #endif
-    let list=FragmentLayout(fragments[2],fragments[3],fragments[4]);
+    let list=fragment_layout();
     InterlockedMax(fragments[list.depth(sample,uint2(position.xy),max(frame.sampling.w,1u))],~asuint(position.z));
 }
 public VisibilityOutput masked_visibility<P:IProgram>(Varying v, bool front, uint primitive) {

@@ -104,6 +104,8 @@
                 dropped_path_samples: 0,
                 invalid_pixels: Default::default(),
                 terminated_medium_paths: 0,
+                capped_subsurface_walks: 0,
+                subsurface_walks: 0,
                 discarded_medium_radiance: 0.,
                 gpu_elapsed_ms: 0.,
                 timing_source: "unmeasured",

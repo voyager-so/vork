@@ -5,7 +5,7 @@ use core::{
     ops::{Deref, Range},
 };
 
-use wgt::{math::align_to, BufferUsages, BufferUses, Features};
+use wgt::{BufferUsages, BufferUses, Features};
 
 use crate::{
     command::encoder::EncodingState,
@@ -335,6 +335,37 @@ impl Global {
     }
 }
 
+/// A batch shares one scratch allocation. Restart at zero when the next build
+/// would cross the buffer limit, and order reuse with a scratch barrier.
+#[derive(Default)]
+struct ScratchLayout {
+    cursor: u64,
+    peak: u64,
+}
+
+impl ScratchLayout {
+    fn reserve(&mut self, size: u64, alignment: u64, limit: u64) -> Result<u64, BuildAccelerationStructureError> {
+        if size > limit {
+            return Err(BuildAccelerationStructureError::BufferLimit(size, "scratch", limit));
+        }
+        let offset = self.cursor.checked_next_multiple_of(alignment)
+            .filter(|&offset| offset <= limit - size).unwrap_or(0);
+        self.cursor = offset + size;
+        self.peak = self.peak.max(self.cursor);
+        Ok(offset)
+    }
+}
+
+#[test]
+fn scratch_batches_align_starts_and_reuse_the_buffer_at_the_limit() {
+    let mut layout = ScratchLayout::default();
+    assert_eq!(layout.reserve(3, 4, 11).unwrap(), 0);
+    assert_eq!(layout.reserve(7, 4, 11).unwrap(), 4);
+    assert_eq!(layout.reserve(1, 4, 11).unwrap(), 0);
+    assert_eq!(layout.peak, 11);
+    assert!(layout.reserve(12, 4, 11).is_err());
+}
+
 pub(crate) fn build_acceleration_structures(
     state: &mut EncodingState,
     blas: Vec<OwnedBlasBuildEntry<ArcReferences>>,
@@ -346,7 +377,7 @@ pub(crate) fn build_acceleration_structures(
 
     let mut build_command = AsBuild::with_capacity(blas.len(), tlas.len());
     let mut input_barriers = Vec::<hal::BufferBarrier<dyn hal::DynBuffer>>::new();
-    let mut scratch_buffer_blas_size = 0;
+    let mut scratch_buffer_blas_size = ScratchLayout::default();
     let mut blas_storage = Vec::with_capacity(blas.len());
     iter_blas(
         blas.iter(),
@@ -357,7 +388,7 @@ pub(crate) fn build_acceleration_structures(
         state,
     )?;
 
-    let mut scratch_buffer_tlas_size = 0;
+    let mut scratch_buffer_tlas_size = ScratchLayout::default();
     let mut tlas_storage = Vec::<TlasStore>::with_capacity(tlas.len());
     let mut instance_buffer_staging_source = Vec::<u8>::new();
 
@@ -367,11 +398,11 @@ pub(crate) fn build_acceleration_structures(
         tlas.try_raw(state.snatch_guard)?;
         state.tracker.tlas_s.insert_single(tlas.clone());
 
-        let scratch_buffer_offset = scratch_buffer_tlas_size;
-        scratch_buffer_tlas_size += align_to(
-            max(tlas.size_info.build_scratch_size, tlas.size_info.update_scratch_size),
-            u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
-        );
+        let scratch_buffer_offset = scratch_buffer_tlas_size.reserve(
+                    max(tlas.size_info.build_scratch_size, tlas.size_info.update_scratch_size),
+                    u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
+                    state.device.limits.max_buffer_size,
+                )?;
 
         if let Some(native) = &package.native_instances {
             let buffer = &native.buffer;
@@ -491,12 +522,14 @@ pub(crate) fn build_acceleration_structures(
     }
 
     let Some(scratch_size) =
-        wgt::BufferSize::new(max(scratch_buffer_blas_size, scratch_buffer_tlas_size))
+        wgt::BufferSize::new(max(scratch_buffer_blas_size.peak, scratch_buffer_tlas_size.peak))
     else {
         // if the size is zero there is nothing to build
         return Ok(());
     };
 
+    crate::ray_tracing::trace_build_size(format_args!("AS build scratch={} bytes ({} BLAS, {} TLAS, max_buffer_size={})",
+        scratch_size.get(), blas.len(), tlas.len(), state.device.limits.max_buffer_size));
     let scratch_buffer = ScratchBuffer::new(state.device, scratch_size)?;
 
     let scratch_buffer_barrier = hal::BufferBarrier::<dyn hal::DynBuffer> {
@@ -565,7 +598,7 @@ pub(crate) fn build_acceleration_structures(
         tlas_present,
         input_barriers,
         &descriptors,
-        scratch_buffer_barrier,
+        &scratch_buffer_barrier,
         blas_s_compactable,
     );
 
@@ -635,7 +668,7 @@ pub(crate) fn build_acceleration_structures(
         unsafe {
             raw_encoder.transition_buffers(&instance_buffer_barriers);
 
-            raw_encoder.build_acceleration_structures(&tlas_descriptors);
+            build_batches(*raw_encoder, &tlas_descriptors, &scratch_buffer_barrier);
 
             raw_encoder.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
                 usage: hal::StateTransition {
@@ -797,7 +830,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
     blas_iter: impl Iterator<Item = &'buffers OwnedBlasBuildEntry<ArcReferences>>,
     build_command: &mut AsBuild,
     input_barriers: &mut Vec<hal::BufferBarrier<'buffers, dyn hal::DynBuffer>>,
-    scratch_buffer_blas_size: &mut u64,
+    scratch_buffer_blas_size: &mut ScratchLayout,
     blas_storage: &mut Vec<BlasStore<'buffers>>,
     state: &mut EncodingState<'snatch_guard, '_>,
 ) -> Result<(), BuildAccelerationStructureError> {
@@ -841,10 +874,11 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         count: g.size.count, stride: g.stride, flags: g.size.flags,
                     });
                 }
-                let scratch_buffer_offset = *scratch_buffer_blas_size;
-                *scratch_buffer_blas_size += align_to(
-                    max(blas.size_info.build_scratch_size,blas.size_info.update_scratch_size),
-                    u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment));
+                let scratch_buffer_offset = scratch_buffer_blas_size.reserve(
+                    max(blas.size_info.build_scratch_size, blas.size_info.update_scratch_size),
+                    u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
+                    state.device.limits.max_buffer_size,
+                )?;
                 blas_storage.push(BlasStore {blas: blas.clone(),
                     entries: hal::AccelerationStructureEntries::AABBs(entries),
                     update: false, scratch_buffer_offset});
@@ -919,6 +953,11 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         ));
                     }
 
+                    if mesh.vertex_stride > u64::from(u32::MAX) {
+                        return Err(BuildAccelerationStructureError::TriangleParameterTooLarge(
+                            "vertex stride", mesh.vertex_stride,
+                        ));
+                    }
                     if mesh.vertex_stride
                         % size_desc
                             .vertex_format
@@ -982,24 +1021,21 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         }) {
                             input_barriers.push(barrier);
                         }
-                        if vertex_buffer.size
-                            < (mesh.size.vertex_count + mesh.first_vertex) as u64
-                                * mesh.vertex_stride
-                        {
+                        let first = u64::from(mesh.first_vertex);
+                        let end = (first + u64::from(mesh.size.vertex_count))
+                            .checked_mul(mesh.vertex_stride)
+                            .ok_or(BuildAccelerationStructureError::VertexRangeOverflow)?;
+                        if end > vertex_buffer.size {
                             return Err(BuildAccelerationStructureError::InsufficientBufferSize(
                                 vertex_buffer.error_ident(),
                                 vertex_buffer.size,
-                                (mesh.size.vertex_count + mesh.first_vertex) as u64
-                                    * mesh.vertex_stride,
+                                end,
                             ));
                         }
-                        let vertex_buffer_offset = mesh.first_vertex as u64 * mesh.vertex_stride;
                         state.buffer_memory_init_actions.extend(
                             vertex_buffer.initialization_status.read().create_action(
                                 vertex_buffer,
-                                vertex_buffer_offset
-                                    ..(vertex_buffer_offset
-                                        + mesh.size.vertex_count as u64 * mesh.vertex_stride),
+                                first * mesh.vertex_stride..end,
                                 MemoryInitKind::NeedsInitializedMemory,
                             ),
                         );
@@ -1054,7 +1090,10 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                                 MemoryInitKind::NeedsInitializedMemory,
                             ),
                         );
-                        Some(index_raw)
+                        let offset = u32::try_from(offset).map_err(|_| {
+                            BuildAccelerationStructureError::TriangleParameterTooLarge("index offset", offset)
+                        })?;
+                        Some((index_raw, offset))
                     } else {
                         None
                     };
@@ -1100,6 +1139,9 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                                 ),
                             );
                         }
+                        let native_offset = u32::try_from(offset).map_err(|_| {
+                            BuildAccelerationStructureError::TriangleParameterTooLarge("transform offset", offset)
+                        })?;
                         if transform_buffer.size < 48 + offset {
                             return Err(BuildAccelerationStructureError::InsufficientBufferSize(
                                 transform_buffer.error_ident(),
@@ -1114,7 +1156,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                                 MemoryInitKind::NeedsInitializedMemory,
                             ),
                         );
-                        Some(transform_raw)
+                        Some((transform_raw, native_offset))
                     } else {
                         if blas
                             .flags
@@ -1133,19 +1175,18 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         first_vertex: mesh.first_vertex,
                         vertex_count: mesh.size.vertex_count,
                         vertex_stride: mesh.vertex_stride,
-                        indices: index_buffer.map(|index_buffer| {
-                            let index_stride = mesh.size.index_format.unwrap().byte_size() as u32;
+                        indices: index_buffer.map(|(index_buffer, offset)| {
                             hal::AccelerationStructureTriangleIndices::<dyn hal::DynBuffer> {
                                 format: mesh.size.index_format.unwrap(),
                                 buffer: Some(index_buffer),
-                                offset: mesh.first_index.unwrap() * index_stride,
+                                offset,
                                 count: mesh.size.index_count.unwrap(),
                             }
                         }),
-                        transform: transform_buffer.map(|transform_buffer| {
+                        transform: transform_buffer.map(|(transform_buffer, offset)| {
                             hal::AccelerationStructureTriangleTransform {
                                 buffer: transform_buffer,
-                                offset: mesh.transform_buffer_offset.unwrap() as u32,
+                                offset,
                             }
                         }),
                         flags: mesh.size.flags,
@@ -1154,11 +1195,11 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 }
 
                 {
-                    let scratch_buffer_offset = *scratch_buffer_blas_size;
-                    *scratch_buffer_blas_size += align_to(
-                        max(blas.size_info.build_scratch_size, blas.size_info.update_scratch_size),
-                        u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
-                    );
+                    let scratch_buffer_offset = scratch_buffer_blas_size.reserve(
+                    max(blas.size_info.build_scratch_size, blas.size_info.update_scratch_size),
+                    u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
+                    state.device.limits.max_buffer_size,
+                )?;
 
                     blas_storage.push(BlasStore {
                         blas: blas.clone(),
@@ -1221,6 +1262,24 @@ fn map_blas<'a>(
     })
 }
 
+fn build_batches(
+    encoder: &mut dyn hal::DynCommandEncoder,
+    descriptors: &[hal::BuildAccelerationStructureDescriptor<'_, dyn hal::DynBuffer, dyn hal::DynAccelerationStructure>],
+    barrier: &hal::BufferBarrier<dyn hal::DynBuffer>,
+) {
+    let mut start = 0;
+    for index in 1..descriptors.len() {
+        if descriptors[index].scratch_buffer_offset == 0 {
+            unsafe {
+                encoder.build_acceleration_structures(&descriptors[start..index]);
+                encoder.transition_buffers(core::slice::from_ref(barrier));
+            }
+            start = index;
+        }
+    }
+    unsafe { encoder.build_acceleration_structures(&descriptors[start..]); }
+}
+
 fn build_blas<'a>(
     cmd_buf_raw: &mut dyn hal::DynCommandEncoder,
     blas_present: bool,
@@ -1231,7 +1290,7 @@ fn build_blas<'a>(
         dyn hal::DynBuffer,
         dyn hal::DynAccelerationStructure,
     >],
-    scratch_buffer_barrier: hal::BufferBarrier<dyn hal::DynBuffer>,
+    scratch_buffer_barrier: &hal::BufferBarrier<dyn hal::DynBuffer>,
     blas_s_for_compaction: Vec<(
         &'a dyn hal::DynBuffer,
         &'a dyn hal::DynAccelerationStructure,
@@ -1250,13 +1309,13 @@ fn build_blas<'a>(
                 },
             });
 
-            cmd_buf_raw.build_acceleration_structures(blas_descriptors);
+            build_batches(cmd_buf_raw, blas_descriptors, scratch_buffer_barrier);
         }
     }
 
     if blas_present && tlas_present {
         unsafe {
-            cmd_buf_raw.transition_buffers(&[scratch_buffer_barrier]);
+            cmd_buf_raw.transition_buffers(core::slice::from_ref(scratch_buffer_barrier));
         }
     }
 

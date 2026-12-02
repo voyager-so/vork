@@ -312,6 +312,7 @@ struct RayTracingDeviceExtensionFunctions {
 /// device geometry, but affect the code paths taken internally.
 #[derive(Clone, Debug)]
 struct PrivateCapabilities {
+    variable_descriptor_count: bool,
     image_view_usage: bool,
     timeline_semaphores: bool,
     texture_d24: bool,
@@ -480,6 +481,7 @@ struct DeviceShared {
     enabled_extensions: Vec<&'static CStr>,
     extension_fns: DeviceExtensionFunctions,
     vendor_id: u32,
+    indexed_fragment_limits: (u32, u32),
     pipeline_cache_validation_key: [u8; 16],
     timestamp_period: f32,
     private_caps: PrivateCapabilities,
@@ -525,6 +527,7 @@ pub struct Device {
     desc_allocator:
         Mutex<gpu_descriptor::DescriptorAllocator<vk::DescriptorPool, vk::DescriptorSet>>,
     valid_ash_memory_types: u32,
+    max_shared_memory_block_size: u64,
     naga_options: naga::back::spv::Options<'static>,
     #[cfg(feature = "renderdoc")]
     render_doc: crate::auxil::renderdoc::RenderDoc,
@@ -672,6 +675,7 @@ pub struct Buffer {
     allocation: Option<Mutex<BufferMemoryBacking>>,
 }
 impl Buffer {
+    pub fn raw_buffer(&self) -> vk::Buffer { self.raw }
     /// Properties of the memory type selected for an allocator-owned buffer.
     /// Imported memory has no allocator metadata and returns `None`.
     pub fn memory_properties(&self) -> Option<vk::MemoryPropertyFlags> {
@@ -834,6 +838,7 @@ pub struct BindGroupLayout {
     /// array size.
     binding_map: Vec<(u32, BindingInfo)>,
     contains_binding_arrays: bool,
+    variable_sampled_images: Option<NonZeroU32>,
 }
 
 impl crate::DynBindGroupLayout for BindGroupLayout {}
@@ -844,11 +849,21 @@ pub struct PipelineLayout {
     binding_map: naga::back::spv::BindingMap,
 }
 
+impl PipelineLayout {
+    /// Borrowed pipeline layout. Its owner controls destruction.
+    pub fn raw_handle(&self) -> vk::PipelineLayout { self.raw }
+}
+
 impl crate::DynPipelineLayout for PipelineLayout {}
 
 #[derive(Debug)]
 pub struct BindGroup {
     set: gpu_descriptor::DescriptorSet<vk::DescriptorSet>,
+}
+
+impl BindGroup {
+    /// The descriptor set remains owned by this group.
+    pub fn raw_descriptor_set(&self) -> vk::DescriptorSet { *self.set.raw() }
 }
 
 impl crate::DynBindGroup for BindGroup {}
@@ -1104,6 +1119,13 @@ impl crate::DynComputePipeline for ComputePipeline {}
 #[derive(Debug)]
 pub struct PipelineCache {
     raw: vk::PipelineCache,
+}
+
+impl PipelineCache {
+    /// Returns the Vulkan cache owned by this object.
+    pub fn raw_handle(&self) -> vk::PipelineCache {
+        self.raw
+    }
 }
 
 impl crate::DynPipelineCache for PipelineCache {}
@@ -1364,6 +1386,14 @@ impl crate::Queue for Queue {
         const MAX_PENDING_NATIVE_BUFFERS: usize = native_backlog::LIMIT;
         let mut backlog = self.native_backlog.lock();
         let parts = raw.len().max(1).div_ceil(MAX_PENDING_NATIVE_BUFFERS);
+        // Core recycles all encoders when HAL submit returns an error. Drain
+        // any accepted prefix first. A submit returning DEVICE_LOST also
+        // counts as submitted for Vulkan object lifetime purposes.
+        let drain_failed_submit = |error: crate::DeviceError| {
+            unsafe { self.device.raw.queue_wait_idle(self.raw) }
+                .map_err(map_host_device_oom_and_lost_err)?;
+            Err(error)
+        };
         for part in 0..parts {
             let first = part == 0;
             let last = part + 1 == parts;
@@ -1380,18 +1410,25 @@ impl crate::Queue for Queue {
             );
             // Empty calls still retain a synchronization envelope.
             let units = (end - start).max(1);
-            let retirement = unsafe { backlog.prepare(&self.device.raw, units) }?;
+            let retirement = match unsafe { backlog.prepare(&self.device.raw, units) } {
+                Ok(fence) => fence,
+                Err(error) if first => return Err(error),
+                Err(error) => return drain_failed_submit(error),
+            };
             profiling::scope!("vkQueueSubmit");
             if let Err(error) = unsafe { self.device.raw.queue_submit(self.raw, &[info], retirement) } {
                 backlog.cancelled(retirement);
-                return Err(map_host_device_oom_and_lost_err(error));
+                let lost = error == vk::Result::ERROR_DEVICE_LOST;
+                let error = map_host_device_oom_and_lost_err(error);
+                return if first && !lost { Err(error) } else { drain_failed_submit(error) };
             }
             backlog.submitted(retirement, units);
             // Vulkan permits only one fence per submit. Timeline lifetime
             // signals are already in info; a pooled caller fence needs a marker.
             if last && fence_raw != vk::Fence::null() {
-                unsafe { self.device.raw.queue_submit(self.raw, &[], fence_raw) }
-                    .map_err(map_host_device_oom_and_lost_err)?;
+                if let Err(error) = unsafe { self.device.raw.queue_submit(self.raw, &[], fence_raw) } {
+                    return drain_failed_submit(map_host_device_oom_and_lost_err(error));
+                }
             }
         }
         Ok(())

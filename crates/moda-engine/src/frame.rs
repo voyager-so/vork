@@ -12,7 +12,12 @@
 //! All pipeline state (blend/depth/vertex layouts) comes from the extraction
 //! manifest — never hand-coded (DECISION §1.3).
 
+#[cfg(test)]
+mod instance_plan_tests;
+mod path_instances;
+
 use anyhow::{anyhow, bail, Context, Result};
+use moda_scene::paint::{append_gradient_stops, GradientStopRange, PackedGradientStop};
 use moda_scene::types::PaintKind;
 use moda_scene::Scene;
 use moda_scene::value::Value;
@@ -64,7 +69,7 @@ pub(crate) fn view_projection(
 
 /// Compute from the plan being presented, including on a direct owned-bundle replay.
 fn frame_projection(plan: &CoveragePlan, camera: Option<&CameraPresentOverride>, region_viewport: Option<crate::seams::RegionViewport>,
-    eff_width_px: u32, eff_height_px: u32) -> ([f32; 20], [f32; 4]) {
+    eff_width_px: u32, eff_height_px: u32) -> ([f32; 20], [f32; 4], [f64; 4]) {
     let view = match region_viewport {
         Some(region) => region.band,
         None => camera.map(|c| c.view).or(plan.camera_frame),
@@ -84,8 +89,49 @@ fn frame_projection(plan: &CoveragePlan, camera: Option<&CameraPresentOverride>,
     let sy = h * view.zoom / view.viewport_h;
     let mut uniforms = [0.0; 20];
     uniforms[..16].copy_from_slice(&vp);
-    uniforms[16..].copy_from_slice(&[sx as f32, sy as f32, (x - view.camera_x * sx) as f32, (y - view.camera_y * sy) as f32]);
-    (uniforms, viewport)
+    let pixels = [sx, sy, x - view.camera_x * sx, y - view.camera_y * sy];
+    uniforms[16..].copy_from_slice(&pixels.map(|value| value as f32));
+    (uniforms, viewport, pixels)
+}
+
+// Lavapipe clips triangles in f32 before rasterizing. When an off-screen
+// vertex is millions of pixels away, the computed intersection can round
+// back into the picture. Move the clip planes outward by several ULPs of
+// the projected geometry and let the attachment bound rasterization.
+fn lavapipe_clip_guard(plan: &CoveragePlan, uniforms: &mut [f32; 20], viewport: &mut [f32; 4], max_side: u32) -> bool {
+    let [sx, sy, ox, oy] = <[f32; 4]>::try_from(&uniforms[16..]).unwrap().map(f64::from);
+    let Some(bounds) = crate::layer_blur::shadow::all_items_canvas_bounds(&plan.items) else { return false; };
+    let reach = [(bounds.x, bounds.y), (bounds.x + bounds.w, bounds.y + bounds.h)].into_iter()
+        .map(|(x, y)| (x.mul_add(sx, ox)).abs().max((y.mul_add(sy, oy)).abs()))
+        .fold(0., f64::max);
+    // Keep the usual projection while the clipper's rounding is below a
+    // rasterizer subpixel. An integer guard preserves the attachment's grid.
+    let rounding = reach * f64::from(f32::EPSILON);
+    if rounding <= 1. / 256. { return false; }
+    let desired = (4. * rounding).ceil() as f32;
+    let side = max_side as f32;
+    let range = 2. * side;
+    let pad = [0, 1].map(|axis| {
+        let start = viewport[axis];
+        let size = viewport[axis + 2];
+        desired.min((side - size) * 0.5)
+            .min(start + range)
+            .min(range - 1. - (start + size))
+            .floor().max(0.)
+    });
+    if pad == [0.; 2] { return false; }
+    for axis in 0..2 {
+        let old = viewport[axis + 2];
+        let new = old + 2. * pad[axis];
+        viewport[axis] -= pad[axis];
+        viewport[axis + 2] = new;
+        // The larger viewport and the smaller clip coordinates cancel.
+        // worldToPixel stays on the original grid for fragment clip tests.
+        let scale = old / new;
+        uniforms[axis * 5] *= scale;
+        uniforms[12 + axis] *= scale;
+    }
+    true
 }
 
 fn translation_matrix(x: f64, y: f64, z: f64) -> [f32; 16] {
@@ -251,8 +297,7 @@ impl Default for RenderOptions {
 ///
 /// `dropped` is the REFUSED bucket: geometry the engine REFUSED and
 /// substituted with nothing — a VISIBLE fill emptied because a coordinate was
-/// non-finite or the fill ran past `MAX_FILL_VERTICES` (or its cell/work
-/// bounds, `tess::fill_cells`), a clip mask given ZERO coverage for the same
+/// non-finite or allocation or tessellation failed, a clip mask given ZERO coverage for the same
 /// reasons (`effects::mask`). The same refusal on a fill whose resolved paint
 /// is invisible (an alpha-0 solid fill, a line body or open arrowhead — Q-51)
 /// paints nothing either way and files under `skipped` with the same message.
@@ -277,7 +322,9 @@ impl PlanWarnings {
     /// (for example a dash gap) needs no refusal.
     pub fn ensure_drawn(&self) -> Result<()> {
         if let Some(line) = self.dropped.iter().chain(
-            self.skipped.iter().filter(|line| !line.ends_with("): empty geometry"))
+            self.skipped.iter().filter(|line| {
+                !line.ends_with("): empty geometry") && !line.ends_with(tess::stroke_coverage::WARNING)
+            })
         ).next() {
             bail!("Moda's engine did not draw part of this frame: {line}");
         }
@@ -341,7 +388,7 @@ pub struct TranslationPlacement {
     /// Canonical row, stable for the structural revision that owns this recipe.
     source: u32,
     /// Path tessellation depends on scale. Plain vector text puts quad padding in its uniform.
-    path_bands: Option<(i32, i32)>,
+    geometry: PlacementGeometry,
     /// The node opacity the span holds.
     pub(crate) opacity_bits: u64,
     /// A local path with one plain solid fill has no paint stack whose role changes as it fades.
@@ -351,6 +398,13 @@ pub struct TranslationPlacement {
     alphas: Option<[f64; 2]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PlacementGeometry {
+    Path(tess::curve_quality::PathBands),
+    Ordered,
+    Text,
+}
+
 impl TranslationPlacement {
     pub(crate) fn for_row(&self, source: u32) -> Self {
         Self { source, ..self.clone() }
@@ -358,7 +412,7 @@ impl TranslationPlacement {
 }
 impl PartialEq for TranslationPlacement {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source && self.plain_fill == other.plain_fill && self.path_bands == other.path_bands
+        self.source == other.source && self.plain_fill == other.plain_fill && self.geometry == other.geometry
             && self.opacity_bits == other.opacity_bits
             && self.alphas.map(|a| a.map(f64::to_bits)) == other.alphas.map(|a| a.map(f64::to_bits))
     }
@@ -378,13 +432,16 @@ fn local_path_placement(scene: &Scene, node: &moda_scene::types::RawNode) -> Opt
         || moda_scene::scene::paint_transform_id(node) != node.id() { return None; }
     let a = scene.node_canvas_affine(node.id())?;
     if ![a.a, a.b, a.c, a.d].into_iter().all(f64::is_finite) { return None; }
-    let view_band = tess::curve_quality::view_band();
+    if scene.path_instances(node.id()).is_some() {
+        return Some(TranslationPlacement { source, geometry: PlacementGeometry::Ordered,
+            opacity_bits: node.opacity().to_bits(), plain_fill: false, alphas: None });
+    }
     let fill = paint::gradient::solid_fill_color(paint::gradient::fill_paint(node).as_ref());
     let top_stroke = paint::gradient::top_stroke(node);
     let stroke = paint::gradient::solid_stroke_color(top_stroke.as_ref().map(|s| &s.paint));
     Some(TranslationPlacement {
         source,
-        path_bands: Some((view_band, tess::curve_quality::node_band(view_band, tess::curve_quality::affine_max_scale(&a)))),
+        geometry: PlacementGeometry::Path(tess::curve_quality::PathBands::record(&a)),
         plain_fill: canonical.plain_solid_fill() && node.plain_solid_fill(),
         opacity_bits: node.f64("opacity").unwrap_or(1.0).to_bits(),
         alphas: Some([fill.a, stroke.a]),
@@ -407,10 +464,15 @@ fn certify_placement(scene: &Scene, mut recipe: TranslationPlacement, items: &[D
     let a = scene.row_canvas_affine(recipe.source)
         .or_else(|| scene.node_canvas_affine(scene.row(recipe.source)?.id()))?;
     let matrix = affine_to_matrix(&a);
-    if recipe.path_bands.is_none() {
+    if recipe.geometry == PlacementGeometry::Text {
         return matches!(items, [DrawItem::Text(batch)] if batch.node_id == scene.row(recipe.source)?.id()
             && batch.model_matrix == matrix && batch.paint_geometry_key.is_some()
             && batch.vector.as_ref().is_some_and(|v| v.uniform_padding.is_some())).then_some(recipe);
+    }
+    if recipe.geometry == PlacementGeometry::Ordered {
+        return matches!(items, [DrawItem::Body { paint: BodyPaint::Instances { parent, .. }, instance, mask: None, .. }]
+            if *parent == [a.e, a.f] && instance.model_matrix == matrix && [a.a, a.b, a.c, a.d] == [1., 0., 0., 1.])
+            .then_some(recipe);
     }
     let moves = !items.is_empty() && items.iter().all(|item| {
         let DrawItem::Body { instance, paint, .. } = item else { return false; };
@@ -433,7 +495,8 @@ fn certify_placement(scene: &Scene, mut recipe: TranslationPlacement, items: &[D
 
 /// A span's values at its node's current placement, computed without touching the plan.
 pub(crate) struct Placed {
-    pub(crate) model: Model2d,
+    model: Model2d,
+    ordered_parent: Option<[f64; 2]>,
     /// New solid alphas and the opacity they came from, when the opacity changed.
     alphas: Option<([f32; 2], u64)>,
 }
@@ -448,7 +511,7 @@ pub(crate) fn placed_span(scene: &Scene, recipe: &TranslationPlacement, items: &
     // General edits may also fade an ancestor. This text recipe was certified
     // outside captures, with unit ancestor opacity. The typed move-only route
     // already proves that the complete edit batch preserves this context.
-    if recipe.path_bands.is_none() && scene.ancestor_opacity_product_except(source, |_| false) != 1.0 { return None; }
+    if recipe.geometry == PlacementGeometry::Text && scene.ancestor_opacity_product_except(source, |_| false) != 1.0 { return None; }
     placed_at(&a, opacity, recipe, items)
 }
 
@@ -485,23 +548,26 @@ pub(crate) fn placed_span_row(scene: &Scene, recipe: &TranslationPlacement, item
 
 /// The values of a span whose node sits at canvas matrix `a` with `opacity`, when its recipe admits them.
 fn placed_at(a: &moda_scene::types::Affine, opacity: f64, recipe: &TranslationPlacement, items: &[DrawItem]) -> Option<Placed> {
-    if recipe.path_bands.is_none() {
+    if recipe.geometry == PlacementGeometry::Text {
         if !matches!(items, [DrawItem::Text(batch)] if batch.vector.as_ref().is_some_and(|v| v.uniform_padding.is_some()))
             || opacity.to_bits() != recipe.opacity_bits { return None; }
+    } else if recipe.geometry == PlacementGeometry::Ordered {
+        if !matches!(items, [DrawItem::Body { paint: BodyPaint::Instances { .. }, mask: None, .. }]) { return None; }
     } else if !items.iter().all(translation_body) { return None; }
     placed_values(a, opacity, recipe)
 }
 
 fn placed_values(a: &moda_scene::types::Affine, opacity: f64, recipe: &TranslationPlacement) -> Option<Placed> {
     if ![a.a, a.b, a.c, a.d, a.e, a.f].into_iter().all(f64::is_finite)
-        || recipe.path_bands.is_some_and(|(view, band)| tess::curve_quality::node_band(view, tess::curve_quality::affine_max_scale(a)) != band) { return None; }
+        || matches!(recipe.geometry, PlacementGeometry::Path(bands) if !bands.matches(a))
+        || recipe.geometry == PlacementGeometry::Ordered && [a.a, a.b, a.c, a.d] != [1., 0., 0., 1.] { return None; }
     let alphas = if opacity.to_bits() == recipe.opacity_bits { None } else {
         let old = f64::from_bits(recipe.opacity_bits);
         // Both drawn, and on the same side of opaque: the phase and the display list stand.
         if !(opacity > 0.0 && old > 0.0 && (opacity < 1.0) == (old < 1.0)) { return None; }
         Some((placed_alphas(recipe.alphas?, opacity), opacity.to_bits()))
     };
-    Some(Placed { model: Model2d::from(a), alphas })
+    Some(Placed { model: Model2d::from(a), ordered_parent: (recipe.geometry == PlacementGeometry::Ordered).then_some([a.e, a.f]), alphas })
 }
 
 /// Write [`placed_span`]'s values. Recomputed from the scene's f64 placement; never a delta on rounded f32 data.
@@ -511,6 +577,13 @@ pub(crate) fn place_span(recipe: &mut TranslationPlacement, placed: &Placed, ite
 }
 
 impl Placed {
+    pub(crate) fn logical_value(&self) -> LogicalValue {
+        match self.ordered_parent {
+            Some(parent) => LogicalValue::Ordered(self.model, parent),
+            None => LogicalValue::Matrix(self.model),
+        }
+    }
+
     pub(crate) fn opacity_bits(&self) -> Option<u64> { self.alphas.map(|(_, bits)| bits) }
 
     pub(crate) fn apply(&self, items: &mut [DrawItem]) {
@@ -525,8 +598,11 @@ impl Placed {
             match paint {
                 BodyPaint::Gradient(g) => g.model_matrix = matrix,
                 BodyPaint::Pattern(p) => p.instance.model_matrix = matrix,
+                BodyPaint::Instances { parent, .. } => {
+                    *parent = self.ordered_parent.expect("certified ordered placement");
+                    [instance.fill_color, instance.stroke_color] = path_instances::translation_fields(*parent);
+                }
                 BodyPaint::Solid | BodyPaint::Program(_) => {},
-                _ => unreachable!("placed_span admits these paints"),
             }
             if let Some(([fill, stroke], _)) = self.alphas {
                 instance.fill_color[3] = fill;
@@ -1143,18 +1219,19 @@ impl crate::seams::RenderedMask {
         let observation = retain.then(|| (
             crate::residency::PublishedPlan::environment(&options), moda_assets::engine_seam::CaptureReads::begin(),
         ));
-        let scene = Scene::from_document((*self.document).clone())?;
-        let pages: Vec<_> = (0..scene.doc().pages.len()).collect();
-        let Some((mut plan, warnings)) = build_camera_plan(&scene, &pages, &camera, &options)? else {
-            bail!("could not build rendered mask {}", self.node_id);
-        };
-        warnings.ensure_drawn().with_context(|| format!("rendered mask {}", self.node_id))?;
-        plan.clear_rgba = Some([0.0; 4]);
-        let [x, y] = mask.origin;
-        let [width, height] = mask.size;
-        let clip = [x, y, width, height].map(|v| v as f32);
-        widen_captured_clips(&scene, &mut plan.items, &self.node_id, clip);
-        let plan = std::sync::Arc::new(plan);
+        let plan = crate::effects::mask::MatteProjection::with_camera(self.projection.as_deref(), &self.document, |scene| -> Result<_> {
+            let pages: Vec<_> = (0..scene.doc().pages.len()).collect();
+            let Some((mut plan, warnings)) = build_camera_plan(scene, &pages, &camera, &options)? else {
+                bail!("could not build rendered mask {}", self.node_id);
+            };
+            warnings.ensure_drawn().with_context(|| format!("rendered mask {}", self.node_id))?;
+            plan.clear_rgba = Some([0.0; 4]);
+            let [x, y] = mask.origin;
+            let [width, height] = mask.size;
+            let clip = [x, y, width, height].map(|v| v as f32);
+            widen_captured_clips(scene, &mut plan.items, &self.node_id, clip);
+            Ok(std::sync::Arc::new(plan))
+        })??;
         if let Some((before, reads)) = observation {
             let prepared = reads.finish().and_then(|reads|
                 crate::residency::PublishedPlan::new(plan.clone(), &options, before, reads));
@@ -1184,35 +1261,6 @@ pub struct CameraParams {
     pub dpr: f64,
     /// Editor canvas backdrop (the gaps around/between pages), straight rgb 0..1.
     pub clear_rgb: [f32; 3],
-}
-
-impl CameraParams {
-    /// Residency: the present-time override derived from these camera
-    /// params. The combined camera plan's draw items are canvas-absolute, so a
-    /// pan/zoom changes ONLY the view-projection, the (viewport × dpr) target
-    /// size, and the clear color — never the draw lists. `render_camera_frame`
-    /// caches the combined plan and feeds THIS override per frame so a static
-    /// pan/zoom reuses the cached plan with no rebuild (PLAN §3 #21 / risk R13).
-    ///
-    /// `shader_time_s` is the LIVE renderer clock, re-threaded onto the
-    /// cached plan's procedural-fill instances at present so an animating shader
-    /// hits the camera plan cache (no per-frame rebuild) instead of re-keying on
-    /// the clock.
-    pub(crate) fn present_override(&self, shader_time_s: f64) -> CameraPresentOverride {
-        CameraPresentOverride {
-            view: crate::seams::CameraFrameView {
-                camera_x: self.camera_x,
-                camera_y: self.camera_y,
-                zoom: self.zoom,
-                viewport_w: self.viewport_w,
-                viewport_h: self.viewport_h,
-            },
-            width_px: crate::export_scale::px_ceil(self.viewport_w * self.dpr) as u32,
-            height_px: crate::export_scale::px_ceil(self.viewport_h * self.dpr) as u32,
-            clear_rgba: [self.clear_rgb[0], self.clear_rgb[1], self.clear_rgb[2], 1.0],
-            shader_time_s,
-        }
-    }
 }
 
 /// Residency: the camera-variant fields of a combined camera plan,
@@ -1693,13 +1741,7 @@ pub(crate) fn build_camera_plan_culled_with(
         // un-premultiply — matching the page path (`clear_rgba: None` → [0,0,0,0]
         // when transparent) and WebGPU. Opaque keeps the caller's backdrop rgb at
         // alpha 1 (every live camera lane + the eyedropper), so those plans stay
-        // byte-identical. NOTE the offscreen readback lane
-        // (`render_camera_frame_to_bytes`) RE-forces this via the camera present
-        // override (which `present_override` otherwise hardcodes opaque for the live
-        // swapchain), so the executor's override-wins clear is what actually reaches
-        // that pass; this plan-level value is kept for the plan/CPU consumers + the
-        // byte-identity tests, and both are keyed off `opts.transparent` so they
-        // can't drift out of lock-step.
+        // byte-identical.
         clear_rgba: Some(if opts.transparent {
             [0.0, 0.0, 0.0, 0.0]
         } else {
@@ -1800,9 +1842,19 @@ impl SourceEffects {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PageEffects {
     sources: crate::residency::weights::RetainedMap<String, SourceEffects>,
-    masks: crate::residency::weights::RetainedMap<String, (String, bool)>,
+    masks: crate::residency::weights::RetainedMap<String, (std::sync::Arc<str>, bool)>,
+    /// A rectangle's box classification reads its world axes. Canonical paths
+    /// and other plain non-rectangles do not read placement for this predicate.
+    box_reads: BoxPlacementReaders,
+    selectors_at: u64,
     counts: [usize; 4],
     layer_filter: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BoxPlacementReaders {
+    placements: crate::residency::weights::RetainedMap<u32, Vec<(std::sync::Arc<str>, bool)>>,
+    derived: Vec<(std::sync::Arc<str>, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1819,6 +1871,22 @@ impl PageSetup {
     fn samples(opts: &RenderOptions, blur: bool) -> u32 { if blur { 1 } else { opts.sample_count } }
 }
 
+impl BoxPlacementReaders {
+    fn observe(&mut self, scene: &Scene, read: &(std::sync::Arc<str>, bool)) {
+        let source = read.0.as_ref();
+        let mask = scene.effective_node(source);
+        let canonical = |id: &str| scene.node(id).zip(scene.effective_node(id)).is_some_and(|(a,b)|
+            std::ptr::eq(a, b) && a.str("_transformSourceId").is_none());
+        if !canonical(source) { self.derived.push(read.clone()); return; }
+        if mask.is_none_or(|m| m.node_type() != "rectangle") { return; }
+        let ancestors = scene.transform_parent_chain(source);
+        if !ancestors.iter().all(|id| canonical(id)) { self.derived.push(read.clone()); return; }
+        for id in std::iter::once(source).chain(ancestors.iter().map(String::as_str)) {
+            if let Some(row) = scene.row_of(id) { self.placements.entry(row).or_default().push(read.clone()); }
+        }
+    }
+}
+
 impl PageEffects {
     pub(crate) fn setup(&self, opts: &RenderOptions) -> PageSetup {
         let [blur, body, stack, capture] = self.counts.map(|n| n != 0);
@@ -1828,13 +1896,34 @@ impl PageEffects {
     }
 
     pub(crate) fn mask_stands(&self, node: &moda_scene::types::RawNode) -> bool {
-        self.masks.get(node.id()).map(|(name, _)| name.as_str()) == node.str("clipMaskNodeId").filter(|s| !s.is_empty())
+        self.masks.get(node.id()).map(|(name, _)| name.as_ref()) == node.str("clipMaskNodeId").filter(|s| !s.is_empty())
     }
 
-    pub(crate) fn mask_boxes_stand(&self, scene: &Scene) -> bool {
-        self.masks.values().all(|(id, was_box)| {
-            scene.effective_node(id).is_some_and(|mask| crate::effects::mask::clip_mask_is_box(scene, mask)) == *was_box
-        })
+    pub(crate) fn mask_boxes_stand(&mut self, scene: &Scene, rows: &[u32]) -> bool {
+        use moda_scene::stamps::Group;
+        let stands = |(id, expected): &(std::sync::Arc<str>, bool)| {
+            scene.effective_node(id).is_some_and(|mask| crate::effects::mask::clip_mask_is_box(scene, mask)) == *expected
+        };
+        // Content can change an effective record or a transform source. The
+        // ordinary page proof then checks the new selectors before patching.
+        if [Group::Content, Group::Structure].into_iter().any(|g| scene.stamps().latest(g) > self.selectors_at) {
+            if !self.masks.values().all(stands) { return false; }
+            self.box_reads = Default::default();
+            for read in self.masks.values() { self.box_reads.observe(scene, read); }
+            self.selectors_at = scene.stamps().clock();
+            return true;
+        }
+        self.box_reads.derived.iter().all(stands) && (self.box_reads.placements.is_empty()
+            || rows.iter().filter_map(|row| self.box_reads.placements.get(row)).flatten().all(stands))
+    }
+
+    fn observe_mask(&mut self, scene: &Scene, owner: &str, source: &str) {
+        if self.masks.contains_key(owner) { return; }
+        let mask = scene.effective_node(source);
+        let read = (std::sync::Arc::<str>::from(source), mask.is_some_and(|m| crate::effects::mask::clip_mask_is_box(scene, m)));
+        self.masks.insert(owner.to_owned(), read.clone());
+        self.box_reads.observe(scene, &read);
+        self.selectors_at = scene.stamps().clock();
     }
 
     pub(crate) fn owns(&self, id: &str) -> bool { self.sources.contains_key(id) }
@@ -1845,7 +1934,9 @@ impl PageEffects {
         self.sources.allocation_size()
             + self.sources.keys().map(String::capacity).sum::<usize>()
             + self.masks.allocation_size()
-            + self.masks.iter().map(|(owner, (source, _))| owner.capacity() + source.capacity()).sum::<usize>()
+            + self.masks.iter().map(|(owner, (source, _))| owner.capacity() + source.len() + 2 * std::mem::size_of::<usize>()).sum::<usize>()
+            + self.box_reads.placements.allocation_size() + self.box_reads.placements.values().map(crate::residency::weights::capacity).sum::<usize>()
+            + crate::residency::weights::capacity(&self.box_reads.derived)
     }
     pub(crate) fn replace(&mut self, id: &str, value: SourceEffects) -> bool {
         let old = self.sources.get(id).copied().unwrap_or_default();
@@ -1863,8 +1954,7 @@ impl PageEffects {
         if retain {
             self.replace(node.id(), value);
             if let Some(source) = node.str("clipMaskNodeId").filter(|s| !s.is_empty()) {
-                let is_box = scene.effective_node(source).is_some_and(|mask| crate::effects::mask::clip_mask_is_box(scene, mask));
-                self.masks.insert(node.id().to_owned(), (source.to_owned(), is_box));
+                self.observe_mask(scene, node.id(), source);
             }
         } else {
             for (count, flag) in self.counts.iter_mut().zip(value.flags()) { *count += usize::from(flag); }
@@ -2230,10 +2320,11 @@ fn build_coverage_plan_inner(
     let head_warnings = seg_out.as_ref().map(|_| warnings.clone());
     let prefix = items.len();
     let emit_profile = crate::prof::span("canvas.plan.emit");
-    let parallel = if dl.items.len() >= 4096 && aux.is_some() && cull.is_none() && region.is_none()
+    let parallel = if aux.is_some() && cull.is_none() && region.is_none()
         && camera_backdrop.is_none() && capture_projection.is_none()
         && backdrop_ctx.is_none() && layer_blur_ctx.is_none()
         && scene.group_appearance_by_id().is_empty()
+        && scene.has_occurrences(4096, dl.items.iter().map(|item| item.node_id.as_str()))
     {
         worker_chunks(scene, &dl, opts, transparent && !opts.preserve_page_fill, z_start).and_then(|chunks|
             emit_worker_chunks(scene, &dl, opts, transparent && !opts.preserve_page_fill, page_clip, None, chunks,
@@ -2293,10 +2384,7 @@ fn build_coverage_plan_inner(
             aux.page_effects = effects.into_inner().expect("observed page effects");
             // Mask-only membership includes hidden and off-page referring groups.
             for (owner, target) in mask_scope.clip_bindings() {
-                aux.page_effects.masks.entry(owner.clone()).or_insert_with(|| {
-                    let is_box = scene.effective_node(target).is_some_and(|m| crate::effects::mask::clip_mask_is_box(scene, m));
-                    (target.clone(), is_box)
-                });
+                aux.page_effects.observe_mask(scene, owner, target);
             }
             // Active background blur can force a transparent request onto an
             // opaque target. Only a splitting source can lose its split there.
@@ -2600,6 +2688,11 @@ fn group_appearance_items(
     }
 }
 
+/// A physical path row reserves one render-z slot per authored fill.
+fn leaf_z_cost(scene: &Scene, id: &str) -> u64 {
+    scene.path_instances(id).map_or(1, |run| run.occurrences.len() as u64)
+}
+
 type SourceChunk = (std::ops::Range<usize>, u64, u64);
 
 /// Independent geometry reads only local commands and plain paint. Host-backed
@@ -2629,10 +2722,17 @@ fn worker_chunks(scene: &Scene, dl: &moda_scene::DisplayList, opts: &RenderOptio
                 || item_skipped_without_z(scene, item, opts, None, transparent) { continue; }
             let node = scene.effective_node(&item.node_id)?;
             if item.kind != PaintKind::ShapeFill || !item.fallback_reasons.is_empty()
-                || item.blend_mode.is_some() || node.compact_points().is_none()
-                || !node.plain_path_fill() || crate::text_draw::has_text_content(node)
+                || item.blend_mode.is_some() || crate::text_draw::has_text_content(node)
             { return None; }
-            z += 1;
+            // Both encodings are independent path geometry. Keep the semantic
+            // eligibility checks above, and count authored fills in the prefix.
+            if let Some(run) = scene.path_instances(node.id()) {
+                z += run.occurrences.len() as u64;
+            } else if node.compact_points().is_some() && node.plain_path_fill() {
+                z += 1;
+            } else {
+                return None;
+            }
         }
         let from = header + i * grain;
         chunks.push((from..from + chunk.len(), first_z, z));
@@ -2768,7 +2868,6 @@ fn append_node_draw_items(
         Some((w, o)) => (Some(w), Some(o)),
         None => (None, None),
     };
-    let hashes = caches.as_ref().map(|(_, h)| *h);
     let cull_plan = cull.map(|window| {
         let out = cull_out.as_deref_mut().expect("cull out rides the window");
         let build = || {
@@ -2779,7 +2878,7 @@ fn append_node_draw_items(
                         opts,
                         isolate.as_ref(),
                         transparent,
-                    )) + if paints_group_appearance(scene, item, opts, isolate.as_ref()) {
+                    )) * leaf_z_cost(scene, &item.node_id) + if paints_group_appearance(scene, item, opts, isolate.as_ref()) {
                         GROUP_APPEARANCE_Z
                     } else {
                         0
@@ -2877,6 +2976,7 @@ fn append_node_draw_items(
                 caches.as_mut().map(|(c, h)| (&mut **c, *h)),
                 items,
                 z,
+                &mut warnings.skipped,
                 &|id: &str| inherited_has(id, 1) || subtrees.iter().any(|c| c.fade.is_some() && c.node.id() == id),
             ) {
                 let mut capture = capture;
@@ -3081,8 +3181,7 @@ fn append_node_draw_items(
                         true,
                         warnings,
                         entry_fx.as_ref(),
-                        |layer, lz, slice, w| {
-
+                        |layer, lz, _, w| {
                             build_body_item(
                                 scene,
                                 layer,
@@ -3244,7 +3343,7 @@ fn append_node_draw_items(
                             .push(format!("{} (shape-text): {e}", item.node_id)),
                     }
                 }
-                z += 1;
+                z += leaf_z_cost(scene, &item.node_id);
             }
             "line" => {
                 // M2: body (stroked path, dash-capable) at z, arrowheads at
@@ -3434,7 +3533,7 @@ fn append_node_draw_items(
                             && !own_faded && !scene.transient_by_id().contains_key(node.id())
                             && matches!(&*text_item, DrawItem::Text(b) if b.vector.as_ref().is_some_and(|v| v.uniform_padding.is_some())) {
                             placement = scene.row_of(node.id()).map(|source| TranslationPlacement {
-                                source, path_bands: None, opacity_bits: node.opacity().to_bits(), plain_fill: false, alphas: None,
+                                source, geometry: PlacementGeometry::Text, opacity_bits: node.opacity().to_bits(), plain_fill: false, alphas: None,
                             });
                         }
                         items.push(*text_item)
@@ -3496,6 +3595,7 @@ fn append_node_draw_items(
                             capture.clone(),
                             bounds,
                             opacity,
+                            &mut warnings.skipped,
                         ) else {
                             continue;
                         };
@@ -3617,11 +3717,11 @@ fn append_node_draw_items(
                     // Filter shadows alone (`LayerFilters::shadows_alone`): the capture is a copy of the node's
                     // items, which stay and draw directly over the shadows' composite. A blended node's
                     // composite carries its blend, so its picture goes through the capture as with any filter;
-                    // so does a picture that holds a capture already (`holds_capture`).
+                    // so does any source that cannot draw over its own shadow.
                     let shadows_alone = params.filters.shadows_alone
                         && composite_blend.is_none()
                         && fixed_capture_blend.is_none()
-                        && !holds_capture(&items[layer_blur_divert_from..]);
+                        && can_draw_source_over_shadow(&items[layer_blur_divert_from..]);
                     let mut diverted: Vec<DrawItem> = if shadows_alone {
                         items[layer_blur_divert_from..].to_vec()
                     } else {
@@ -3650,7 +3750,7 @@ fn append_node_draw_items(
                     filters.composite_blend = fixed_capture_blend.unwrap_or_default();
                     filters.shadows_alone = shadows_alone;
                     let mut group = crate::seams::LayerBlurGroup {
-                        items: diverted,
+                        content: crate::seams::CaptureContent::new(diverted, coverage, Default::default()),
                         region_canvas: params.region_canvas,
                         extent_canvas: params.extent_canvas,
         reach_canvas: params.reach_canvas,
@@ -3658,8 +3758,6 @@ fn append_node_draw_items(
                         height_px: params.height_px,
                         filters,
                         cache_key: None,
-                        coverage,
-                        masks: Default::default(),
                     };
                     finish_filtered_capture(scene, hashes, [item.node_id.as_str()], &item.node_id,
                         &mut group, page_clip, opts);
@@ -3929,6 +4027,7 @@ fn begin_subtree_capture(
     mut caches: Option<CacheCtx<'_>>,
     items: &mut Vec<DrawItem>,
     z: u64,
+    diagnostics: &mut Vec<String>,
     faded: &dyn Fn(&str) -> bool,
 ) -> Option<SubtreeCapture> {
     let hashes = caches.as_ref().map(|(_, h)| *h);
@@ -4026,6 +4125,7 @@ fn begin_subtree_capture(
                     capture.clone(),
                     bounds,
                     opacity,
+                    diagnostics,
                 ) else {
                     continue;
                 };
@@ -4151,7 +4251,7 @@ fn finish_subtree_capture(
 /// the ancestors they compose that are inside it too, as a capture's own mask table in page-plan order (an ancestor
 /// keeps a smaller index). What clips the root from above is the composite's business, so a chain stops at the
 /// root. Returns the page-plan ids the table holds (an item's id maps to its position) and the table.
-fn subtree_mask_table(
+pub(crate) fn subtree_mask_table(
     masks: &[crate::seams::MaskPlan],
     inner: Vec<u64>,
     inside: impl Fn(&str) -> bool,
@@ -4226,7 +4326,7 @@ fn mask_subtree_shadows(
             let plan = masks.get(mask.mask_id as usize)?;
             if !inside(&plan.owner_node_id) { return None; }
             let &id = canonical.get(plan.owner_node_id.as_str())?;
-            Some(crate::seams::MaskRef { mask_id: id, ..mask.clone() })
+            Some(crate::seams::MaskRef { mask_id: id })
         };
         for item in items {
             match item {
@@ -4275,7 +4375,7 @@ fn mask_subtree_shadows(
             // to the original body, just as it does on the uncached path.
             let Some(m) = by_node.get(silhouette_owner_id(node_id)) else { continue };
             let Some(i) = table.iter().position(|t| *t == m.mask_id) else { continue };
-            let mask = Some(crate::seams::MaskRef { mask_id: i as u64, ..m.clone() });
+            let mask = Some(crate::seams::MaskRef { mask_id: i as u64 });
             match it {
                 DrawItem::Body { mask: slot, phase, .. } => {
                     *slot = mask;
@@ -4298,7 +4398,7 @@ fn mask_subtree_shadows(
                         clip_rrect: None,
                         mask,
                         group: std::sync::Arc::new(crate::seams::LayerBlurGroup {
-                            items: vec![DrawItem::Text(batch.clone())],
+                            content: crate::seams::CaptureContent::new(vec![DrawItem::Text(batch.clone())], Vec::new(), Default::default()),
                             region_canvas: params.region_canvas,
                         extent_canvas: params.extent_canvas,
                             reach_canvas: params.reach_canvas,
@@ -4306,8 +4406,6 @@ fn mask_subtree_shadows(
                             height_px: params.height_px,
                             filters: params.filters,
                             cache_key: None,
-                            coverage: Vec::new(),
-                            masks: Default::default(),
                         }),
                     };
                 }
@@ -4334,12 +4432,17 @@ fn mask_subtree_shadows(
 }
 
 /// Whether a layer's items include a capture's composite (a descendant's layer filter, or a capture shadow).
-/// Such a layer's filter shadow is not cast from a COPY of its items (`LayerFilters::shadows_alone`): the copy
-/// would hold the capture a second time, and a chain of n such layers would hold the innermost 2^(n-1) times
-/// for everything that walks a plan's captures (content keys, memory accounting, mask lookups). Its items move
-/// into the capture instead, as for any other filter, so every capture is held once.
-fn holds_capture(items: &[DrawItem]) -> bool {
-    items.iter().any(|item| matches!(item, DrawItem::LayerBlurComposite { .. }))
+/// A shadow-only capture can leave the source on the parent only if drawing it
+/// over the shadow gives the same result as compositing its finished picture.
+fn can_draw_source_over_shadow(items: &[DrawItem]) -> bool {
+    items.iter().all(|item| match item {
+        DrawItem::Body { blend_mode, .. } => *blend_mode == BlendMode::Normal,
+        DrawItem::BackdropSplit(split) => crate::backdrop::blend::is_fade_split(split),
+        // Copying a nested capture would also double its visits throughout
+        // planning for every level of shadow-only captures around it.
+        DrawItem::LayerBlurComposite { .. } => false,
+        _ => true,
+    })
 }
 
 /// Whether a layer capture cannot hold these items: the one admission rule of both capture forms (a leaf's own
@@ -4479,10 +4582,10 @@ fn divert_subtree_filter(
     // Filter shadows alone (`LayerFilters::shadows_alone`): the capture is a copy of the subtree's items, which
     // stay and draw directly over the shadows' composite. A blended root's composite carries its blend, so its
     // picture goes through the capture as with any filter.
-    // So does a picture that holds a capture already (`holds_capture`).
+    // Descendant blends must also see the isolated source's backdrop.
     let shadows_alone = params.filters.shadows_alone
         && capture.blend.is_none()
-        && !holds_capture(&items[capture.items_start..]);
+        && can_draw_source_over_shadow(own);
     let mut diverted: Vec<DrawItem> = if shadows_alone {
         items[capture.items_start..].to_vec()
     } else {
@@ -4495,7 +4598,7 @@ fn divert_subtree_filter(
     crate::backdrop::blend::retarget_isolation_splits_record(&mut diverted, params.region_canvas, params.width_px, params.height_px,
         |slots, bounds| { if record { isolations.push((slots, bounds)); } });
     let mut group = crate::seams::LayerBlurGroup {
-        items: diverted,
+        content: crate::seams::CaptureContent::new(diverted, Vec::new(), group_masks.into()),
         region_canvas: params.region_canvas,
                         extent_canvas: params.extent_canvas,
         reach_canvas: params.reach_canvas,
@@ -4507,8 +4610,6 @@ fn divert_subtree_filter(
             ..params.filters
         },
         cache_key: None,
-        coverage: Vec::new(),
-        masks: group_masks.into(),
     };
     finish_filtered_capture(scene, hashes, capture.node_ids.iter().map(String::as_str),
         &root_id, &mut group, capture.page_clip, opts);
@@ -4546,7 +4647,7 @@ fn finish_filtered_capture<'a>(
 pub(crate) fn capture_child_masks(items: &mut [DrawItem], strip: &[u64], table: &[u64]) {
     for &id in strip {
         unmask_captured(items, Some(&crate::seams::MaskRef {
-            mask_id: id, origin: [0.0; 2], inv_size: [0.0; 2],
+            mask_id: id,
         }));
     }
     for item in items {
@@ -4812,9 +4913,16 @@ fn entry_drawing_items(
         let capture = build_shadow_capture_items(scene, &sil, lz, INFINITE_CLIP, fx.opts, None);
         if let Some(bounds) = sh::items_canvas_bounds(&capture) {
             for kind in sh::CaptureKind::for_node(&probe) {
-                let Some(mut group) =
-                    sh::plan_shadow_group(scene, &probe, lb, kind, capture.clone(), bounds, opacity)
-                else {
+                let Some(mut group) = sh::plan_shadow_group(
+                    scene,
+                    &probe,
+                    lb,
+                    kind,
+                    capture.clone(),
+                    bounds,
+                    opacity,
+                    &mut warnings.skipped,
+                ) else {
                     continue;
                 };
                 group.cache_key = crate::residency::capture_key(
@@ -4869,7 +4977,7 @@ fn entry_drawing_items(
         }
     }
     let mut group = crate::seams::LayerBlurGroup {
-        items: diverted,
+        content: crate::seams::CaptureContent::new(diverted, Vec::new(), Default::default()),
         region_canvas: params.region_canvas,
                         extent_canvas: params.extent_canvas,
         reach_canvas: params.reach_canvas,
@@ -4877,8 +4985,6 @@ fn entry_drawing_items(
         height_px: params.height_px,
         filters: params.filters,
         cache_key: None,
-        coverage: Vec::new(),
-        masks: Default::default(),
     };
     group.cache_key = crate::residency::capture_key(
         scene,
@@ -5269,7 +5375,7 @@ fn try_shape_sdf_body(
             // transparency only.
             let stroke_translucent = c.stroke.is_some_and(|s| s.color[3] < 1.0);
             let is_opaque = !c.is_transparent && !c.has_shadow && !stroke_translucent;
-            let instance = paint::build_gradient_shape_instance(
+            let (instance, stops) = paint::build_gradient_shape_instance(
                 node,
                 shape_type,
                 c.fill_type,
@@ -5291,6 +5397,7 @@ fn try_shape_sdf_body(
                 opaque_sdf_covers_shadow: !c.is_transparent
                     && paint::stroke_preserves_shadow_cover(c.stroke),
                 instance: Box::new(instance),
+                stops,
             }
         }
     };
@@ -5575,6 +5682,22 @@ fn build_body_item<'a>(
     caches: Option<CacheCtx<'_>>,
     warnings: &mut PlanWarnings,
 ) -> Result<Vec<DrawItem>> {
+    if let Some(run) = scene.path_instances(node.id()) {
+        let affine = scene.node_canvas_affine(node.id()).context("path run needs placement")?;
+        let mut instance = PaintInstance::zeroed_box();
+        instance.model_matrix = affine_to_matrix(&affine);
+        instance.page_clip_bounds = page_clip;
+        instance.path_info[3] = depth::linear_depth(z) as f32;
+        [instance.fill_color, instance.stroke_color] = path_instances::translation_fields([affine.e, affine.f]);
+        let phase = if run.colors[0][3] == 1. { Phase::Opaque } else { Phase::Transparent };
+        instance.bounds = run.bounds;
+        return Ok(vec![DrawItem::Body {
+            node_id: node.id().to_owned(), z, phase, mask,
+            blend_mode: BlendMode::Normal, paint: BodyPaint::Instances { run: run.clone(), parent: [affine.e, affine.f] },
+            geometry: std::sync::Arc::new(TessellatedGeometry { bounds: run.bounds, ..Default::default() }),
+            instance,
+        }]);
+    }
     let disable_shape_sdf = disable_shape_sdf.into();
     let aligned = moda_scene::paint::node_stroke_style(node).dash_aligned();
     // Curves flatten for the size the node reaches the screen at: the view's zoom band raised by the node's own
@@ -5928,12 +6051,15 @@ fn build_body_item_inner(
             warnings.skipped.push(line);
         }
     }
-    // A refused stroke (over `MAX_STROKE_STREAM_VERTICES`) would have painted: the stroke was asked for, and the
+    // A refused stroke would have painted: the stroke was asked for, and the
     // reason rides the cached geometry like the fill's.
     if let Some(why) = &geometry.stroke_dropped {
         warnings
             .dropped
             .push(format!("{} ({node_type}): stroke dropped: {why}", node.id()));
+    }
+    if let Some(why) = geometry.stroke_warning {
+        warnings.skipped.push(format!("{} ({node_type}): {why}, {}", node.id(), tess::stroke_coverage::WARNING));
     }
     if geometry.vertex_count == 0 {
         return Ok(Vec::new());
@@ -6084,7 +6210,7 @@ fn build_body_item_inner(
                 [x as f32, y as f32, (right-x) as f32, (bottom-y) as f32]);
             instance.fill_color[3] = if matches!(fill_paint, Some(moda_scene::paint::Paint::Program(_))) { opacity as f32 } else { 0. };
             instance.stroke_color[3] = if matches!(stroke_paint, Some(moda_scene::paint::Paint::Program(_))) { opacity as f32 } else { 0. };
-            BodyPaint::Program(ProgramBody { binding: program, bounds: paint_bounds })
+            BodyPaint::Program(ProgramBody { binding: program, bounds: paint_bounds, stroke: matches!(stroke_paint, Some(moda_scene::paint::Paint::Program(_))) })
         }
         paint::FillRoute::Gradient => {
             // Intended semantic, per the donor spike: gradient
@@ -6148,9 +6274,10 @@ fn build_body_item_inner(
                 // M3c: SVG/small-raster upscale compensation.
                 texture_scale_factor: texture.scale_factor,
             });
+            let (placement, _, sampler) = paint::pattern::image_fill_parts(node);
             BodyPaint::Pattern(Box::new(paint::PatternBody {
                 instance: inst,
-                clamp_sampler: paint::pattern::image_fill_parts(node).0.mode() != "tile",
+                sampler: sampler.unwrap_or_else(|| paint::draw::placement_sampler(placement.mode() != "tile")),
                 texture,
                 texture_slot: None,
             }))
@@ -6220,6 +6347,32 @@ fn build_body_item_inner(
 /// `z + ARROWHEAD_Z_OFFSET` (fractional — consumes no z slot). Gradient
 /// strokes on lines are M3b (skip like other non-solid paint).
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn line_stroke_centerline(parts: &[tess::line_to_path::LinePart]) -> tess::stroke_param::Centerline {
+    parts.iter()
+        .find(|p| p.kind == tess::line_to_path::LinePartKind::Body)
+        .map(|p| tess::stroke_param::centerline(&p.cmds, p.closed, tess::stroke_param::CENTERLINE_TOLERANCE))
+        .unwrap_or_default()
+}
+
+pub(crate) fn tessellate_line_part(
+    part: &tess::line_to_path::LinePart,
+    trim: Option<tess::TrimParams>,
+    dash: Option<&[f64]>,
+    dash_offset: f64,
+    parameterized: bool,
+) -> TessellatedGeometry {
+    let body = part.kind == tess::line_to_path::LinePartKind::Body;
+    tess::tessellate_with_pattern(
+        &part.cmds, part.stroke_width, part.closed,
+        if body { trim } else { None },
+        dash.filter(|_| body).map(tess::DashPattern::Static),
+        if body { dash_offset } else { 0.0 },
+        pt::line_cap_from_str(part.line_cap.as_deref()),
+        pt::line_join_from_str(part.line_join.as_deref()),
+        pt::FillRule::NonZero, pt::StrokeAlign::Center, parameterized,
+    )
+}
+
 fn build_line_items(
     scene: &Scene,
     node: &moda_scene::types::RawNode,
@@ -6269,34 +6422,16 @@ fn build_line_items(
 
     let mut spec = LineSpec::from_json(|k| node.json_field(k));
 
+    // Stroke cuts operate on the body centreline. Arrowheads are separate paint
+    // parts and text gaps already divide the centreline into subpaths.
+    let dash = spec.dash.take();
     let parts = line_parts_with_gap(&spec, text_gap);
-
-    // Trim paths (stroke-only) AND dash offset (marching ants) for the line BODY.
-    // The line→path conversion PRE-APPLIES dash into `part.cmds`, so neither trim
-    // (would measure ink length not path length) nor a phased dash offset can be
-    // done on the dashed cmds. When either is active we re-derive the parts from a
-    // dash-suppressed spec (undashed body cmds) and run trim→dash(+offset)→tessellate
-    // together via `tessellate_combined_with_dash_trim`. Arrowheads are separate
-    // parts here (arrow-bearing lines keep a real stroke width with the heads as
-    // their own parts), so they are dash/trim-independent and stay at the
-    // endpoints — a trimmed line keeps its arrowheads. See the roadmap doc.
     let trim = trim_params_from_node(node);
     let dash_offset = moda_scene::paint::node_stroke_style(node)
         .dash_offset
         .unwrap_or(0.0);
-    // dashOffset is inert without a dash pattern, so only the undashed rebuild for
-    // trim (always) or a phased dash offset when the line actually has a dash.
-    let line_has_dash = spec.dash.as_ref().map(|d| !d.is_empty()).unwrap_or(false);
     let outline_band = tess::curve_quality::current_band();
-    let needs_undashed_body =
-        trim.is_some() || (dash_offset != 0.0 && line_has_dash);
-    let mut nodash_spec = spec.clone();
-    nodash_spec.dash = None;
-    // An outlined body is outlined WHOLE, with its label gap cut out afterwards as an
-    // arc-length window (as trim and dash are), so the profile, taper and wave run once over
-    // the whole line rather than again after the label.
-    let nodash_parts: Option<Vec<tess::line_to_path::LinePart>> = needs_undashed_body
-        .then(|| line_parts_with_gap(&nodash_spec, text_gap));
+    let parameterized = tess::stroke_param::needs_stroke_uv(node);
 
     // R3 (task #95): line-node tessellation residency. The key folds the
     // node GeomKey (points/waypoints/arrows/dash/strokeWidth/... — deny-list
@@ -6312,6 +6447,7 @@ fn build_line_items(
             .unwrap_or_else(|| crate::residency::node_hashes_in(scene, node).geom);
         let mut hasher = rustc_hash::FxHasher::default();
         geom.hash(&mut hasher);
+        parameterized.hash(&mut hasher);
         if let Some(g) = &text_gap {
             g.start_t.to_bits().hash(&mut hasher);
             g.end_t.to_bits().hash(&mut hasher);
@@ -6367,59 +6503,14 @@ fn build_line_items(
 
     // E8.18: a gradient laid along / across the stroke measures every part
     // (arrowheads included) against the undashed, ungapped body centreline.
-    let body_line = tess::stroke_param::needs_stroke_uv(node).then(|| {
-        line_parts_with_gap(&nodash_spec, None)
-            .into_iter()
-            .find(|p| p.kind == LinePartKind::Body)
-            .map(|p| {
-                tess::stroke_param::centerline(
-                    &p.cmds,
-                    p.closed,
-                    tess::stroke_param::CENTERLINE_TOLERANCE,
-                )
-            })
-            .unwrap_or_default()
-    });
+    let body_line = parameterized.then(|| line_stroke_centerline(&line_parts_with_gap(&spec, None)));
 
     let mut out: Vec<DrawItem> = Vec::new();
     for (part_idx, part) in parts.into_iter().enumerate() {
-        // Dash is pre-applied by the line→path conversion (M-L segments);
-        // re-dashing here would double-dash (WebGPULineToPath.ts:506-511).
         let geometry = match &cached_geoms {
             Some(geoms) => geoms[part_idx].clone(),
             None => {
-                // Trimmed BODY: tessellate the UNDASHED body cmds with trim→dash.
-                // All other parts (arrowheads) and the untrimmed case are
-                // unchanged — their `part.cmds` already carry any dash.
-                let nodash_body = nodash_parts.as_ref().and_then(|np| np.get(part_idx));
-                let g = match nodash_body {
-
-                    Some(nbody) if part.kind == LinePartKind::Body => {
-                        // Trim (may be None when only dash offset is active) then
-                        // dash+offset, on the UNDASHED body.
-                        tess::tessellate_combined_with_dash_trim(
-                            &nbody.cmds,
-                            part.stroke_width,
-                            nbody.closed,
-                            trim,
-                            spec.dash.as_deref().filter(|d| !d.is_empty()),
-                            dash_offset,
-                            pt::line_cap_from_str(part.line_cap.as_deref()),
-                            pt::line_join_from_str(part.line_join.as_deref()),
-                            pt::FillRule::NonZero,
-                            pt::stroke_align_from_str(None),
-                        )
-                    }
-                    _ => tess::tessellate_combined(
-                        &part.cmds,
-                        part.stroke_width,
-                        part.closed,
-                        pt::line_cap_from_str(part.line_cap.as_deref()),
-                        pt::line_join_from_str(part.line_join.as_deref()),
-                        pt::FillRule::NonZero,
-                        pt::stroke_align_from_str(None),
-                    ),
-                };
+                let g = tessellate_line_part(&part, trim, dash.as_deref(), dash_offset, parameterized);
                 if line_cache.is_some() {
                     built_geoms.push(g.clone());
                 }
@@ -6778,12 +6869,14 @@ impl ZeroedBox for PaintInstance {
 struct Layouts {
     frame_bgl: wgpu::BindGroupLayout,
     storage_bgl: wgpu::BindGroupLayout,
+    gradient_bgl: wgpu::BindGroupLayout,
     solid_bgl: wgpu::BindGroupLayout,
+    ordered: std::sync::OnceLock<(wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     solid_layout: wgpu::PipelineLayout,
     mask_bgl: wgpu::BindGroupLayout,
     path_layout: wgpu::PipelineLayout,
-    program_layout: wgpu::PipelineLayout,
-    program_inputs_bgl: wgpu::BindGroupLayout,
+    path_gradient_layout: wgpu::PipelineLayout,
+    shape_gradient_layout: wgpu::PipelineLayout,
     page_layout: wgpu::PipelineLayout,
     /// M3b: pattern texture BGL (manifest BGL 15: sampler + texture).
     pattern_texture_bgl: wgpu::BindGroupLayout,
@@ -6793,7 +6886,61 @@ struct Layouts {
 
 }
 
+fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 impl Layouts {
+    fn paint_layout(&self, device: &wgpu::Device, count: u32) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+        let mut paint_bindings = vec![storage_entry(0), storage_entry(2), wgpu::BindGroupLayoutEntry {
+            binding: 1, visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false, min_binding_size: None }, count: None,
+        }];
+        if let Some(count) = std::num::NonZeroU32::new(count) {
+            paint_bindings.push(wgpu::BindGroupLayoutEntry {
+                binding: 3, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: Some(count),
+            });
+        }
+        let program_inputs_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Path paint words and diagnostics"),
+            entries: &paint_bindings,
+        });
+        let program_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Path program layout"),
+            bind_group_layouts: &[Some(&self.frame_bgl), Some(&self.solid_bgl), Some(&self.mask_bgl), Some(&program_inputs_bgl)],
+            ..Default::default()
+        });
+        (program_inputs_bgl, program_layout)
+    }
+
+    fn ordered(&self, device: &wgpu::Device) -> &(wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+        self.ordered.get_or_init(|| {
+            let instances_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ordered path geometry and styles"),
+                entries: &[storage_entry(0), storage_entry(1), storage_entry(2), storage_entry(3)],
+            });
+            let instances_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ordered path pipeline"),
+                bind_group_layouts: &[Some(&self.frame_bgl), Some(&self.solid_bgl), Some(&self.mask_bgl), Some(&instances_bgl)],
+                ..Default::default()
+            });
+            (instances_bgl, instances_layout)
+        })
+    }
+
     fn new(device: &wgpu::Device) -> Self {
         // Bind group layouts mirror manifest BGLs 1/2/3 + 313/314.
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -6809,19 +6956,16 @@ impl Layouts {
                 count: None,
             }],
         });
-        let storage_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         let storage_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Path Storage Bind Group Layout"),
             entries: &[storage_entry(0)],
+        });
+        let gradient_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Gradient Instance and Stop Storage"),
+            entries: &[storage_entry(0), wgpu::BindGroupLayoutEntry {
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ..storage_entry(1)
+            }],
         });
         let solid_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Solid Path Paint and Placement"),
@@ -6863,22 +7007,19 @@ impl Layouts {
             bind_group_layouts: &[Some(&frame_bgl), Some(&storage_bgl), Some(&mask_bgl)],
             ..Default::default()
         });
+        let path_gradient_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Path Gradient Pipeline Layout"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&gradient_bgl), Some(&mask_bgl)],
+            ..Default::default()
+        });
+        let shape_gradient_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Shape Gradient Pipeline Layout"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&gradient_bgl)],
+            ..Default::default()
+        });
         let solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Solid Path Pipeline Layout"),
             bind_group_layouts: &[Some(&frame_bgl), Some(&solid_bgl), Some(&mask_bgl)],
-            ..Default::default()
-        });
-        let program_inputs_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Path paint words and diagnostics"),
-            entries: &[storage_entry(0), wgpu::BindGroupLayoutEntry {
-                binding: 1, visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false, min_binding_size: None }, count: None,
-            }],
-        });
-        let program_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Path program layout"),
-            bind_group_layouts: &[Some(&frame_bgl), Some(&solid_bgl), Some(&mask_bgl), Some(&program_inputs_bgl)],
             ..Default::default()
         });
         let page_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -6899,7 +7040,7 @@ impl Layouts {
             ..Default::default()
         });
 
-        Self { frame_bgl, storage_bgl, solid_bgl, solid_layout, mask_bgl, path_layout, program_layout, program_inputs_bgl, page_layout, pattern_texture_bgl, pattern_layout }
+        Self { frame_bgl, storage_bgl, gradient_bgl, solid_bgl, solid_layout, ordered: Default::default(), mask_bgl, path_layout, path_gradient_layout, shape_gradient_layout, page_layout, pattern_texture_bgl, pattern_layout }
     }
 }
 
@@ -6929,7 +7070,7 @@ impl CaptureLibraries {
         let mut profiles = self.profiles.lock().unwrap();
         if let Some(p) = profiles.iter().find(|p| p.format == format && p.working == working) { return p.clone(); }
         let profile = std::sync::Arc::new(CapturePipelines {
-            format, working, variants: Default::default(), layers: Default::default(), shader: Default::default(), filters: Default::default(),
+            format, working, variants: Default::default(), layers: Default::default(), shaders: Default::default(), filters: Default::default(),
         });
         profiles.push(profile.clone());
         profile
@@ -6943,7 +7084,7 @@ struct CapturePipelines {
     format: wgpu::TextureFormat,
     working: Option<moda_shaders::WorkingColor>,
     layers: std::sync::Mutex<std::collections::HashMap<PipelineKey, std::sync::Arc<crate::device::OptionalPipeline<wgpu::RenderPipeline>>>>,
-    shader: std::sync::Arc<std::sync::OnceLock<wgpu::ShaderModule>>,
+    shaders: [std::sync::Arc<std::sync::OnceLock<wgpu::ShaderModule>>; CAPTURE_PIPELINES.len()],
     filters: std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<crate::layer_blur::LayerBlurRenderer>>>,
 }
 
@@ -6958,7 +7099,8 @@ impl CapturePipelines {
         desc: usize, samples: u32, blend: BlendMode) -> std::sync::Arc<crate::device::OptionalPipeline<wgpu::RenderPipeline>> {
         let key = (module, desc, samples, blend.manifest_key(), self.format);
         let task = self.layers.lock().unwrap().entry(key).or_default().clone();
-        let shader = self.shader.clone();
+        let width = capture_view_mask(module).expect("layered pipeline").get().count_ones();
+        let shader = self.shaders[width.ilog2() as usize].clone();
         let working = self.working;
         let layout = layout.clone();
         let format = self.format;
@@ -6967,7 +7109,7 @@ impl CapturePipelines {
                 Some(shader) => shader.clone(),
                 None => {
                     let mut source = moda_shaders::module_source("path-solid").expect("built-in shader").source.to_owned();
-                    source.push_str(moda_shaders::LAYERED_PATH_VERTEX);
+                    source.push_str(&moda_shaders::layered_path_vertex(width));
                     let compiled = moda_text_draw::device::scoped_creation(device, || Ok(device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some(CAPTURE_MULTIVIEW),
                         source: wgpu::ShaderSource::Wgsl(moda_shaders::working_color::specialize(working.as_ref(), source.into())),
@@ -7034,6 +7176,7 @@ pub fn prepare_capture_pipelines(device: &wgpu::Device) {
 }
 
 pub struct Engine {
+    path_instances: std::sync::Arc<std::sync::Mutex<path_instances::ResidentRuns>>,
     pub gpu: GpuContext,
     /// The IMMUTABLE per-engine frame color format — the format of
     /// every frame color attachment (frame/MSAA targets, main-pass +
@@ -7101,6 +7244,7 @@ pub struct Engine {
     /// surface a spurious load failure (succeeds on a warm retry). The first
     /// readback therefore gets a larger timeout-retry budget; this flag flips
     /// it back to steady state afterward.
+    #[cfg(test)]
     first_readback_done: std::cell::Cell<bool>,
 
     /// A non-retained engine's MSAA colour and depth attachments, kept by `(w, h, samples)` between renders: every
@@ -7173,6 +7317,7 @@ pub struct Engine {
     caller_filter_demand: std::cell::Cell<Option<(u64, u64, u64)>>,
     prepared_page_cost: std::cell::Cell<Option<PreparedPageCost>>,
     /// Installed scene owning this render and all recursive mask captures.
+    picture_projection: std::cell::Cell<[f32; 4]>,
     mask_capture_owner: std::cell::Cell<Option<u64>>,
     serial_mask_captures: std::cell::Cell<u64>,
     /// A worker may sample captures already drawn by the serial engine. A miss
@@ -7272,6 +7417,7 @@ impl PreparedFrame {
 /// Commands and the physical capture and mask textures sampled by their replay.
 #[derive(Clone)]
 struct PreparedBundle {
+    mask_revisions: Vec<Option<u64>>,
     isolation_runs: Option<std::sync::Arc<IsolationCommands>>,
     commands: std::sync::Arc<[wgpu::RenderBundle]>,
     reads: std::sync::Arc<[wgpu::Texture]>,
@@ -7327,7 +7473,12 @@ pub struct GroupTranslation {
     high: [f32; 2],
     tail: [f32; 2],
     grid: [f32; 2],
-    _pad: [u32; 2],
+    _padding: [f32; 2],
+    // Text paint shaders share this prefix (word 32 of the frame uniform).
+    picture_from_raster: [f32; 4],
+    // The ordered vertex stage consumes all 53 bits of the same parent position.
+    ordered: [[f32; 2]; 3],
+    _end_padding: [f32; 2],
 }
 impl GroupTranslation {
     #[cfg(test)]
@@ -7335,7 +7486,8 @@ impl GroupTranslation {
 
     pub(crate) fn new(first: u32, end: u32, anchor: [f32; 2], position: [f64; 2], grid: [f32; 2]) -> Self {
         let high = position.map(|v| v as f32);
-        Self { first, end, anchor, high, grid, _pad: [0; 2], tail: std::array::from_fn(|i| (position[i] - f64::from(high[i])) as f32) }
+        let [x, y] = position.map(path_instances::translation_words);
+        Self { first, end, anchor, high, grid, ordered: std::array::from_fn(|i| [x[i], y[i]]), tail: std::array::from_fn(|i| (position[i] - f64::from(high[i])) as f32), ..Self::default() }
     }
 }
 
@@ -7354,6 +7506,7 @@ pub struct LogicalWrite {
 #[derive(Clone, Copy)]
 pub(crate) enum LogicalValue {
     Matrix(Model2d),
+    Ordered(Model2d, [f64; 2]),
     CompositeOpacity(f32),
 }
 
@@ -7366,9 +7519,10 @@ pub struct ItemWrite {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum BodyFields { All, SolidPaint, Matrix, Translation, CompositeOpacity }
+enum BodyFields { All, SolidPaint, Matrix, Translation, OrderedTranslation, CompositeOpacity }
 
 impl ItemWrite {
+    pub(crate) fn ordered(at: usize) -> Self { Self { at: at as u32, fields: BodyFields::OrderedTranslation } }
     pub(crate) fn opacity(at: usize) -> Self { Self { at: at as u32, fields: BodyFields::CompositeOpacity } }
     pub(crate) fn is_full(&self) -> bool { matches!(self.fields, BodyFields::All | BodyFields::SolidPaint) }
     pub(crate) fn full(at: usize) -> Self { Self { at: at as u32, fields: BodyFields::All } }
@@ -7382,7 +7536,7 @@ impl Placed {
             _ => unreachable!("certified placement"),
         };
         let matrix = self.model.matrix();
-        let fields = if self.alphas.is_some() {
+        let fields = if self.ordered_parent.is_some() { BodyFields::OrderedTranslation } else if self.alphas.is_some() {
                 if matches!(item, DrawItem::Body { paint: BodyPaint::Solid, .. })
                     && bytemuck::bytes_of(old) == bytemuck::bytes_of(&matrix) { BodyFields::SolidPaint } else { BodyFields::All }
             } else if bytemuck::cast_slice::<f32, u8>(&old[..12]) == bytemuck::cast_slice::<f32, u8>(&matrix[..12])
@@ -7488,10 +7642,9 @@ impl RecordColumn {
             DrawItem::Body { phase, paint, .. } => {
                 let lane = u8::from(*phase == Phase::Transparent);
                 match paint {
-                    BodyPaint::Solid | BodyPaint::Program(_) => Self::Solid(lane),
+                    BodyPaint::Solid | BodyPaint::Instances { .. } | BodyPaint::Program(_) => Self::Solid(lane),
                     BodyPaint::Gradient(_) => Self::Gradient(lane),
                     BodyPaint::Pattern(_) => Self::Pattern(lane),
-                    _ => Self::Other,
                 }
             }
             DrawItem::Text(_) => Self::Text,
@@ -7636,7 +7789,7 @@ impl PacketRecords {
         let range = |size| match fields {
             BodyFields::All | BodyFields::SolidPaint => 0..size,
             BodyFields::Matrix => 0..std::mem::size_of::<[f32; 16]>(),
-            BodyFields::Translation => 12 * 4..14 * 4,
+            BodyFields::Translation | BodyFields::OrderedTranslation => 12 * 4..14 * 4,
             BodyFields::CompositeOpacity => unreachable!("composite parameter has no body buffer"),
         };
         match packed {
@@ -7645,10 +7798,27 @@ impl PacketRecords {
                 let same_model = matches!(fields, BodyFields::SolidPaint) || matches!(before, Some(DrawItem::Body {instance, ..})
                     if bytemuck::bytes_of(&instance.model_matrix) == bytemuck::bytes_of(model));
                 let placed = !same_model && self.solid_models[k].put_range(index, model, range(std::mem::size_of_val(model)))?;
-                let painted = matches!(fields, BodyFields::All | BodyFields::SolidPaint) && self.solid[k].put(index, paint)?;
+                let painted = match fields {
+                    BodyFields::OrderedTranslation => self.solid[k].put_range(index, paint, 0..32)?,
+                    BodyFields::All | BodyFields::SolidPaint => self.solid[k].put(index, paint)?,
+                    _ => false,
+                };
                 Ok(placed || painted)
             }
-            PackedBody::Gradient(record) => self.gradient[k].put_range(index, record, range(std::mem::size_of_val(record))),
+            PackedBody::Gradient(record) => {
+                if !matches!(fields, BodyFields::All | BodyFields::SolidPaint) {
+                    let column = &mut self.gradient[k];
+                    if let Some(mut held) = column.get(index).copied() {
+                        held.model_matrix = record.model_matrix;
+                        column.put_range(index, &held, range(std::mem::size_of_val(&held)))
+                    } else {
+                        column.put_matrix(index, &record.model_matrix)?;
+                        Ok(true)
+                    }
+                } else {
+                    self.gradient[k].put(index, record)
+                }
+            }
             PackedBody::Pattern(record, _) => self.pattern[k].put_range(index, record, range(std::mem::size_of_val(record))),
         }
     }
@@ -7684,6 +7854,7 @@ impl PacketRecords {
 const PAGE_STORAGE: &str = "Page Storage Buffer";
 const SOLID_MODELS: [&str; 2] = ["Path Models (Opaque)", "Path Models (Transparent)"];
 const SOLID_STORAGE: [&str; 2] = ["Path Storage (Opaque)", "Path Storage (Transparent)"];
+const GRADIENT_STOPS_STORAGE: &str = "Gradient Stop Storage";
 const GRADIENT_STORAGE: [&str; 2] = ["Path Gradient Storage (Opaque)", "Path Gradient Storage (Transparent)"];
 const PATTERN_STORAGE: [&str; 2] = ["Path Pattern Storage (Opaque)", "Path Pattern Storage (Transparent)"];
 
@@ -7706,7 +7877,8 @@ struct TextChunks {
 
 /// A prepared frame's layer captures (`PreparedGpu::captures`).
 struct PacketCaptures {
-    on_screen: Vec<bool>,
+    /// Visibility and paint revision, in original composite order.
+    sources: Vec<(bool, Option<u64>)>,
     results: std::collections::HashMap<String, wgpu::TextureView>,
 }
 
@@ -7772,7 +7944,7 @@ impl PhaseResidency {
         self.assigned += 1;
         let assigned = self.assigned;
         for (at, item) in items.iter().enumerate() {
-            let DrawItem::Body { phase, paint: BodyPaint::Solid | BodyPaint::Program(_), node_id, geometry, .. } = item else { continue };
+            let DrawItem::Body { phase, paint: BodyPaint::Solid | BodyPaint::Program(_) | BodyPaint::Instances { .. }, node_id, geometry, .. } = item else { continue };
             if usize::from(*phase == Phase::Transparent) != k { continue; }
             let node = if shared.contains(&(std::sync::Arc::as_ptr(geometry) as usize)) {
                 &mut self.instances
@@ -7827,7 +7999,55 @@ struct VertexStreams {
 impl VertexStreams {
     /// The chunk holding vertex `offset`.
     fn chunk(&self, offset: u32) -> usize {
-        self.bases.partition_point(|&b| b <= offset).saturating_sub(1)
+        self.bases
+            .partition_point(|&b| b <= offset)
+            .saturating_sub(1)
+    }
+
+    /// Bind and draw each triangle exactly once, even when a single body
+    /// spans buffers. Instanced draws keep instance-major submission order.
+    fn draw<'a>(
+        &'a self,
+        pass: &mut crate::gpu_profile::CountedPass<'a>,
+        bound: &mut Option<usize>,
+        vertices: std::ops::Range<u32>,
+        instances: std::ops::Range<u32>,
+    ) {
+        if vertices.is_empty() {
+            return;
+        }
+        let first = self.chunk(vertices.start);
+        let mut piece = |chunk, range: std::ops::Range<u32>, instances: std::ops::Range<u32>| {
+            if *bound != Some(chunk) {
+                for (slot, buffer) in self.bufs[chunk].iter().enumerate() {
+                    pass.set_vertex_buffer(slot as u32, buffer.slice(..));
+                }
+                *bound = Some(chunk);
+            }
+            let base = self.bases[chunk];
+            pass.draw(range.start - base..range.end - base, instances);
+        };
+        if self
+            .bases
+            .get(first + 1)
+            .is_none_or(|&end| end >= vertices.end)
+        {
+            piece(first, vertices, instances);
+        } else {
+            let last = self.chunk(vertices.end - 1);
+            for instance in instances {
+                for chunk in first..=last {
+                    let lo = self.bases[chunk].max(vertices.start);
+                    let hi = self
+                        .bases
+                        .get(chunk + 1)
+                        .copied()
+                        .unwrap_or(vertices.end)
+                        .min(vertices.end);
+                    piece(chunk, lo..hi, instance..instance + 1);
+                }
+            }
+        }
     }
 }
 
@@ -7891,7 +8111,7 @@ enum PackedBody {
     Solid([f32; 16], SolidPathInstance),
     /// `true`: the Q-116 post-shader gradient-stroke slot.
     Gradient(paint::GradientInstance),
-    Pattern(paint::PatternInstance, (String, bool)),
+    Pattern(paint::PatternInstance, (String, moda_scene::paint::ImageSampler)),
 
 }
 
@@ -8091,6 +8311,7 @@ pub struct DrawResources {
 }
 
 mod path_program;
+pub mod publication;
 
 impl Engine {
     /// Engine with the default `Rgba8Unorm` frame format — the native / CLI /
@@ -8158,6 +8379,7 @@ impl Engine {
 
     pub fn from_draw_resources(resources: DrawResources) -> Result<Engine> {
         let mut engine = Engine {
+            path_instances: Default::default(),
             gpu: resources.gpu, frame_format: resources.frame_format, working: resources.working,
             captures: resources.captures, layouts: resources.layouts, pipelines: resources.pipelines.into(),
             shader_modules: resources.shader_modules.into(), inactive_mask: resources.inactive_mask,
@@ -8173,6 +8395,7 @@ impl Engine {
             retained_patterns: Default::default(),
 
             retained_masks: Default::default(),
+            #[cfg(test)]
             first_readback_done: std::cell::Cell::new(false),
 
             scratch_attachments: Default::default(),
@@ -8200,6 +8423,7 @@ impl Engine {
             ancestor_attachment_bytes: std::cell::Cell::new(0),
             caller_filter_demand: std::cell::Cell::new(None),
             prepared_page_cost: Default::default(),
+            picture_projection: std::cell::Cell::new([1., 1., 0., 0.]),
             mask_capture_owner: std::cell::Cell::new(None),
             serial_mask_captures: Default::default(),
             serial_masks: Default::default(),
@@ -8268,7 +8492,7 @@ impl Engine {
         self.solid_run_merging.set(on);
     }
 
-    pub(crate) fn frame_format(&self) -> wgpu::TextureFormat {
+    pub fn frame_format(&self) -> wgpu::TextureFormat {
         self.frame_format
     }
 
@@ -8298,7 +8522,7 @@ impl Engine {
         let device = self.gpu.device.clone();
         self.scratch.set_memory_policy(Box::new(move || headroom()), Box::new(move |bytes| {
             while measure().is_some_and(|free| free < bytes) && local() {
-                let _ = device.poll(wgpu::PollType::Poll);
+                let _ = moda_text_draw::device::poll(&device, wgpu::PollType::Poll);
             }
             reclaim(bytes);
         }));
@@ -8312,6 +8536,7 @@ impl Engine {
         let frame = std::sync::Arc::downgrade(&self.retained_frame.read().unwrap().targets);
         let captures = std::sync::Arc::downgrade(&self.capture_cache);
         let buffers = std::sync::Arc::downgrade(&self.retained_frame);
+        let runs = std::sync::Arc::downgrade(&self.path_instances);
         let invalidated = std::sync::Arc::downgrade(&self.buffers_reclaimed);
         let gate = std::sync::Arc::downgrade(&self.frame_cache_gate);
         move || {
@@ -8336,6 +8561,7 @@ impl Engine {
                     if captures.evict_oldest() { return true; }
                 }
             }
+            if runs.upgrade().is_some_and(|cache| cache.try_lock().is_ok_and(|mut runs| runs.clear())) { return true; }
             if let (Some(gate), Some(buffers), Some(invalidated)) = (gate.upgrade(), buffers.upgrade(), invalidated.upgrade()) {
                 // Never invalidate a packet or its pool during recording. Dropping
                 // cache references after submission preserves native consumers.
@@ -8472,6 +8698,7 @@ impl Engine {
     /// Drop all retained GPU resources (memory-guard failure path; also
     /// called when retained mode is switched off).
     pub(crate) fn clear_retained_gpu(&mut self) {
+        self.path_instances.lock().unwrap().clear();
         {
             let mut frame = self.retained_frame.write().unwrap();
             frame.destroy_gpu_resources();
@@ -8520,7 +8747,6 @@ impl Engine {
         residency: &mut Option<PhaseResidency>,
         appending: Option<bool>,
         streams: [&[f32]; 3],
-        draws: impl Iterator<Item = (u32, u32)>,
     ) -> VertexStreams {
         let labels = VERTEX_STREAM_LABELS[k];
         if appending == Some(true) {
@@ -8563,7 +8789,7 @@ impl Engine {
                 self.reserve_pooled(labels[s], (n + n / 4) * per_vertex[s], wgpu::BufferUsages::VERTEX);
             }
         }
-        let out = self.upload_vertex_streams(labels, streams, draws);
+        let out = self.upload_vertex_streams(labels, streams);
         if let Some(r) = residency.as_mut() {
             let mut st = self.prepared_stats.get();
             st.resident_repacks = st.resident_repacks.wrapping_add(1);
@@ -8643,27 +8869,27 @@ impl Engine {
         &self,
         labels: [&'static str; 3],
         streams: [&[f32]; 3],
-        draws: impl Iterator<Item = (u32, u32)>,
     ) -> VertexStreams {
         let limit = self
             .vertex_chunk_bytes
             .get()
             .unwrap_or_else(|| self.gpu.device.limits().max_buffer_size)
             .max(8);
-        // The widest stream holds 8 bytes a vertex.
-        let max_verts = (limit / 8).min(u64::from(u32::MAX)) as u32;
-        let total = (streams[0].len() / 2) as u32;
-        let mut bases = vec![0u32];
-        for (offset, count) in draws {
-            let base = *bases.last().expect("a chunk");
-            if offset > base && offset + count - base > max_verts {
-                bases.push(offset);
-            }
-        }
+        // Eight bytes per vertex in the widest stream. All geometry is a
+        // triangle list, so a cut at a multiple of three preserves topology.
+        let per_chunk = ((limit / 24).max(1) * 3).min(u64::from(u32::MAX)) as usize;
+        let total = streams[0].len() / 2;
+        let bases: Vec<u32> = (0..total.max(1))
+            .step_by(per_chunk)
+            .map(|start| u32::try_from(start).expect("phase vertex offset"))
+            .collect();
         let per_vertex = [2usize, 1, 2];
         let bufs = (0..bases.len())
             .map(|k| {
-                let (lo, hi) = (bases[k] as usize, bases.get(k + 1).map_or(total as usize, |&b| b as usize));
+                let (lo, hi) = (
+                    bases[k] as usize,
+                    bases.get(k + 1).map_or(total, |&b| b as usize),
+                );
                 std::array::from_fn(|s| {
                     let label = if k == 0 { labels[s] } else { vertex_chunk_label(labels[s], k) };
                     let data = &streams[s][lo * per_vertex[s]..(hi * per_vertex[s]).min(streams[s].len())];
@@ -8676,7 +8902,11 @@ impl Engine {
 
     /// Cap each vertex-stream buffer at `bytes` (tests force a split with a small cap); `None`: the device's limit.
     pub(crate) fn set_vertex_chunk_bytes(&self, bytes: Option<u64>) {
-        self.vertex_chunk_bytes.set(bytes);
+        if self.vertex_chunk_bytes.replace(bytes) != bytes {
+            self.prepared_frame.borrow_mut().take();
+            *self.vertex_residency.borrow_mut() = [None, None];
+            self.bump_pool_epoch();
+        }
     }
 
     /// Whether this render draws from the engine's resident frame resources (the labelled buffer pool and its bind
@@ -8709,6 +8939,38 @@ impl Engine {
         }
         if !matches!(charge, PageCharge::Snapshot) { cost.working += bytes; }
         self.prepared_page_cost.set(Some(cost));
+    }
+
+    fn solid_group(&self, (paint_label, model_label): (&'static str, &'static str), paints: &[SolidPathInstance], models: &[[f32; 16]]) -> wgpu::BindGroup {
+        use crate::scratch::Bound;
+        let device = &self.gpu.device;
+        let limits = device.limits();
+        let paint: &[u8] = bytemuck::cast_slice(paints);
+        let model: &[u8] = bytemuck::cast_slice(models);
+        let size = paint.len() as u64;
+        debug_assert_eq!(size, model.len() as u64);
+        let offset = size.next_multiple_of(u64::from(limits.min_storage_buffer_offset_alignment));
+        let usage = wgpu::BufferUsages::STORAGE;
+        // A capture consumes both columns together. Resident columns stay independently writable.
+        let bindings = if !self.resident() && size > 0 && offset + size <= limits.max_buffer_size.min(isize::MAX as u64) {
+            let mut bytes = Vec::with_capacity((offset + size) as usize);
+            bytes.extend_from_slice(paint);
+            bytes.resize(offset as usize, 0);
+            bytes.extend_from_slice(model);
+            let buffer = self.make_buffer(paint_label, &bytes, usage);
+            let range = wgpu::BufferSize::new(size).unwrap();
+            [Bound::Range(buffer.clone(), 0, range), Bound::Range(buffer, offset, range)]
+        } else {
+            [Bound::Buffer(self.make_buffer(paint_label, paint, usage)),
+                Bound::Buffer(self.make_buffer(model_label, model, usage))]
+        };
+        self.scratch.bind(device, paint_label, &self.layouts.solid_bgl, &bindings)
+    }
+
+    fn gradient_group(&self, label: &'static str, instances: &wgpu::Buffer, stops: &wgpu::Buffer, stop_size: wgpu::BufferSize) -> wgpu::BindGroup {
+        use crate::scratch::Bound;
+        self.scratch.bind(&self.gpu.device, label, &self.layouts.gradient_bgl,
+            &[Bound::Buffer(instances.clone()), Bound::Range(stops.clone(), 0, stop_size)])
     }
 
     fn make_buffer(
@@ -8834,11 +9096,17 @@ impl Engine {
 
     /// R2b: frame uniform buffer + bind group created once, written per frame.
     fn frame_uniform_and_bg(&self, projection: &[f32; 20], translation: Option<GroupTranslation>) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let mut words = [0f32; 32];
+        let mut words = [0f32; 20 + std::mem::size_of::<GroupTranslation>() / 4];
         words[..20].copy_from_slice(projection);
-        if let Some(translation) = translation {
-            bytemuck::cast_slice_mut(&mut words[20..]).copy_from_slice(bytemuck::bytes_of(&translation));
-        }
+        let mut placement = translation.unwrap_or_default();
+        placement.picture_from_raster = if self.capture_depth.get() == 0 {
+            [1., 1., 0., 0.]
+        } else {
+            let [px, py, ox, oy] = self.picture_projection.get();
+            let [sx, sy, x, y] = <[f32; 4]>::try_from(&projection[16..]).unwrap();
+            [px / sx, py / sy, ox - x * (px / sx), oy - y * (py / sy)]
+        };
+        bytemuck::cast_slice_mut(&mut words[20..]).copy_from_slice(bytemuck::bytes_of(&placement));
         let uniforms = &words;
         let device = &self.gpu.device;
         let queue = &self.gpu.queue;
@@ -8889,62 +9157,10 @@ impl Engine {
         height: u32,
         sample_count: u32,
     ) -> (wgpu::Texture, Option<wgpu::Texture>, wgpu::Texture) {
-        let device = &self.gpu.device;
         let extent = wgpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
-        };
-        let mk = || {
-            let target = self.scratch.owned_texture(device, &wgpu::TextureDescriptor {
-                label: Some("export target"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                // The engine's immutable frame format: rgba8unorm
-                // by default, the browser-preferred format on the live wasm
-                // lane; never -srgb (render-semantics §7).
-                format: self.frame_format,
-                // COPY_SRC: export/PDF/screenshot lanes read the texels back.
-                // TEXTURE_BINDING: the wasm editor's blit lanes sample this
-                // single-sample resolved target in a fullscreen-blit pass into
-                // the canvas swapchain — the per-page direct-present path
-                // (`present_page`) and the backdrop-split fallback in
-                // `present_plan` (non-backdrop frames now render directly into the
-                // swapchain and never sample this). The blit avoids a
-                // `copy_texture_to_texture` into the swapchain, which needs the
-                // canvas surface to support COPY_DST (Android/Dawn often can't,
-                // blanking the canvas). Adding the bind usage does not change
-                // any rendered output and is free for lanes that never sample.
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let msaa = (sample_count > 1).then(|| {
-                self.scratch.owned_texture(device, &wgpu::TextureDescriptor {
-                    label: Some("export msaa"),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.frame_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-            });
-            let depth = self.scratch.owned_texture(device, &wgpu::TextureDescriptor {
-                label: Some("export depth"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth24Plus,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            (target, msaa, depth)
         };
         // A capture (a rendered mask, a layer-blur group) is sampled by the render that asked for it, after other
         // captures and that render's own target are taken: from the size-keyed retained slots it could share a
@@ -8974,7 +9190,7 @@ impl Engine {
         // Admission can reclaim the remaining idle targets. Do not pin their
         // cache borrow while allocating this replacement.
         drop(targets);
-        let (target, msaa, depth) = mk();
+        let (target, msaa, depth) = self.new_frame_targets(extent, sample_count);
         let mut targets = cache.lock().unwrap();
         targets.push(TargetEntry {
             key,
@@ -8982,6 +9198,59 @@ impl Engine {
             msaa: msaa.clone(),
             depth: depth.clone(),
             tick,
+        });
+        (target, msaa, depth)
+    }
+
+    fn new_frame_targets(&self, extent: wgpu::Extent3d, sample_count: u32) -> (wgpu::Texture, Option<wgpu::Texture>, wgpu::Texture) {
+        let device = &self.gpu.device;
+        let target = self.scratch.owned_texture(device, &wgpu::TextureDescriptor {
+            label: Some("export target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // The engine's immutable frame format: rgba8unorm
+            // by default, the browser-preferred format on the live wasm
+            // lane; never -srgb (render-semantics §7).
+            format: self.frame_format,
+            // COPY_SRC: export/PDF/screenshot lanes read the texels back.
+            // TEXTURE_BINDING: the wasm editor's blit lanes sample this
+            // single-sample resolved target in a fullscreen-blit pass into
+            // the canvas swapchain — the per-page direct-present path
+            // (`present_page`) and the backdrop-split fallback in
+            // `present_plan` (non-backdrop frames now render directly into the
+            // swapchain and never sample this). The blit avoids a
+            // `copy_texture_to_texture` into the swapchain, which needs the
+            // canvas surface to support COPY_DST (Android/Dawn often can't,
+            // blanking the canvas). Adding the bind usage does not change
+            // any rendered output and is free for lanes that never sample.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let msaa = (sample_count > 1).then(|| {
+            self.scratch.owned_texture(device, &wgpu::TextureDescriptor {
+                label: Some("export msaa"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.frame_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        });
+        let depth = self.scratch.owned_texture(device, &wgpu::TextureDescriptor {
+            label: Some("export depth"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24Plus,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
         });
         (target, msaa, depth)
     }
@@ -9086,12 +9355,11 @@ impl Engine {
     /// Retained-mode draw key (R2d): delegates to [`retained_pattern_draw_key`].
     /// Non-retained video renders also keep pattern storage across frames.
     /// What a body's draw binds besides its record: a procedural fill's module, and the texture bind-group key
-    /// (texture key, clamp sampler) of a pattern or of an image-backed procedural fill (M4e: bound at group 2
-    /// with the clamp+linear sampler). Two bodies of one paint family draw through the same pipeline when they
+    /// (texture key, sampler) of a pattern bound at group 2. Two bodies of one paint family draw through the same pipeline when they
     /// bind the same.
-    fn body_binding<'a>(&self, body_paint: &'a BodyPaint) -> (Option<&'a str>, Option<(String, bool)>) {
+    fn body_binding<'a>(&self, body_paint: &'a BodyPaint) -> (Option<&'a str>, Option<(String, moda_scene::paint::ImageSampler)>) {
         match body_paint {
-            BodyPaint::Pattern(p) => (None, Some((self.pattern_draw_key(p), p.clamp_sampler))),
+            BodyPaint::Pattern(p) => (None, Some((self.pattern_draw_key(p), p.sampler))),
 
             _ => (None, None),
         }
@@ -9107,11 +9375,11 @@ impl Engine {
         instance: &PaintInstance,
         geometry: &TessellatedGeometry,
         vertex_offset: u32,
-        _present_shader_time: Option<f64>,
+        publication_projection: Option<[f32; 4]>,
     ) -> PackedBody {
         match body_paint {
             BodyPaint::Gradient(g) => {
-                let mut gi = **g;
+                let mut gi = g.instance;
                 // PathGradientData.pathInfo = [vertexOffset,
                 // vertexCount, depth, fillType].
                 gi.path_info[0] = vertex_offset as f32;
@@ -9124,15 +9392,11 @@ impl Engine {
                 // vertexCount, strokeWidth, depth].
                 pi.path_info[0] = vertex_offset as f32;
                 pi.path_info[1] = geometry.vertex_count as f32;
-                PackedBody::Pattern(pi, self.body_binding(body_paint).1.expect("a pattern binds its texture"))
+                PackedBody::Pattern(pi, (self.pattern_draw_key(p), p.publication_sampler(publication_projection)))
             }
 
-            BodyPaint::Program(p) => PackedBody::Solid(instance.model_matrix, SolidPathInstance {
-                fill_color: p.bounds,
-                stroke_color: [instance.fill_color[3], instance.stroke_color[3], f32::from_bits(p.binding.site), 0.],
-                slot: 0, _reserved: [p.binding.inputs, p.binding.clock], depth: instance.path_info[3],
-                page_clip_bounds: instance.page_clip_bounds,
-            }),
+            BodyPaint::Program(p) => PackedBody::Solid(instance.model_matrix, p.record(
+                instance.fill_color[3], instance.stroke_color[3], instance.path_info[3], instance.page_clip_bounds)),
             _ => PackedBody::Solid(instance.model_matrix, SolidPathInstance {
                 slot: 0,
                 fill_color: instance.fill_color,
@@ -9226,7 +9490,7 @@ impl Engine {
         let mut modules = self.shader_modules.borrow_mut();
         if !modules.contains_key(id) {
             // An agent fill's module (crate::agent_fill), or an extracted one.
-            let source: std::borrow::Cow<'static, str> = moda_shaders::module_source(id).ok_or_else(|| anyhow!("missing module {id}"))?.source.into();
+            let source: std::borrow::Cow<'static, str> = moda_shaders::module_source(if id == "ordered-paths" { "path-solid" } else { id }).ok_or_else(|| anyhow!("missing module {id}"))?.source.into();
             let module = self
                 .gpu
                 .device
@@ -9302,7 +9566,9 @@ impl Engine {
         let view_mask = capture_view_mask(module_id);
         let manifest = moda_shaders::manifest();
         // An agent fill uses its template fill's descriptors (crate::agent_fill::MANIFEST_TEMPLATE).
-        let manifest_id = if view_mask.is_some() { "path-solid" } else { module_id };
+        let ordered = module_id == "ordered-paths";
+        let check_coverage = module_id == "path-paint-coverage";
+        let manifest_id = if check_coverage { "path-gradient" } else if view_mask.is_some() || ordered { "path-solid" } else { module_id };
         let meta = manifest
             .modules
             .get(manifest_id)
@@ -9331,7 +9597,7 @@ impl Engine {
                     .collect()
             })
             .collect();
-        let buffers: Vec<wgpu::VertexBufferLayout> = buffer_descs
+        let mut buffers: Vec<wgpu::VertexBufferLayout> = buffer_descs
             .iter()
             .zip(attr_storage.iter())
             .map(|(b, attrs)| wgpu::VertexBufferLayout {
@@ -9340,6 +9606,13 @@ impl Engine {
                 attributes: attrs,
             })
             .collect();
+
+        let parent_attribute = wgpu::vertex_attr_array![0 => Uint32x4];
+        if ordered {
+            buffers = vec![wgpu::VertexBufferLayout {
+                array_stride: 0, step_mode: wgpu::VertexStepMode::Vertex, attributes: &parent_attribute,
+            }];
+        }
 
         let fragment = desc
             .fragment
@@ -9370,7 +9643,7 @@ impl Engine {
                     // engine's frame attachment, whose format is per-engine.
                     format: frame_color_target_format(&t.format, format),
                     blend: blend_state,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: if check_coverage { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                 })
             })
             .collect();
@@ -9383,8 +9656,8 @@ impl Engine {
             .as_ref()
             .map(|d| wgpu::DepthStencilState {
                 format: texture_format(&d.format),
-                depth_write_enabled: Some(d.depth_write_enabled && blend == BlendMode::Normal),
-                depth_compare: Some(compare_function(&d.depth_compare)),
+                depth_write_enabled: Some(!check_coverage && d.depth_write_enabled && blend == BlendMode::Normal),
+                depth_compare: Some(if check_coverage { wgpu::CompareFunction::Always } else { compare_function(&d.depth_compare) }),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             });
@@ -9397,7 +9670,7 @@ impl Engine {
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module,
-                    entry_point: Some(if view_mask.is_some() { "layeredVertex" } else {
+                    entry_point: Some(if ordered { "orderedVertex" } else if view_mask.is_some() { "layeredVertex" } else {
                         desc.vertex.as_ref().map(|v| v.entry_point.as_str()).unwrap_or("vertexMain")
                     }),
                     compilation_options: Default::default(),
@@ -9405,7 +9678,7 @@ impl Engine {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module,
-                    entry_point: Some(&fragment.entry_point),
+                    entry_point: Some(if check_coverage { "checkCoverage" } else { &fragment.entry_point }),
                     compilation_options: Default::default(),
                     targets: &targets,
                 }),
@@ -9508,7 +9781,11 @@ impl Engine {
                     "{module_id}[{desc_index}] s{sample_count} {}",
                     if use_a2c { "a2c" } else { "premul" }
                 )),
-                layout: Some(&self.layouts.page_layout),
+                layout: Some(if module_id == "shape-gradient" {
+                    &self.layouts.shape_gradient_layout
+                } else {
+                    &self.layouts.page_layout
+                }),
                 vertex: wgpu::VertexState {
                     module,
                     entry_point: Some("vertexMain"),
@@ -9578,7 +9855,7 @@ impl Engine {
         } else {
             crate::readback::READBACK_POLL_TIMEOUT_RETRIES_FIRST
         };
-        crate::readback::poll_until_complete_with_budget(&self.gpu.device, poll_retries)
+        crate::readback::poll_until_complete_with_budget(&self.gpu.device, None, poll_retries)
             .context("device poll after submit")?;
         drop(wait);
         let _readback = crate::prof::span("gpu.readback");
@@ -9695,6 +9972,11 @@ impl Engine {
         self.try_translated_bundle(plan, key, change, addresses, None)
     }
 
+    fn uses_lavapipe(&self) -> bool {
+        self.gpu.adapter_info.backend == wgpu::Backend::Vulkan
+            && self.gpu.adapter_info.driver == "llvmpipe"
+    }
+
     pub fn try_translated_bundle(&self, plan: &CoveragePlan, key: PlanKey, change: Option<&PlanChange<'_>>,
         addresses: Option<&crate::residency::ItemAddresses>, translation: Option<GroupTranslation>) -> Option<wgpu::Texture> {
         let _lease = self.frame_cache_gate.lock().unwrap();
@@ -9714,17 +9996,30 @@ impl Engine {
                 || p.gpu.lock().unwrap().bundle.is_none() { return None; }
             p.key
         };
+        let (uniforms, viewport, _) = frame_projection(plan, None, None, plan.width_px, plan.height_px);
+        if self.uses_lavapipe() {
+            // Sparse placement writes may refer to geometry absent from the plan.
+            // Materialize those draws before deciding whether the viewport fits them.
+            let moved_evicted = change.is_some_and(|change| matches!(&change.items,
+                ChangedItems::Written { evicted, .. } if evicted.iter().any(|write|
+                    !matches!(write.value, LogicalValue::CompositeOpacity(_)))));
+            let (mut projection, mut viewport) = (uniforms, viewport);
+            if translation.is_some() || moved_evicted
+                || lavapipe_clip_guard(plan, &mut projection, &mut viewport, self.gpu.device.limits().max_texture_dimension_2d)
+            {
+                return None;
+            }
+        }
         let bundles = self.replayable_bundle(Some(PacketPlan { key: old, ..packet }), true, false,
-            plan.width_px, plan.height_px, sample_count, opaque, true)?;
+            plan.width_px, plan.height_px, sample_count, opaque, true, &[])?;
         // Validate the recording before committing any buffer writes or adopting the new key.
         // A moved capture or changed binding goes through the ordinary encode with its plan.
         if old != key {
             if translation.is_some() { return None; }
             let change = change.filter(|change| change.from == old.revision)?;
             if !matches!(change.items, ChangedItems::Written { masks_changed: false, .. }) { return None; }
-            self.patch_prepared(packet, plan, sample_count, opaque, None, true).ok()?;
+            self.patch_prepared(packet, plan, sample_count, opaque, true).ok()?;
         }
-        let (uniforms, _) = frame_projection(plan, None, None, plan.width_px, plan.height_px);
         self.frame_uniform_and_bg(&uniforms, translation);
         let (target, msaa, depth) = self.frame_targets(plan.width_px, plan.height_px, sample_count);
         let view = target.create_view(&Default::default());
@@ -9821,9 +10116,38 @@ impl Engine {
         self.scratch.capture_room(&self.gpu.queue, cache.available_bytes(), &group)
     }
 
-    /// Pages that can use the same layered attachments still prepare and record all
-    /// their own draws. The target only selects the pipeline view mask and which
-    /// layer receives each bundle. Other pages draw directly into an individual target.
+    /// The parent has recorded its last reads of these publications. The recorded GPU
+    /// commands keep their bindings alive. Future pictures bind fresh textures.
+    pub fn release_group_publications(&self) {
+        self.prepared_frame.borrow_mut().take();
+        if let Some(patterns) = self.retained_patterns.borrow_mut().as_mut() {
+            patterns.release_borrowed();
+        }
+    }
+
+    pub fn group_capture_span(&self, plan: &CoveragePlan, page: &mut PageContinuation, last: bool) -> Result<wgpu::Texture> {
+        let _lease = self.frame_cache_gate.lock().unwrap();
+        let depth = self.capture_depth.get();
+        self.capture_depth.set(depth + 1);
+        let drawn = self.render_capture_source(plan, None, None, Some((page, last)));
+        self.capture_depth.set(depth);
+        drawn
+    }
+
+    /// Record the next painter span into the same page attachments. Child
+    /// producers run between calls on this queue, after the preceding reads.
+    pub fn render_publication_span(&self, plan: &CoveragePlan, page: &mut PageContinuation, last: bool) -> Result<wgpu::Texture> {
+        self.render_page(plan, None, None, None, None, true, None, Some((page, last))).map(|(t, _)| t)
+    }
+
+    fn render_capture_source(&self, plan: &CoveragePlan, clip: Option<[u32; 4]>, window: Option<[f64; 4]>, continuation: Option<(&mut PageContinuation, bool)>) -> Result<wgpu::Texture> {
+        self.capture_scissor.set(clip);
+        self.capture_window.set(window);
+        self.render_page(plan, None, None, None, None, true, None, continuation).map(|(texture, _)| texture)
+    }
+
+    /// Independent pages share a recording when the device can draw their array
+    /// attachments. Every source keeps its own projection and destination layer.
     fn render_capture_pages(&self, pages: &[CapturePage], batches: &[SourceBatch], renderer: &crate::layer_blur::LayerBlurRenderer) -> Result<()> {
         let device = &self.gpu.device;
         let queue = &self.gpu.queue;
@@ -9834,7 +10158,14 @@ impl Engine {
             remaining = rest;
             self.capture_depth.set(self.capture_depth.get() + 1);
             let result = (|| {
-                if count > 1 {
+                // Array views share one viewport. Draw independently when a view
+                // needs room outside the target for software clipping.
+                let guarded = count > 1 && self.uses_lavapipe() && pages.iter().any(|page| {
+                    let plan = &page.plan;
+                    let (mut projection, mut viewport, _) = frame_projection(plan, None, None, plan.width_px, plan.height_px);
+                    lavapipe_clip_guard(plan, &mut projection, &mut viewport, device.limits().max_texture_dimension_2d)
+                });
+                if count > 1 && !guarded {
                     match self.render_layered_pages(pages, device, queue) {
                         Ok(()) => return Ok(()),
                         Err(e) if lost(&e) => return Err(e),
@@ -9842,13 +10173,13 @@ impl Engine {
                     }
                 }
                 for page in pages {
-                    self.capture_scissor.set(page.clip);
-                    self.capture_window.set(page.window);
                     let rendered = if let Some(tiles) = &page.tiles {
+                        self.capture_scissor.set(page.clip);
+                        self.capture_window.set(page.window);
                         self.render_capture_tiles(page, tiles, renderer)
                     } else {
-                        self.render_plan_to_texture_impl(&page.plan, None, None, None, None, true)
-                            .map(|(texture, _)| page.output.resolve(self.scratch.view(&texture)))
+                        self.render_capture_source(&page.plan, page.clip, page.window, None)
+                            .map(|texture| page.output.resolve(self.scratch.view(&texture)))
                     };
                     match rendered {
                         Ok(()) => {}
@@ -9869,11 +10200,7 @@ impl Engine {
         let mut plan = page.plan.clone();
         plan.scale = tiles.scale();
         for (index, tile) in tiles.iter().enumerate() {
-            [plan.width_px, plan.height_px] = tile.size;
-            plan.camera = tile.camera;
-            plan.page_size = tile.size.map(|n| f64::from(n) / plan.scale);
-            let rect = [plan.camera[0], plan.camera[1], plan.page_size[0], plan.page_size[1]];
-            crate::backdrop::blend::retarget_isolation_splits(&mut plan.items, rect, plan.width_px, plan.height_px);
+            let rect = tile.project(&mut plan, tiles.scale());
             self.capture_window.set(Some(rect));
             let (texture, _) = self.render_plan_to_texture_impl(&plan, None, None, None, None, true)?;
             renderer.integrate_tile(&self.gpu.queue, &self.scratch, self.scratch.view(&texture), &page.output, &tile, index != 0);
@@ -9891,34 +10218,41 @@ impl Engine {
         let extent = wgpu::Extent3d {
             width: first.plan.width_px, height: first.plan.height_px, depth_or_array_layers: count,
         };
-        let texture = |format, sample_count, usage| self.scratch.texture(device, &wgpu::TextureDescriptor {
-            label: Some("capture page attachment"), size: extent, mip_level_count: 1,
+        let [w, h] = first.render_attachment_size(count as usize, samples, device.limits().max_texture_dimension_2d);
+        let physical = wgpu::Extent3d { width: w, height: h, ..extent };
+        let texture = |size, format, sample_count, usage| self.scratch.texture(device, &wgpu::TextureDescriptor {
+            label: Some("capture page attachment"), size, mip_level_count: 1,
             sample_count, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
         });
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let target = texture(self.frame_format, 1, attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);
-        let depth = texture(wgpu::TextureFormat::Depth24Plus, samples, attachment);
-        let msaa = (samples > 1).then(|| texture(self.frame_format, samples, attachment));
-        let mut bundles = Vec::with_capacity(pages.len());
-        let mut description = None;
+        let usage = attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+        let target = texture(physical, self.frame_format, 1, usage);
+        let depth = texture(physical, wgpu::TextureFormat::Depth24Plus, samples, attachment);
+        let msaa = (samples > 1).then(|| texture(physical, self.frame_format, samples, attachment));
+        let mut items = Vec::new();
+        let mut destinations = Vec::new();
+        let mut projections = Vec::with_capacity(pages.len());
         for (index, page) in pages.iter().enumerate() {
-            self.capture_scissor.set(page.clip);
-            self.capture_window.set(page.window);
-            self.render_page(&page.plan, None, None, None, None, true, Some(PageLayer {
-                target: &target, depth: &depth, msaa: msaa.as_ref(), module, index: index as u32,
-                bundles: &mut bundles, description: &mut description,
-            }))?;
+            projections.push(frame_projection(&page.plan, None, None, extent.width, extent.height).0);
+            items.extend_from_slice(&page.plan.items);
+            destinations.resize(items.len(), index as u32);
         }
-        let view = self.scratch.view(&target);
-        let depth_view = self.scratch.view(&depth);
-        let msaa_view = msaa.as_ref().map(|t| self.scratch.view(t));
-        let mut encoder = crate::scratch::encoder(device, queue, &wgpu::CommandEncoderDescriptor { label: Some("capture pages") });
-        let mut pass = description.expect("recorded page pass").begin(&mut encoder,
-            msaa_view.as_ref().unwrap_or(&view), msaa_view.as_ref().map(|_| &view), &depth_view);
-        pass.execute_bundles(&bundles);
-        drop(pass);
+        self.capture_scissor.set(first.clip);
+        self.render_page(&first.plan.with_items(items), None, None, None, None, true, Some(PageLayer {
+            target: &target, depth: &depth, msaa: msaa.as_ref(), module,
+            projections: &projections, destinations: &destinations,
+        }), None)?;
+        let mut encoder = crate::scratch::encoder(device, queue, &wgpu::CommandEncoderDescriptor { label: Some("capture layers") });
         self.scratch.recycle_attachment(&depth);
         if let Some(msaa) = &msaa { self.scratch.recycle_attachment(msaa); }
+        // Only attachments use the larger pool bucket. The viewport and clip retain
+        // their original extent. Filters always sample an exact-size image.
+        let compact = (physical != extent && pages.iter().any(|p| !p.output.individual())).then(|| {
+            let output = texture(extent, self.frame_format, 1, usage | wgpu::TextureUsages::COPY_DST);
+            encoder.copy_texture_to_texture(target.as_image_copy(), output.as_image_copy(), extent);
+            output
+        });
+        let view = self.scratch.view(compact.as_ref().unwrap_or(&target));
         for (i, page) in pages.iter().enumerate() {
             if page.output.individual() {
                 let dest = page.output.view(device, &self.scratch).texture();
@@ -9929,7 +10263,7 @@ impl Engine {
                 page.output.set_layer(view.clone(), i as u32);
             }
         }
-        if pages.iter().all(|page| page.output.individual()) {
+        if physical != extent || pages.iter().all(|p| p.output.individual()) {
             self.scratch.recycle_attachment(&target);
         }
         crate::scratch::end_recording(queue, encoder);
@@ -9956,7 +10290,71 @@ impl Engine {
         packet_plan: Option<PacketPlan<'_>>,
         direct_present_ok: bool,
     ) -> Result<(wgpu::Texture, bool)> {
-        self.render_page(plan, cam_override, present_view, present_copy_src, packet_plan, direct_present_ok, None)
+        self.render_page(plan, cam_override, present_view, present_copy_src, packet_plan, direct_present_ok, None, None)
+    }
+
+    fn region_viewport(&self, plan: &CoveragePlan, camera: Option<&CameraPresentOverride>) -> Option<crate::seams::RegionViewport> {
+        let max = self.gpu.device.limits().max_texture_dimension_2d;
+        plan.region_viewport.filter(|r| {
+            camera.is_none()
+                && r.raster_w <= max
+                && r.raster_h <= max
+                && r.shift_x <= max.saturating_mul(2)
+                && r.shift_y <= max.saturating_mul(2)
+        })
+    }
+
+    fn physical_plan(
+        &self,
+        plan: &CoveragePlan,
+        camera: Option<&CameraPresentOverride>,
+    ) -> Result<Option<CoveragePlan>> {
+        if plan.masks.is_empty()
+            && !plan
+                .items
+                .iter()
+                .any(|i| matches!(i, DrawItem::LayerBlurComposite { .. }))
+        {
+            return Ok(None);
+        }
+        let limits = self.gpu.device.limits();
+        // Four colour/depth samples, the resolve, and two filter surfaces.
+        let color = u64::from(self.frame_format.block_copy_size(None).unwrap_or(8));
+        let bytes_per_pixel = 4 * (color + 4) + color + 16;
+        let budget = self.scratch.native_headroom().unwrap_or(limits.max_buffer_size);
+        let side = (((budget.min(limits.max_buffer_size)) / bytes_per_pixel).isqrt() as u32)
+            .max(1)
+            .min(limits.max_texture_dimension_2d);
+        let view = camera.map(|c| c.view).or(plan.camera_frame);
+        let (origin, size) = view.map_or((plan.camera,plan.page_size), |v|
+            ([v.camera_x,v.camera_y],[v.viewport_w/v.zoom,v.viewport_h/v.zoom]));
+        let window = [origin[0],origin[1],size[0],size[1]];
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let texture_price = |[w, h]: [u32; 2]| {
+            let price = |samples, format, usage| self.scratch.texture_price(&self.gpu.device,
+                crate::scratch::TexKey::capture(w, h, 1, samples, format, usage));
+            let samples = self.max_frame_sample_count().min(4);
+            let depth = price(samples, wgpu::TextureFormat::Depth24Plus, attachment);
+            let msaa = if samples > 1 { price(samples, self.frame_format, attachment) } else { 0 };
+            let surface = attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+            let resolved = price(1, self.frame_format, surface);
+            let filtered = price(1, wgpu::TextureFormat::Rgba16Float, surface).max(resolved);
+            (filtered, depth.saturating_add(msaa).saturating_add(resolved).saturating_add(2 * filtered))
+        };
+        let mut physical = crate::layer_blur::tiles::physical_plan(
+            plan, side, limits.max_texture_dimension_2d, window, budget, texture_price,
+        )?;
+        if !plan.masks.is_empty() {
+            let pixels = camera.map_or([plan.width_px,plan.height_px], |c| [c.width_px,c.height_px]);
+            let region_viewport = self.region_viewport(plan, camera);
+            let (_, _, projection) = frame_projection(plan, camera, region_viewport, pixels[0], pixels[1]);
+            let scale = projection[0].max(projection[1]);
+            if let Some(masks) = crate::effects::mask::visible_masks(&plan.masks,
+                window, scale, projection, limits.max_texture_dimension_2d)? {
+                physical.get_or_insert_with(|| plan.clone()).masks = masks.into();
+            }
+        }
+        Ok(physical)
     }
 
     fn render_page(
@@ -9968,7 +10366,15 @@ impl Engine {
         packet_plan: Option<PacketPlan<'_>>,
         direct_present_ok: bool,
         layer: Option<PageLayer<'_>>,
+        continuation: Option<(&mut PageContinuation, bool)>,
     ) -> Result<(wgpu::Texture, bool)> {
+        let physical = self.physical_plan(plan, cam_override)?;
+        let packet_plan = if physical.is_some() {
+            None
+        } else {
+            packet_plan
+        };
+        let plan = physical.as_ref().unwrap_or(plan);
         // The outermost render is one generation of `scratch`: what it and its captures take there (a capture's
         // target, buffers and filter passes; a non-retained render's own buffers) is handed back once the GPU has
         // done it. Non-retained draws hold their work to the end. A dirty retained capture starts frame recording.
@@ -9986,7 +10392,7 @@ impl Engine {
         let hold = !self.retained;
         self.scratch.enter(&self.gpu.device, hold);
         let scope = self.scratch.mark();
-        let out = self.render_plan_to_texture_body(plan, cam_override, present_view, present_copy_src, packet_plan, direct_present_ok, layer);
+        let out = self.render_plan_to_texture_body(plan, cam_override, present_view, present_copy_src, packet_plan, direct_present_ok, layer, continuation);
         // A recorded capture keeps its scratch generation through output completion. Immediate submissions
         // can return completed scopes in queue order. The returned picture stays live for its caller.
         self.scratch.finish_capture_page();
@@ -10012,7 +10418,8 @@ impl Engine {
         // engine's frame format (a mismatched direct resolve is illegal). Moot
         // when `present_view` is `None` (already offscreen).
         direct_present_ok: bool,
-        mut layer: Option<PageLayer<'_>>,
+        layer: Option<PageLayer<'_>>,
+        mut continuation: Option<(&mut PageContinuation, bool)>,
     ) -> Result<(wgpu::Texture, bool)> {
         let _profile = crate::prof::span("canvas.host.prepare_record");
         // M2: default to "upload normally"; a proven hit flips this true below
@@ -10022,23 +10429,56 @@ impl Engine {
         // canvas units, where this render's own captures must be exact.
         let scissor = self.capture_scissor.take();
         let window = self.capture_window.take();
+        let region_viewport = self.region_viewport(plan, cam_override);
+        let (mut uniforms, mut viewport, coverage_projection) = frame_projection(plan, cam_override, region_viewport, cam_override.map_or(plan.width_px, |c| c.width_px), cam_override.map_or(plan.height_px, |c| c.height_px));
+        // Size the coverage raster from the picture viewport before adding the guard.
+        let mask_px_scale = (f64::from(uniforms[0].abs()) * f64::from(viewport[2]))
+            .max(f64::from(uniforms[5].abs()) * f64::from(viewport[3])) * 0.5;
+        let guarded = layer.is_none() && self.uses_lavapipe()
+            && lavapipe_clip_guard(plan, &mut uniforms, &mut viewport, self.gpu.device.limits().max_texture_dimension_2d);
+        let packet_plan = if guarded {
+            // A replay uses the default viewport and can adopt a new camera.
+            if self.capture_depth.get() == 0 {
+                self.prepared_frame.borrow_mut().take();
+            }
+            None
+        } else {
+            packet_plan
+        };
         if self.capture_depth.get() == 0 {
+            let old = self.picture_projection.replace(uniforms[16..].try_into().unwrap());
+            if old[..2] != uniforms[16..18] {
+                let uses_bitmap = |text: &TextChunks| text.chunks.iter().any(|c| !c.bitmap_bindings.is_empty());
+                if self.prepared_frame.borrow().as_ref().is_some_and(|f| uses_bitmap(&f.text)) { self.prepared_frame.borrow_mut().take(); }
+                if self.retained_text.borrow().as_ref().is_some_and(|c| uses_bitmap(&c.text)) { self.retained_text.borrow_mut().take(); }
+            }
             self.mask_capture_owner.set(packet_plan.map(|packet| packet.key.owner).or(self.capture_scene.get()));
             self.capture_cache.lock().unwrap().history.begin_frame();
         }
+        use std::{collections::HashMap, sync::Arc};
         let mut owners = self.scratch.page_owners();
         let mut rendered_mask_views = crate::effects::SurfaceViews::new();
+        // A serial page must share the same source picture across its readers,
+        // including in nested mask captures. The views already live through
+        // this page's coverage pass, so sharing adds no texture lifetime.
+        let mut ready_mattes = HashMap::<_, (wgpu::TextureView, bool, Arc<moda_assets::engine_seam::AssetReads>)>::new();
         for mask in plan.masks.iter() {
             let Some(image) = &mask.image else { continue };
             let Some(rendered) = &image.rendered else { continue };
+            if let Some(texture) = continuation.as_ref().and_then(|(page, _)| page.sources.masks.get(&(std::sync::Arc::as_ptr(rendered) as usize))) {
+                rendered_mask_views.insert(image.surface.clone().expect("rendered mask surface"), texture.create_view(&Default::default()));
+                continue;
+            }
             let scale = cam_override.map_or_else(
                 || plan.camera_frame.as_ref().map_or(plan.scale, |camera| camera.zoom * plan.width_px as f64 / camera.viewport_w),
                 |camera| camera.view.zoom * camera.width_px as f64 / camera.view.viewport_w,
             );
-            let scale = crate::effects::mask::coverage_scale(scale);
-            let limit = self.gpu.device.limits().max_texture_dimension_2d as f64;
-            let texel_limit = (crate::effects::mask::MAX_MASK_TEXELS as f64 / (mask.size[0] * mask.size[1])).sqrt();
-            let scale = scale.min(limit / mask.size[0]).min(limit / mask.size[1]).min(texel_limit);
+            let scale = self.mask_source_scale(mask, scale);
+            let shader_time_s = cam_override.map_or(rendered.shader_time_s, |camera| camera.shader_time_s);
+            let frame_key = (Arc::strong_count(&rendered.source) > 1).then(|| (
+                Arc::as_ptr(&rendered.source),
+                [mask.origin[0], mask.origin[1], mask.size[0], mask.size[1], scale, shader_time_s].map(f64::to_bits),
+            ));
             // Namespace host-owned text revisions by the caller's installed scene.
             // Unowned plans keep their ordinary capture path. The shared capture budget bounds
             // these exact results alongside layer-filter results.
@@ -10049,7 +10489,10 @@ impl Engine {
                     h.write(b"rendered-mask-result");
                     source.hash(&mut h);
                     owner.hash(&mut h);
-                    if let Some(paint) = self.path_programs.borrow().capture_identity { paint.hash(&mut h); }
+                    let programs = self.path_programs.borrow();
+                    if let Some(revision) = programs.revision(&rendered.paint_bindings) {
+                        (revision, self.picture_projection.get().map(f32::to_bits)).hash(&mut h);
+                    }
                     for value in mask.origin.into_iter().chain(mask.size).chain([scale]) {
                         value.to_bits().hash(&mut h);
                     }
@@ -10060,12 +10503,26 @@ impl Engine {
             let cache = serial_masks.as_ref().map_or(&self.capture_cache, |captures| &captures.0);
             // Cache hits propagate their observed inputs into the current scope too.
             let observer = rendered.asset_reads.get().filter(|_| serial_masks.is_none() && self.mask_capture_owner.get().is_some());
-            let reads = observer.map(|_| moda_assets::engine_seam::CaptureReads::begin());
-            if let Some(view) = cache_key.and_then(|key| cache.lock().unwrap().get(key)) {
+            let ready = frame_key.and_then(|key| ready_mattes.get(&key))
+                .filter(|(_, _, reads)| reads.current());
+            if let Some((view, uses_clock, reads)) = ready {
                 if let Some(observer) = observer {
-                    *observer.reads.lock().unwrap() = reads.and_then(|r| r.finish()).map(std::sync::Arc::new);
+                    *observer.reads.lock().unwrap() = Some(reads.clone());
+                }
+                let _ = rendered.shader_clock.set(*uses_clock);
+                rendered_mask_views.insert(image.surface.clone().expect("rendered mask surface"), view.clone());
+                continue;
+            }
+            let reads = (observer.is_some() || frame_key.is_some()).then(moda_assets::engine_seam::CaptureReads::begin);
+            if let Some(view) = cache_key.and_then(|key| cache.lock().unwrap().get(key)) {
+                let reads = reads.and_then(|r| r.finish()).map(Arc::new);
+                if let Some(observer) = observer {
+                    *observer.reads.lock().unwrap() = reads.clone();
                 }
                 let _ = rendered.shader_clock.set(false); // Only clock-free captures enter this store.
+                if let Some((key, reads)) = frame_key.zip(reads) {
+                    ready_mattes.insert(key, (view.clone(), false, reads));
+                }
                 owners.hold(&view);
                 rendered_mask_views.insert(image.surface.clone().expect("rendered mask surface"), view);
                 continue;
@@ -10076,7 +10533,6 @@ impl Engine {
             self.serial_mask_captures.set(self.serial_mask_captures.get().wrapping_add(1));
             // The isolated camera plan and its nested draws resolve assets on this thread.
             let reads = reads.or_else(|| cache_key.map(|_| moda_assets::engine_seam::CaptureReads::begin()));
-            let shader_time_s = cam_override.map_or(rendered.shader_time_s, |camera| camera.shader_time_s);
             let capture_plan = rendered.prepare(mask, scale, self.working, shader_time_s, cache_key.is_some() && observer.is_some())?;
             self.capture_depth.set(self.capture_depth.get() + 1);
             // The source joins an active capture encoder. Otherwise its page
@@ -10094,6 +10550,9 @@ impl Engine {
             let _ = rendered.shader_clock.set(uses_shader_time);
             let reads = reads.and_then(|r| r.finish()).map(std::sync::Arc::new);
             if let Some(observer) = observer { *observer.reads.lock().unwrap() = reads.clone(); }
+            if let Some((key, reads)) = frame_key.zip(reads.clone()) {
+                ready_mattes.insert(key, (view.clone(), uses_shader_time, reads));
+            }
             if !uses_shader_time {
                 if let Some((key, reads)) = cache_key.zip(reads) {
                     use std::hash::Hasher;
@@ -10117,18 +10576,6 @@ impl Engine {
         // way; only the projection + target + clear differ.
         let eff_width_px = cam_override.map(|c| c.width_px).unwrap_or(plan.width_px);
         let eff_height_px = cam_override.map(|c| c.height_px).unwrap_or(plan.height_px);
-        // The live renderer clock re-threaded onto cached procedural-
-        // fill instances below (`Some` only on the camera present path; the
-        // export / per-page path keeps the plan's baked clock). Non-finite is
-        // mapped to 0.0 to match the packer's `resolve_shader_time_seconds`, so a
-        // re-threaded HIT stays byte-identical to a fresh build at any clock.
-        let present_shader_time = cam_override.map(|c| {
-            if c.shader_time_s.is_finite() {
-                c.shader_time_s
-            } else {
-                0.0
-            }
-        });
         // Device-resilience clamp: the plan is GPU-agnostic and asks for the
         // configured MSAA count (default 4), but some adapters (Adreno /
         // Android-Vulkan tiers) do NOT advertise 4× for every multisampled
@@ -10176,7 +10623,7 @@ impl Engine {
                     })
                 };
                 if candidate {
-                    match self.patch_prepared(new, new_plan, sample_count, clear_is_opaque, present_shader_time, false) {
+                    match self.patch_prepared(new, new_plan, sample_count, clear_is_opaque, false) {
                         Ok(()) => self.patch_fallback_reason.set(""),
                         Err(why) => {
                             self.patch_fallback_reason.set(why);
@@ -10242,7 +10689,7 @@ impl Engine {
         // frame's captures again (`PacketCaptures`); whether a packet may keep them (every capture content-keyed,
         // the live retained lane).
         let mut has_composites = false;
-        let mut capture_on_screen: Vec<bool> = Vec::new();
+        let mut capture_sources = Vec::new();
         let mut layer_arrays = std::collections::HashMap::new();
         let mut captures_reused = false;
         let mut captures_packetable = false;
@@ -10322,7 +10769,11 @@ impl Engine {
                     window
                 };
                 has_composites = true;
-                capture_on_screen = composites.iter().map(|(_, (_, g))| on_screen(g)).collect();
+                capture_sources = composites.iter().map(|(_, (_, group))| {
+                    let visible = on_screen(group);
+                    let paint = if visible && self.retained { self.path_programs.borrow().capture_revision(group) } else { None };
+                    (visible, paint)
+                }).collect();
                 // The prepared frame of this very plan drew these composites: its results are this frame's.
                 let packet_results = packet_plan
                     .filter(|_| self.retained && outermost && present_view.is_some())
@@ -10331,7 +10782,7 @@ impl Engine {
                         pf.as_ref()
                             .filter(|p| p.key == pp.key)
                             .and_then(|p| p.gpu.lock().unwrap().captures.as_ref()
-                                .filter(|c| c.on_screen == capture_on_screen)
+                                .filter(|c| c.sources == capture_sources)
                                 .map(|c| c.results.clone()))
                     });
                 if let Some(results) = packet_results {
@@ -10344,7 +10795,7 @@ impl Engine {
                 // visibility index and leave recursive work in traversal order.
                 if !captures_reused {
                     let flat = |group: &crate::seams::LayerBlurGroup| {
-                        group.coverage.is_empty() && group.masks.is_empty() && CapturePage::single_solid(&group.items)
+                        group.coverage.is_empty() && group.masks.is_empty() && CapturePage::flat_solids(&group.items)
                     };
                     for run in composites.chunk_by_mut(|(_, (_, a)), (_, (_, b))| flat(a) && flat(b)) {
                         if run.len() > 1 {
@@ -10388,7 +10839,7 @@ impl Engine {
                     let mut room = 0;
                     let mut available = 0;
                     while let Some(&(k, (node_id, group))) = siblings.peek() {
-                        if captures_reused || !capture_on_screen[k] {
+                        if captures_reused || !capture_sources[k].0 {
                             siblings.next();
                             continue;
                         }
@@ -10399,6 +10850,7 @@ impl Engine {
                         if let Some(key) = key {
                             // Present packets and parallel readers retain the result.
                             let required = present_view.is_some() || self.publish_masks.get();
+                            let key = capture_sources[k].1.map_or(key, |paint| crate::paint::revised_key(key, paint));
                             let lookup = self.capture_cache.lock().unwrap().lookup(key, Some(node_id), required);
                             match lookup {
                                 Ok(view) => {
@@ -10410,7 +10862,8 @@ impl Engine {
                                 Err(admitted) => publish_key = admitted,
                             }
                         }
-                        let clip = level_window.filter(|_| key.is_none() && group.filters.blur.is_none())
+                        let clip = level_window.filter(|_| key.is_none() && group.filters.blur.is_none()
+                            && !group.filters.physical_tile)
                             .and_then(|w| capture_clip(group, w));
                         #[cfg(test)]
                         CAPTURE_PREPARATIONS.set(CAPTURE_PREPARATIONS.get() + 1);
@@ -10427,7 +10880,8 @@ impl Engine {
                             None => self.capture_cache.lock().unwrap().lookup(key, None, false).map(FilterSurface::external),
                         });
                         let admit_source = matches!(cached, Some(Err(Some(_))));
-                        let cached = cached.and_then(Result::ok);
+                        let external = continuation.as_ref().and_then(|(page, _)| page.sources.layers.get(&(node_id.clone(), false)));
+                        let cached = external.map(|texture| FilterSurface::external(texture.create_view(&Default::default()))).or_else(|| cached.and_then(Result::ok));
                         let needs_page = cached.is_none();
                         let format = if raster.is_some() { wgpu::TextureFormat::Rgba16Float } else { self.frame_format };
                         let source = cached.unwrap_or_else(|| FilterSurface::new([mini.width_px, mini.height_px], format));
@@ -10435,11 +10889,10 @@ impl Engine {
                             tiles: raster.map(|r| Box::new(crate::layer_blur::coverage::Tiles::new(&mini, *r))),
                             plan: mini, clip: clip.map(|c| c.0), window: clip.map(|c| c.1), output: source.clone(),
                         };
-                        let coverage = (!group.coverage.is_empty()).then(|| {
-                            let shape = crate::seams::LayerBlurGroup {
-                                items: group.coverage.clone(), coverage: Vec::new(), ..(**group).clone()
-                            };
-                            let plan = crate::layer_blur::exec::build_capture_plan(node_id, &shape);
+                        let external_coverage = continuation.as_ref().and_then(|(page, _)| page.sources.layers.get(&(node_id.clone(), true)))
+                            .map(|texture| FilterSurface::external(texture.create_view(&Default::default())));
+                        let coverage = (!group.coverage.is_empty() && external_coverage.is_none()).then(|| {
+                            let plan = crate::layer_blur::exec::build_shape_capture_plan(node_id, group);
                             let output = FilterSurface::new([plan.width_px, plan.height_px], format);
                             let tiles = raster.map(|r| Box::new(crate::layer_blur::coverage::Tiles::new(&plan, *r)));
                             CapturePage { plan, tiles, clip: page.clip, window: page.window, output }
@@ -10451,14 +10904,14 @@ impl Engine {
                         let repeat = match group.filters.blur {
                             Some(crate::seams::BlurFilter::Uniform { radius_px })
                                 if crate::layer_blur::translation::eligible(group) =>
-                                source_key.map(|k| (k, radius_px.to_bits(), group.filters.blur_border, page.clip)),
+                                source_key.map(|k| (k, radius_px.to_bits(), page.clip)),
                             _ => None,
                         };
                         let mut draws = Vec::new();
                         let result = match repeat.as_ref().and_then(|k| blurred_sources.get(k)) {
                             Some(result) => FilterSurface::clone(result),
                             None => renderer.filter_capture(page.clip, &mut draws, &source, group, offset,
-                                coverage.as_ref().map(|p| &p.output))?,
+                                coverage.as_ref().map(|p| &p.output).or(external_coverage.as_ref()))?,
                         };
                         for surface in draws.iter().flat_map(|d| d.surfaces()).chain([&source, &result]).chain(coverage.iter().map(|p| &p.output)) {
                             surface.price(device, &self.scratch);
@@ -10476,8 +10929,8 @@ impl Engine {
                             initial_uniforms = footprint.uniforms.clone();
                         }
                         let original = source_pages.len();
-                        let coverage_output = coverage.as_ref().map(|page| page.output.clone());
-                        let uploads = coverage.iter().chain(needs_page.then_some(&page)).map(CapturePage::geometry_uploads).sum();
+                        let coverage_output = coverage.as_ref().map(|page| page.output.clone()).or_else(|| external_coverage.clone());
+                        let uploads = coverage.iter().chain(needs_page.then_some(&page)).map(|page| page.geometry_uploads(device)).sum();
                         footprint.include(&source, coverage_output.as_ref(), &draws, &result, uploads);
                         let mut undo = Vec::new();
                         if let Some(coverage) = coverage {
@@ -10643,15 +11096,9 @@ impl Engine {
         // integer shift). A viewport may extend past the target, within the
         // device's limits (width <= max texture dimension, origin >= -2x it);
         // past them the tile keeps its translated VP (`camera_frame`).
-        let region_viewport = plan.region_viewport.filter(|r| {
-            let max = device.limits().max_texture_dimension_2d;
-            cam_override.is_none()
-                && r.raster_w <= max
-                && r.raster_h <= max
-                && r.shift_x <= max.saturating_mul(2)
-                && r.shift_y <= max.saturating_mul(2)
-        });
-        let (uniforms, viewport) = frame_projection(plan, cam_override, region_viewport, eff_width_px, eff_height_px);
+        let picture_projection = self.picture_projection.get();
+        let publication_projection = continuation.as_ref().map(|_| uniforms[16..].try_into().unwrap());
+        let mask_revisions = self.path_programs.borrow().mask_revisions(&plan.masks, picture_projection);
         let replay_setup = packet_plan.is_some_and(|packet| packet.pinned.is_none())
             && present_view.is_none() && cam_override.is_none() && scissor.is_none() && window.is_none()
             && !has_composites && plan.masks.is_empty() && plan.region_viewport.is_none();
@@ -10662,7 +11109,14 @@ impl Engine {
                 frame.direct_offscreen = replay_setup;
             }
         }
-        let (frame_uniform, frame_bg) = self.frame_uniform_and_bg(&uniforms, None);
+        let (frame_uniform, frame_bg) = if let Some(layer) = &layer {
+            let buffer = self.make_buffer("capture projections", bytemuck::cast_slice(layer.projections), wgpu::BufferUsages::UNIFORM);
+            let binding = self.scratch.bind(device, "capture projections", &self.layouts.frame_bgl,
+                &[crate::scratch::Bound::Buffer(buffer.clone())]);
+            (buffer, binding)
+        } else {
+            self.frame_uniform_and_bg(&uniforms, None)
+        };
         // A hit whose packet holds its pass as a render bundle: the camera uniform (just written) is all that changed,
         // so replay the bundle into this frame's targets and skip collecting, packing and recording every draw.
         if let Some(bundle) = self.replayable_bundle(
@@ -10674,6 +11128,7 @@ impl Engine {
             sample_count,
             clear_is_opaque,
             !has_composites || captures_reused,
+            &mask_revisions,
         ) {
             let (target, msaa, depth_tex) = self.frame_targets(eff_width_px, eff_height_px, sample_count);
             let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -10713,6 +11168,9 @@ impl Engine {
         let mut opaque_uvs: Vec<f32> = Vec::new();
         let mut trans_uvs: Vec<f32> = Vec::new();
         let mut models = [Vec::new(), Vec::new()];
+        if self.retained { self.path_instances.lock().unwrap().prune(); }
+        let mut ordered_runs = Vec::new();
+        let mut ordered_parents = Vec::new();
         let mut opaque_instances: Vec<SolidPathInstance> = Vec::new();
         let mut opaque_draws: Vec<PathDraw> = Vec::new();
         let mut trans_vertices: Vec<f32> = Vec::new();
@@ -10721,6 +11179,7 @@ impl Engine {
         let mut trans_draws: Vec<PathDraw> = Vec::new();
         // M3b: per-phase gradient/pattern instance streams (their own storage
         // buffers; production uses separate gradient/pattern buffers too).
+        let mut gradient_stops = Vec::new();
         let mut opaque_grad_instances: Vec<paint::GradientInstance> = Vec::new();
         let mut trans_grad_instances: Vec<paint::GradientInstance> = Vec::new();
         let mut opaque_pat_instances: Vec<paint::PatternInstance> = Vec::new();
@@ -10791,6 +11250,8 @@ impl Engine {
             Option<u64>,
         )> = Vec::new();
         let mut layer_blur_bucket_draws: Vec<(usize, u64, usize)> = Vec::new();
+        // A source bundle belongs to its isolation run's consuming page segment.
+        let mut composite_read_segments = Vec::new();
         // Vertex residency (live camera presents only): per phase, `Some(appending)` — `true` to append what the
         // streams don't hold, `false` to pack afresh (and record where everything went).
         // The engine's residency is the outermost render's: a capture's render packs its own streams and leaves it be.
@@ -10988,7 +11449,7 @@ impl Engine {
                     };
                     let k = usize::from(*phase == Phase::Transparent);
                     // A resident solid's record sits at its slot; a packed one's at its place in the stream.
-                    let solid_slot = (resident_lane && matches!(body_paint, BodyPaint::Solid | BodyPaint::Program(_))).then(|| item_slots[item_at]);
+                    let solid_slot = (resident_lane && matches!(body_paint, BodyPaint::Solid | BodyPaint::Program(_) | BodyPaint::Instances { .. })).then(|| item_slots[item_at]);
                     let instanced = solid_slot.is_some()
                         && shared_solids[k].contains(&(std::sync::Arc::as_ptr(geometry) as usize));
                     let owner = matches!(body_paint, BodyPaint::Solid).then(|| match solid_slot {
@@ -11025,10 +11486,13 @@ impl Engine {
                     // M3b: pack into the routed pipeline family's instance
                     // stream, fixing up vertexOffset/vertexCount at upload (`Engine::pack_body`, shared with
                     // the prepared-frame patch).
-                    let mut packed = self.pack_body(body_paint, instance, geometry, vertex_offset, present_shader_time);
+                    let mut packed = self.pack_body(body_paint, instance, geometry, vertex_offset, publication_projection);
                     let mut draw = PathDraw::from_body(item, vertex_offset, draw_segment, &mut packed).expect("body item");
                     let instance_index = match packed {
-                            PackedBody::Gradient(gi) => {
+                            PackedBody::Gradient(mut gi) => {
+                                let BodyPaint::Gradient(paint) = body_paint else { unreachable!() };
+                                gi.fill_stop_range = append_gradient_stops(&mut gradient_stops, &paint.fill_stops);
+                                gi.stroke_stop_range = append_gradient_stops(&mut gradient_stops, &paint.stroke_stops);
                                 let idx = grad_instances.len() as u32;
                                 grad_instances.push(gi);
                                 idx
@@ -11040,7 +11504,7 @@ impl Engine {
                             }
 
                             PackedBody::Solid(model, mut solid) => {
-                                solid.slot = item_at as u32;
+                                solid.slot = layer.as_ref().map_or(item_at as u32, |l| l.destinations[item_at]);
                                 let idx = match solid_slot {
                                     Some(slot) => {
                                         if instances.len() <= slot as usize {
@@ -11065,7 +11529,7 @@ impl Engine {
                     if layer.is_none() && *phase == Phase::Transparent && draw.blend != BlendMode::Normal {
                         let (module, layout) = match draw.kind {
                             PaintDrawKind::Solid => ("path-solid", &self.layouts.solid_layout),
-                            PaintDrawKind::Gradient => ("path-gradient", &self.layouts.path_layout),
+                            PaintDrawKind::Gradient => ("path-gradient", &self.layouts.path_gradient_layout),
                             PaintDrawKind::Pattern => ("path-pattern", &self.layouts.pattern_layout),
                         };
                         self.pipeline(module, 1, sample_count, draw.blend, layout)?;
@@ -11074,6 +11538,33 @@ impl Engine {
                     note(item_at, instance_index, vertex_offset);
                     draw.instance_index = instance_index;
                     draw.instanced = instanced;
+                    if let BodyPaint::Instances { run, .. } = body_paint {
+                        self.pipeline("ordered-paths", k, sample_count, BlendMode::Normal, &self.layouts.ordered(device).1)?;
+                        let uploaded = self.upload_path_run(run);
+                        let first_z = f64::from_bits(draw.z_bucket) as u64;
+                        for ordinals in path_instances::depth_bands(first_z, run.occurrences.len() as u32) {
+                            let z = first_z + u64::from(ordinals.start);
+                            if ordinals.start != 0 {
+                                splits.push(None);
+                                depth_band = z / depth::MAX_RENDER_Z;
+                            }
+                            let mut band = draw.clone();
+                            band.segment = source_key.unwrap_or(splits.len());
+                            band.z_bucket = (z as f64).to_bits();
+                            band.run = Some(ordered_runs.len());
+                            let first_span = uploaded.spans.partition_point(|s| s.first <= ordinals.start) - 1;
+                            let end_span = uploaded.spans.partition_point(|s| s.first < ordinals.end);
+                            let start = ordered_parents.len();
+                            // Integer attachment units keep every member at its ordinary f32 depth.
+                            let step = depth::DEPTH_UNITS_PER_Z as u32;
+                            let origin = (depth::linear_depth(z as f64) / depth::DEPTH_UNIT) as u32 + ordinals.start * step;
+                            ordered_parents.extend(uploaded.spans[first_span..end_span].iter()
+                                .map(|s| [instance_index, s.first, origin, step]));
+                            ordered_runs.push((uploaded.clone(), first_span..end_span, ordinals, start));
+                            draws.push(band);
+                        }
+                        continue;
+                    }
                     draws.push(draw);
                 }
                 DrawItem::Shadow { z, instance, .. } => {
@@ -11112,22 +11603,21 @@ impl Engine {
                         trans_solid_sdf_draws.push((draw_segment, z.to_bits(), idx));
                     }
                 },
-                DrawItem::GradientShapeSdf {
-                    phase, instance, z, ..
-                } => match phase {
-                    Phase::Opaque if sdf_opaque_lane => {
+                DrawItem::GradientShapeSdf { phase, instance, stops, z, .. } => {
+                    let mut record = **instance;
+                    record.stop_range = append_gradient_stops(&mut gradient_stops, stops);
+                    if *phase == Phase::Opaque && sdf_opaque_lane {
                         let idx = opaque_grad_sdf.len() as u32;
                         note(item_at, idx, 0);
-                        opaque_grad_sdf.push(**instance);
+                        opaque_grad_sdf.push(record);
                         opaque_grad_sdf_draws.push((draw_segment, idx));
-                    }
-                    Phase::Opaque | Phase::Transparent => {
+                    } else {
                         let idx = trans_grad_sdf.len() as u32;
                         note(item_at, idx, 0);
-                        trans_grad_sdf.push(**instance);
+                        trans_grad_sdf.push(record);
                         trans_grad_sdf_draws.push((draw_segment, z.to_bits(), idx));
                     }
-                },
+                }
                 DrawItem::BackdropSplit(split) => {
                     if motion_blur_min_px > 0.0 && split_blur_reach_px(split).is_some_and(|r| r <= motion_blur_min_px) {
                         simplified_blurs += 1;
@@ -11187,7 +11677,8 @@ impl Engine {
                         *clip_rrect,
                         mask.as_ref().map(|m| m.mask_id),
                     ));
-                    layer_blur_bucket_draws.push((splits.len(), z.to_bits(), idx));
+                    layer_blur_bucket_draws.push((draw_segment, z.to_bits(), idx));
+                    composite_read_segments.push(splits.len() - usize::from(source_key.is_some()));
                 }
             }
         }
@@ -11198,8 +11689,8 @@ impl Engine {
             ("page-fill", 0, !page_instances.is_empty(), &self.layouts.page_layout),
             (solid_module, 0, !opaque_instances.is_empty(), &self.layouts.solid_layout),
             (solid_module, 1, !trans_instances.is_empty(), &self.layouts.solid_layout),
-            ("path-gradient", 0, !opaque_grad_instances.is_empty(), &self.layouts.path_layout),
-            ("path-gradient", 1, !trans_grad_instances.is_empty(), &self.layouts.path_layout),
+            ("path-gradient", 0, !opaque_grad_instances.is_empty(), &self.layouts.path_gradient_layout),
+            ("path-gradient", 1, !trans_grad_instances.is_empty(), &self.layouts.path_gradient_layout),
             ("path-pattern", 0, !opaque_pat_instances.is_empty(), &self.layouts.pattern_layout),
             ("path-pattern", 1, !trans_pat_instances.is_empty(), &self.layouts.pattern_layout),
             ("path-shadow", 1, !shadow_instances.is_empty(), &self.layouts.path_layout),
@@ -11431,7 +11922,7 @@ impl Engine {
                 }
                 let prepared = self
                     .text
-                    .prepare(&moda_text_draw::GpuContext { admission, ..self.text_gpu() }, &frame_uniform, batches, sample_count)?;
+                    .prepare(&moda_text_draw::GpuContext { admission, ..self.text_gpu() }, &frame_uniform, batches, sample_count, [picture_projection[0],picture_projection[1]])?;
                 self.add_pf_text_bytes(prepared.uploaded_bytes());
                 chunks.push(std::sync::Arc::new(prepared));
             }
@@ -11575,30 +12066,18 @@ impl Engine {
             &mut residency[0],
             appending[0],
             [&opaque_vertices, &opaque_types, &opaque_uvs],
-            opaque_draws.iter().map(|d| (d.vertex_offset, d.vertex_count)),
-        );
-        let opaque_ib = self.make_buffer(
-            SOLID_STORAGE[0],
-            bytemuck::cast_slice(&opaque_instances),
-            wgpu::BufferUsages::STORAGE,
         );
         let trans_streams = self.upload_resident_streams(
             1,
             &mut residency[1],
             appending[1],
             [&trans_vertices, &trans_types, &trans_uvs],
-            trans_draws.iter().map(|d| (d.vertex_offset, d.vertex_count)),
         );
         if outermost {
             *self.vertex_residency.borrow_mut() = residency;
             self.vertex_chunks
                 .set([opaque_streams.bases.len(), trans_streams.bases.len()]);
         }
-        let trans_ib = self.make_buffer(
-            SOLID_STORAGE[1],
-            bytemuck::cast_slice(&trans_instances),
-            wgpu::BufferUsages::STORAGE,
-        );
         // Uploaded: free the vertex streams now, not at the end of the frame, so they
         // are not still held while the text below packs its own arenas.
         drop((
@@ -11611,26 +12090,31 @@ impl Engine {
         ));
 
         let page_bg = self.make_storage_bg("page storage bg", PAGE_STORAGE, &page_buf);
-        let solid_group = |k: usize, paint: wgpu::Buffer| {
-            let model = self.make_buffer(SOLID_MODELS[k], bytemuck::cast_slice(&models[k]), wgpu::BufferUsages::STORAGE);
-            self.scratch.bind(&self.gpu.device, SOLID_STORAGE[k], &self.layouts.solid_bgl,
-                &[crate::scratch::Bound::Buffer(paint), crate::scratch::Bound::Buffer(model)])
-        };
-        let opaque_bg = solid_group(0, opaque_ib);
-        let trans_bg = solid_group(1, trans_ib);
+        let ordered_parents = (!ordered_parents.is_empty()).then(|| self.make_buffer(
+            "ordered path parent slots", bytemuck::cast_slice(&ordered_parents), wgpu::BufferUsages::VERTEX));
+        let opaque_bg = self.solid_group((SOLID_STORAGE[0], SOLID_MODELS[0]), &opaque_instances, &models[0]);
+        let trans_bg = self.solid_group((SOLID_STORAGE[1], SOLID_MODELS[1]), &trans_instances, &models[1]);
+        let mask_coverage = self.mask_coverage(&plan.masks, sample_count)?;
         let mask_bg = self.inactive_mask.as_ref().expect("inactive mask group");
 
-        // M3b: gradient/pattern storage buffers + texture bind groups.
-        let opaque_grad_ib = self.make_buffer(
-            GRADIENT_STORAGE[0],
-            bytemuck::cast_slice(&opaque_grad_instances),
-            wgpu::BufferUsages::STORAGE,
-        );
-        let trans_grad_ib = self.make_buffer(
-            GRADIENT_STORAGE[1],
-            bytemuck::cast_slice(&trans_grad_instances),
-            wgpu::BufferUsages::STORAGE,
-        );
+        let stop_bytes = bytemuck::cast_slice(&gradient_stops);
+        anyhow::ensure!(stop_bytes.len() as u64 <= u64::from(device.limits().max_storage_buffer_binding_size),
+            "frame gradient stops exceed the device storage binding size");
+        let have_gradients = !opaque_grad_instances.is_empty() || !trans_grad_instances.is_empty()
+            || !opaque_grad_sdf.is_empty() || !trans_grad_sdf.is_empty();
+        let gradient_stop_buffer = have_gradients.then(|| {
+            self.make_buffer(GRADIENT_STOPS_STORAGE, stop_bytes, wgpu::BufferUsages::STORAGE)
+        });
+        let gradient_group = |label, records: &[u8]| (!records.is_empty()).then(|| {
+            let instances = self.make_buffer(label, records, wgpu::BufferUsages::STORAGE);
+            self.gradient_group(label, &instances, gradient_stop_buffer.as_ref().expect("gradient stop storage"),
+                wgpu::BufferSize::new(stop_bytes.len().max(4) as u64).unwrap())
+        });
+        let opaque_grad_bg = gradient_group(GRADIENT_STORAGE[0], bytemuck::cast_slice(&opaque_grad_instances));
+        let trans_grad_bg = gradient_group(GRADIENT_STORAGE[1], bytemuck::cast_slice(&trans_grad_instances));
+        let opaque_grad_sdf_bg = gradient_group(GRADIENT_SDF_STORAGE[0], bytemuck::cast_slice(&opaque_grad_sdf));
+        let trans_grad_sdf_bg = gradient_group(GRADIENT_SDF_STORAGE[1], bytemuck::cast_slice(&trans_grad_sdf));
+
         let opaque_pat_ib = self.make_buffer(
             PATTERN_STORAGE[0],
             bytemuck::cast_slice(&opaque_pat_instances),
@@ -11640,16 +12124,6 @@ impl Engine {
             PATTERN_STORAGE[1],
             bytemuck::cast_slice(&trans_pat_instances),
             wgpu::BufferUsages::STORAGE,
-        );
-        let opaque_grad_bg = self.make_storage_bg(
-            "opaque gradient storage bg",
-            GRADIENT_STORAGE[0],
-            &opaque_grad_ib,
-        );
-        let trans_grad_bg = self.make_storage_bg(
-            "transparent gradient storage bg",
-            GRADIENT_STORAGE[1],
-            &trans_grad_ib,
         );
         let opaque_pat_bg = self.make_storage_bg(
             "opaque pattern storage bg",
@@ -11687,9 +12161,9 @@ impl Engine {
             let cache: &mut paint::draw::PatternTextureCache = match kept {
                 Some(guard) => {
                     patterns_guard = guard;
-                    patterns_guard.get_or_insert_with(|| paint::draw::PatternTextureCache::new(device, self.working))
+                    patterns_guard.get_or_insert_with(|| paint::draw::PatternTextureCache::new(self.working))
                 }
-                None => local_patterns.get_or_insert_with(|| paint::draw::PatternTextureCache::new(device, self.working)),
+                None => local_patterns.get_or_insert_with(|| paint::draw::PatternTextureCache::new(self.working)),
             };
             if let Some(images) = &self.shared_images { cache.share_images(images.clone()); }
             cache.begin_frame();
@@ -11719,7 +12193,7 @@ impl Engine {
                         &self.layouts.pattern_texture_bgl,
                         &self.pattern_draw_key(p),
                         &p.texture.image,
-                        p.clamp_sampler, admission,
+                        p.publication_sampler(publication_projection), admission,
                     );
                 }
             }
@@ -11765,16 +12239,6 @@ impl Engine {
             bytemuck::cast_slice(&trans_solid_sdf),
             wgpu::BufferUsages::STORAGE,
         );
-        let opaque_grad_sdf_buf = self.make_buffer(
-            GRADIENT_SDF_STORAGE[0],
-            bytemuck::cast_slice(&opaque_grad_sdf),
-            wgpu::BufferUsages::STORAGE,
-        );
-        let trans_grad_sdf_buf = self.make_buffer(
-            GRADIENT_SDF_STORAGE[1],
-            bytemuck::cast_slice(&trans_grad_sdf),
-            wgpu::BufferUsages::STORAGE,
-        );
         let opaque_solid_sdf_bg = self.make_storage_bg(
             "opaque shape sdf solid storage bg",
             SOLID_SDF_STORAGE[0],
@@ -11785,22 +12249,40 @@ impl Engine {
             SOLID_SDF_STORAGE[1],
             &trans_solid_sdf_buf,
         );
-        let opaque_grad_sdf_bg = self.make_storage_bg(
-            "opaque shape sdf gradient storage bg",
-            GRADIENT_SDF_STORAGE[0],
-            &opaque_grad_sdf_buf,
-        );
-        let trans_grad_sdf_bg = self.make_storage_bg(
-            "transparent shape sdf gradient storage bg",
-            GRADIENT_SDF_STORAGE[1],
-            &trans_grad_sdf_buf,
-        );
 
         // --- Targets (R2a: cached by size in retained mode) -------------------
-        let (target, msaa, depth_tex) = match &layer {
+        let resumed = continuation.as_ref().is_some_and(|(c, _)| c.color.is_some());
+        let final_span = continuation.as_ref().is_none_or(|(_, last)| *last);
+        // Only a pass suspended across producer draws needs private attachments. A complete
+        // capture can consume prepared sources and still reuse the scratch targets.
+        let spans_pass = resumed || !final_span;
+        let discard_depth = spans_pass && continuation.as_ref().unwrap().0.discard_depth;
+        let (target, msaa, depth_tex) = if let Some((page, _)) = continuation.as_mut().filter(|_| spans_pass) {
+            let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            let resolved = attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+            let texture = |format, samples, usage, pooled| {
+                let desc = wgpu::TextureDescriptor {
+                    label: Some("scheduled painter attachment"),
+                    size: wgpu::Extent3d { width: eff_width_px, height: eff_height_px, depth_or_array_layers: 1 },
+                    mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2,
+                    format, usage, view_formats: &[],
+                };
+                if pooled { self.scratch.texture(device, &desc) } else { self.scratch.owned_texture(device, &desc) }
+            };
+            let color = page.color.get_or_insert_with(|| texture(self.frame_format, sample_count,
+                if sample_count == 1 { resolved } else { attachment }, false)).clone();
+            let (target, msaa) = if sample_count == 1 { (color, None) } else {
+                // The next span loads the multisample color. This span's resolve
+                // has no readers after its own backdrop passes until final output.
+                (texture(self.frame_format, 1, resolved, !final_span), Some(color))
+            };
+            let depth = || texture(wgpu::TextureFormat::Depth24Plus, sample_count, attachment, discard_depth);
+            let depth = if discard_depth { depth() } else { page.depth.get_or_insert_with(depth).clone() };
+            (target, msaa, depth)
+        } else { match &layer {
             Some(l) => (l.target.clone(), l.msaa.cloned(), l.depth.clone()),
             None => self.frame_targets(eff_width_px, eff_height_px, sample_count),
-        };
+        }};
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let msaa_view = msaa
             .as_ref()
@@ -11884,20 +12366,9 @@ impl Engine {
         // bind groups at MASK_BIND_GROUP_INDEX.
         // Retained mode keeps mask coverage across frames (canvas-space textures do
         // not change with a pan; zoom re-renders at power-of-two steps); exports
-        // render every mask fresh. Coverage renders at the frame's canvas→pixel
-        // scale (the VP's x/y scale over the raster the viewport maps onto), so a
-        // mask edge is anti-aliased at output resolution.
-        let picture_scale = {
-            let (rw, rh) = match region_viewport {
-                Some(r) => (r.raster_w, r.raster_h),
-                None => (eff_width_px, eff_height_px),
-            };
-            let sx = (uniforms[0] as f64).abs() * rw as f64 * 0.5;
-            let sy = (uniforms[5] as f64).abs() * rh as f64 * 0.5;
-            [sx, sy]
-        };
-        let mask_px_scale = picture_scale[0].max(picture_scale[1]);
-        let mask_programs = self.mask_programs(&plan.masks, uniforms[16..20].try_into().unwrap())?;
+        // render every mask fresh. Coverage renders at the frame's pixel density, so a mask edge is antialiased at output resolution.
+        let mut mask_programs = self.mask_programs(&plan.masks, picture_projection, mask_revisions)?;
+        mask_programs.coverage_projection = coverage_projection;
         let mask_atlas = if self.retained && !plan.masks.is_empty() {
             let mut guard = self.retained_masks.borrow_mut();
             if guard.is_none() {
@@ -11948,7 +12419,7 @@ impl Engine {
 
         // The pipelines the passes below bind, the engine's map shared: borrowed from here they outlive the pass, which
         // a render bundle recording needs (`CountedPass::Bundle`).
-        let (program_pipelines, program_inputs) = self.path_programs.borrow().snapshot();
+        let (program_pipelines, coverage_pipelines, program_inputs) = self.path_programs.borrow().snapshot();
         let pipeline_snapshot = PipeSnap {
             map: self.pipelines.borrow().clone(),
             format: self.frame_format,
@@ -11962,12 +12433,16 @@ impl Engine {
         let price_snapshot = |bytes| self.price_prepared_bytes(bytes, PageCharge::Snapshot);
         let admit_isolation = self.prepared_page_cost.get().map(|_| &price_snapshot as &dyn Fn(u64));
         let mut blend_stack = crate::backdrop::blend::BlendStack::new(&self.scratch, admit_isolation);
+        if let Some((page, _)) = &mut continuation {
+            std::mem::swap(&mut page.regions, &mut blend_stack.regions);
+        }
         // An eligible live miss records its pass immediately. Offscreen frames first prove packet reuse
         // through the same plan or a compatible patch, then record the pass; later hits replay it.
         // A hit whose packet has no recorded pass (a patch dropped it: changed text or masks) records it again.
         // So does one whose captures changed (a composite came on or went off screen): its pass binds others.
         let hit_needs_bundle = is_hit
-            && (self.prepared_frame.borrow().as_ref().is_some_and(|p| p.gpu.lock().unwrap().bundle.is_none())
+            && (self.prepared_frame.borrow().as_ref().is_some_and(|p| p.gpu.lock().unwrap().bundle.as_ref()
+                .is_none_or(|b| b.mask_revisions != mask_programs.revisions))
                 || (has_composites && !captures_reused));
         // An owned output with fixed frame setup can present the next revision directly.
         // Record at collection so its first edit never has to assemble an entire draw list
@@ -12006,17 +12481,12 @@ impl Engine {
                 draw_body!($pass, $streams, $bound, $d, $d.instance_index + 1)
             };
             ($pass:expr, $streams:expr, $bound:expr, $d:expr, $instance_end:expr) => {{
-                let c = $streams.chunk($d.vertex_offset);
-                if $bound != Some(c) {
-                    let [v, t, u] = &$streams.bufs[c];
-                    $pass.set_vertex_buffer(0, v.slice(..));
-                    $pass.set_vertex_buffer(1, t.slice(..));
-                    $pass.set_vertex_buffer(2, u.slice(..));
-                    $bound = Some(c);
-                }
-                let range = if let Some(layer) = &layer { layer.index..layer.index + 1 }
-                    else { $d.instance_index..$instance_end };
-                $d.record(&mut $pass, $streams.bases[c], range);
+                $streams.draw(
+                    &mut $pass,
+                    &mut $bound,
+                    $d.vertex_offset..$d.vertex_offset + $d.vertex_count,
+                    $d.instance_index..$instance_end,
+                );
             }};
         }
         // Consecutive transparent solid bodies draw as one draw when that is the same pixels (`SolidRun`): a
@@ -12044,7 +12514,7 @@ impl Engine {
             && !prepared_eligible && !captures_reused && !splits.is_empty()
         {
             let mut last = std::collections::HashMap::new();
-            for &(segment, _, index) in &layer_blur_bucket_draws {
+            for (index, &segment) in composite_read_segments.iter().enumerate() {
                 if let Some(view) = layer_blur_results.get(layer_blur_items[index].0) {
                     last.insert(view.texture(), segment);
                 }
@@ -12055,7 +12525,7 @@ impl Engine {
         } else { Vec::new() };
         // A split rollover can submit several painter segments before the page ends.
         let mut reads_by_chunk = Vec::<Vec<&wgpu::Texture>>::new();
-        for &(segment, _, index) in &layer_blur_bucket_draws {
+        for (index, &segment) in composite_read_segments.iter().enumerate() {
             if let Some(view) = layer_blur_results.get(layer_blur_items[index].0) {
                 let chunk = segment / SPLIT_FLUSH;
                 if reads_by_chunk.len() <= chunk { reads_by_chunk.resize_with(chunk + 1, Vec::new); }
@@ -12106,22 +12576,53 @@ impl Engine {
             // full-target depth write-back (~4 B/px of bandwidth per frame).
             let last = source.is_none() && segment == splits.len();
             let description = PreparedPagePass {
-                clear: first.then_some(clear_color),
-                clear_depth: first || (source.is_none() && splits[segment - 1].is_none()),
-                last,
+                clear: (first && !resumed).then_some(clear_color),
+                clear_depth: (first && (!resumed || discard_depth)) || (!first && source.is_none() && splits[segment - 1].is_none()),
+                last: last && final_span,
                 store_color: layer.is_none() || resolve_view.is_none(),
                 color_format: self.frame_format(),
                 depth_format: depth_tex.format(),
                 samples: sample_count,
                 view_mask: layer.as_ref().and_then(|layer| capture_view_mask(layer.module)),
                 scissor,
-                viewport: region_viewport.map(|_| viewport),
+                viewport: (guarded || region_viewport.is_some() || layer.as_ref().is_some_and(|l|
+                    l.target.width() != eff_width_px || l.target.height() != eff_height_px)).then_some(viewport),
             };
-            let mut pass = if record_bundle || layer.is_some() || source.is_some() {
+            let mut pass = if record_bundle || source.is_some() {
                 description.bundle(device)
             } else {
                 description.begin(&mut encoder, color_view, resolve_view, &depth_view)
             };
+            if let Some(inputs) = program_inputs.as_ref().filter(|_| first) {
+                for chunk in &text_prepared.chunks {
+                    match &mut pass {
+                        crate::gpu_profile::CountedPass::Pass(p) => self.text.check_coverage(p, chunk, program_inputs.as_ref()),
+                        crate::gpu_profile::CountedPass::Bundle(p) => self.text.check_coverage(p, chunk, program_inputs.as_ref()),
+                    }
+                }
+                // Diagnose both uses on the picture raster. Atlas sampling and depth ordering
+                // affect the visible paint only. Record the checks in retained bundles as well.
+                let bodies = trans_draws.iter().filter_map(|d| Some((d.program?, &trans_streams,
+                    &trans_bg, d.vertex_offset, d.vertex_count, d.instance_index)));
+                let masks = mask_coverage.iter().flat_map(|mask| mask.draws.iter().enumerate().map(|(i, &(unit, first, count))|
+                    (unit, &mask.streams, &mask.group, first, count, i as u32)));
+                for (unit, streams, group, start, count, instance) in bodies.chain(masks) {
+                    if count == 0 {
+                        continue;
+                    }
+                    pass.set_pipeline(&coverage_pipelines[&(unit, sample_count)]);
+                    pass.set_bind_group(0, &frame_bg, &[]);
+                    pass.set_bind_group(1, group, &[]);
+                    pass.set_bind_group(2, mask_bg, &[]);
+                    pass.set_bind_group(3, inputs, &[]);
+                    streams.draw(
+                        &mut pass,
+                        &mut None,
+                        start..start + count,
+                        instance..instance + 1,
+                    );
+                }
+            }
             // The previous split's composite, first.
             if let (None, Some(c), Some(renderer)) = (source, pending_composite.as_ref(), backdrop_renderer.as_ref()) {
                 renderer.draw_composite_in_frame(&mut pass, c, (eff_width_px, eff_height_px));
@@ -12131,6 +12632,24 @@ impl Engine {
                 fade.composite(fade.last_layer(), renderer.blend.isolation(device, sample_count), &mut pass);
             }
 
+            macro_rules! draw_ordered {
+                ($index:expr, $lane:expr, $bg:expr) => {{
+                    let (run, spans, band, start) = &ordered_runs[$index];
+                    pass.set_pipeline(snap_pipe(&pipeline_snapshot, ("ordered-paths", $lane, sample_count, BlendMode::Normal)));
+                    pass.set_bind_group(0, &frame_bg, &[]);
+                    pass.set_bind_group(1, $bg, &[]);
+                    pass.set_bind_group(2, mask_bg, &[]);
+                    for (i, span) in run.spans[spans.clone()].iter().enumerate() {
+                        pass.set_bind_group(3, &span.group, &[]);
+                        pass.set_vertex_buffer(0, ordered_parents.as_ref().unwrap().slice(16 * (start + i) as u64..));
+                        for (vertices, ordinals) in &span.draws {
+                            let first = ordinals.start.max(band.start);
+                            let end = ordinals.end.min(band.end);
+                            if first < end { pass.draw(0..*vertices, first..end); }
+                        }
+                    }
+                }};
+            }
             // 1. Page-fill quads at depth 0.99999 (first segment only).
             if first && !page_instances.is_empty() {
                 pass.set_pipeline(snap_pipe(&pipeline_snapshot, ("page-fill", 0, sample_count, BlendMode::Normal)));
@@ -12159,6 +12678,12 @@ impl Engine {
                     let mut draws = opaque_draws.iter()
                         .filter(|d| d.segment == segment && d.kind == PaintDrawKind::Solid).peekable();
                     while let Some(first) = draws.next() {
+                        if let Some(index) = first.run {
+                            draw_ordered!(index, 0, &opaque_bg);
+                            pass.set_pipeline(snap_pipe(&pipeline_snapshot, (solid_module, 0, sample_count, BlendMode::Normal)));
+                            opaque_chunk = None;
+                            continue;
+                        }
                         let mut draw = first.clone();
                         let chunk = opaque_streams.chunk(draw.vertex_offset);
                         let mut instance_end = draw.instance_index + 1;
@@ -12196,9 +12721,9 @@ impl Engine {
                         .iter()
                         .filter(|d| d.segment == segment && d.kind == PaintDrawKind::Pattern)
                     {
-                        let (key, clamp) = d.tex.as_ref().expect("pattern draw has texture");
+                        let (key, sampler) = d.tex.as_ref().expect("pattern draw has texture");
                         let tex_bg = pattern_textures
-                            .get(key, *clamp)
+                            .get(key, *sampler)
                             .expect("pattern texture pre-uploaded");
                         pass.set_bind_group(2, tex_bg, &[]);
                         pass.set_bind_group(3, mask_bg, &[]);
@@ -12220,7 +12745,7 @@ impl Engine {
                 if opaque_draws.iter().any(|d| is_opaque_gradient(&d)) {
                     pass.set_pipeline(snap_pipe(&pipeline_snapshot, ("path-gradient", 0, sample_count, BlendMode::Normal)));
                     pass.set_bind_group(0, &frame_bg, &[]);
-                    pass.set_bind_group(1, &opaque_grad_bg, &[]);
+                    pass.set_bind_group(1, opaque_grad_bg.as_ref().expect("gradient draw group"), &[]);
                     pass.set_bind_group(2, mask_bg, &[]);
                     for d in opaque_draws.iter().filter(is_opaque_gradient) {
                         draw_body!(pass, opaque_streams, opaque_chunk, d);
@@ -12251,7 +12776,7 @@ impl Engine {
             if let Some((min, max)) = segment_index_range(&opaque_grad_sdf_draws, segment) {
                 pass.set_pipeline(snap_shape_pipe(&pipeline_snapshot, "shape-gradient", 0, sample_count, clear_is_opaque));
                 pass.set_bind_group(0, &frame_bg, &[]);
-                pass.set_bind_group(1, &opaque_grad_sdf_bg, &[]);
+                pass.set_bind_group(1, opaque_grad_sdf_bg.as_ref().expect("gradient draw group"), &[]);
                 pass.draw(0..6, min..max + 1);
             }
 
@@ -12267,7 +12792,6 @@ impl Engine {
                 enum Bound {
                     Shadow,
                     Path(BlendMode),
-                    Program(u32, BlendMode),
                     /// M3b: path-gradient / path-pattern pipelines.
                     Gradient(BlendMode),
                     Pattern(BlendMode),
@@ -12312,19 +12836,14 @@ impl Engine {
                 macro_rules! flush_run {
                     () => {
                         if let Some(r) = solid_run.take() {
-                            if trans_chunk != Some(r.chunk) {
-                                let [v, t, u] = &trans_streams.bufs[r.chunk];
-                                pass.set_vertex_buffer(0, v.slice(..));
-                                pass.set_vertex_buffer(1, t.slice(..));
-                                pass.set_vertex_buffer(2, u.slice(..));
-                                trans_chunk = Some(r.chunk);
-                            }
-                            let o = r.start - trans_streams.bases[r.chunk];
-                            let instances = match &layer {
-                                Some(layer) => layer.index..layer.index + 1,
-                                None => r.head..if r.instanced { r.last + 1 } else { r.head + 1 },
-                            };
-                            pass.draw(o..o + (r.end - r.start), instances);
+                            let instances =
+                                r.head..if r.instanced { r.last + 1 } else { r.head + 1 };
+                            trans_streams.draw(
+                                &mut pass,
+                                &mut trans_chunk,
+                                r.start..r.end,
+                                instances,
+                            );
                             merged_bodies += r.bodies - 1;
                         }
                     };
@@ -12351,7 +12870,7 @@ impl Engine {
                                 pass.set_bind_group(
                                     1,
                                     if grad {
-                                        &trans_grad_sdf_bg
+                                        trans_grad_sdf_bg.as_ref().expect("gradient draw group")
                                     } else {
                                         &trans_solid_sdf_bg
                                     },
@@ -12484,6 +13003,14 @@ impl Engine {
                             if d.kind != slot_kind {
                                 continue;
                             }
+                            if let Some(index) = d.run {
+                                flush_run!();
+                                draw_ordered!(index, 1, &trans_bg);
+                                bound = None;
+                                bound_mask = None;
+                                trans_chunk = None;
+                                continue;
+                            }
                             let z = f64::from_bits(d.z_bucket);
                             if let Some(r) = solid_run.as_mut() {
                                 let extends = d.program == r.program && d.kind == PaintDrawKind::Solid
@@ -12525,7 +13052,7 @@ impl Engine {
                                     if bound != Some(Bound::Gradient(d.blend)) {
                                         pass.set_pipeline(snap_pipe(&pipeline_snapshot, ("path-gradient", 1, sample_count, d.blend)));
                                         pass.set_bind_group(0, &frame_bg, &[]);
-                                        pass.set_bind_group(1, &trans_grad_bg, &[]);
+                                        pass.set_bind_group(1, trans_grad_bg.as_ref().expect("gradient draw group"), &[]);
                                         bound = Some(Bound::Gradient(d.blend));
                                         bound_mask = None;
                                     }
@@ -12539,10 +13066,10 @@ impl Engine {
                                         pass.set_bind_group(1, &trans_pat_bg, &[]);
                                         bound = Some(Bound::Pattern(d.blend));
                                     }
-                                    let (key, clamp) =
+                                    let (key, sampler) =
                                         d.tex.as_ref().expect("pattern draw has texture");
                                     let tex_bg = pattern_textures
-                                        .get(key, *clamp)
+                                        .get(key, *sampler)
                                         .expect("pattern texture pre-uploaded");
                                     pass.set_bind_group(2, tex_bg, &[]);
                                     bound_mask = None; // group 2 holds texture
@@ -12550,14 +13077,14 @@ impl Engine {
                                 }
                                 PaintDrawKind::Solid if d.program.is_some() => {
                                     let unit = d.program.unwrap();
-                                    if bound != Some(Bound::Program(unit, d.blend)) {
-                                        pass.set_pipeline(&program_pipelines[&(unit, sample_count, d.blend)]);
-                                        pass.set_bind_group(0, &frame_bg, &[]);
-                                        pass.set_bind_group(1, &trans_bg, &[]);
-                                        pass.set_bind_group(3, program_inputs.as_ref().expect("installed paint table"), &[]);
-                                        bound = Some(Bound::Program(unit, d.blend));
-                                        bound_mask = None;
-                                    }
+                                    pass.set_pipeline(&program_pipelines[&(unit, sample_count, d.blend)]);
+                                    pass.set_bind_group(0, &frame_bg, &[]);
+                                    pass.set_bind_group(1, &trans_bg, &[]);
+                                    pass.set_bind_group(2, mask_bg, &[]);
+                                    pass.set_bind_group(3, program_inputs.as_ref().expect("installed paint table"), &[]);
+
+                                    bound = None;
+                                    bound_mask = None;
                                 }
                                 PaintDrawKind::Solid => {
                                     if bound != Some(Bound::Path(d.blend)) {
@@ -12583,7 +13110,7 @@ impl Engine {
                                 pass.set_bind_group(2, bg, &[]);
                                 bound_mask = Some(d.mask);
                             }
-                            if (d.program.is_none() || d.instanced) && d.kind == PaintDrawKind::Solid && d.vertex_count > 0 && self.solid_run_merging.get() {
+                            if d.program.is_none() && d.kind == PaintDrawKind::Solid && d.vertex_count > 0 && self.solid_run_merging.get() {
                                 // Held as a run: the next solid body may join it (drawn at the next flush).
                                 solid_run = Some(SolidRun {
                                     chunk: trans_streams.chunk(d.vertex_offset),
@@ -12611,8 +13138,8 @@ impl Engine {
                         for t in bucket.texts {
                             let prepared = &text_prepared.chunks[*t / TEXT_CHUNK];
                             match &mut pass {
-                                crate::gpu_profile::CountedPass::Pass(p) => self.text.draw_batch(p, prepared, *t % TEXT_CHUNK),
-                                crate::gpu_profile::CountedPass::Bundle(p) => self.text.draw_batch(p, prepared, *t % TEXT_CHUNK),
+                                crate::gpu_profile::CountedPass::Pass(p) => self.text.draw_batch(p, prepared, *t % TEXT_CHUNK, program_inputs.as_ref()),
+                                crate::gpu_profile::CountedPass::Bundle(p) => self.text.draw_batch(p, prepared, *t % TEXT_CHUNK, program_inputs.as_ref()),
                             }
                         }
                         bound = None;
@@ -12628,12 +13155,6 @@ impl Engine {
                     source_bundles.insert(group, bundle);
                     continue;
                 }
-                if let Some(layer) = &mut layer {
-                    let target = layer.description.get_or_insert(description);
-                    debug_assert_eq!(*target, description);
-                    layer.bundles.push(bundle);
-                    continue;
-                }
                 let mut pass = description.begin(&mut encoder, color_view, resolve_view, &depth_view);
                 pass.execute_bundles(std::iter::once(&bundle));
                 drop(pass);
@@ -12646,9 +13167,7 @@ impl Engine {
                 }
                 self.scratch.record_reads(&encoder, queue, mask_reads.drain());
             }
-            if let Some(done) = release_by_segment.get(segment) {
-                for texture in done { self.scratch.recycle_attachment(texture); }
-            }
+
 
             // M3e: between segments, run the backdrop effect chain
             // (copy region → refract/blur/pixelate/dither → composite).
@@ -12745,10 +13264,18 @@ impl Engine {
                     snapshot_reads(&encoder);
                 }
             }
+            if let Some(done) = release_by_segment.get(segment) {
+                for texture in done { self.scratch.recycle_attachment(texture); }
+            }
+        }
+        if let Some((page, _)) = &mut continuation {
+            std::mem::swap(&mut page.regions, &mut blend_stack.regions);
         }
         blend_stack.reads.attach(&encoder, queue);
         crate::scratch::end_recording(queue, encoder);
-        if !outermost && layer.is_none() {
+        if discard_depth { self.scratch.recycle_attachment(&depth_tex); }
+        if spans_pass && !final_span && msaa.is_some() { self.scratch.recycle_attachment(&target); }
+        if !outermost && layer.is_none() && !spans_pass {
             self.scratch.recycle_attachment(&depth_tex);
             if let Some(msaa) = &msaa { self.scratch.recycle_attachment(msaa); }
         }
@@ -12772,6 +13299,7 @@ impl Engine {
         direct_items.sort_unstable();
         direct_items.shrink_to_fit();
         let mut frame_bundle = (!bundles.is_empty()).then(|| PreparedBundle {
+            mask_revisions: mask_programs.revisions,
             isolation_runs: (!fade_commands.is_empty()).then(|| std::sync::Arc::new(IsolationCommands { bytes: fade_bytes.unwrap_or_default(), extra_words, direct_items, runs: fade_commands })),
             commands: std::sync::Arc::from(bundles), reads: bundle_reads.into_iter().collect(),
         });
@@ -12793,7 +13321,7 @@ impl Engine {
                 if has_composites && !captures_reused {
                     // Other captures than the packet's: keep this frame's, and its pass (or none).
                     gpu.captures = Some(PacketCaptures {
-                        on_screen: capture_on_screen.clone(),
+                        sources: capture_sources.clone(),
                         results: layer_blur_results.clone(),
                     });
                     gpu.bundle = frame_bundle.take();
@@ -12805,7 +13333,7 @@ impl Engine {
             let gpu = std::sync::Arc::new(std::sync::Mutex::new(PreparedGpu {
                 bundle: frame_bundle,
                 captures: has_composites.then(|| PacketCaptures {
-                    on_screen: capture_on_screen.clone(),
+                    sources: capture_sources.clone(),
                     results: layer_blur_results.clone(),
                 }),
             }));
@@ -12887,7 +13415,6 @@ impl Engine {
         new_plan: &CoveragePlan,
         sample_count: u32,
         clear_is_opaque: bool,
-        present_shader_time: Option<f64>,
         keep_bundle: bool,
     ) -> std::result::Result<(), &'static str> {
         // The records leave the packet while they are patched: nothing below holds the packet across a call.
@@ -12907,7 +13434,7 @@ impl Engine {
         };
         let patched = match base {
             Some(base) => {
-                self.patch_records(base, new, new_plan, &mut records, sample_count, clear_is_opaque, present_shader_time, keep_bundle)
+                self.patch_records(base, new, new_plan, &mut records, sample_count, clear_is_opaque, keep_bundle)
             }
             None => Err("plan base"),
         };
@@ -12933,7 +13460,6 @@ impl Engine {
         records: &mut PacketRecords,
         sample_count: u32,
         clear_is_opaque: bool,
-        present_shader_time: Option<f64>,
         keep_bundle: bool,
     ) -> std::result::Result<(), &'static str> {
         if records.at.len != new.addresses.map_or(new_plan.items.len(), |map| map.total)
@@ -12956,8 +13482,19 @@ impl Engine {
         let mut resident_moves: Vec<(usize, std::sync::Arc<TessellatedGeometry>, std::sync::Arc<TessellatedGeometry>, u32, Option<u32>)> =
             Vec::new();
         let mut new_uses: Option<[crate::residency::HashMap<usize, u32>; 2]> = None;
-        // The vertices of bodies whose geometry changed: (pooled buffer, byte offset, bytes).
+        // Changed vertices and stops: (pooled buffer, byte offset, bytes).
         let mut writes: Vec<(&'static str, u64, Vec<u8>)> = Vec::new();
+        let patch_stops = |writes: &mut Vec<(&'static str, u64, Vec<u8>)>,
+                           range: GradientStopRange, before: &[PackedGradientStop], after: &[PackedGradientStop]|
+            -> std::result::Result<(), &'static str> {
+            if range[1] as usize != after.len() {
+                return Err("gradient stop count changed");
+            }
+            if bytemuck::cast_slice::<_, u8>(before) != bytemuck::cast_slice::<_, u8>(after) {
+                writes.push((GRADIENT_STOPS_STORAGE, u64::from(range[0]) * 4, bytemuck::cast_slice(after).to_vec()));
+            }
+            Ok(())
+        };
         let mut items = 0u64;
         let ph = |p: &Phase| match p {
             Phase::Opaque => 0usize,
@@ -13002,6 +13539,12 @@ impl Engine {
                 return Ok(());
             }
             record_again |= moved_direct(slot);
+            if let DrawItem::Body { paint: BodyPaint::Instances { run: next, .. }, .. } = n {
+                if !matches!(fields, BodyFields::OrderedTranslation) && !matches!(old, Some(DrawItem::Body { paint: BodyPaint::Instances { run: before, .. }, .. })
+                    if std::sync::Arc::ptr_eq(before, next)) {
+                    return Err("ordered path data changed");
+                }
+            }
             let vertices_before = writes.len();
             if let Some(o) = old {
                 match (o, n) {
@@ -13040,7 +13583,7 @@ impl Engine {
                         // A resident solid's record sits at a slot, and slots belong to draw ids. The new plan's
                         // body here must carry the same id, or the next frame would address another body's
                         // record: a reorder or a replaced node goes through collection, which gives slots by id.
-                        if matches!(qa, BodyPaint::Solid) && residency[k].is_some() && na != nb {
+                        if matches!(qa, BodyPaint::Solid | BodyPaint::Program(_) | BodyPaint::Instances { .. }) && residency[k].is_some() && na != nb {
                             return Err("solid body identity");
                         }
                         // The owner words the body's vertices carry: a resident solid's are its slot's (or the
@@ -13147,8 +13690,20 @@ impl Engine {
             }
             let changed = match n {
                 DrawItem::Body { phase, geometry, instance, paint, .. } => {
-                    let mut packed = self.pack_body(paint, instance, geometry, rec.first_vertex, present_shader_time);
+                    let mut packed = self.pack_body(paint, instance, geometry, rec.first_vertex, None);
                     if let PackedBody::Solid(_, paint) = &mut packed { paint.slot = slot as u32; }
+                    if let (PackedBody::Gradient(record), BodyPaint::Gradient(after)) = (&mut packed, paint) {
+                        if matches!(fields, BodyFields::All | BodyFields::SolidPaint) {
+                            let held = records.gradient[ph(phase)].get(rec.index).ok_or("gradient ranges evicted")?;
+                            let Some(DrawItem::Body { paint: BodyPaint::Gradient(before), .. }) = old else {
+                                return Err("gradient patch needs previous stop data");
+                            };
+                            record.fill_stop_range = held.fill_stop_range;
+                            record.stroke_stop_range = held.stroke_stop_range;
+                            patch_stops(&mut writes, held.fill_stop_range, &before.fill_stops, &after.fill_stops)?;
+                            patch_stops(&mut writes, held.stroke_stop_range, &before.stroke_stops, &after.stroke_stops)?;
+                        }
+                    }
                     records.put_body(ph(phase), rec.index, &packed, fields, old)?
                 }
                 DrawItem::PageFill { instance } => records.page.put(rec.index, instance)?,
@@ -13157,9 +13712,17 @@ impl Engine {
                     let lane = usize::from(!(*phase == Phase::Opaque && sdf_opaque_lane));
                     records.solid_sdf[lane].put(rec.index, instance)?
                 }
-                DrawItem::GradientShapeSdf { phase, instance, .. } => {
+                DrawItem::GradientShapeSdf { phase, instance, stops, .. } => {
                     let lane = usize::from(!(*phase == Phase::Opaque && sdf_opaque_lane));
-                    records.gradient_sdf[lane].put(rec.index, instance)?
+                    let column = &mut records.gradient_sdf[lane];
+                    let held = column.get(rec.index).ok_or("gradient ranges evicted")?;
+                    let Some(DrawItem::GradientShapeSdf { stops: before, .. }) = old else {
+                        return Err("gradient patch needs previous stop data");
+                    };
+                    let mut record = **instance;
+                    record.stop_range = held.stop_range;
+                    patch_stops(&mut writes, held.stop_range, before, stops)?;
+                    column.put(rec.index, &record)?
                 }
                 DrawItem::Text(batch) => {
                     // Full writes include bulk rewrites whose previous CPU rows may
@@ -13201,6 +13764,12 @@ impl Engine {
                     LogicalValue::CompositeOpacity(opacity) => {
                         stage_opacity(write.logical, records.at.get(write.logical).ok_or("composite address")?, opacity);
                         continue;
+                    }
+                    LogicalValue::Ordered(model, parent) => {
+                        let Some(RecordColumn::Solid(k)) = records.at.column(write.logical) else { return Err("ordered placement column") };
+                        let rec = records.at.get(write.logical).ok_or("ordered placement address")?;
+                        records.solid[usize::from(k)].put_prefix(rec.index, &path_instances::translation_fields(parent))?;
+                        model
                     }
                     LogicalValue::Matrix(model) => model,
                 };
@@ -13284,7 +13853,7 @@ impl Engine {
                 }).collect::<std::result::Result<_, _>>()?;
                 let uniform = self.retained_frame.read().unwrap().frame_uniform.as_ref()
                     .map(|(b,_)| b.clone()).ok_or("text uniform")?;
-                let prepared = self.text.prepare(&self.text_gpu(), &uniform, &batches, sample_count)
+                let prepared = self.text.prepare(&self.text_gpu(), &uniform, &batches, sample_count, [self.picture_projection.get()[0],self.picture_projection.get()[1]])
                     .map_err(|_| "text prepare")?;
                 self.add_pf_text_bytes(prepared.uploaded_bytes());
                 rebuilt_text.push((chunk, std::sync::Arc::new(prepared)));
@@ -13301,13 +13870,13 @@ impl Engine {
             let packet = packet.as_mut().ok_or("no packet")?;
             if packet.private_texture_epoch != Some(cache.slot_epoch) { return Err("texture slot epoch"); }
             for pattern in texture_updates.values() {
-                if cache.get(&self.pattern_draw_key(pattern), pattern.clamp_sampler).is_none() {
+                if cache.get(&self.pattern_draw_key(pattern), pattern.sampler).is_none() {
                     return Err("texture slot");
                 }
             }
             for pattern in texture_updates.values() {
                 cache.bind_group(&self.gpu.device, &self.gpu.queue, &self.layouts.pattern_texture_bgl,
-                    &self.pattern_draw_key(pattern), &pattern.texture.image, pattern.clamp_sampler);
+                    &self.pattern_draw_key(pattern), &pattern.texture.image, pattern.sampler);
             }
             packet.private_texture_epoch = Some(cache.slot_epoch);
         }
@@ -13407,12 +13976,12 @@ impl Engine {
         Ok(())
     }
 
-    fn draw_fade_text<'p>(&self, pass: &mut crate::gpu_profile::CountedPass<'p>, text: &'p TextChunks, batches: std::ops::Range<usize>) {
+    fn draw_fade_text<'p>(&self, pass: &mut crate::gpu_profile::CountedPass<'p>, text: &'p TextChunks, batches: std::ops::Range<usize>, inputs: Option<&'p wgpu::BindGroup>) {
         for t in batches {
             let chunk = &text.chunks[t / TEXT_CHUNK];
             match pass {
-                crate::gpu_profile::CountedPass::Pass(p) => self.text.draw_batch(p, chunk, t % TEXT_CHUNK),
-                crate::gpu_profile::CountedPass::Bundle(p) => self.text.draw_batch(p, chunk, t % TEXT_CHUNK),
+                crate::gpu_profile::CountedPass::Pass(p) => self.text.draw_batch(p, chunk, t % TEXT_CHUNK, inputs),
+                crate::gpu_profile::CountedPass::Bundle(p) => self.text.draw_batch(p, chunk, t % TEXT_CHUNK, inputs),
             }
         }
     }
@@ -13423,6 +13992,7 @@ impl Engine {
     fn encode_fade_layers(&self, encoder: &mut wgpu::CommandEncoder, prepared: &crate::backdrop::isolation::Prepared,
         pipelines: &crate::backdrop::isolation::Pipelines, text: &TextChunks,
         target: IsolationTarget<'_>, body: PreparedPagePass, register_reads: impl Fn(&wgpu::CommandEncoder)) {
+        let (_, _, program_inputs) = self.path_programs.borrow().snapshot();
         prepared.record_buffers(&self.scratch, encoder, &self.gpu.queue);
         let gather = prepared.gather_binding(&self.gpu.device, pipelines, target.texture);
         for index in 0..=prepared.last_layer() {
@@ -13432,7 +14002,7 @@ impl Engine {
             for &([x, y, width, height], ref source) in prepared.draws(index) {
                 pass.set_scissor_rect(x, y, width, height);
                 match source {
-                    crate::backdrop::isolation::Source::Text(range) => self.draw_fade_text(&mut pass, text, range.clone()),
+                    crate::backdrop::isolation::Source::Text(range) => self.draw_fade_text(&mut pass, text, range.clone(), program_inputs.as_ref()),
                     crate::backdrop::isolation::Source::Segment(key) => pass.execute_bundles(std::iter::once(&prepared.segments[key])),
                 }
             }
@@ -13499,6 +14069,7 @@ impl Engine {
         sample_count: u32,
         clear_is_opaque: bool,
         captures_same: bool,
+        mask_revisions: &[Option<u64>],
     ) -> Option<PreparedBundle> {
         let plan = packet_plan.filter(|_| self.retained && target_compatible && captures_same)?;
         let pf = self.prepared_frame.borrow();
@@ -13514,7 +14085,8 @@ impl Engine {
             && p.clear_is_opaque == clear_is_opaque
             && p.pool_epoch == self.pool_epoch.get()
             && (p.simplified_blurs == 0 || p.motion_blur_px == self.motion_blur_min_px.get()))
-            .then(|| p.gpu.lock().unwrap().bundle.clone())
+            .then(|| p.gpu.lock().unwrap().bundle.as_ref()
+                .filter(|bundle| bundle.mask_revisions == mask_revisions).cloned())
             .flatten()
     }
 
@@ -13571,6 +14143,7 @@ enum PaintDrawKind {
 }
 #[derive(Clone)]
 struct PathDraw {
+    run: Option<usize>,
     /// M3b: pipeline family; `instance_index` indexes that family's
     /// own storage buffer.
     kind: PaintDrawKind,
@@ -13586,8 +14159,8 @@ struct PathDraw {
     /// M3d: nearest ancestor mask (index into plan.masks) bound at
     /// MASK_BIND_GROUP_INDEX for this draw.
     mask: Option<u64>,
-    /// M3b: pattern texture bind-group key (texture key, clamp?).
-    tex: Option<(String, bool)>,
+    /// M3b: pattern texture bind-group key (texture key, sampler).
+    tex: Option<(String, moda_scene::paint::ImageSampler)>,
     /// M3e: pass segment (count of BackdropSplits seen before this
     /// draw). Segment N draws between splits N-1 and N.
     segment: usize,
@@ -13601,7 +14174,7 @@ impl PathDraw {
     /// while a layer batch places it in a stream shared by independent targets.
     fn from_body(item: &DrawItem, vertex_offset: u32, segment: usize,
         packed: &mut PackedBody) -> Option<Self> {
-        let DrawItem::Body { phase, geometry, blend_mode, mask, z, paint, instance, .. } = item else {
+        let DrawItem::Body { phase, geometry, blend_mode, mask, z, paint, .. } = item else {
             return None;
         };
         let (kind, tex) = match packed {
@@ -13613,22 +14186,15 @@ impl PathDraw {
             // Lyon emits fill triangles followed by the stroke. Only submit the
             // covered band, including when a stroke-only contour encloses area.
             let fill = geometry.vertex_types.partition_point(|&kind| kind < 0.5) as u32;
-            let start = if instance.fill_color[3] == 0. { fill } else { 0 };
-            let end = if instance.stroke_color[3] == 0. { fill } else { geometry.vertex_count };
+            let (start, end) = if body.stroke { (fill, geometry.vertex_count) } else { (0, fill) };
             (Some(body.binding.unit), start, end - start)
         } else { (None, 0, geometry.vertex_count) };
         Some(Self {
-            kind, instance_index: 0, vertex_offset: vertex_offset + start, vertex_count: count,
+            run: None, kind, instance_index: 0, vertex_offset: vertex_offset + start, vertex_count: count,
             z_bucket: z.to_bits(), blend: if *phase == Phase::Opaque { BlendMode::Normal } else { *blend_mode },
             mask: mask.as_ref().map(|m| m.mask_id), tex, segment, instanced: false,
             program,
         })
-    }
-
-
-    fn record(&self, pass: &mut crate::gpu_profile::CountedPass<'_>, base: u32, instances: std::ops::Range<u32>) {
-        let start = self.vertex_offset - base;
-        pass.draw(start..start + self.vertex_count, instances);
     }
 }
 
@@ -13665,15 +14231,24 @@ struct CapturePage {
 
 impl CapturePage {
     fn solid(&self) -> bool {
-        self.tiles.is_none() && self.plan.masks.is_empty() && Self::single_solid(&self.plan.items)
+        self.tiles.is_none() && self.plan.masks.is_empty() && Self::flat_solids(&self.plan.items)
     }
 
-    fn single_solid(items: &[DrawItem]) -> bool {
-        matches!(items, [DrawItem::Body { paint: BodyPaint::Solid, mask: None, .. }])
+    fn flat_solids(items: &[DrawItem]) -> bool {
+        !items.is_empty() && items.iter().all(|item| matches!(item,
+            DrawItem::Body { paint: BodyPaint::Solid, mask: None, z, .. } if (*z as u64) < depth::MAX_RENDER_Z))
     }
 
     fn attachment_size(&self) -> [u32; 2] {
         self.tiles.as_ref().map_or([self.plan.width_px, self.plan.height_px], |t| t.attachment_size())
+    }
+
+    /// Bound the number of private MSAA/depth descriptors as captures move between
+    /// adjacent sizes. Four buckets per octave bound padding to 25% per axis.
+    fn render_attachment_size(&self, count: usize, samples: u32, limit: u32) -> [u32; 2] {
+        let size = self.attachment_size();
+        if count == 1 || samples == 1 { return size; }
+        size.map(|n| n.next_multiple_of(1 << n.max(1).ilog2().saturating_sub(2)).min(limit))
     }
 
     fn multiview_capacity(&self, engine: &Engine) -> usize {
@@ -13698,10 +14273,15 @@ impl CapturePage {
         while count * 2 <= limit && batches.last().is_some_and(|batch| batch.count == count) {
             let group = &pages[pages.len() - 2 * count..];
             if !incoming.compatible(&group[0]) { break; }
+            let items: usize = group.iter().map(|page| page.plan.items.len()).sum();
+            if items > engine.gpu.device.limits().max_storage_buffer_binding_size as usize / std::mem::size_of::<SolidPathInstance>() {
+                break;
+            }
             let module = CAPTURE_PIPELINES[(2 * count).ilog2() as usize];
             let mut ready = true;
             for page in group {
-                if let [DrawItem::Body { phase, blend_mode, .. }] = page.plan.items.as_slice() {
+                for item in &page.plan.items {
+                    let DrawItem::Body { phase, blend_mode, .. } = item else { unreachable!("flat solid capture") };
                     let (desc, blend) = if *phase == Phase::Opaque { (0, BlendMode::Normal) } else { (1, *blend_mode) };
                     ready &= engine.layer_pipeline_ready(module, desc, samples, blend);
                 }
@@ -13713,12 +14293,16 @@ impl CapturePage {
         let batch = &pages[pages.len() - count..];
         let previous = batches.last().copied().unwrap_or(SourceBatch {count: 0, resolved: 0, peak: 0});
         let [w, h] = incoming.attachment_size();
-        let price = |format, samples, usage| engine.scratch.texture_price(&engine.gpu.device,
+        let physical = incoming.render_attachment_size(count, samples, engine.gpu.device.limits().max_texture_dimension_2d);
+        let price = |[w,h]: [u32; 2], format, samples, usage| engine.scratch.texture_price(&engine.gpu.device,
             crate::scratch::TexKey::capture(w, h, count as u32, samples, format, usage));
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let color = price(engine.frame_format, 1, attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);
-        let private = price(wgpu::TextureFormat::Depth24Plus, samples, attachment)
-            + if samples > 1 { price(engine.frame_format, samples, attachment) } else { 0 };
+        let usage = attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+        let padded = physical != [w, h];
+        let color = price([w,h], engine.frame_format, 1, if padded { usage | wgpu::TextureUsages::COPY_DST } else { usage });
+        let private = price(physical, wgpu::TextureFormat::Depth24Plus, samples, attachment)
+            + if samples > 1 { price(physical, engine.frame_format, samples, attachment) } else { 0 }
+            + if padded { price(physical, engine.frame_format, 1, usage) } else { 0 };
         let mut peak = previous.peak.max(previous.resolved + color + private);
         let mut resolved = previous.resolved + color;
         if count > 1 {
@@ -13751,11 +14335,20 @@ impl CapturePage {
             let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
             let [w, h] = page.attachment_size();
             if page.tiles.is_some() { *retained.entry(page.output.attachment_key()).or_default() += 1; }
-            let key = |format, samples, usage| crate::scratch::TexKey::capture(w, h,
+            let physical = page.render_attachment_size(count, samples, engine.gpu.device.limits().max_texture_dimension_2d);
+            let key = |[w,h]: [u32; 2], format, samples, usage| crate::scratch::TexKey::capture(w, h,
                 count as u32, samples, format, usage);
-            *retained.entry(key(engine.frame_format, 1, attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING)).or_default() += 1;
-            private.insert(key(wgpu::TextureFormat::Depth24Plus, samples, attachment));
-            if samples > 1 { private.insert(key(engine.frame_format, samples, attachment)); }
+            let usage = attachment | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+            if physical == [w,h] {
+                *retained.entry(key(physical, engine.frame_format, 1, usage)).or_default() += 1;
+            } else {
+                private.insert(key(physical, engine.frame_format, 1, usage));
+                if batch.iter().any(|p| !p.output.individual()) {
+                    *retained.entry(key([w,h], engine.frame_format, 1, usage | wgpu::TextureUsages::COPY_DST)).or_default() += 1;
+                }
+            }
+            private.insert(key(physical, wgpu::TextureFormat::Depth24Plus, samples, attachment));
+            if samples > 1 { private.insert(key(physical, engine.frame_format, samples, attachment)); }
             if count > 1 {
                 for p in batch.iter().filter(|p| p.output.individual()) { *retained.entry(p.output.attachment_key()).or_default() += 1; }
             }
@@ -13764,14 +14357,16 @@ impl CapturePage {
         for (key, count) in retained { *keys.entry(key).or_default() += count; }
     }
 
-    fn geometry_uploads(&self) -> u64 {
-        // Only single unmasked solids join a speculative group. All other pages
+    fn geometry_uploads(&self, device: &wgpu::Device) -> u64 {
+        // Only flat unmasked solid pages join a speculative group. All other pages
         // price the real packed streams, text arenas and textures during preparation.
         if !self.solid() { return 0; }
-        let mut uploads = std::mem::size_of::<[f32; 32]>() as u64;
+        let mut uploads = std::mem::size_of::<[f32; 36]>() as u64;
         for item in &self.plan.items {
             if let DrawItem::Body { geometry, paint: BodyPaint::Solid, .. } = item {
-                uploads += std::mem::size_of::<SolidPathInstance>() as u64 + std::mem::size_of::<[f32; 16]>() as u64
+                let paint = std::mem::size_of::<SolidPathInstance>() as u64;
+                uploads += paint.next_multiple_of(u64::from(device.limits().min_storage_buffer_offset_alignment))
+                    + std::mem::size_of::<[f32; 16]>() as u64
                     + ((geometry.positions.len() + geometry.vertex_types.len() * 3) * 4) as u64;
             }
         }
@@ -13785,14 +14380,22 @@ impl CapturePage {
     }
 }
 
+#[derive(Default)]
+pub struct PageContinuation {
+    sources: publication::ReadySources,
+    regions: Vec<(crate::scratch::PageTexture, [u32; 4])>,
+    color: Option<wgpu::Texture>,
+    depth: Option<wgpu::Texture>,
+    discard_depth: bool,
+}
+
 struct PageLayer<'a> {
     target: &'a wgpu::Texture,
     depth: &'a wgpu::Texture,
     msaa: Option<&'a wgpu::Texture>,
     module: &'static str,
-    index: u32,
-    bundles: &'a mut Vec<wgpu::RenderBundle>,
-    description: &'a mut Option<PreparedPagePass>,
+    projections: &'a [[f32; 20]],
+    destinations: &'a [u32],
 }
 
 /// Fixed pass state accompanies the page's ordered bindings and draws.
@@ -14071,6 +14674,32 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn ordered_columns_follow_retention_and_pressure() {
+        use moda_scene::path_instances::PathInstances;
+        let mut engine = Engine::new(gpu("ordered_columns_follow_retention_and_pressure")).unwrap();
+        let run = PathInstances::new(vec![[0.,0.], [1.,0.], [0.,1.]], vec![[0,3]],
+            vec![[1.; 4]], vec![[0; 4]; 4096], [0.,0.,1.,1.], None);
+        // Ordered columns are required page storage, including while a draw owns them.
+        let start = engine.scratch.required_page_bytes();
+        engine.set_retained(true);
+        let live = engine.upload_path_run(&run);
+        let allocated = engine.scratch.required_page_bytes();
+        assert!(allocated >= start + 4096 * 16);
+        let reclaim = engine.frame_cache_reclaimer();
+        assert!(std::thread::spawn(move || reclaim()).join().unwrap());
+        assert_eq!(engine.scratch.required_page_bytes(), allocated, "a live draw owns its buffers");
+        drop(live);
+        assert_eq!(engine.scratch.required_page_bytes(), start);
+        drop(engine.upload_path_run(&run));
+        assert_eq!(engine.scratch.required_page_bytes(), allocated);
+        engine.set_retained(false);
+        assert_eq!(engine.scratch.required_page_bytes(), start);
+        drop(engine.upload_path_run(&run));
+        assert_eq!(engine.scratch.required_page_bytes(), start);
+    }
+
+    #[test]
     fn path_arrow_keeps_a_closed_contour_when_an_open_contour_is_cut_away() {
         use moda_scene::types::RawNode;
         use moda_scene::value::json;
@@ -14139,9 +14768,14 @@ mod tests {
                 assert!(matches!(&plan.items[span.start], DrawItem::Body {geometry: kept,..} if std::sync::Arc::ptr_eq(kept,&geometry)));
             }
             // Another band, opaque, or hidden: the planner prepares the node again.
-            for (id, field, value) in [("g","scaleX",2.), ("p","opacity",1.), ("p","opacity",0.)] {
+            for (id, field, value) in [
+                ("g", "scaleX", 4.),
+                ("p", "opacity", 1.),
+                ("p", "opacity", 0.),
+            ] {
                 let restore = scene.node(id).unwrap().clone();
-                let mut node = restore.clone(); node.set(field, json!(value));
+                let mut node = restore.clone();
+                node.set(field, json!(value));
                 scene.apply_node_edits(vec![node], &[], &[], None).unwrap();
                 let before = format!("{:?}",plan.items);
                 assert!(!translate_span(&scene,&mut recipe,&mut plan.items[span.start..span.start+span.len]), "{id}.{field}={value}");
@@ -14152,78 +14786,70 @@ mod tests {
     }
 
     #[test]
-    fn translation_recipe_rejects_unproven_content_and_empty_spans() {
+    #[ignore = "requires a working GPU adapter"]
+    fn recorded_program_matte_tracks_its_words_while_direct_paint_replays() -> Result<()> {
         use moda_scene::value::json;
-        let scene = Scene::load(&json!({"nodes":[{"id":"p","type":"path",
-            "fills":[{"id":"f","paint":{"type":"solid","color":"#3366aa"}}],
-            "points":[{"type":"move","x":0,"y":0},{"type":"line","x":10,"y":10}]}],
-            "pages":[{"id":"page","width":64,"height":64,"nodeIds":["p"]}],"config":{}})).unwrap();
-        let node = scene.node("p").unwrap();
-        let recipe = local_path_placement(&scene, node).unwrap();
-        assert!(recipe.plain_fill);
-        let mut stroked = node.clone();
-        stroked.set("strokes", json!([{"id":"s","width":2,"paint":{"type":"solid","color":"#eedd88"}}]));
-        assert!(!local_path_placement(&scene, &stroked).unwrap().plain_fill);
-        assert!(certify_placement(&scene, recipe.clone(), &[]).is_none());
-        for (field, value) in [("effects", json!([{"type":"blur","radius":4}])),
-            ("clipContent", json!(true)), ("unknownGeometryDependency", json!(1))] {
-            let mut changed = node.clone();
-            changed.set(field, value);
-            assert!(local_path_placement(&scene, &changed).is_none(), "{field}");
-        }
-    }
-
-    #[test]
-    fn body_aux_preserves_integer_owners_and_uv_residency() {
-        let geometry = std::sync::Arc::new(TessellatedGeometry {
-            positions: vec![0., 0., 1., 0., 0., 1.], vertex_types: vec![0., 1., 1.], vertex_count: 3,
-            bounds: [0., 0., 1., 1.], fill_dropped: None, stroke_dropped: None,
-            stroke_uv: vec![0., 0., 0.25, 0.5, 1., 1.],
+        use std::sync::Arc;
+        let mut engine = Engine::new(gpu("recorded program matte"))?;
+        engine.set_retained(true);
+        let rect = |id, x, input| json!({
+            "id":id,"type":"path","x":x,"closed":true,"maskType":"alpha",
+            "points":[{"type":"move","x":0,"y":0},{"type":"line","x":12,"y":0},
+                      {"type":"line","x":12,"y":12},{"type":"line","x":0,"y":12}],
+            "fills":[{"id":"f","paint":{"type":"program","unit":0,"inputs":input,"stroke_uv":false}}]
         });
-        for owner in [0, 17, 0x8000_0000, 0x7fc0_0001, u32::MAX] {
-            let mut aux = Vec::new();
-            append_body_aux(&mut aux, &geometry, Some(owner));
-            assert!(aux.chunks_exact(2).all(|word| word[0].to_bits() == owner && word[1].to_bits() == 0));
-        }
-        let mut uv = Vec::new();
-        append_body_aux(&mut uv, &geometry, None);
-        assert_eq!(uv, geometry.stroke_uv);
-        let mut residency = PhaseResidency { total: 9, ..Default::default() };
-        for (owner, offset) in [(None, 0), (Some(0), 3), (Some(1), 6)] {
-            residency.at.insert((std::sync::Arc::as_ptr(&geometry) as usize, owner),
-                (offset, 3, std::sync::Arc::downgrade(&geometry)));
-        }
-        assert_eq!(residency.offset_of(&geometry, None), Some(0));
-        assert_eq!(residency.offset_of(&geometry, Some(0)), Some(3));
-        assert_eq!(residency.offset_of(&geometry, Some(1)), Some(6));
-        assert_eq!(residency.offset_of(&geometry, Some(2)), None);
-    }
-
-    #[test]
-    fn evicted_destination_pages_restore_exact_record_and_vertex_offsets() {
-        let rows: Vec<_> = (0..1024u32).map(|i| RecordAt {
-            index: if i < 256 { i } else { i.wrapping_sub(i % 7) },
-            first_vertex: (i * 4).wrapping_add(match i / 256 { 0 => 0, 1 => i % 3, 2 => (i % 3) * 300, _ => i.reverse_bits() }),
-        }).collect();
-        let scene = Scene::load(&moda_scene::value::json!({"nodes":[{"id":"p","type":"path","closed":true,
-            "fills":[{"id":"f","paint":{"type":"solid","color":"#3366aa"}}],
-            "points":[{"type":"move","x":0,"y":0},{"type":"line","x":10,"y":0},{"type":"line","x":5,"y":10}]}],
-            "pages":[{"id":"page","width":64,"height":64,"nodeIds":["p"]}],"config":{}})).unwrap();
-        let plan = build_coverage_plan(&scene, 0, &present_test_options(4)).unwrap().0;
-        let body = plan.items.iter().find(|item| matches!(item, DrawItem::Body { paint: BodyPaint::Solid, .. })).unwrap();
-        let mut items = vec![body.clone(); rows.len()];
-        // Keep a mix of phase destinations within one page, followed by uniform pages.
-        let DrawItem::Body { phase, .. } = &mut items[17] else { unreachable!() };
-        *phase = match phase { Phase::Opaque => Phase::Transparent, Phase::Transparent => Phase::Opaque };
-        let mut destinations = Destinations::collect(rows.clone(), &items);
-        let before = destinations.bytes;
-        destinations.trim();
-        assert!(destinations.bytes < before);
-        for (i, row) in rows.iter().enumerate() {
-            assert!(destinations.get(i) == Some(*row));
-            assert!(destinations.column(i) == Some(RecordColumn::of(&items[i])));
-        }
-        assert!(destinations.get(rows.len()).is_none());
+        let mut document = json!({
+            "nodes":[rect("matte",0,1),rect("direct",16,2),
+                {"id":"g","type":"group","children":["matte","body"],"clipMaskNodeId":"matte"},
+                {"id":"body","type":"rectangle","width":12,"height":12,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#ffffff"}}]}],
+            "pages":[{"id":"page","width":32,"height":16,"nodeIds":["g","direct"]}]
+        });
+        let scene = Scene::load(&document)?;
+        let (mut plan, warnings) = build_coverage_plan(&scene, 0, &present_test_options(4))?;
+        warnings.ensure_drawn()?;
+        plan.clear_rgba = Some([0., 0., 0., 1.]);
+        let plan = Arc::new(plan);
+        let sources = Arc::from([paint::PathProgramSource {
+            image_count: 0,
+            wgsl: "fn ink(p: vec2f, uv: vec2f, s: vec2f, t: f32, base: u32, inkBox: vec4f, glyph: u32, count: u32, line: u32, ordinal: u32, run: u32, glyphUV: vec2f) -> vec4f {
+                return vec4f(bitcast<f32>(vork_material_word(base))); }".into(),
+            entry: "ink".into(), input_words: vec![0], time: false, image_inputs: vec![],
+        }]);
+        let errors = engine.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 8, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+        });
+        let draw = |mask: f32, direct: f32| -> Result<_> {
+            engine.set_path_programs(&sources, &[0, mask.to_bits(), direct.to_bits()], &Arc::default(), Some(&errors))?;
+            let tex = engine.render_retained_plan_to_texture(&plan)?;
+            let pixels = crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue, &tex, 32, 16)?;
+            Ok([pixels[(6 * 32 + 6) * 4], pixels[(6 * 32 + 22) * 4]])
+        };
+        for _ in 0..3 { assert_eq!(draw(0.25, 0.25)?, [64, 64]); }
+        let held = engine.prepared_frame_stats().bundle_replays;
+        assert!(held > 0);
+        assert_eq!(draw(0.25, 1.)?, [64, 255]);
+        assert_eq!(engine.prepared_frame_stats().bundle_replays, held + 1);
+        let rendered = engine.mask_cache_stats().unwrap().1;
+        assert_eq!(draw(1., 1.)?, [255, 255]);
+        assert_eq!(engine.mask_cache_stats().unwrap().1, rendered + 1);
+        assert_eq!(draw(0.25, 1.)?, [64, 255]);
+        assert_eq!(engine.mask_cache_stats().unwrap().1, rendered + 1, "seek reused the original coverage");
+        // Content-keyed static blur and mask with a ticking direct paint elsewhere.
+        document["nodes"][3]["effects"] = json!([{"id":"blur","type":"layer-blur","radius":2}]);
+        let scene = Scene::load(&document)?;
+        let hashes = crate::residency::node_hashes_for_scene(&scene);
+        let (filtered, _) = build_coverage_plan_cached(&scene, 0, &present_test_options(4),
+            Some((&mut crate::residency::PlanCaches::default(), &hashes)))?;
+        assert!(filtered.items.iter().any(|i| matches!(i, DrawItem::LayerBlurComposite { .. })));
+        for _ in 0..3 { engine.render_plan(&filtered)?; }
+        let rendered = engine.mask_cache_stats().unwrap().1;
+        super::CAPTURE_PREPARATIONS.set(0);
+        engine.set_path_programs(&sources, &[0, 0.25f32.to_bits(), 0.5f32.to_bits()], &Arc::default(), Some(&errors))?;
+        engine.render_plan(&filtered)?;
+        assert_eq!(super::CAPTURE_PREPARATIONS.get(), 0);
+        assert_eq!(engine.mask_cache_stats().unwrap().1, rendered);
+        Ok(())
     }
 
     #[test]
@@ -14251,6 +14877,82 @@ mod tests {
         let actual = crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue, &texture, next.width_px, next.height_px).unwrap();
         assert!(actual.chunks_exact(4).any(|p| p == [0, 255, 0, 255]));
         assert!(actual == fresh.render_plan(&next).unwrap(), "replayed projection and clear must match fresh pixels");
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn ordered_translation_matches_binary64_composition_on_device() {
+        use wgpu::util::DeviceExt;
+        let gpu = gpu("ordered translation");
+        let mut cases = Vec::new();
+        let mut expected = Vec::new();
+        let mut push = |parent: f64, local: f32| {
+            let w = path_instances::translation_words(parent).map(f32::to_bits);
+            cases.push([local.to_bits(), w[0], w[1], w[2]]);
+            expected.push(((parent + f64::from(local)) as f32).to_bits());
+        };
+        for exponent in -149..=127 {
+            let step = 2f64.powi((exponent - 23).max(-149));
+            let left = 2f64.powi(exponent);
+            for sign in [-1., 1.] {
+                let midpoint = (left + step * 0.5) * sign;
+                for parent in [midpoint.next_down(), midpoint, midpoint.next_up(), left * sign] {
+                    for local in [0., left, -left, step, -step, 16., -32.] {
+                        push(parent, local as f32);
+                    }
+                }
+            }
+        }
+        let mut seed = 0x8b79_1416_11ae_849du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..32768 {
+            let parent = f64::from_bits(random());
+            let local = f32::from_bits(random() as u32);
+            if parent.is_finite() && local.is_finite() { push(parent, local); }
+        }
+        let source = concat!(include_str!("../../moda-shaders/wgsl/include/ordered-translation.wgsl"),
+            "@group(0) @binding(0) var<storage,read_write> rows: array<vec4u>;
+             @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+               if id.x < arrayLength(&rows) {
+                 let row = rows[id.x];
+                 rows[id.x].x = bitcast<u32>(orderedTranslation(row.x, bitcast<vec3f>(row.yzw)));
+               }
+             }");
+        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None, source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None, layout: None, module: &shader, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+        });
+        let data = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None, contents: bytemuck::cast_slice(&cases), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let read = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: data.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: data.as_entire_binding() }] });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(cases.len().div_ceil(64) as u32, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&data, 0, &read, 0, data.size());
+        gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.map_async(wgpu::MapMode::Read, .., move |v| tx.send(v).unwrap());
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let mapped = read.get_mapped_range(..);
+        for ((actual, expected), inputs) in bytemuck::cast_slice::<_, [u32; 4]>(&mapped).iter().zip(expected).zip(&cases) {
+            assert_eq!(actual[0], expected, "local and encoded world origin {inputs:x?}");
+        }
     }
 
     #[test]
@@ -14395,7 +15097,7 @@ mod tests {
         engine.set_retained(true);
         for offscreen in [false, true] {
             let before = engine.prepared_frame_stats().patched_items;
-            for chunks in [None, Some(u64::from(shared.vertex_count) * 8)] {
+            for chunks in [None, Some(u64::from(shared.vertex_count) * 8), Some(24)] {
                 engine.set_vertex_chunk_bytes(chunks);
                 for (index, plan) in plans.iter().enumerate() {
                     let texture = if offscreen {
@@ -14407,7 +15109,7 @@ mod tests {
                         assert!(engine.render_plan_to_view(plan, None, &view, None, Some(plan), true).unwrap().is_none());
                         texture
                     };
-                    if !offscreen && index == 0 {
+                    if !offscreen && index == 0 && chunks != Some(24) {
                         let resident = engine.vertex_residency.borrow();
                         let phases: Vec<_> = resident.iter().flatten().collect();
                         assert!(phases.iter().any(|r| r.instances.drawn > 1));
@@ -14415,7 +15117,7 @@ mod tests {
                     }
                     let actual = crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue,
                         &texture, plan.width_px, plan.height_px).unwrap();
-                    assert_eq!(actual, expected[index], "frame {index}, chunks {chunks:?}, offscreen {offscreen}");
+                    assert!(actual == expected[index], "frame {index}, chunks {chunks:?}, offscreen {offscreen}");
                 }
             }
             assert!(engine.prepared_frame_stats().patched_items > before, "offscreen {offscreen} must patch changed items");
@@ -14538,81 +15240,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    #[ignore = "requires a real GPU; retained insertion/repeated-geometry measurement"]
-    fn retained_solid_insertion_measurement() {
-        use std::sync::Arc;
-        let points: Vec<_> = (0..128).map(|i| {
-            let angle = i as f64 * std::f64::consts::TAU / 128.;
-            moda_scene::value::json!({"type": if i == 0 {"move"} else {"line"},
-                "x": 4. + 4. * angle.cos(), "y": 4. + 4. * angle.sin()})
-        }).collect();
-        let scene = Scene::load(&moda_scene::value::json!({"nodes":[{"id":"p","type":"path",
-            "closed":true,"points":points,"fills":[{"paint":{"type":"solid","color":"#35cace"}}]}],
-            "pages":[{"id":"page","width":512,"height":512,"nodeIds":["p"]}]})).unwrap();
-        let (template, _) = build_coverage_plan(&scene, 0, &present_test_options(4)).unwrap();
-        let body = template.items.iter().find(|i| matches!(i, DrawItem::Body {..})).unwrap().clone();
-        for repeated in [false, true] {
-            let mut plan = template.clone();
-            plan.items.clear();
-            for i in 0..4096 {
-                let mut item = body.clone();
-                if let DrawItem::Body { geometry, instance, .. } = &mut item {
-                    if !repeated { *geometry = Arc::new((**geometry).clone()); }
-                    instance.model_matrix[12] = (i % 64) as f32 * 8.;
-                    instance.model_matrix[13] = (i / 64) as f32 * 8.;
-                }
-                plan.items.push(item);
-            }
-            let mut engine = Engine::new(gpu("retained_solid_insertion_measurement")).unwrap();
-            engine.set_retained(true);
-            let target = test_texture(&engine, "residency measurement",512,512,
-                wgpu::TextureFormat::Rgba8Unorm,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-            let view = target.create_view(&Default::default());
-            let draw = |plan: &Arc<CoveragePlan>| {
-                engine.render_plan_to_view(plan,None,&view,None,Some(plan),true).unwrap();
-                crate::readback::poll_until_complete_with_budget(&engine.gpu.device,
-                    crate::readback::READBACK_POLL_TIMEOUT_RETRIES_FIRST).unwrap();
-            };
-            let plan = Arc::new(plan);
-            let cold = std::time::Instant::now(); draw(&plan); let cold = cold.elapsed().as_secs_f64();
-            draw(&plan);
-            let before = engine.prepared_frame_stats();
-            let start = std::time::Instant::now();
-            for _ in 0..20 { draw(&plan); }
-            let held = start.elapsed().as_secs_f64();
-            let mut inserted = (*plan).clone();
-            inserted.items.insert(0,body.clone());
-            let inserted = Arc::new(inserted);
-            let start = std::time::Instant::now();
-            for _ in 0..10 { draw(&inserted); draw(&plan); }
-            let edits = start.elapsed().as_secs_f64();
-            // The inserted frame itself, not only the plan drawn after it.
-            draw(&inserted);
-            let actual = crate::readback::read_texture_rgba(&engine.gpu.device,&engine.gpu.queue,&target,512,512).unwrap();
-            assert_eq!(actual, Engine::new(engine.gpu.clone()).unwrap().render_plan(&inserted).unwrap());
-            // Leaving and re-entering residency repacks: neither mode may reuse the other's vertex owners.
-            engine.set_vertex_residency(false);
-            draw(&plan);
-            let packed = crate::readback::read_texture_rgba(&engine.gpu.device,&engine.gpu.queue,&target,512,512).unwrap();
-            engine.set_vertex_residency(true);
-            draw(&plan);
-            let after = engine.prepared_frame_stats();
-            let resident: u32 = engine.vertex_residency.borrow().iter().flatten().map(|r| r.total).sum();
-            let actual = crate::readback::read_texture_rgba(&engine.gpu.device,&engine.gpu.queue,&target,512,512).unwrap();
-            let expected = Engine::new(engine.gpu.clone()).unwrap().render_plan(&plan).unwrap();
-            assert_eq!(actual,expected);
-            assert_eq!(packed,expected);
-            if let Ok(dir) = std::env::var("VORK_RESIDENCY_EVIDENCE") {
-                std::fs::write(format!("{dir}/repeated-{repeated}.rgba"), &actual).unwrap();
-            }
-            eprintln!("RESIDENCY repeated={repeated} cold_s={cold:.6} held_20_s={held:.6} insertion_20_s={edits:.6} upload_bytes={} resident_vertices={resident} appends={} repacks={}",
-                after.upload_bytes-before.upload_bytes, after.resident_appends-before.resident_appends,
-                after.resident_repacks-before.resident_repacks);
         }
     }
 
@@ -15260,125 +15887,6 @@ mod tests {
         assert_eq!(&i[1].2[..2], &[-4.0, -4.0]);
     }
 
-    /// End-to-end plan routing for the SDF stroke ring — a solid stroke
-    /// on a CURVED body emits a `SolidShapeSdf`/`GradientShapeSdf` with the stroke
-    /// fields packed and the correct phase; a sharp-rect stroke still tessellates.
-    #[test]
-    fn sdf_stroke_ring_routing_phase_and_fields() {
-        struct SdfStroke {
-            gradient: bool,
-            opaque: bool,
-            stroke_color: [f32; 4],
-            stroke_params: [f32; 4],
-        }
-        // The body node's SDF draw item, or None if it routed to tessellation.
-        fn sdf_stroke(node_json: &str) -> Option<SdfStroke> {
-            let json = format!(
-                r#"{{"nodes":[{node_json}],
-                    "pages":[{{"id":"p1","name":"P1","width":400,"height":300,"nodeIds":["n"]}}],
-                    "config":{{}},"variables":[],"canvasRootNodeIds":[],
-                    "layoutMode":"vertical","category":null,"animations":null}}"#
-            );
-            let value: moda_scene::value::Value = moda_scene::value::from_str(&json).unwrap();
-            let scene = moda_scene::Scene::load(moda_scene::extract_canvas_data(&value)).unwrap();
-            let (plan, _w) =
-                build_coverage_plan(&scene, 0, &RenderOptions::default()).expect("plan builds");
-            // Match the body node "n" specifically — the page background is also a
-            // (strokeless) SDF body and is drawn first.
-            plan.items.iter().find_map(|d| match d {
-                DrawItem::SolidShapeSdf {
-                    node_id,
-                    phase,
-                    instance,
-                    ..
-                } if node_id == "n" => Some(SdfStroke {
-                    gradient: false,
-                    opaque: matches!(phase, Phase::Opaque),
-                    stroke_color: instance.stroke_color,
-                    stroke_params: instance.stroke_params,
-                }),
-                DrawItem::GradientShapeSdf {
-                    node_id,
-                    phase,
-                    instance,
-                    ..
-                } if node_id == "n" => Some(SdfStroke {
-                    gradient: true,
-                    opaque: matches!(phase, Phase::Opaque),
-                    stroke_color: instance.stroke_color,
-                    stroke_params: instance.stroke_params,
-                }),
-                _ => None,
-            })
-        }
-
-        // Opaque solid stroke on a rounded rect → SolidShapeSdf, opaque, packed.
-        let rr = sdf_stroke(
-            r##"{"id":"n","type":"rectangle","x":40,"y":40,"width":120,"height":80,
-            "rotation":0,"scaleX":1,"scaleY":1,"cornerRadius":16,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#3a86ff"}}],
-            "strokes": [{"id": "stroke-0", "paint": {"type": "solid", "color": "#ff0000"}, "width": 6, "align": "center"}]}"##,
-        )
-        .expect("rounded rect stroke routes via SDF");
-        assert!(!rr.gradient);
-        assert!(rr.opaque);
-        assert_eq!(rr.stroke_color, [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(rr.stroke_params, [6.0, 0.0, 0.0, 0.0]); // center
-
-        // Translucent solid stroke on an ellipse → transparent phase, outside align.
-        let el = sdf_stroke(
-            r##"{"id":"n","type":"ellipse","x":40,"y":40,"width":120,"height":80,
-            "rotation":0,"scaleX":1,"scaleY":1,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#3a86ff"}}],
-            "strokes": [{"id": "stroke-0", "paint": {"type": "solid", "color": "rgba(0,0,0,0.5)"}, "width": 4, "align": "outside"}]}"##,
-        )
-        .expect("ellipse stroke routes via SDF");
-        assert!(!el.gradient);
-        assert!(!el.opaque);
-        assert!((el.stroke_color[3] - 0.5).abs() < 1e-6);
-        assert_eq!(el.stroke_params[1], 2.0); // outside
-
-        // Solid stroke on a gradient-fill rounded rect → GradientShapeSdf, inside.
-        let gr = sdf_stroke(
-            r##"{"id":"n","type":"rectangle","x":40,"y":40,"width":120,"height":80,
-            "rotation":0,"scaleX":1,"scaleY":1,"cornerRadius":20,"fills": [{"id": "fill-0", "paint": {"type": "linear", "start": {"x": 0, "y": 40}, "end": {"x": 120, "y": 40}, "stops": [{"offset": 0, "color": "#ff006e"}, {"offset": 1, "color": "#3a86ff"}]}}],
-            "strokes": [{"id": "stroke-0", "paint": {"type": "solid", "color": "#222222"}, "width": 5, "align": "inside"}]}"##,
-        )
-        .expect("gradient rect stroke routes via SDF");
-        assert!(gr.gradient);
-        assert_eq!(gr.stroke_params, [5.0, 1.0, 0.0, 0.0]); // inside
-
-        // Sharp rect + stroke → tessellates (no SDF item).
-        assert!(
-            sdf_stroke(
-                r##"{"id":"n","type":"rectangle","x":40,"y":40,"width":120,"height":80,
-            "rotation":0,"scaleX":1,"scaleY":1,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#3a86ff"}}],"strokes": [{"id": "stroke-0", "paint": {"type": "solid", "color": "#000"}, "width": 4}]}"##
-            )
-            .is_none(),
-            "sharp rect + stroke must tessellate, not route to SDF"
-        );
-    }
-
-    /// Task #95 R2c: pooled buffers retain capacity (reuse on shrink, grow on
-    /// overflow).
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn buffer_pool_grow_reuse() {
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let mut engine = Engine::new(gpu).expect("engine init");
-        engine.set_retained(true);
-        let b1 = engine.make_buffer("test pool buf", &[1u8; 16], wgpu::BufferUsages::STORAGE);
-        assert_eq!(b1.size(), 16);
-        // Smaller write reuses the retained capacity (no shrink).
-        let b2 = engine.make_buffer("test pool buf", &[2u8; 8], wgpu::BufferUsages::STORAGE);
-        assert_eq!(b2.size(), 16, "capacity must be retained on smaller writes");
-        // Larger write grows (>= requested).
-        let b3 = engine.make_buffer("test pool buf", &[3u8; 64], wgpu::BufferUsages::STORAGE);
-        assert!(b3.size() >= 64, "pool must grow to fit");
-        // Non-retained path: exact-size allocations every call.
-        engine.set_retained(false);
-        let c1 = engine.make_buffer("test pool buf", &[1u8; 8], wgpu::BufferUsages::STORAGE);
-        assert_eq!(c1.size(), 8);
-    }
-
     #[test]
     #[ignore = "requires a working GPU adapter"]
     fn pressure_eviction_preserves_active_frame_attachments() {
@@ -15436,22 +15944,6 @@ mod tests {
         assert!(!engine.retained_frame.read().unwrap().targets.lock().unwrap().is_empty());
         assert!(reclaim(), "registered reclaimer lost the cache after reset");
         assert!(engine.retained_frame.read().unwrap().targets.lock().unwrap().is_empty());
-    }
-
-    /// Task #95 R2a: targets cached by (w, h, samples), bounded LRU.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn target_cache_by_size() {
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let mut engine = Engine::new(gpu).expect("engine init");
-        engine.set_retained(true);
-        let _ = engine.frame_targets(640, 480, 4);
-        let _ = engine.frame_targets(640, 480, 4);
-        assert_eq!(engine.retained_frame.read().unwrap().targets.lock().unwrap().len(), 1);
-        let _ = engine.frame_targets(320, 240, 4);
-        let _ = engine.frame_targets(640, 480, 1);
-        let _ = engine.frame_targets(100, 100, 4);
-        assert!(engine.retained_frame.read().unwrap().targets.lock().unwrap().len() <= RETAINED_TARGET_SLOTS);
     }
 
     /// Captures (rendered masks, layer-blur groups) are sampled after the render's other captures and its own target
@@ -15516,51 +16008,6 @@ mod tests {
         }
         engine.gpu.queue.submit([encoder.finish()]);
         assert!(pollster::block_on(scope.pop()).is_none());
-    }
-
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn scratch_attachment_lru_preserves_hot_exact_sizes() {
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let engine = Engine::new(gpu).expect("engine init");
-        let (target, msaa, depth) = engine.frame_targets(64, 48, 4);
-        for width in 16..16 + SCRATCH_ATTACHMENT_SLOTS as u32 - 1 {
-            let _ = engine.frame_targets(width, width, 1);
-        }
-        let (next_target, next_msaa, next_depth) = engine.frame_targets(64, 48, 4);
-        assert_ne!(target, next_target);
-        assert_eq!(msaa, next_msaa);
-        assert_eq!(depth, next_depth);
-        let _ = engine.frame_targets(64, 64, 1);
-        let kept = engine.scratch_attachments.lock().unwrap();
-        assert_eq!(kept.len(), SCRATCH_ATTACHMENT_SLOTS);
-        assert!(kept.iter().any(|entry| entry.key == (64, 48, 4)));
-        assert!(!kept.iter().any(|entry| entry.key == (16, 16, 1)));
-        drop(kept);
-        for width in 65..125 {
-            let (target, msaa, depth) = engine.frame_targets(width, 48, 1);
-            assert_eq!((target.width(), target.height(), target.sample_count()), (width, 48, 1));
-            assert_eq!((depth.width(), depth.height(), depth.sample_count()), (width, 48, 1));
-            assert!(msaa.is_none());
-            let kept = engine.scratch_attachments.lock().unwrap();
-            assert!(kept.len() <= SCRATCH_ATTACHMENT_SLOTS);
-            assert!(kept.iter().map(|entry| entry.bytes).sum::<u64>() <= SCRATCH_ATTACHMENT_BYTES);
-        }
-    }
-
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn scratch_attachment_keys_keep_sample_counts_distinct() {
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let engine = Engine::new(gpu).expect("engine init");
-        let (_, single_msaa, single_depth) = engine.frame_targets(32, 32, 1);
-        let (_, multi_msaa, multi_depth) = engine.frame_targets(32, 32, 4);
-        assert!(single_msaa.is_none());
-        assert_eq!(multi_msaa.as_ref().unwrap().sample_count(), 4);
-        assert_eq!(single_depth.sample_count(), 1);
-        assert_eq!(multi_depth.sample_count(), 4);
-        assert_ne!(single_depth, multi_depth);
-        assert_eq!(engine.scratch_attachments.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -15636,9 +16083,16 @@ mod tests {
         let red_paint = moda_scene::value::json!({"type": "solid", "color": "#ff0000"});
         let (solid, _) =
             build_coverage_plan(&scene(red_paint), 0, &present_test_options(4)).unwrap();
+        // The visible band is past the last stop. If either shader truncates
+        // the list at eight, it paints blue instead of red.
+        let stops = (0..63).map(|i| (f64::from(i) * 1e-8, "#0000ff", [0., 0., 1., 1.]))
+            .chain([(1e-6, "#ff0000", [1., 0., 0., 1.])]).collect::<Vec<_>>();
+        let paint_stops = stops.iter().map(|&(offset, color, _)| {
+            moda_scene::value::json!({"offset": offset, "color": color})
+        }).collect::<Vec<_>>();
         let gradient_paint = moda_scene::value::json!({
             "type": "linear", "start": {"x": 0, "y": 0}, "end": {"x": 2e9, "y": 0},
-            "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ff0000"}]
+            "stops": paint_stops
         });
         let (gradient, _) =
             build_coverage_plan(&scene(gradient_paint), 0, &present_test_options(4)).unwrap();
@@ -15657,6 +16111,7 @@ mod tests {
             -1., 0., -1., -1.,
         ];
         let glyph = VectorAnalyticRecord {
+            code_point: 0,
             pen_x: 0.,
             baseline_y: 0.,
             font_size_px: extent,
@@ -15691,11 +16146,11 @@ mod tests {
         gradient_glyph.gradient = Some(TextGradientUniforms {
             text_bounds: [-extent, -extent, 2. * extent, 2. * extent],
             params: [0., 0., 100., 0.],
-            config: [1., 1., 0., 0.],
-            stops: [[0., 1., 0., 0.99999]; 8],
+            config: [0., 1., 0., 0.],
+            stops: moda_scene::paint::pack_gradient_stops(stops.into_iter().map(|(offset, _, rgba)| (offset, rgba))),
         });
         let raster = DegradedQuad {
-            raster: Arc::new(moda_text::degraded::DegradedRaster {
+            raster: Arc::new(moda_text::degraded::DegradedRaster { paint: None, working_half: false,
                 rgba: vec![255, 0, 0, 255],
                 width: 1,
                 height: 1,
@@ -15704,7 +16159,6 @@ mod tests {
                 quality_scale: 1.,
                 pad_top: 0.,
                 pad_bottom: 0.,
-                fill_alpha: 1.,
             }),
             offset: [-extent; 2],
             opacity: 1.,
@@ -15884,7 +16338,19 @@ mod tests {
             }
         }
         let gpu = gpu("optional capture publication");
-        let plan = fractional_shadow_plan(24);
+        let mut plan = fractional_shadow_plan(24);
+        for item in &mut plan.items {
+            let DrawItem::LayerBlurComposite { group, .. } = item else { continue };
+            let items = &mut Arc::make_mut(group).items;
+            let mut extra = items[0].clone();
+            let DrawItem::Body { phase, instance, z, .. } = &mut extra else { panic!("solid source") };
+            *phase = Phase::Transparent;
+            *z += 0.25;
+            instance.fill_color = [0.2, 0.8, 0.4, 0.75];
+            instance.model_matrix[12] += 2.75;
+            instance.path_info[3] = depth::linear_depth(*z) as f32;
+            items.push(extra);
+        }
         let mut reference = None;
         for (pending, reject) in [(false, Some("all")), (true, Some("array filter")), (true, None)] {
             let host = Arc::new(Host { device: gpu.device.clone(), pending: Mutex::new(pending),
@@ -16019,6 +16485,155 @@ mod tests {
         build_coverage_plan(&scene, 0, &opts).unwrap().0
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn translated_msaa_edge_matches_both_capture_vertex_entries() -> Result<()> {
+        let engine = Engine::new(gpu("capture edge"))?;
+        let device = &engine.gpu.device;
+        let queue = &engine.gpu.queue;
+        let page = fractional_shadow_plan(1);
+        let Some(DrawItem::LayerBlurComposite { group, .. }) = page.items.iter()
+            .find(|i| matches!(i, DrawItem::LayerBlurComposite { .. })) else { panic!("shadow source") };
+        let make = |origin: f32| {
+            let mut group = (**group).clone();
+            group.width_px = 63;
+            group.height_px = 16;
+            group.region_canvas = [origin.into(), 0., 63., 16.];
+            let DrawItem::Body { geometry, phase, instance, .. } = &mut group.items[0] else { panic!("solid path") };
+            *phase = Phase::Opaque;
+            *geometry = std::sync::Arc::new(TessellatedGeometry {
+                positions: vec![0.,16., 6.376953125,16., 6.376953125,0.],
+                vertex_count: 3, vertex_types: vec![0.; 3], bounds: [0., 0., 6.376953125, 16.],
+                ..Default::default()
+            });
+            instance.model_matrix = translation_matrix(f64::from(origin), 0., 0.);
+            instance.fill_color = [1.; 4];
+            instance.page_clip_bounds = [origin, 0., 63., 16.];
+            let plan = crate::layer_blur::exec::build_capture_plan("edge", &group);
+            assert_eq!(plan.sample_count, 4);
+            let output = FilterSurface::new([63,16], engine.frame_format);
+            output.keep_individual();
+            CapturePage { plan, output, tiles: None, clip: None, window: None }
+        };
+        let pages = [make(0.), make(1.)];
+        let scalar = |page: &CapturePage| {
+            let texture = engine.render_plan_to_texture(&page.plan)?;
+            crate::readback::read_texture_rgba(device, queue, &texture, 63, 16)
+        };
+        let references = [scalar(&pages[0])?, scalar(&pages[1])?];
+        assert!(references.iter().all(|r| r.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255)));
+        if pages[0].multiview_capacity(&engine) >= 2 {
+            let start = std::time::Instant::now();
+            while !engine.layer_pipeline_ready(CAPTURE_PIPELINES[1], 0, 4, BlendMode::Normal) {
+                assert!(start.elapsed().as_secs() < 30, "two-view path unavailable");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            engine.capture_depth.set(1);
+            engine.render_layered_pages(&pages, device, queue)?;
+            engine.capture_depth.set(0);
+            for (page, reference) in pages.iter().zip(references) {
+                let texture = page.output.view(device, &engine.scratch).texture();
+                let bytes = crate::readback::read_texture_rgba(device, queue, texture, 63, 16)?;
+                assert_eq!(reference, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn adjacent_filter_cores_match_an_unpartitioned_capture() -> Result<()> {
+        use moda_scene::value::json;
+        let engine = Engine::new(gpu("filter tile halos"))?;
+        for radius in [1., 8.] {
+            // These diagonal edges cross tile boundaries, with y ± x an
+            // integer plus 1/16. Pixel centres and the standard 4x sample
+            // locations stay clear of the edges after viewport rounding.
+            let scene = Scene::load(&json!({
+                "nodes":[{"id":"ink","type":"path","closed":true,
+                    "points":[{"type":"move","x":10,"y":10.0625},{"type":"line","x":286,"y":10.0625},
+                        {"type":"line","x":148,"y":148.0625},{"type":"close"}],
+                    "fills":[{"id":"f","paint":{"type":"solid","color":"#ec8040"}}],
+                    "effects":[{"id":"blur","type":"layer-blur","radius":radius}]}],
+                "pages":[{"id":"p","width":300,"height":160,"nodeIds":["ink"]}]
+            }))?;
+            let (plan, warnings) = build_coverage_plan(&scene, 0, &present_test_options(4))?;
+            warnings.ensure_drawn()?;
+            let expected = engine.render_plan(&plan)?;
+            let tiled =
+                crate::layer_blur::tiles::physical_plan(&plan, 96, 8192, [0., 0., 300., 160.], u64::MAX,
+                    |[w, h]| (8 * u64::from(w) * u64::from(h), 64 * u64::from(w) * u64::from(h)))?
+                    .expect("crosses tile edges");
+            let actual = engine.render_plan(&tiled)?;
+            let max = expected
+                .iter()
+                .zip(actual)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(max <= 1, "radius {radius}, max 8-bit channel error {max}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn feathered_mask_tiles_match_native_coverage_across_every_core() -> Result<()> {
+        use moda_scene::value::json;
+        let engine = Engine::new(gpu("mask tile halos"))?;
+        let draw = |width: usize, invert: bool| -> Result<Vec<u8>> {
+            let mut points = Vec::new();
+            for x in (0..width).step_by(32) {
+                points.extend([
+                    json!({"type":"move", "x":x+2, "y":24}),
+                    json!({"type":"line", "x":x+16, "y":5}),
+                    json!({"type":"line", "x":x+30, "y":24}),
+                    json!({"type":"line", "x":x+16, "y":43}),
+                    json!({"type":"close"}),
+                ]);
+            }
+            let fill = json!([{"id":"f","paint":{"type":"solid","color":"#fff"}}]);
+            let scene = Scene::load(&json!({
+                "nodes":[
+                    {"id":"g","type":"group","clipMaskNodeId":"m","children":["m","ink"]},
+                    {"id":"m","type":"path","points":points,"closed":true,"width":width,
+                     "height":48,"fills":fill,"maskFeather":4,"maskInvert":invert},
+                    {"id":"ink","type":"rectangle","width":width,"height":48,
+                     "fills":[{"id":"solid","paint":{"type":"solid","color":"#28465e"}}]}],
+                "pages":[{"id":"p","width":width,"height":48,"nodeIds":["g"]}]
+            }))?;
+            let (plan, warnings) = build_coverage_plan(&scene, 0, &present_test_options(4))?;
+            warnings.ensure_drawn()?;
+            assert!(plan.masks.iter().any(|m| m.feather == 4. && m.invert == invert));
+            engine.render_plan(&plan)
+        };
+        let width = 2304;
+        for invert in [false, true] {
+            let small = draw(192, invert)?;
+            let large = crate::effects::mask::with_mask_passes_per_submit(1, || draw(width, invert))?;
+            let at = |pixels: &[u8], stride: usize, x: usize, y: usize| {
+                let i = (y * stride + x) * 4;
+                <[u8; 4]>::try_from(&pixels[i..i + 4]).unwrap()
+            };
+            // The interior of the short mask is independent of its outer edges.
+            // Compare each repeated diamond, including both sides of every large-mask tile.
+            let mut max = 0;
+            for y in 0..48 {
+                for x in 64..width - 64 {
+                    let actual = at(&large, width, x, y);
+                    let expected = at(&small, 192, 64 + x % 32, y);
+                    for (a, b) in actual.into_iter().zip(expected) {
+                        max = max.max(a.abs_diff(b));
+                    }
+                }
+            }
+            assert_ne!(at(&small, 192, 64, 24), at(&small, 192, 80, 24));
+            assert!(max <= 1, "inverted {invert}, maximum channel error {max}");
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a working GPU adapter"]
     fn huge_gaussian_integrates_the_native_source_into_its_first_level() -> Result<()> {
@@ -16040,7 +16655,7 @@ mod tests {
                     DrawItem::LayerBlurComposite { group, .. } => Some(group), _ => None,
                 }).expect("blurred source");
                 let plan = crate::layer_blur::exec::build_capture_plan("line", group);
-                let raster = group.filters.source_raster.as_deref().expect("budget binds");
+                let raster = group.filters.source_raster.as_deref().expect("wide Gaussian uses native source integration");
                 let output = FilterSurface::new([plan.width_px, plan.height_px], wgpu::TextureFormat::Rgba16Float);
                 let tiles = crate::layer_blur::coverage::Tiles::new(&plan, *raster);
                 let pixel_area = (plan.page_size[0] / f64::from(plan.width_px))
@@ -16065,15 +16680,12 @@ mod tests {
         let gpu = gpu("fractional capture sources");
         let render = |plan: &CoveragePlan| Engine::new(gpu.clone()).unwrap().render_plan(plan).unwrap();
         let grouped = render(&plan);
-        // Force the ordinary page path for one source, then for every source. The
-        // added body has zero coverage and the source draw at each node stays visible.
+        // A zero-area page fill forces the ordinary page path for one
+        // source, then every source. No fragment reaches colour or depth.
         let force_page = |group: &mut std::sync::Arc<crate::seams::LayerBlurGroup>| {
-            let items = &mut std::sync::Arc::make_mut(group).items;
-            let mut transparent = items[0].clone();
-            let DrawItem::Body { instance, .. } = &mut transparent else { panic!("solid capture source") };
-            instance.fill_color[3] = 0.;
-            instance.stroke_color[3] = 0.;
-            items.push(transparent);
+            std::sync::Arc::make_mut(group).items.push(DrawItem::PageFill {
+                instance: bytemuck::Zeroable::zeroed(),
+            });
         };
         let mut groups = plan.items.iter_mut().filter_map(|item| match item {
             DrawItem::LayerBlurComposite { group, .. } => Some(group), _ => None,
@@ -16161,15 +16773,34 @@ mod tests {
             "pages": [{"id": "page", "width": 1, "height": 1, "nodeIds": ["path"]}],
             "config": {"renderPageClipping": true}
         })).unwrap();
-        let engine = Engine::new(gpu("large_path_uses_framebuffer_clip")).unwrap();
+        let mut engine = Engine::new(gpu("large_path_uses_framebuffer_clip")).unwrap();
         let (mut plan, _) = build_coverage_plan(&scene, 0, &present_test_options(4)).unwrap();
         let red = [255, 0, 0, 255];
         assert_eq!(engine.render_plan(&plan).unwrap(), red);
 
+        // A retained draw must reconsider clipping when an edit enlarges the path.
+        let at = plan.items.iter().position(|item| matches!(item, DrawItem::Body { .. })).unwrap();
+        let mut small = plan.clone();
+        let DrawItem::Body { instance, .. } = &mut small.items[at] else { unreachable!() };
+        instance.model_matrix[0] *= 1e-6;
+        instance.model_matrix[5] *= 1e-6;
+        engine.set_retained(true);
+        let key = PlanKey { owner: 1, revision: 1 };
+        let budget = Some(RecordBudget::fixed(65536));
+        engine.render_owned_plan_to_texture(&small, key, None, budget).unwrap();
+        assert!(engine.prepared_frame.borrow().as_ref().is_some_and(|frame| frame.direct_offscreen));
+        let edits = [ItemWrite { at: at as u32, fields: BodyFields::Matrix }];
+        let change = PlanChange { from: key.revision, items: ChangedItems::Written {
+            evicted: &[], placed: &edits, replaced: &[], masks_changed: false,
+        }};
+        let next = PlanKey { revision: 2, ..key };
+        let texture = engine.try_owned_bundle(&plan, next, Some(&change), None).unwrap_or_else(||
+            engine.render_owned_plan_to_texture(&plan, next, Some(&change), budget).unwrap());
+        let pixels = crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue, &texture, 1, 1).unwrap();
+        assert_eq!(pixels, red, "enlarged retained path");
+
         // Draw into a shifted tile with a real clip smaller than the viewport.
-        let DrawItem::Body { instance, .. } = plan.items.iter_mut()
-            .find(|item| matches!(item, DrawItem::Body { .. })).unwrap()
-        else { unreachable!() };
+        let DrawItem::Body { instance, .. } = &mut plan.items[at] else { unreachable!() };
         instance.page_clip_bounds = [0.25, 0.375, 0.5, 0.25];
         plan.width_px = 6;
         plan.height_px = 4;
@@ -16393,32 +17024,6 @@ mod tests {
         }
     }
 
-    fn render_prepared_test_frame(
-        engine: &Engine,
-        plan: &CoveragePlan,
-        ov: &CameraPresentOverride,
-        pp: Option<&std::sync::Arc<CoveragePlan>>,
-        label: &str,
-        w: u32,
-        h: u32,
-    ) -> Vec<u8> {
-        let tex = test_texture(
-            engine,
-            label,
-            w,
-            h,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let blit = engine
-            .render_plan_to_view(plan, Some(ov), &view, None, pp, true)
-            .expect("render_plan_to_view succeeds");
-        assert!(blit.is_none(), "non-backdrop ⇒ direct present (Ok(None))");
-        crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue, &tex, w, h)
-            .expect("readback")
-    }
-
     fn gpu(test_name: &str) -> crate::device::GpuContext {
         crate::device::GpuContext::new(crate::device::BackendChoice::Auto)
             .unwrap_or_else(|error| panic!("{test_name}: GPU adapter required: {error:#}"))
@@ -16462,109 +17067,6 @@ mod tests {
         })
     }
 
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn replica_reuses_installed_effect_pipelines() {
-        let serial = Engine::new(gpu("replica_reuses_installed_effect_pipelines")).unwrap();
-        let blur = serial.layer_blur_renderer(4).unwrap();
-        let backdrop = serial.backdrop_renderer(4).unwrap();
-        let replica = Engine::from_draw_resources(serial.draw_resources()).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&blur, &replica.layer_blur_renderer(4).unwrap()));
-        assert!(std::sync::Arc::ptr_eq(&backdrop, &replica.backdrop_renderer(4).unwrap()));
-    }
-
-    /// Direct-present contract: for a plan with NO backdrop splits,
-    /// `render_plan_to_view` renders the scene (MSAA-resolving) DIRECTLY into the
-    /// supplied swapchain-like view and returns `Ok(None)` — the caller presents
-    /// with no fullscreen blit. This pins both halves of
-    /// the gate's common case: (1) the no-backdrop branch is selected, and (2)
-    /// the MSAA resolve into an external RENDER_ATTACHMENT view is wgpu-valid (a
-    /// validation error here is exactly what re-blanks the canvas). Backdrop-split
-    /// plans take the `Ok(Some(target))` fallback; that arm needs a backdrop
-    /// fixture and is not covered here.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn render_plan_to_view_presents_directly_without_backdrop() {
-        let gpu = gpu("render_plan_to_view_presents_directly_without_backdrop");
-        let engine = Engine::new(gpu).expect("engine init");
-
-        // One page, one rectangle — no fonts/assets, no backdrop effects.
-        let scene = simple_present_scene();
-        let opts = present_test_options(4);
-        let (plan, _warnings) = build_coverage_plan(&scene, 0, &opts).expect("plan builds");
-
-        // A swapchain-like target: RENDER_ATTACHMENT-only, single-sample,
-        // matching this engine's (default Rgba8Unorm) frame format — the MSAA
-        // pass must resolve straight into it.
-        let view = test_texture(
-            &engine,
-            "test present view",
-            plan.width_px,
-            plan.height_px,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let blit_src = engine
-            .render_plan_to_view(&plan, None, &view, None, None, true)
-            .expect("render_plan_to_view succeeds resolving into an external view");
-        assert!(
-            blit_src.is_none(),
-            "a no-backdrop plan must render DIRECTLY into the swapchain view (Ok(None)); \
-             Ok(Some(_)) means it wrongly fell back to the offscreen+blit path"
-        );
-    }
-
-    /// Firefox resize red↔blue swap: when the swapchain format
-    /// differs from the engine's frame format, a direct MSAA resolve into it
-    /// would be illegal — so `direct_present_ok: false` MUST force the
-    /// offscreen path EVEN for a no-backdrop plan, returning `Ok(Some(target))`
-    /// for the caller to blit in (channel-correct via the format-neutral
-    /// present pipeline). Here: a default (Rgba8Unorm-frame) engine against a
-    /// bgra swapchain. The normal live engine now always matches its
-    /// preferred swapchain, but this generic mismatch path remains required for
-    /// actual capability/effect fallbacks. The fallback contract this pins is unchanged: the
-    /// returned offscreen target carries the ENGINE's frame format (Rgba8Unorm
-    /// here) so the blit is a straight sample.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn render_plan_to_view_uses_offscreen_when_direct_present_disabled() {
-        let gpu = gpu("render_plan_to_view_uses_offscreen_when_direct_present_disabled");
-        let engine = Engine::new(gpu).expect("engine init");
-
-        // Same simple one-rectangle, no-backdrop scene as the direct-present test.
-        let scene = simple_present_scene();
-        let opts = present_test_options(4);
-        let (plan, _warnings) = build_coverage_plan(&scene, 0, &opts).expect("plan builds");
-
-        // A desktop-preferred BGRA swapchain-like target — the engine must NOT
-        // resolve its Rgba8Unorm MSAA pass straight into this.
-        let view = test_texture(
-            &engine,
-            "test bgra present view",
-            plan.width_px,
-            plan.height_px,
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let blit_src = engine
-            .render_plan_to_view(&plan, None, &view, None, None, false)
-            .expect("render_plan_to_view succeeds with direct present disabled");
-        let target = blit_src.expect(
-            "with direct_present_ok=false a no-backdrop plan must fall back to the offscreen \
-             target (Ok(Some(_))) so the caller can blit into the non-rgba swapchain",
-        );
-        assert_eq!(
-            target.format(),
-            wgpu::TextureFormat::Rgba8Unorm,
-            "the offscreen blit source must stay Rgba8Unorm so the format-neutral present \
-             blit is a straight, channel-correct sample into the bgra swapchain"
-        );
-    }
-
     /// The frame-format allowlist is EXACTLY the two guaranteed
     /// WebGPU canvas-context 8-bit formats — in particular the `-srgb`
     /// variants (which would break the gamma-space blending contract) and
@@ -16589,28 +17091,6 @@ mod tests {
         }
     }
 
-    /// Manifest COLOR-TARGET spellings fold onto the engine's frame
-    /// format — both `rgba8unorm` and `bgra8unorm` name the single frame
-    /// attachment (the manifest was extracted in a browser whose preferred
-    /// format colored the entry) — while non-frame color formats (the mask
-    /// pre-pass's `r8unorm`) keep their literal meaning. Pure — native CI
-    /// lane; a regression here otherwise only surfaces at GPU-gated pipeline
-    /// creation.
-    #[test]
-    fn frame_color_target_format_folds_frame_spellings_only() {
-        for frame in [
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureFormat::Bgra8Unorm,
-        ] {
-            assert_eq!(frame_color_target_format("rgba8unorm", frame), frame);
-            assert_eq!(frame_color_target_format("bgra8unorm", frame), frame);
-            assert_eq!(
-                frame_color_target_format("r8unorm", frame),
-                wgpu::TextureFormat::R8Unorm
-            );
-        }
-    }
-
     /// Only the two guaranteed WebGPU canvas-context 8-bit formats
     /// are legal engine frame formats — anything else (notably an `-srgb`
     /// variant, which would break the gamma-space blending contract) is
@@ -16627,99 +17107,6 @@ mod tests {
                 "unexpected error: {err:#}"
             ),
         }
-    }
-
-    /// Goal state: an engine CONSTRUCTED with the desktop-preferred
-    /// `Bgra8Unorm` frame format renders a no-backdrop plan DIRECTLY into a
-    /// BGRA swapchain-like view (`Ok(None)` — no offscreen render, no
-    /// fullscreen blit, no second submit), and the readback canonicalizes the
-    /// physically-BGRA texels so the scene's channels come out correct. Both
-    /// halves are load-bearing: a frame pipeline whose target format was
-    /// missed in the BGRA threading fails validation loudly here, and a red
-    /// rect that reads back blue means the readback canonicalization (or a
-    /// pipeline swizzle) is wrong.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn bgra_engine_presents_direct_into_bgra_view_with_correct_channels() {
-        let gpu = gpu("bgra_engine_presents_direct_into_bgra_view_with_correct_channels");
-        let engine = Engine::new_with_frame_format(gpu, wgpu::TextureFormat::Bgra8Unorm)
-            .expect("bgra engine init");
-        assert_eq!(engine.frame_format(), wgpu::TextureFormat::Bgra8Unorm);
-
-        // Red rect on a GREEN page. Deliberately R↔B-ASYMMETRIC: a red-on-BLUE
-        // fixture is invariant under a whole-frame channel swap (the rect and
-        // page trade colors but "some red exists" + "some blue exists" both
-        // still hold), which made this assertion vacuous against the exact bug
-        // it names — proven by mutation (disabling the readback swizzle still
-        // passed it). With green as the second color, a swap turns the red
-        // rect blue: `has_red` fails AND `has_blue` fires as an explicit
-        // detector.
-        let json = r##"{
-            "nodes": [
-                {"id":"r1","type":"rectangle","x":40,"y":40,"width":120,"height":80,
-                 "rotation":0,"scaleX":1,"scaleY":1,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#ff0000"}}]}
-            ],
-            "pages": [
-                {"id":"p1","name":"P1","width":320,"height":240,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#00ff00"}}],"nodeIds":["r1"]}
-            ],
-            "config":{}, "variables":[], "canvasRootNodeIds":[],
-            "layoutMode":"vertical", "category":null, "animations":null
-        }"##;
-        let value: moda_scene::value::Value = moda_scene::value::from_str(json).unwrap();
-        let scene = moda_scene::Scene::load(moda_scene::extract_canvas_data(&value)).unwrap();
-        let opts = present_test_options(4);
-        let (plan, _warnings) = build_coverage_plan(&scene, 0, &opts).expect("plan builds");
-
-        // A desktop-preferred BGRA swapchain-like target; COPY_SRC so the test
-        // can read the presented pixels back.
-        let tex = test_texture(
-            &engine,
-            "test bgra present view (bgra engine)",
-            plan.width_px,
-            plan.height_px,
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Formats match (engine bgra == view bgra) ⇒ the caller passes
-        // `direct_present_ok: true` and the MSAA pass must resolve straight in.
-        let blit_src = engine
-            .render_plan_to_view(&plan, None, &view, None, None, true)
-            .expect("bgra engine renders directly into a bgra view");
-        assert!(
-            blit_src.is_none(),
-            "a bgra-frame engine + bgra swapchain must present DIRECT (Ok(None)); \
-             Ok(Some(_)) re-adds the offscreen + blit the format match exists to remove"
-        );
-
-        // Canonicalized readback: red is red, green is green — and NOTHING is
-        // blue (blue pixels can only come from an un-canonicalized swap of the
-        // red rect).
-        let rgba = crate::readback::read_texture_rgba(
-            &engine.gpu.device,
-            &engine.gpu.queue,
-            &tex,
-            plan.width_px,
-            plan.height_px,
-        )
-        .expect("readback of the directly-presented bgra view");
-        let has_red = rgba
-            .chunks_exact(4)
-            .any(|p| p[0] > 200 && p[1] < 50 && p[2] < 50);
-        let has_green = rgba
-            .chunks_exact(4)
-            .any(|p| p[1] > 200 && p[0] < 50 && p[2] < 50);
-        let has_blue = rgba
-            .chunks_exact(4)
-            .any(|p| p[2] > 200 && p[1] < 50 && p[0] < 50);
-        assert!(
-            has_red && has_green && !has_blue,
-            "canonicalized BGRA readback lost the scene's channels \
-             (red rect present: {has_red}, green page present: {has_green}, \
-             swapped-blue present: {has_blue}) — a red↔blue swap here means \
-             the readback canonicalization or a pipeline target format is wrong"
-        );
     }
 
     /// Acceptance: RGBA- and BGRA-frame engines produce PIXEL-IDENTICAL
@@ -16899,375 +17286,6 @@ mod tests {
                  canonicalization is wrong"
             );
         }
-    }
-
-    /// Backdrop fallback contract: WITHOUT a copy-source swapchain
-    /// (`present_copy_src: None` — e.g. Dawn's Android Vulkan swapchains), a plan
-    /// with an active backdrop effect CANNOT render direct: `execute_split` reads
-    /// the rendered scene back out of the offscreen target mid-pass to blur it,
-    /// and the swapchain can't be sampled/copied. So `render_plan_to_view` must
-    /// render into the offscreen target and return `Ok(Some(target))` for the
-    /// caller to blit, and that target must stay sampleable (TEXTURE_BINDING). A
-    /// regression in the gate (wrongly taking the direct path with no copy source)
-    /// would make the backdrop vanish — this pins against it. Backdrop pages plan
-    /// at sample_count 1.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn render_plan_to_view_falls_back_to_offscreen_for_backdrop() {
-        let gpu = gpu("render_plan_to_view_falls_back_to_offscreen_for_backdrop");
-        let engine = Engine::new(gpu).expect("engine init");
-
-        // A node with an active UNIFORM background blur emits a backdrop split.
-        let json = r##"{
-            "nodes": [
-                {"id":"u","type":"rectangle","x":40,"y":40,"width":120,"height":80,
-                 "rotation":0,"scaleX":1,"scaleY":1,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#ff0000"}}],
-                 "effects": [{"id": "backdrop-0", "type": "background-blur","radius":10.0}]}
-            ],
-            "pages": [
-                {"id":"p1","name":"P1","width":320,"height":240,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#0000ff"}}],"nodeIds":["u"]}
-            ],
-            "config":{}, "variables":[], "canvasRootNodeIds":[],
-            "layoutMode":"vertical", "category":null, "animations":null
-        }"##;
-        let value: moda_scene::value::Value = moda_scene::value::from_str(json).unwrap();
-        let scene = moda_scene::Scene::load(moda_scene::extract_canvas_data(&value)).unwrap();
-        // Backdrop pages plan at sample_count 1 (the engine bails otherwise).
-        let opts = present_test_options(1);
-        let (plan, _warnings) =
-            build_coverage_plan(&scene, 0, &opts).expect("backdrop plan builds");
-        let view = test_texture(
-            &engine,
-            "test present view (backdrop)",
-            plan.width_px,
-            plan.height_px,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let target = engine
-            .render_plan_to_view(&plan, None, &view, None, None, true)
-            .expect("render_plan_to_view (backdrop) succeeds")
-            .expect(
-                "a backdrop-split plan with no copy-source swapchain must fall back to the \
-                 offscreen target (Ok(Some)); Ok(None) means the gate wrongly took the direct \
-                 path and the backdrop would vanish",
-            );
-        assert!(
-            target
-                .usage()
-                .contains(wgpu::TextureUsages::TEXTURE_BINDING),
-            "the offscreen fallback target must stay sampleable for the present blit"
-        );
-    }
-
-    /// Backdrop direct-present contract: WITH a copy-source swapchain
-    /// (`present_copy_src: Some(tex)` — the browser case, where the canvas
-    /// advertises COPY_SRC), a backdrop-effect plan presents DIRECTLY into the
-    /// supplied view and returns `Ok(None)` — no offscreen target, no blit. The
-    /// effect chain copies only its small region back out of the swapchain and
-    /// composites into it (the WebGPU renderer's approach).
-    ///
-    /// Two assertions, both load-bearing:
-    /// 1. The direct path returns `Ok(None)` (a regression that kept backdrop on
-    ///    the offscreen fallback even with a copy-source swapchain would silently
-    ///    re-add the per-frame full-viewport blit), and the fallback path
-    ///    (`present_copy_src: None`) returns `Ok(Some)`.
-    /// 2. The two paths produce PIXEL-EQUIVALENT frames. Both run identical GPU
-    ///    work (clear → segment → copy region → blur → composite → segment); the
-    ///    ONLY difference is whether `execute_split` reads/composites the
-    ///    swapchain or the offscreen target. So a direct-path region mis-wiring
-    ///    (wrong copy source or composite destination) diverges from the
-    ///    known-good offscreen result. The fixture is built to make that
-    ///    detectable: a SEMI-TRANSPARENT backdrop node (so the composited effect
-    ///    shows through instead of being hidden by an opaque body) over a
-    ///    NON-UNIFORM backdrop (a green/blue edge the blur smears, so a "copied
-    ///    the wrong/blank texture" bug produces visibly different pixels).
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn render_plan_to_view_presents_backdrop_direct_with_copy_src() {
-        let gpu = gpu("render_plan_to_view_presents_backdrop_direct_with_copy_src");
-        let engine = Engine::new(gpu).expect("engine init");
-
-        // Backdrop fixture sized to expose the region copy/composite (see doc):
-        // an opaque green rect over the left of a blue page makes a green/blue
-        // edge; a SEMI-TRANSPARENT red node with a uniform blur straddles it, so
-        // the composited (blurred) backdrop is visible through the node body.
-        let json = r##"{
-            "nodes": [
-                {"id":"bg","type":"rectangle","x":0,"y":0,"width":100,"height":240,
-                 "rotation":0,"scaleX":1,"scaleY":1,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#00ff00"}}]},
-                {"id":"u","type":"rectangle","x":40,"y":40,"width":120,"height":80,
-                 "rotation":0,"scaleX":1,"scaleY":1,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "rgba(255,0,0,0.4)"}}],
-                 "effects": [{"id": "backdrop-0", "type": "background-blur","radius":10.0}]}
-            ],
-            "pages": [
-                {"id":"p1","name":"P1","width":320,"height":240,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#0000ff"}}],"nodeIds":["bg","u"]}
-            ],
-            "config":{}, "variables":[], "canvasRootNodeIds":[],
-            "layoutMode":"vertical", "category":null, "animations":null
-        }"##;
-        let value: moda_scene::value::Value = moda_scene::value::from_str(json).unwrap();
-        let scene = moda_scene::Scene::load(moda_scene::extract_canvas_data(&value)).unwrap();
-        // Backdrop pages plan at sample_count 1 (the engine bails otherwise).
-        let opts = present_test_options(1);
-        let (plan, _warnings) =
-            build_coverage_plan(&scene, 0, &opts).expect("backdrop plan builds");
-
-        let mk_tex = |label: &str| {
-            test_texture(
-                &engine,
-                label,
-                plan.width_px,
-                plan.height_px,
-                wgpu::TextureFormat::Rgba8Unorm,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            )
-        };
-
-        // (1a) Direct path: copy-source swapchain supplied → Ok(None).
-        let direct_tex = mk_tex("test present view (backdrop direct, copy-src)");
-        let direct_view = direct_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let direct = engine
-            .render_plan_to_view(&plan, None, &direct_view, Some(&direct_tex), None, true)
-            .expect("render_plan_to_view (backdrop direct) succeeds");
-        assert!(
-            direct.is_none(),
-            "a backdrop plan WITH a copy-source swapchain must present DIRECTLY (Ok(None)); \
-             Ok(Some(_)) means it wrongly fell back to the offscreen + blit path"
-        );
-        let rgba_direct = crate::readback::read_texture_rgba(
-            &engine.gpu.device,
-            &engine.gpu.queue,
-            &direct_tex,
-            plan.width_px,
-            plan.height_px,
-        )
-        .expect("readback of the directly-presented backdrop view");
-
-        // (1b) Fallback path: no copy-source swapchain → Ok(Some(offscreen)). Its
-        // returned target already holds the composited result (the caller would
-        // blit it); read THAT back as the known-good reference.
-        let fb_view = mk_tex("test present view (backdrop fallback)")
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let fallback_target = engine
-            .render_plan_to_view(&plan, None, &fb_view, None, None, true)
-            .expect("render_plan_to_view (backdrop fallback) succeeds")
-            .expect("no copy-source swapchain ⇒ offscreen fallback returns Ok(Some)");
-        let rgba_fallback = crate::readback::read_texture_rgba(
-            &engine.gpu.device,
-            &engine.gpu.queue,
-            &fallback_target,
-            plan.width_px,
-            plan.height_px,
-        )
-        .expect("readback of the offscreen fallback target");
-
-        // Sanity: the reference frame is non-trivial (not a single flat color) —
-        // otherwise the equivalence below could pass on two blank frames.
-        let first = &rgba_fallback[0..4];
-        let has_variation = rgba_fallback.chunks_exact(4).any(|p| p != first);
-        assert!(
-            has_variation,
-            "fixture produced a flat frame; the equivalence check would be vacuous"
-        );
-
-        // (2) The direct path and the offscreen fallback run identical GPU work —
-        // their frames must match. A region copy/composite mis-wiring in the
-        // direct path (e.g. reading the wrong texture) would diverge here. Same
-        // adapter + identical ops ⇒ effectively bit-identical; allow a hair of
-        // tolerance against driver rounding rather than risk a brittle ==.
-        assert_eq!(rgba_direct.len(), rgba_fallback.len(), "frame sizes differ");
-        let max_diff = rgba_direct
-            .iter()
-            .zip(&rgba_fallback)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_diff <= 2,
-            "backdrop direct-present frame diverged from the offscreen fallback \
-             (max per-channel diff {max_diff}); the direct region copy/composite is mis-wired"
-        );
-    }
-
-    /// Pixel-level guard for the direct path: it must not merely return `Ok(None)`
-    /// without erroring — it must actually WRITE the rendered scene into the
-    /// supplied view (the historical blank-canvas failure mode is "valid call,
-    /// blank output"). Renders a red rectangle on a blue page directly into a
-    /// readback-capable (RENDER_ATTACHMENT | COPY_SRC) view, reads it back, and
-    /// asserts both the blue page fill and the red rectangle are present
-    /// (orientation-independent — checks the pixels exist anywhere, not at fixed
-    /// coords).
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn render_plan_to_view_writes_scene_pixels() {
-        let gpu = gpu("render_plan_to_view_writes_scene_pixels");
-        let engine = Engine::new(gpu).expect("engine init");
-
-        let scene = simple_present_scene();
-        let opts = present_test_options(4);
-        let (plan, _warnings) = build_coverage_plan(&scene, 0, &opts).expect("plan builds");
-
-        // Readback-capable swapchain-shaped view: RENDER_ATTACHMENT (resolve
-        // target) + COPY_SRC (read the result back).
-        let tex = test_texture(
-            &engine,
-            "test present view (readback)",
-            plan.width_px,
-            plan.height_px,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let blit_src = engine
-            .render_plan_to_view(&plan, None, &view, None, None, true)
-            .expect("render_plan_to_view succeeds");
-        assert!(
-            blit_src.is_none(),
-            "no-backdrop plan must present directly (Ok(None))"
-        );
-
-        let rgba = crate::readback::read_texture_rgba(
-            &engine.gpu.device,
-            &engine.gpu.queue,
-            &tex,
-            plan.width_px,
-            plan.height_px,
-        )
-        .expect("readback of the directly-presented view");
-
-        let has_blue = rgba
-            .chunks_exact(4)
-            .any(|p| p[2] > 200 && p[0] < 60 && p[1] < 60);
-        let has_red = rgba
-            .chunks_exact(4)
-            .any(|p| p[0] > 200 && p[1] < 60 && p[2] < 60);
-        assert!(
-            has_blue,
-            "direct path did not write the blue page fill into the supplied view (blank-present regression)"
-        );
-        assert!(
-            has_red,
-            "direct path did not write the red rectangle into the supplied view"
-        );
-    }
-
-    /// A plan with a background blur follows the camera: each pan frame is another plan. When the packet is
-    /// rebuilt for it (the rebuild path; an equal plan would be patched: tests/prepared_captures.rs), its text is
-    /// kept from the last frame when the batches are the same `Arc`s, and the frame draws exactly what a full
-    /// encode does.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn split_plans_keep_their_prepared_text_across_frames() {
-        let gpu = gpu("split_plans_keep_their_prepared_text_across_frames");
-        let mut engine = Engine::new(gpu).expect("engine init");
-        engine.set_retained(true);
-        engine.set_prepared_patch(false);
-        let json = r##"{
-            "nodes": [
-                {"id":"t1","type":"richtext","x":18,"y":8,"width":200,"height":40,"rotation":0,"scale":1,
-                 "htmlContent":"<p style=\"font-size: 28px;\">Hi</p>"},
-                {"id":"g1","type":"rectangle","x":40,"y":30,"width":160,"height":100,
-                 "fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#ffffff"}, "opacity": 0.5}],
-                 "effects": [{"id":"bg","type":"background-blur","radius":8}]}
-            ],
-            "pages": [
-                {"id":"p1","name":"P1","width":320,"height":240,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#0000ff"}}],
-                 "nodeIds":["t1","g1"]}
-            ],
-            "config":{"renderPageClipping":true}, "variables":[], "canvasRootNodeIds":[],
-            "layoutMode":"vertical", "category":null, "animations":null
-        }"##;
-        let value: moda_scene::value::Value = moda_scene::value::from_str(json).unwrap();
-        let scene = moda_scene::Scene::load(moda_scene::extract_canvas_data(&value)).unwrap();
-        let cam = test_camera([0.0, 0.0], 1.0, [320.0, 240.0], 1.0, [0.0, 0.0, 1.0]);
-        let (plan, warnings) = build_camera_plan(&scene, &[0], &cam, &editor_camera_opts())
-            .expect("plan builds")
-            .expect("Some");
-        assert!(plan.items.iter().any(|i| matches!(i, DrawItem::BackdropSplit(_))), "the plan splits");
-        // A plan without the text is a planning warning, not a packet defect: the usual one is the unit tests'
-        // font fixtures missing where the test binary looks for them (a binary run on another machine).
-        assert!(plan.items.iter().any(|i| matches!(i, DrawItem::Text(_))), "and draws text; planning said {:?}", warnings.skipped);
-        let ov = cam.present_override(0.0);
-        let (w, h) = (ov.width_px, ov.height_px);
-        // A backdrop frame presents direct into a copy-source surface (as the editor's swapchain is).
-        let render = |engine: &Engine, plan: &std::sync::Arc<CoveragePlan>, pp: bool| {
-            let tex = test_texture(
-                engine,
-                "split text",
-                w,
-                h,
-                engine.frame_format(),
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            );
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let blit = engine
-                .render_plan_to_view(plan, Some(&ov), &view, Some(&tex), pp.then_some(plan), true)
-                .expect("render_plan_to_view succeeds");
-            assert!(blit.is_none(), "a copy-source surface presents direct");
-            crate::readback::read_texture_rgba(&engine.gpu.device, &engine.gpu.queue, &tex, w, h).expect("readback")
-        };
-        let a = std::sync::Arc::new(plan);
-        let full = render(&engine, &a, false);
-        render(&engine, &a, true);
-        let before = engine.prepared_frame_stats();
-        // The next pan frame: another plan (the split re-planned), the same text batches.
-        let b = std::sync::Arc::new((*a).clone());
-        let px = render(&engine, &b, true);
-        let after = engine.prepared_frame_stats();
-        assert_eq!(after.text_reuses, before.text_reuses + 1, "the text is kept");
-        assert_eq!(after.text_bytes, before.text_bytes, "and not uploaded again");
-        assert!(px == full, "and draws what a full encode does");
-    }
-
-    /// A pan (the same plan `Arc`, the same coverage scale) binds the mask atlas the last frame built without keying
-    /// its masks again, and draws what a full encode does; another plan (an edit) keys them again.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn pans_reuse_the_mask_atlas_of_the_same_plan() {
-        let gpu = gpu("pans_reuse_the_mask_atlas_of_the_same_plan");
-        let mut engine = Engine::new(gpu).expect("engine init");
-        engine.set_retained(true);
-        // The rebuild path (a patch would adopt the equal plan in place: tests/prepared_patch.rs).
-        engine.set_prepared_patch(false);
-        let json = r##"{
-            "nodes": [
-                {"id":"g1","type":"group","x":12,"y":20,"children":["mk1","mc1"],"clipMaskNodeId":"mk1"},
-                {"id":"mk1","type":"ellipse","x":0,"y":0,"width":90,"height":70,
-                 "fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#000000"}}]},
-                {"id":"mc1","type":"rectangle","x":-12,"y":-12,"width":110,"height":110,
-                 "fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#ffff00"}}]}
-            ],
-            "pages": [
-                {"id":"p1","name":"P1","width":320,"height":240,"fills": [{"id": "fill-0", "paint": {"type": "solid", "color": "#0000ff"}}],
-                 "nodeIds":["g1"]}
-            ],
-            "config":{"renderPageClipping":true}, "variables":[], "canvasRootNodeIds":[],
-            "layoutMode":"vertical", "category":null, "animations":null
-        }"##;
-        let value: moda_scene::value::Value = moda_scene::value::from_str(json).unwrap();
-        let scene = moda_scene::Scene::load(moda_scene::extract_canvas_data(&value)).unwrap();
-        let cam = test_camera([0.0, 0.0], 1.0, [320.0, 240.0], 1.0, [0.0, 0.0, 1.0]);
-        let (plan, _w) = build_camera_plan(&scene, &[0], &cam, &editor_camera_opts())
-            .expect("plan builds")
-            .expect("Some");
-        assert!(!plan.masks.is_empty(), "the plan has a mask");
-        let a = std::sync::Arc::new(plan);
-        let pan = test_camera([30.0, 12.0], 1.0, [320.0, 240.0], 1.0, [0.0, 0.0, 1.0]).present_override(0.0);
-        let (w, h) = (pan.width_px, pan.height_px);
-        let full = render_prepared_test_frame(&engine, &a, &pan, None, "mask memo", w, h);
-        render_prepared_test_frame(&engine, &a, &cam.present_override(0.0), Some(&a), "mask memo", w, h);
-        let before = engine.mask_cache_stats().expect("masks cached");
-        let px = render_prepared_test_frame(&engine, &a, &pan, Some(&a), "mask memo", w, h);
-        let after = engine.mask_cache_stats().expect("masks cached");
-        assert_eq!(after.0, before.0, "the pan keyed no mask (the atlas was reused)");
-        assert!(px == full, "and draws what a full encode does");
-        let b = std::sync::Arc::new((*a).clone());
-        render_prepared_test_frame(&engine, &b, &pan, Some(&b), "mask memo", w, h);
-        assert!(engine.mask_cache_stats().unwrap().0 > after.0, "another plan keys its masks again");
     }
 
     #[test]
@@ -17593,26 +17611,6 @@ mod tests {
             transparent.clear_rgba,
             Some([0.0, 0.0, 0.0, 0.0]),
             "transparent export clears to a fully-zero backdrop (no edge halo)"
-        );
-    }
-
-    /// Coupling guard: `present_override` (the camera-variant fields the
-    /// offscreen readback re-applies on top of the plan) hardcodes an OPAQUE clear
-    /// alpha, because the LIVE swapchain is `CompositeAlphaMode::Opaque` and the
-    /// executor prefers the override's clear over the plan's. So a transparent region
-    /// export CANNOT rely on the plan's `clear_rgba` alone — `render_camera_frame_to_bytes`
-    /// must force `cam_override.clear_rgba = [0,0,0,0]` itself. This test pins the
-    /// opaque default so that coupling stays visible: if `present_override` ever
-    /// started honoring transparency, the wasm-side override could be dropped.
-    #[test]
-    fn present_override_clear_is_opaque_regardless_of_backdrop() {
-        let cam = test_camera([5.0, 6.0], 2.0, [80.0, 60.0], 2.0, [0.3, 0.4, 0.5]);
-        let over = cam.present_override(0.0);
-        assert_eq!(
-            over.clear_rgba,
-            [0.3, 0.4, 0.5, 1.0],
-            "present_override always emits an opaque clear (alpha 1.0); the transparent \
-             region-export readback overrides this to [0,0,0,0] itself"
         );
     }
 
@@ -18289,6 +18287,307 @@ mod tests {
 
     #[test]
     #[ignore = "requires a working GPU adapter"]
+    fn gradient_uses_local_extents_after_placement() -> Result<()> {
+        use moda_scene::value::json;
+        let stops = json!([{"offset":0,"color":"#000"},{"offset":1,"color":"#fff"}]);
+        let mut nodes = Vec::new();
+        let mut ids = Vec::new();
+        for (row, (width, kind)) in [(64.0, "path"), (0.5, "path"), (0.015625, "path"),
+                                      (64.0, "rectangle"), (0.5, "rectangle")].into_iter().enumerate() {
+            let id = format!("row{row}");
+            let mut node = json!({"id":id, "type":kind, "y":(row * 16), "width":width, "height":16,
+                "scaleX":64.0/width, "fills":[{"id":"fill","paint":{"type":"linear","interpolation":"srgb",
+                    "start":{"x":0,"y":0},"end":{"x":100,"y":0},"stops":stops}}]});
+            if kind == "path" {
+                node["closed"] = json!(true);
+                node["points"] = json!([{"type":"move","x":0,"y":0},{"type":"line","x":width,"y":0},
+                    {"type":"line","x":width,"y":16},{"type":"line","x":0,"y":16}]);
+            }
+            nodes.push(node);
+            ids.push(id);
+        }
+        let scene = Scene::load(&json!({"nodes":nodes,
+            "pages":[{"id":"p","width":64,"height":80,"nodeIds":ids}]}))?;
+        let (plan, warnings) = build_coverage_plan(&scene, 0, &present_test_options(1))?;
+        warnings.ensure_drawn()?;
+        let analytic_shapes = plan.items.iter()
+            .filter(|item| matches!(item, DrawItem::GradientShapeSdf { .. }))
+            .count();
+        assert_eq!(analytic_shapes, 2);
+        let engine = Engine::new(gpu("gradient after placement"))?;
+        let rgba = engine.render_plan(&plan)?;
+        for row in 0..ids.len() {
+            for x in 0..64 {
+                let i = ((row * 16 + 8) * 64 + x) * 4;
+                let expected = ((x as f64 + 0.5) * 255.0 / 64.0).round() as u8;
+                assert!(rgba[i..i + 3].iter().all(|&channel| channel.abs_diff(expected) <= 1),
+                    "{} x={x}: expected {expected}, got {:?}", ids[row], &rgba[i..i + 4]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn gradient_interpolates_close_stops_and_preserves_coincident_order() -> Result<()> {
+        use moda_scene::value::json;
+        // Two coincident stops land exactly on the pixel center at x=3072.
+        let tie = 3072.5 / 4096.0;
+        let scene = Scene::load(&json!({"nodes":[{
+            "id":"ramp", "type":"path","width":4096,"height":16,"closed":true,
+            "points":[{"type":"move","x":0,"y":0},{"type":"line","x":4096,"y":0},
+                {"type":"line","x":4096,"y":16},{"type":"line","x":0,"y":16}],
+            "fills":[{"id":"fill","paint":{"type":"linear","interpolation":"srgb",
+                "start":{"x":0,"y":0},"end":{"x":100,"y":0},
+                "stops":[{"offset":0.5,"color":"#000"},
+                    {"offset":0.5009765625,"color":"#fff"},
+                    {"offset":tie,"color":"#fff"},{"offset":tie,"color":"#000"},
+                    {"offset":0.875,"color":"#000"}]}}]
+        }],"pages":[{"id":"p","width":4096,"height":16,"nodeIds":["ramp"]}]}))?;
+        let (plan, warnings) = build_coverage_plan(&scene, 0, &present_test_options(1))?;
+        warnings.ensure_drawn()?;
+        let engine = Engine::new(gpu("close gradient stops"))?;
+        let rgba = engine.render_plan(&plan)?;
+        for (x, expected) in [(0, 0u8), (2047, 0), (2048, 32), (2049, 96), (2050, 159), (2051, 223),
+                               (2052, 255), (3071, 255), (3072, 255), (3073, 0), (4095, 0)] {
+            let i = (8 * 4096 + x) * 4;
+            assert!(rgba[i..i + 3].iter().all(|&channel| channel.abs_diff(expected) <= 1),
+                "x={x}: expected {expected}, got {:?}", &rgba[i..i + 4]);
+        }
+        Ok(())
+    }
+
+    fn square_stroke_scene(gradient_mode: &str) -> Result<Scene> {
+        use moda_scene::value::json;
+        let stroke = json!({
+            "id":"s", "width":20, "cap":"square", "gradientMode":gradient_mode,
+            "paint":{"type":"linear", "interpolation":"srgb",
+                "start":{"x":0,"y":0}, "end":{"x":100,"y":0},
+                "stops":[{"offset":0,"color":"#000"},{"offset":1,"color":"#fff"}]}
+        });
+        Ok(Scene::load(&json!({
+            "nodes":[
+                {"id":"line", "type":"line", "width":144, "height":32,
+                 "points":[20.5,16.5,120.5,16.5], "strokes":[stroke.clone()]},
+                {"id":"path", "type":"path", "width":144, "height":32, "closed":false,
+                 "points":[{"type":"move","x":20.5,"y":48.5},{"type":"line","x":120.5,"y":48.5}],
+                 "strokes":[stroke]}
+            ],
+            "pages":[{"id":"p", "width":144, "height":64, "nodeIds":["line","path"]}]
+        }))?)
+    }
+
+    #[test]
+    fn square_capped_line_keeps_endpoint_uvs_across_paint_changes() -> Result<()> {
+        let plain = square_stroke_scene("within")?;
+        let along = square_stroke_scene("along")?;
+        let hashes = crate::residency::node_hashes_for_scene(&plain);
+        let mut caches = crate::residency::PlanCaches::default();
+        let mut plan = |scene| -> Result<CoveragePlan> {
+            let (plan, warnings) = build_coverage_plan_cached(
+                scene, 0, &present_test_options(1), Some((&mut caches, &hashes)),
+            )?;
+            warnings.ensure_drawn()?;
+            Ok(plan)
+        };
+        let geometry = |plan: &CoveragePlan, id| {
+            plan.items.iter().find_map(|item| match item {
+                DrawItem::Body { node_id, geometry, .. } if node_id == id => Some(geometry.clone()),
+                _ => None,
+            }).unwrap()
+        };
+        let plain_line = geometry(&plan(&plain)?, "line");
+        assert!(plain_line.stroke_uv.is_empty());
+
+        let painted = plan(&along)?;
+        let line = geometry(&painted, "line");
+        let path = geometry(&painted, "path");
+        let probe = |mesh: &TessellatedGeometry, x| {
+            let mut samples = mesh.positions.chunks_exact(2)
+                .zip(mesh.vertex_types.iter())
+                .zip(mesh.stroke_uv.chunks_exact(2))
+                .filter(|((p, kind), _)| p[0] == x && **kind == 1.0)
+                .map(|(_, uv)| uv[0]);
+            let first = samples.next().expect("stroke retains the endpoint cross-section");
+            assert!(samples.all(|u| (u - first).abs() < 1e-6));
+            first
+        };
+        for (x, expected) in [(20.5, 0.0), (120.5, 1.0)] {
+            assert!((probe(&path, x) - expected).abs() < 1e-6);
+            assert!((probe(&line, x) - expected).abs() < 1e-6);
+        }
+        assert_eq!(*geometry(&plan(&plain)?, "line"), *plain_line);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn square_capped_line_gradient_matches_path_at_endpoints() -> Result<()> {
+        let scene = square_stroke_scene("along")?;
+        let opts = RenderOptions { transparent: true, ..present_test_options(1) };
+        let (plan, warnings) = build_coverage_plan(&scene, 0, &opts)?;
+        warnings.ensure_drawn()?;
+        let engine = Engine::new(gpu("square-cap stroke gradient"))?;
+        let rgba = engine.render_plan(&plan)?;
+        let pixel = |x: usize, y: usize| &rgba[4 * (y * 144 + x)..][..4];
+        let endpoints = |y| [pixel(20, y), pixel(120, y)];
+        let line = endpoints(16);
+        let path = endpoints(48);
+        eprintln!("square-cap endpoints (RGBA): line {line:?}, path {path:?}");
+        assert_eq!(path, [&[0, 0, 0, 255][..], &[255, 255, 255, 255][..]]);
+        assert_eq!(line, path);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn dashed_elbow_mask_matches_direct_line_alpha() -> Result<()> {
+        use moda_scene::value::json;
+        let engine = Engine::new(gpu("dashed elbow mask"))?;
+        let render = |masked| -> Result<Vec<u8>> {
+            let line = json!({"id":"line","type":"line","width":64,"height":64,
+                "points":[8,8,56,56],"routing":"elbowed","waypoints":[{"x":56,"y":8}],
+                "strokes":[{"id":"s","width":4,"dash":[4,4],"cap":"butt",
+                    "paint":{"type":"solid","color":"#fff"}}]});
+            let (nodes, root) = if masked {
+                (vec![json!({"id":"g","type":"group","children":["line","ink"],"clipMaskNodeId":"line"}),
+                    line, json!({"id":"ink","type":"rectangle","width":64,"height":64,
+                        "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]})], "g")
+            } else {
+                (vec![line], "line")
+            };
+            let scene = Scene::load(&json!({"nodes":nodes,
+                "pages":[{"id":"p","width":64,"height":64,"nodeIds":[root]}]}))?;
+            let (plan, warnings) = build_coverage_plan(&scene, 0,
+                &RenderOptions { transparent: true, ..present_test_options(4) })?;
+            warnings.ensure_drawn()?;
+            Ok(engine.render_plan(&plan)?.chunks_exact(4).map(|p| p[3]).collect())
+        };
+        let direct = render(false)?;
+        let masked = render(true)?;
+        for (x, y, alpha) in [(40, 20, 0), (20, 8, 0), (56, 20, 0), (12, 8, 255), (56, 12, 255)] {
+            assert_eq!(direct[y * 64 + x], alpha, "direct line at ({x}, {y})");
+            assert_eq!(masked[y * 64 + x], alpha, "masked at ({x}, {y})");
+        }
+        assert!(direct == masked, "elbow coverage differs from visible alpha");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn nested_rendered_matte_is_visible_to_both_readers() -> Result<()> {
+        use moda_scene::value::json;
+        let rectangle = |id, x, width, opacity| json!({"id":id,"type":"rectangle","x":x,"y":8,
+            "width":width,"height":48,"opacity":opacity,
+            "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]});
+        let render = |masked| -> Result<_> {
+            let (nodes, root) = if masked {
+                (vec![
+                    json!({"id":"reader","type":"group","children":["matte","ink"],"clipMaskNodeId":"matte"}),
+                    json!({"id":"matte","type":"group","maskType":"luminance","children":["left","right"]}),
+                    json!({"id":"left","type":"group","children":["shared","left-ink"],"clipMaskNodeId":"shared"}),
+                    json!({"id":"right","type":"group","children":["right-ink"],"clipMaskNodeId":"shared"}),
+                    json!({"id":"shared","type":"group","maskType":"luminance","children":["half"]}),
+                    rectangle("half", 8, 48, 0.5), rectangle("ink", 0, 64, 1.0),
+                    rectangle("left-ink", 8, 24, 1.0), rectangle("right-ink", 32, 24, 1.0),
+                ], "reader")
+            } else {
+                (vec![rectangle("expected", 8, 48, 0.5)], "expected")
+            };
+            let scene = Scene::load(&json!({"nodes":nodes,
+                "pages":[{"id":"p","width":64,"height":64,"nodeIds":[root]}]}))?;
+            let (plan, warnings) = build_coverage_plan(&scene, 0,
+                &RenderOptions { transparent: true, ..present_test_options(4) })?;
+            warnings.ensure_drawn()?;
+            let engine = Engine::new(gpu("nested rendered matte"))?;
+            let pixels = engine.render_plan(&plan)?;
+            Ok((pixels.chunks_exact(4).map(|pixel| pixel[3]).collect::<Vec<_>>(), engine.serial_mask_captures()))
+        };
+        let (expected, direct_captures) = render(false)?;
+        let (actual, nested_captures) = render(true)?;
+        assert_eq!([direct_captures, nested_captures], [0, 2]);
+        for x in [16, 48] {
+            assert_eq!([expected[32 * 64 + x], actual[32 * 64 + x]], [128, 128]);
+        }
+        assert!(actual.iter().zip(&expected).all(|(&a, &b)| a.abs_diff(b) <= 1),
+            "nested matte differs from the reference by more than one coverage step");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn gradient_line_matte_matches_the_visible_elbow() -> Result<()> {
+        use moda_scene::value::json;
+        let engine = Engine::new(gpu("gradient line matte"))?;
+        let render = |masked| -> Result<Vec<u8>> {
+            let line = json!({"id":"line","type":"line","width":64,"height":64,"maskType":"alpha",
+                "points":[8,8,56,56],"routing":"elbowed","waypoints":[{"x":56,"y":8}],
+                "strokes":[{"id":"s","width":8,"cap":"butt","gradientMode":"along",
+                    "paint":{"type":"linear","interpolation":"srgb","start":{"x":0,"y":0},"end":{"x":100,"y":0},
+                        "stops":[{"offset":0,"color":"#ffffff00"},{"offset":1,"color":"#fff"}]}}]});
+            let (nodes, root) = if masked {
+                (vec![json!({"id":"g","type":"group","children":["line","ink"],"clipMaskNodeId":"line"}),
+                    line, json!({"id":"ink","type":"rectangle","width":64,"height":64,
+                        "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]})], "g")
+            } else {
+                (vec![line], "line")
+            };
+            let scene = Scene::load(&json!({"nodes":nodes,
+                "pages":[{"id":"p","width":64,"height":64,"nodeIds":[root]}]}))?;
+            let (plan, warnings) = build_coverage_plan(&scene, 0,
+                &RenderOptions { transparent: true, ..present_test_options(4) })?;
+            warnings.ensure_drawn()?;
+            Ok(engine.render_plan(&plan)?.chunks_exact(4).map(|pixel| pixel[3]).collect())
+        };
+        let direct = render(false)?;
+        let matte = render(true)?;
+        let alpha = |plane: &[u8], x: usize, y: usize| plane[y * 64 + x];
+        assert!(alpha(&direct, 56, 40) > alpha(&direct, 56, 16) + 30, "alpha follows distance around the elbow");
+        for (x, y) in [(20, 8), (50, 8), (56, 16), (56, 40)] {
+            assert!(alpha(&direct, x, y).abs_diff(alpha(&matte, x, y)) <= 1, "gradient at ({x}, {y})");
+        }
+        let error = direct.iter().zip(&matte).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum::<u64>();
+        assert!(error <= 64 * 64, "the mask retained the complete gradient and silhouette");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn programmed_line_matte_evaluates_stroke_coordinates() -> Result<()> {
+        use moda_scene::value::json;
+        use std::sync::Arc;
+        let engine = Engine::new(gpu("programmed line matte"))?;
+        let sources = Arc::from([paint::PathProgramSource {
+            image_count: 0,
+            wgsl: "fn matte_paint(p: vec2f, uv: vec2f, s: vec2f, t: f32, base: u32, inkBox: vec4f, glyph: u32, count: u32, line: u32, ordinal: u32, run: u32, glyphUV: vec2f) -> vec4f {
+                return vec4f(1.0, 1.0, 1.0, s.x); }".into(),
+            entry: "matte_paint".into(), input_words: vec![0], time: false, image_inputs: vec![],
+        }]);
+        let errors = engine.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 8, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+        });
+        engine.set_path_programs(&sources, &[0], &Arc::default(), Some(&errors))?;
+        let scene = Scene::load(&json!({
+            "nodes":[{"id":"g","type":"group","children":["line","ink"],"clipMaskNodeId":"line"},
+                {"id":"line","type":"line","width":64,"height":64,"maskType":"alpha","points":[8.5,32,56.5,32],
+                 "strokes":[{"id":"s","width":8,"cap":"square",
+                    "paint":{"type":"program","unit":0,"inputs":0,"stroke_uv":true}}]},
+                {"id":"ink","type":"rectangle","width":64,"height":64,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]}],
+            "pages":[{"id":"p","width":64,"height":64,"nodeIds":["g"]}]
+        }))?;
+        let (plan, warnings) = build_coverage_plan(&scene, 0,
+            &RenderOptions { transparent: true, ..present_test_options(4) })?;
+        warnings.ensure_drawn()?;
+        let pixels = engine.render_plan(&plan)?;
+        let alpha = |x: usize, y: usize| pixels[(y * 64 + x) * 4 + 3];
+        assert_eq!([alpha(5, 32), alpha(59, 32), alpha(59, 26)], [0, 255, 0]);
+        assert!(alpha(32, 32).abs_diff(128) <= 1);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
     fn budget_bound_gaussian_preserves_spread_shadow_mass() -> Result<()> {
         use moda_scene::value::json;
         let engine = Engine::new_with_frame_format(gpu("spread in budget-bound Gaussian"), wgpu::TextureFormat::Rgba16Float)?;
@@ -18320,7 +18619,7 @@ mod tests {
                 DrawItem::LayerBlurComposite { group, .. } => Some(group), _ => None,
             }).expect("filtered group");
             let source = crate::layer_blur::exec::build_capture_plan("g", group);
-            let raster = *group.filters.source_raster.as_deref().expect("budget binds");
+            let raster = *group.filters.source_raster.as_deref().expect("wide Gaussian uses native source integration");
             let tiles = crate::layer_blur::coverage::Tiles::new(&source, raster);
             let pixel_area = source.page_size[0] * source.page_size[1] / f64::from(source.width_px) / f64::from(source.height_px);
             let output = FilterSurface::new([source.width_px, source.height_px], wgpu::TextureFormat::Rgba16Float);
@@ -18945,19 +19244,15 @@ mod tests {
             assert!(!plan.items.iter().any(|it| matches!(it, DrawItem::LayerBlurComposite { .. })), "nothing reads it, so nothing is captured");
         }
         for (name, effects, reach) in [("blur", blur(), 12.0), ("shadow", shadow(), 42.0)] {
-            // Under the limits: the whole group, as before.
-            let (region, extent, height_px) = capture_of(1000.0, effects.clone());
-            let [_, y, _, h] = region;
-            assert!(y <= -1000.0 && y + h >= 1040.0, "{name}: an uncut capture holds the whole group: y {y}, h {h}");
-            assert_eq!(extent, region, "{name}: an uncut capture's picture is its region");
-            assert!((height_px as f64 - h).abs() < 1.5, "{name}: at full scale: {height_px} px for {h}");
-            // Over them (18,040 tall): the page and what the filter reads past it, at full scale.
-            let ([_, y, _, h], extent, height_px) = capture_of(9000.0, effects);
+            // Both separations extend past the same readable window.
+            for far in [1000., 9000.] {
+            let ([_, y, _, h], extent, height_px) = capture_of(far, effects.clone());
             // What encloses the capture still measures the whole picture.
-            assert!(extent[1] <= -9000.0 && extent[1] + extent[3] >= 9040.0, "{name}: a cut capture's picture is still the whole group: {extent:?}");
+            assert!(extent[1] <= -far && extent[1] + extent[3] >= far + 40., "{name}: a cut capture's picture is still the whole group: {extent:?}");
             assert!(y <= -reach && y + h >= 200.0 + reach, "{name}: the cut keeps the filter's reach around the page: y {y}, h {h}");
             assert!(y >= -(reach + 8.0) && y + h <= 200.0 + reach + 8.0, "{name}: and no more: y {y}, h {h}");
             assert!((height_px as f64 - h).abs() < 1.5, "{name}: at full scale: {height_px} px for {h}");
+            }
         }
     }
 
@@ -19244,7 +19539,7 @@ fn capture_clip(group: &crate::seams::LayerBlurGroup, window: [f64; 4]) -> Optio
 mod capture_clip_tests {
     fn group(region: [f64; 4], w: u32, h: u32, reach: f64) -> crate::seams::LayerBlurGroup {
         crate::seams::LayerBlurGroup {
-            items: Vec::new(),
+            content: crate::seams::CaptureContent::new(Vec::new(), Vec::new(), Default::default()),
             region_canvas: region,
             extent_canvas: region,
             width_px: w,
@@ -19252,8 +19547,6 @@ mod capture_clip_tests {
             reach_canvas: reach,
             filters: Default::default(),
             cache_key: None,
-            coverage: Vec::new(),
-            masks: Default::default(),
         }
     }
 
@@ -19277,6 +19570,64 @@ mod capture_clip_tests {
 #[cfg(test)]
 mod deferred_mask_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a multiview GPU"]
+    fn mandatory_mask_targets_take_priority_over_layered_coverage() -> Result<()> {
+        use moda_scene::value::json;
+        let gpu = crate::GpuContext::new(crate::BackendChoice::Auto)?;
+        if !gpu.device.features().contains(wgpu::Features::MULTIVIEW | wgpu::Features::MULTISAMPLE_ARRAY)
+            || gpu.device.limits().max_multiview_view_count < 2 { return Ok(()); }
+        let render = |oversized: bool, room: Option<u64>| -> Result<_> {
+            let mut nodes = Vec::new();
+            let mut owners = Vec::new();
+            for i in 0..(8 + usize::from(oversized)) {
+                let (w, h) = if i == 8 { (2050, 600) } else { (20, 20) };
+                let (owner, mask, fill) = (format!("g{i}"), format!("m{i}"), format!("f{i}"));
+                owners.push(owner.clone());
+                nodes.extend([
+                    json!({"id":owner,"type":"group","x":i*25,"children":[mask,fill],"clipMaskNodeId":mask}),
+                    json!({"id":mask,"type":"ellipse","width":w,"height":h,"maskType":"alpha",
+                        "fills":[{"id":"f","paint":{"type":"solid","color":"#ffffff"}}]}),
+                    json!({"id":fill,"type":"rectangle","width":w,"height":h,
+                        "fills":[{"id":"f","paint":{"type":"solid","color":"#ff0000"}}]}),
+                ]);
+            }
+            let scene = Scene::load(&json!({"nodes":nodes,"pages":[{"id":"p","width":2300,"height":610,"nodeIds":owners}]}))?;
+            let (plan, warnings) = build_coverage_plan(&scene, 0, &RenderOptions::default())?;
+            warnings.ensure_drawn()?;
+            let mut engine = Engine::new(gpu.clone())?;
+            engine.set_retained(true);
+            let room = if let Some(room) = room {
+                room
+            } else {
+                // Leave exactly enough for the scalar schedule at this device's native prices.
+                use crate::effects::mask::{coverage_layout, device_coverage_budget, CoverageRequest};
+                let (words, viewport, projection) = frame_projection(&plan, None, None, plan.width_px, plan.height_px);
+                let scale = (f64::from(words[0].abs()) * f64::from(viewport[2]))
+                    .max(f64::from(words[5].abs()) * f64::from(viewport[3])) * 0.5;
+                let (_, placements) = coverage_layout(&plan.masks, scale, words[16..20].try_into().unwrap(), projection,
+                    gpu.device.limits().max_texture_dimension_2d)?;
+                let requests: Vec<_> = placements.into_iter().zip(plan.masks.iter())
+                    .map(|(grid, mask)| CoverageRequest::new(grid, mask)).collect();
+                device_coverage_budget(&requests, &gpu.device, &engine.scratch, None)?.bytes
+            };
+            engine.set_scratch_memory_policy(move || Some(room), |_| {});
+            let pixels = engine.render_plan(&plan)?;
+            let passes = engine.retained_masks.borrow().as_ref().unwrap().atlas_passes;
+            Ok((pixels, passes))
+        };
+        let room = 2 * 1024 * 1024;
+        assert!(render(false, Some(room))?.1 > 0, "the small layered pair fits by itself");
+        // At this projection the large R8 destination alone exceeds two MiB.
+        assert!(render(true, Some(room)).unwrap_err().to_string().contains("insufficient mask coverage headroom"));
+        let (reference, passes) = render(true, Some(u64::MAX))?;
+        assert!(passes > 0);
+        let (limited, passes) = render(true, None)?;
+        assert_eq!(passes, 0, "the oversized scalar target consumes the positive headroom");
+        assert!(reference == limited);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a real GPU"]

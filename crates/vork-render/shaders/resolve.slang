@@ -38,6 +38,8 @@ uint pack_unorm(float4 v) {uint4 q=uint4(round(saturate(v)*255.));return q.x|(q.
 
 [[vk::binding(41,0)]] Texture2D<float4> indirect;
 import vork_control_sample;
+[[vk::binding(43,0)]] StructuredBuffer<uint> control_material_words;
+[[vk::binding(44,0)]] StructuredBuffer<Light> control_lights;
 #ifdef VORK_RESOLVE_SINGLE
 [[vk::binding(51,0)]] Texture2D<float> raster_depth;
 [[vk::binding(52,0)]] Texture2D<uint4> raster_ids;
@@ -66,24 +68,17 @@ uint4 control_ids(int2 p) {if(fused_controls) return raster_controls.ids;return 
 float4 control_normals(int2 p) {if(fused_controls) return raster_controls.normals;return normals.Load(int3(p,0));}
 float4 control_ambient(int2 p) {if(fused_controls) return raster_controls.ambient;return ambient.Load(int3(p,0));}
 float4 control_motion(int2 p) {if(fused_controls) return raster_controls.motion;return motion.Load(int3(p,0));}
-float4 hemisphere(int2 p) {
-    if (fused_controls || (frame.ao.y<=0. && frame.flags.w==0.)) {return float4(0.,0.,0.,1.);}
-    let receiver=ao_receivers.Load(int3(p,0));
-    if (receiver.w>=1.) {return float4(0.,0.,0.,1.);}
-    // Full-resolution AO is already filtered at this exact pixel.
-    if (frame.ao.w==1.) {
-        var incident=float3(0.);if (frame.flags.w>0.) {incident=indirect.Load(int3(p,0)).rgb;}
-        return float4(incident,ao_texture.Load(int3(p,0)).x);
-    }
+float4 receiver_hemisphere(int2 p,float3 position,float3 n,bool match_object,uint object) {
     let coord=(float2(p)+.5)/frame.ao.w-.5;let base=int2(floor(coord));
-    let position=receiver.xyz;
-    let view_depth=-(mul(float4(position,1.),frame.view)).z;let n=normalize(ao_normals.Load(int3(p,0)).xyz);
+    let view_depth=-(mul(float4(position,1.),frame.view)).z;
     let thickness=max(REG_AO_FILTER_MIN_THICKNESS,view_depth*REG_AO_FILTER_DEPTH_SCALE);
     var sum=0.;var weights=0.;var incident=float3(0.);
     for(var y=1-REG_AO_UPSAMPLE_RADIUS;y<=REG_AO_UPSAMPLE_RADIUS;y++) {for(var x=1-REG_AO_UPSAMPLE_RADIUS;x<=REG_AO_UPSAMPLE_RADIUS;x++) {
         let q=clamp(base+int2(x,y),int2(0),int2(dimensions(ao_texture))-1);
         let tap=ao_texture.Load(int3(q,0));if (tap.y<=0.) {continue;}
-        let other=ao_cell_receivers.Load(int3(q,0)).xyz;
+        let site=ao_cell_receivers.Load(int3(q,0));
+        if(match_object && asuint(site.w)!=object) {continue;}
+        let other=site.xyz;
         let other_normal=decode_octahedron(tap.zw);
         let dz=dot(other-position,n)/thickness;
         let spatial=max(float2(0.),float2(1.)-abs(float2(base+int2(x,y))-coord)/float(REG_AO_UPSAMPLE_RADIUS));
@@ -93,6 +88,18 @@ float4 hemisphere(int2 p) {
     }}
     if (weights<=REG_POSITIVE_EPSILON) {return float4(0.,0.,0.,1.);}
     return float4(incident/weights,sum/weights);
+}
+
+float4 hemisphere(int2 p) {
+    if(fused_controls || (frame.ao.y<=0. && frame.flags.w==0.)) {return float4(0.,0.,0.,1.);}
+    let receiver=ao_receivers.Load(int3(p,0));
+    if(receiver.w>=1.) {return float4(0.,0.,0.,1.);}
+    if(frame.ao.w==1.) {
+        var incident=float3(0.);
+        if(frame.flags.w>0.) {incident=indirect.Load(int3(p,0)).rgb;}
+        return float4(incident,ao_texture.Load(int3(p,0)).x);
+    }
+    return receiver_hemisphere(p,receiver.xyz,normalize(ao_normals.Load(int3(p,0)).xyz),false,0u);
 }
 
 [[vk::binding(24,0)]] Texture2DArray<float4> reflections;
@@ -112,6 +119,26 @@ float3 linear_color(int2 p) {
     // Spectral matching functions have signed RGB samples. Retain the signs
     // until exposure integration; clipping each sample biases their mean.
     if (!colour_requires_controls()) {return color.Load(int3(p,0)).rgb;}
+    if(frame.flags.w==float(REG_CAMERA_INDIRECT_PER_SLOT)) {
+        let size=dimensions(color);let pixels=size.x*size.y;
+        let index=uint(p.y)*size.x+uint(p.x);
+        let count=uint(diffuse_response[3u*pixels+index]);
+        var resolved=color.Load(int3(p,0)).rgb+screen_reflection(p);
+        for(uint slot=0u;slot<count;slot++) {
+            let dst=4u*pixels+(index*frame.sampling.w+slot)*REG_CAMERA_HEMISPHERE_WORDS;
+            let world=float3(diffuse_response[dst],diffuse_response[dst+1u],diffuse_response[dst+2u]);
+            let normal=decode_octahedron(unpackHalf2x16ToFloat(asuint(diffuse_response[dst+3u])));
+            let object=asuint(diffuse_response[dst+4u]);
+            let r=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+5u]));
+            let g=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+6u]));
+            let b=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+7u]));
+            let baseline=float3(r.x,g.x,b.x);
+            let response=float3(r.y,g.y,b.y);
+            let estimate=receiver_hemisphere(p,world,normal,true,object);
+            resolved+=response*estimate.rgb-baseline*(1.-estimate.a);
+        }
+        return resolved;
+    }
     let estimate=hemisphere(p);let visibility=estimate.a;
     // This attachment carries only the exact diffuse baseline. Glossy,
     // emission and direct light belong to independent providers.
@@ -169,6 +196,7 @@ void resolve_pixel(uint3 gid) {
     // already published only on the final sample; acquire their inputs then.
     if(fused_controls && (colour_requires_controls() || (final_sample && (flags&controls)!=0u))) {
         raster_controls=sample_controls(p,raster_depth,raster_ids,raster_normals,raster_ambient,raster_motion,raster_samples);
+        resolve_emitter_controls(raster_controls,gid.xy,size,frame,control_lights,control_material_words);
     }
     if ((flags&(REG_OUTPUT_GPU_COLOR|REG_OUTPUT_COLOR_PLANE|REG_OUTPUT_FLOAT_COLOR))!=0u) {
         float3 linear;float alpha;float4 associated;
@@ -193,15 +221,16 @@ void resolve_pixel(uint3 gid) {
         store_color(associated,linear,alpha,gid.xy,i,count,flags);
     }
     if (!final_sample || (flags&controls)==0u) {return;}
-    let z=control_depth(p).x;var id=0u;if (z<1.) {id=control_ids(p).x&REG_INDIRECT_ID_MASK;}
+    // Analytic camera emitters have a finite depth without a mesh object ID.
+    let z=control_depth(p).x;let has_depth=z<1.;var id=0u;if (has_depth) {id=control_ids(p).x&REG_INDIRECT_ID_MASK;}
     let perspective=frame.params.x*frame.params.y/(frame.params.y-z*(frame.params.y-frame.params.x));
-    let metric=select(id==0u,0.,select((frame.camera_program.z&2u)!=0u,z/(1.-z),select(frame.flags.x>0.5,lerp(frame.params.x,frame.params.y,z),perspective)));
+    let metric=select((frame.camera_program.z&2u)!=0u,z/(1.-z),select(frame.flags.x>0.5,lerp(frame.params.x,frame.params.y,z),perspective));
     var normal=float3(0.);var velocity=float2(0.);
     if (id!=0u && (flags&(REG_OUTPUT_NORMALS|REG_OUTPUT_FLOAT_NORMALS))!=0u) {
         normal=normalize((mul(float4(control_normals(p).xyz,0.),frame.view)).xyz);
     }
     if ((frame.camera_program.z&2u)==0u && id!=0u && (flags&(REG_OUTPUT_MOTION|REG_OUTPUT_FLOAT_MOTION))!=0u) {velocity=control_motion(p).xy;}
-    if ((flags&REG_OUTPUT_FLOAT_DEPTH)!=0u) {pixels[REG_FLOAT_DEPTH_PLANE*count+i]=asuint(select(id==0u,REG_EXR_BACKGROUND_DEPTH,metric));}
+    if ((flags&REG_OUTPUT_FLOAT_DEPTH)!=0u) {pixels[REG_FLOAT_DEPTH_PLANE*count+i]=asuint(select(has_depth,metric,REG_EXR_BACKGROUND_DEPTH));}
     if ((flags&REG_OUTPUT_FLOAT_NORMALS)!=0u) {
         for(var channel=0u;channel<3u;channel++) {pixels[(REG_FLOAT_NORMAL_PLANE+channel)*count+i]=asuint(normal[channel]);}
     }
@@ -210,7 +239,7 @@ void resolve_pixel(uint3 gid) {
         for(var channel=0u;channel<2u;channel++) {pixels[(REG_FLOAT_MOTION_PLANE+channel)*count+i]=asuint(pixel_motion[channel]);}
     }
     if ((flags&REG_OUTPUT_DEPTH_IDS)!=0u) {
-        let quantized=select(id==0u,0u,uint(clamp(round(metric/frame.params.y*REG_UNORM16_MAX),1.,REG_UNORM16_MAX)));
+        let quantized=select(has_depth,uint(clamp(round(metric/frame.params.y*REG_UNORM16_MAX),1.,REG_UNORM16_MAX)),0u);
         pixels[count+i]=(min(id,REG_UNORM16_MAX_U32)<<16u)|quantized;
     }
     if ((flags&REG_OUTPUT_NORMALS)!=0u) {

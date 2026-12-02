@@ -7,7 +7,8 @@ A camera material exports `CameraRay camera(CameraContext, Inputs)` and optional
 `float3 sensor(SensorContext, Inputs)`. Inputs use ordinary material tracks.
 `std/camera` supplies Blender optics and projective acceleration; uncalibrated
 programs trace beauty, depth, normals and IDs from their rays and export no K or distortion model; motion export requires projective calibration.
-Export camera_calibration for projective acceleration.
+Export camera_calibration for projective acceleration. Uncalibrated, sensor and
+weighted cameras, and spectral transport, need --profile std/path; raster refuses them.
 
 `CameraContext`: film_size (pixels), filtered uv, lens_sample ([0,1)²), time,
 world origin/right/up/forward, focus_distance (object depth or -1).

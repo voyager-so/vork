@@ -28,10 +28,6 @@
 //!   197-213) — the opposite of the MSDF trailing-spacing quirk Q-10 — and a
 //!   non-zero spacing draws per-grapheme (kerning/ligatures break exactly
 //!   like `drawTextWithLetterSpacing`, utils/canvas/text.ts:3-31);
-//! - uniform-alpha runs rasterize **opaque** and the average alpha ships
-//!   separately (`fill_alpha`) to be applied at the display quad — masks
-//!   sample the OPAQUE texture (canvas2dRichTextRenderer.ts:299-321,
-//!   `detectMixedAlpha`/`computeAverageAlpha`);
 //! - run colors parse with the FORGIVING parser (`parseColorInput`-class;
 //!   cf. Q-57), black-ish fallback to the raw string is replaced by the
 //!   TS DEFAULT_STYLE color on parse failure;
@@ -144,17 +140,14 @@ struct RasterGeometry {
     box_x: f64,
     box_w: f64,
 }
-/// `utils/richtext/alpha.ts:11` — MIXED_ALPHA_TOLERANCE. `pub(crate)`: the
-/// vector mask raster (`crate::vector::mask_raster`) mirrors the same
-/// `detectMixedAlpha` rule (Q-69) over its glyph ops.
-pub(crate) const MIXED_ALPHA_TOLERANCE: f64 = 0.025;
-
 /// One rasterized Degraded node — the native analogue of the Canvas2D
 /// standalone texture (`WebGPURichTextSystem.getStandaloneTextureForMask`).
-/// `rgba` is straight (non-premultiplied) RGBA8, tightly packed.
+/// Native straight RGBA8 in sRGB or associated little-endian RGBA16F in the canvas working colour.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DegradedRaster {
+    pub paint: Option<std::sync::Arc<paint::PaintRaster>>,
     pub rgba: Vec<u8>,
+    pub working_half: bool,
     pub width: u32,
     pub height: u32,
     /// `logicalSize` — texture px / qualityScale (canvas CSS px).
@@ -166,12 +159,10 @@ pub struct DegradedRaster {
     /// and the texture keeps it rather than cutting it off. [`raster_quad_offset`] places the texture by them.
     pub pad_top: f64,
     pub pad_bottom: f64,
-    /// `__nfRichTextFillAlpha` — uniform run alpha applied at the DISPLAY
-    /// quad only (`transforms.ts:119-131`); 1.0 when alphas are mixed (the
-    /// raster then carries per-run alpha itself). Masks ignore this — they
-    /// sample the opaque texture (copy the bug).
-    pub fill_alpha: f32,
+
 }
+
+pub mod paint;
 
 // ---------------------------------------------------------------------------
 // Engine (process-wide font system + caches)
@@ -1051,7 +1042,7 @@ impl DegradedEngine {
     /// `renderRichTextNodeToCanvasWithFixedSize` — the full Canvas2D draw
     /// walk onto a `qualityScale`-supersampled RGBA raster.
     pub fn render_node(&self, spec: &TextNodeSpec) -> Result<DegradedRaster, String> {
-        self.render_node_scaled(spec, RasterScale::Quality)
+        self.render_node_scaled(spec, RasterScale::Quality, None)
             .map(|r| r.expect("an unscaled raster is never skipped"))
     }
 
@@ -1059,7 +1050,12 @@ impl DegradedEngine {
     /// scale times the node's own): [`QUALITY_SCALE`] texels per logical px, or more when the output is finer (a PNG
     /// at 300 dpi, a PDF's 300 ppi picture), so the text is as sharp as the output, up to [`MAX_RASTER_TEXELS`].
     pub fn render_node_at(&self, spec: &TextNodeSpec, output_scale: f64) -> Result<DegradedRaster, String> {
-        self.render_node_scaled(spec, RasterScale::Output(output_scale))
+        self.render_node_at_in(spec, output_scale, None)
+    }
+
+    pub fn render_node_at_in(&self, spec: &TextNodeSpec, output_scale: f64,
+        working: Option<moda_shaders::working_color::Conversion>) -> Result<DegradedRaster, String> {
+        self.render_node_scaled(spec, RasterScale::Output(output_scale), working)
             .map(|r| r.expect("an output raster is never skipped"))
     }
 
@@ -1076,7 +1072,7 @@ impl DegradedEngine {
         spec: &TextNodeSpec,
         screen_scale: f64,
     ) -> Result<Option<DegradedRaster>, String> {
-        self.render_node_scaled(spec, RasterScale::Screen(screen_scale))
+        self.render_node_scaled(spec, RasterScale::Screen(screen_scale), None)
     }
 
     /// vork: the outline of every glyph [`Self::render_node`] draws, placed where its raster puts it in the node
@@ -1133,6 +1129,7 @@ impl DegradedEngine {
         &self,
         spec: &TextNodeSpec,
         raster_scale: RasterScale,
+        working: Option<moda_shaders::working_color::Conversion>,
     ) -> Result<Option<DegradedRaster>, String> {
         let mut paragraphs = self.font_paragraphs(&spec.html);
         self.validate_paragraphs(&paragraphs)?;
@@ -1161,7 +1158,8 @@ impl DegradedEngine {
         // keeps only the margin rows that drew. Whole pixels, so the lines' own texels are unchanged.
         let margin_px = ((max_font_size(&paragraphs) * scale).ceil().max(0.0) as u32)
             .min(8192u32.saturating_sub(canvas_h) / 2);
-        let mut canvas = Canvas::new(canvas_w, canvas_h + 2 * margin_px);
+        let mut canvas = Canvas::in_color(canvas_w, canvas_h + 2 * margin_px, working);
+        canvas.paint = spec.program.clone().map(paint::Capture::new);
         let mut inner = self.inner.lock().expect("degraded engine poisoned");
         if let Some(recording) = inner.recording.as_mut() {
             recording.origin_y = margin_px as f64 / scale;
@@ -1175,22 +1173,6 @@ impl DegradedEngine {
         let mut per_para: Vec<Vec<Line>> = Vec::with_capacity(paragraphs.len());
         for para in &paragraphs {
             per_para.push(layout_para_canvas2d(&mut inner, para, wrap_width, spec.line_height_policy));
-        }
-
-        // detectMixedAlpha across all segments (alpha.ts:29-39).
-        let mut first_alpha = -1.0f64;
-        let mut mixed = false;
-        for lines in &per_para {
-            for line in lines {
-                for seg in &line.segments {
-                    let a = alpha_from_color(&seg.style.color);
-                    if first_alpha < 0.0 {
-                        first_alpha = a;
-                    } else if (a - first_alpha).abs() > MIXED_ALPHA_TOLERANCE {
-                        mixed = true;
-                    }
-                }
-            }
         }
 
         // Draw walk (canvas2dRichTextRenderer.ts:203-386).
@@ -1235,6 +1217,7 @@ impl DegradedEngine {
                         line,
                         line_height_px,
                         max_font_size,
+                        para.base_style.as_ref().filter(|_| spec.line_height_policy == crate::types::LineHeightPolicy::Css),
                         &provider,
                     )
                     .baseline_from_top_px
@@ -1370,9 +1353,8 @@ impl DegradedEngine {
                     // DEFAULT_STYLE black (degraded-tier approximation).
                     let mut color = css_color_to_normalized_rgba(&seg.style.color)
                         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                    if !mixed {
-                        // Force opaque rasterization; avg alpha ships in
-                        // fill_alpha (canvas2dRichTextRenderer.ts:299-314).
+                    if canvas.paint.is_some() {
+                        // Capture raw coverage. The paint compositor applies the run's fill alpha.
                         color[3] = 1.0;
                     }
                     draw_segment_text(
@@ -1481,36 +1463,17 @@ impl DegradedEngine {
             }
         }
 
-        // computeAverageAlpha (alpha.ts:41-55) — width-weighted.
-        let fill_alpha = if mixed {
-            1.0
+        let (rgba, pad_top_px, pad_bottom_px) = if let Some((_, pixels)) = canvas.working {
+            working_texture(&pixels, canvas_w as usize, canvas_h, margin_px)
         } else {
-            let mut weighted = 0.0f64;
-            let mut weight = 0.0f64;
-            for lines in &per_para {
-                for line in lines {
-                    for seg in &line.segments {
-                        let a = alpha_from_color(&seg.style.color);
-                        let measurer = MeasurerRef(&mut inner);
-                        let w = crate::positioning::segment_advance(seg, &measurer).max(1.0);
-                        weighted += a * w;
-                        weight += w;
-                    }
-                }
-            }
-            if weight == 0.0 {
-                1.0
-            } else {
-                (weighted / weight).clamp(0.0, 1.0)
-            }
+            let (mut rgba, top, bottom) = trim_ink_margins(canvas.data, canvas_w, canvas_h, margin_px);
+            bleed_into_transparent(&mut rgba, canvas_w, canvas_h + top + bottom);
+            (rgba, top, bottom)
         };
-
-        let (mut rgba, pad_top_px, pad_bottom_px) =
-            trim_ink_margins(canvas.data, canvas_w, canvas_h, margin_px);
-        bleed_into_transparent(&mut rgba, canvas_w, canvas_h + pad_top_px + pad_bottom_px);
+        let paint = canvas.paint.map(|capture| std::sync::Arc::new(capture.finish(margin_px - pad_top_px)));
         let (pad_top, pad_bottom) = (pad_top_px as f64 / scale, pad_bottom_px as f64 / scale);
         Ok(Some(DegradedRaster {
-            rgba,
+            paint, rgba, working_half: working.is_some(),
             width: canvas_w,
             height: canvas_h + pad_top_px + pad_bottom_px,
             logical_w: width_logical,
@@ -1518,7 +1481,7 @@ impl DegradedEngine {
             quality_scale: scale,
             pad_top,
             pad_bottom,
-            fill_alpha: fill_alpha as f32,
+
         }))
     }
 }
@@ -1538,6 +1501,18 @@ fn max_font_size(paragraphs: &[Paragraph]) -> f64 {
 
 /// A `w`-wide RGBA texture of `h` line rows between `margin` rows above and below, cut to the line rows plus the
 /// margin rows next to them that hold ink. Returns the pixels and how many rows of ink are kept above and below.
+fn working_texture(pixels: &[[f32; 4]], width: usize, height: u32, margin: u32) -> (Vec<u8>, u32, u32) {
+    let inked = |row: u32| pixels[row as usize * width..(row as usize + 1) * width].iter().any(|p| p[3] > 0.);
+    let top = (0..margin).find(|&r| inked(r)).unwrap_or(margin);
+    let bottom = (margin + height..2 * margin + height).rev().find(|&r| inked(r)).map_or(margin + height, |r| r + 1);
+    let pixels = &pixels[top as usize * width..bottom as usize * width];
+    let mut bytes = Vec::with_capacity(pixels.len() * 8);
+    for pixel in pixels {
+        for &c in pixel { bytes.extend_from_slice(&half::f16::from_f32(c).to_le_bytes()); }
+    }
+    (bytes, margin - top, bottom - margin - height)
+}
+
 fn trim_ink_margins(rgba: Vec<u8>, w: u32, h: u32, margin: u32) -> (Vec<u8>, u32, u32) {
     if margin == 0 {
         return (rgba, 0, 0);
@@ -1872,6 +1847,7 @@ impl DegradedEngine {
                         line,
                         line_height_px,
                         max_font_size,
+                        para.base_style.as_ref().filter(|_| spec.line_height_policy == crate::types::LineHeightPolicy::Css),
                         &provider,
                     )
                     .baseline_from_top_px
@@ -2563,22 +2539,28 @@ fn draw_segment_text(
         return;
     }
     if let Some(run) = &style.emoji {
+        canvas.select_paint(style.source.get(0), true, alpha_from_color(&style.color) as f32);
         // font_paragraphs resolved the cluster before wrapping; the raster uses
         // the same positions even for a flag or a multi-glyph ZWJ sequence.
         engine.draw_colour_run(run, canvas, (x * scale, baseline_y * scale), style.font_size * scale, color[3]);
         return;
     }
     if style.letter_spacing == 0.0 {
-        draw_shaped_run(inner, canvas, text, style, x, baseline_y, color, scale);
+        draw_shaped_run(inner, canvas, text, style, 0, x, baseline_y, color, scale);
         return;
     }
     let mut cursor = x;
-    let mut graphemes: Vec<&str> = text.graphemes(true).collect();
+    let mut source = 0;
+    let mut graphemes: Vec<_> = text.graphemes(true).map(|g| {
+        let cp = source;
+        source += g.chars().count();
+        (g, cp)
+    }).collect();
     if crate::paragraph_direction::first_strong_direction(text) == Some(true) {
         graphemes.reverse();
     }
-    for g in graphemes {
-        draw_shaped_run(inner, canvas, g, style, cursor, baseline_y, color, scale);
+    for (g, cp) in graphemes {
+        draw_shaped_run(inner, canvas, g, style, cp, cursor, baseline_y, color, scale);
         cursor += inner.width_em(g, style) * style.font_size + style.letter_spacing;
     }
 }
@@ -2589,6 +2571,7 @@ fn draw_shaped_run(
     canvas: &mut Canvas,
     text: &str,
     style: &InlineStyle,
+    first_cp: usize,
     x: f64,
     baseline_y: f64,
     color: [f64; 4],
@@ -2612,6 +2595,7 @@ fn draw_shaped_run(
         None,
         Hinting::Disabled,
     );
+    let source_bytes = canvas.paint.is_some().then(|| text.char_indices().map(|(byte,_)| byte).collect::<Vec<_>>());
     for ll in &lines {
         for glyph in &ll.glyphs {
             if let Some(recording) = recording.as_mut() {
@@ -2625,6 +2609,9 @@ fn draw_shaped_run(
                     y: baseline_y + f64::from(glyph.y - glyph.font_size * glyph.y_offset),
                 });
             }
+            let cp = source_bytes.as_ref().and_then(|bytes| {
+                style.source.get(first_cp + bytes.partition_point(|&byte| byte < glyph.start))
+            });
             let (cache_key, px, py) = glyph_raster_key(glyph, (x * scale) as f32, (baseline_y * scale) as f32, scale as f32);
             let Some(img) = swash.get_image(font_system, cache_key).clone() else {
                 continue;
@@ -2633,6 +2620,9 @@ fn draw_shaped_run(
             let gy = py - img.placement.top;
             let gw = img.placement.width as i64;
             let gh = img.placement.height as i64;
+            if canvas.paint.is_some() {
+                canvas.select_paint(cp, matches!(img.content, SwashContent::Color), alpha_from_color(&style.color) as f32);
+            }
             match img.content {
                 SwashContent::Mask => {
                     for row in 0..gh {
@@ -2656,7 +2646,7 @@ fn draw_shaped_run(
                                     img.data[i] as f64 / 255.0,
                                     img.data[i + 1] as f64 / 255.0,
                                     img.data[i + 2] as f64 / 255.0,
-                                    a,
+                                    a * color[3],
                                 ];
                                 canvas.blend(gx as i64 + col, gy as i64 + row, c, 1.0);
                             }
@@ -2919,14 +2909,43 @@ struct Canvas {
     w: u32,
     h: u32,
     data: Vec<u8>,
+    working: Option<(moda_shaders::working_color::Conversion, Vec<[f32; 4]>)>,
+    paint: Option<paint::Capture>,
+}
+
+/// Source-over into the native straight RGBA8 raster. Keep coverage and fill
+/// opacity separate. Byte inputs then have exact integral weights, as in the
+/// GPU span compositor, even when the CSS spelling came from an f32 channel.
+fn blend_texel(pixel: &mut [u8], color: [f64; 4], coverage: f64, opacity: f64) {
+    if opacity <= 0.0 { return; }
+    let byte_value = |v: f64| {
+        let scaled = v * 255.;
+        let byte = scaled.round();
+        if (scaled - byte).abs() <= 0.0001 { byte } else { scaled }
+    };
+    let source = byte_value(coverage) * byte_value(opacity);
+    let sw = source * 255.;
+    let dw = f64::from(pixel[3]) * (65025. - source);
+    let total = sw + dw;
+    if total == 0. { return; }
+    for c in 0..3 {
+        pixel[c] = ((byte_value(color[c]) * sw + f64::from(pixel[c]) * dw) / total).round() as u8;
+    }
+    pixel[3] = (total / 65025.).round() as u8;
 }
 
 impl Canvas {
     fn new(w: u32, h: u32) -> Canvas {
+        Self::in_color(w, h, None)
+    }
+
+    fn in_color(w: u32, h: u32, working: Option<moda_shaders::working_color::Conversion>) -> Canvas {
         Canvas {
+            working: working.map(|conversion| (conversion, vec![[0.; 4]; w as usize * h as usize])),
             w,
             h,
-            data: vec![0; (w as usize) * (h as usize) * 4],
+            paint: None,
+            data: if working.is_some() { Vec::new() } else { vec![0; w as usize * h as usize * 4] },
         }
     }
 
@@ -2939,18 +2958,28 @@ impl Canvas {
             return;
         }
         let i = ((y as usize) * (self.w as usize) + x as usize) * 4;
-        let da = self.data[i + 3] as f64 / 255.0;
-        let oa = sa + da * (1.0 - sa);
-        if oa <= 0.0 {
-            return;
+        let (coverage, opacity) = if let Some(capture) = &mut self.paint {
+            capture.sample(x as u32, y as u32, color, sa);
+            // If the only programmed run was whitespace, the native quad still draws the CSS ink.
+            (sa, f64::from(capture.source_alpha()))
+        } else { (coverage, color[3]) };
+        if let Some((conversion, pixels)) = &mut self.working {
+            let rgb = [color[0], color[1], color[2]];
+            // Associate the CSS brush before narrowing it to the precision of
+            // a material return. Coverage then multiplies either kind of brush.
+            let associated = if !conversion.decode && !conversion.encode && conversion.matrix.is_none() {
+                rgb.map(|v| (v * opacity) as f32)
+            } else {
+                conversion.apply(rgb.map(|v| v as f32)).map(|v| v * opacity as f32)
+            };
+            let coverage = coverage as f32;
+            let alpha = coverage * opacity as f32;
+            let dst = &mut pixels[i / 4];
+            for c in 0..3 { dst[c] = associated[c] * coverage + dst[c] * (1. - alpha); }
+            dst[3] = alpha + dst[3] * (1. - alpha);
+        } else {
+            blend_texel(&mut self.data[i..i+4], color, coverage, opacity);
         }
-        for c in 0..3 {
-            let sc = color[c];
-            let dc = self.data[i + c] as f64 / 255.0;
-            let oc = (sc * sa + dc * da * (1.0 - sa)) / oa;
-            self.data[i + c] = (oc * 255.0 + 0.5) as u8;
-        }
-        self.data[i + 3] = (oa * 255.0 + 0.5) as u8;
     }
 
     /// Axis-aligned rect with edge antialiasing (device px coords).
@@ -3719,8 +3748,7 @@ mod tests {
         }
     }
 
-    /// The transparent texels around white glyphs are white (alpha 0), so the linear sampler between an edge texel
-    /// and its empty neighbour blends white, never black: drawn at another scale, edges had a dark fringe.
+    /// Straight RGBA8 bleeds white into the empty fringe before hardware filtering.
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn transparent_texels_next_to_ink_carry_its_colour() {
@@ -3887,12 +3915,11 @@ mod tests {
             .expect("raster");
         let ink = r.rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(ink > 500, "expected latin ink, got {ink} px");
-        assert_eq!(r.fill_alpha, 1.0);
     }
 
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
-    fn uniform_alpha_rasterizes_opaque_with_fill_alpha() {
+    fn run_alpha_is_in_the_raster() {
         let e = test_engine();
         let r = e
             .render_node(&spec(
@@ -3901,19 +3928,12 @@ mod tests {
                 60.0,
             ))
             .expect("raster");
-        // detectMixedAlpha=false → glyphs drawn OPAQUE, avg alpha in
-        // fill_alpha (display-quad only; masks sample opaque pixels).
-        assert!(
-            (r.fill_alpha - 0.5).abs() < 0.01,
-            "fill_alpha={}",
-            r.fill_alpha
-        );
         let max_a = r.rgba.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
-        assert!(max_a > 250, "raster should be opaque, max alpha {max_a}");
+        assert_eq!(max_a, 128);
     }
 
     /// The node's solid text fill (`fill_override`, from `textFills`) colours every run, as on the vector lane:
-    /// white over the HTML's black draws white, and translucent fills keep the uniform-alpha path.
+    /// white over the HTML's black draws white, and translucent fills carry their authored alpha.
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn fill_override_colours_every_run() {
@@ -3930,7 +3950,7 @@ mod tests {
         );
         s.fill_override = Some("rgba(255, 255, 255, 0.5)".into());
         let r = e.render_node(&s).expect("raster");
-        assert!((r.fill_alpha - 0.5).abs() < 0.01, "fill_alpha={}", r.fill_alpha);
+        assert_eq!(r.rgba.chunks_exact(4).map(|p| p[3]).max(), Some(128));
         // An unreadable fill leaves the run colours.
         s.fill_override = Some("not a colour".into());
         let r = e.render_node(&s).expect("raster");

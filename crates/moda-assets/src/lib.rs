@@ -20,6 +20,8 @@
 pub mod constants;
 pub mod decode;
 pub mod engine_seam;
+mod image_frame;
+pub use image_frame::{ImageFrame, ImageSlot};
 #[cfg(feature = "native-io")]
 pub mod fetch;
 pub mod pattern;

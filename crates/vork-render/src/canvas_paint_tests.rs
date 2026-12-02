@@ -1,6 +1,268 @@
     use super::*;
 
     #[test]
+    fn partial_word_paint_uses_each_runs_fill_and_stroke() -> Result<()> {
+        use serde_json::json;
+        let scene = Scene::from_json(&serde_json::to_vec(&json!({
+            "version":2, "composition":{"space":"2d"},
+            "nodes":[{"name":"title","type":"text","font-size":80,"stroke-width":4,
+                "font":"../vork-std/tests/fonts/LiberationSans-Regular.ttf",
+                "content":[{"content":"H","fill":"red","stroke":"blue"},
+                           {"content":"H","fill":"blue","stroke":"red"}]}]
+        }))?)?;
+        let doc = Document::new(&scene, Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let text = doc.text_item(&doc.items[0]).unwrap();
+        let red = [1., 0., 0., 1.];
+        let blue = [0., 0., 1., 1.];
+        for (weight, expected) in [
+            (0., [red, blue]),
+            (0.5, [[1., 0.5, 0.5, 1.], [0.5, 0.5, 1., 1.]]),
+            (1., [[1.; 4]; 2]),
+        ] {
+            let mut units = UnitValues::default();
+            let piece = units.write((TextUnit::Words, 0));
+            let white = Arc::new(crate::animation::style::StyleValue::Paint(
+                crate::animation::style::Paint::Color([1.; 4])));
+            piece.fill.push(UnitPaint::Css(white.clone(), weight));
+            piece.stroke.push(UnitPaint::Css(white, weight));
+            let (fills, strokes) = doc.unit_paints(text, &units)?;
+            assert_eq!(fills.iter().map(|p| p.colour().unwrap()).collect::<Vec<_>>(), expected);
+            assert_eq!(strokes.iter().map(|p| p.colour().unwrap()).collect::<Vec<_>>(), [expected[1], expected[0]]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn tapered_stroke_has_no_line_across_its_butt_end() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scene = root.path().join("scene.json");
+        let output = root.path().join("output.png");
+        std::fs::write(&scene, serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "composition": {"space": "2d"},
+            "render": {"resolution": [400, 300], "background": "#ffffff"},
+            "programs": {"taper": {"source": r#"
+                struct Inputs { float k = 1.0; };
+                float4 paint(PaintContext c, Inputs i) {
+                    float s = saturate(c.stroke_uv.x);
+                    float w = 1.0 - s;
+                    float d = abs(c.stroke_uv.y - 0.5) * 2.0 - w;
+                    float a = 1.0 - smoothstep(-0.02, 0.02, d);
+                    return float4(0, 0, 0, a);
+                }"#}},
+            "nodes": [{
+                "type": "path", "d": "M260 30 L300 250",
+                "fill": "none", "stroke-width": 80,
+                "stroke": {"material": {"program": "taper"}}
+            }]
+        }))?)?;
+        crate::shot::Shot {
+            scene,
+            out: vec![output.clone().into()],
+            ..Default::default()
+        }.render()?;
+        let image = image::open(output)?.to_rgb8();
+        assert!(image.get_pixel(285, 130)[0] < 8, "the stroke body must render");
+        // Sample a patch across the end several pixels away from the tip.
+        // If covering samples wrap to zero, they paint outside the taper.
+        for y in 237..253 {
+            for x in 312..345 {
+                assert!(image.get_pixel(x, y)[0] > 250, "stray ink at ({x}, {y})");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn image_material_reads_the_drawing_scopes_working_space() -> Result<()> {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let scene = temp.path().join("scene.json");
+        let output = temp.path().join("frame.png");
+        let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vork-std/tests/fonts/LiberationSans-Regular.ttf");
+        std::fs::copy(font, temp.path().join("font.ttf"))?;
+        let arabic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vork-std/tests/fonts/NotoSansArabic-Regular.ttf");
+        std::fs::copy(arabic, temp.path().join("arabic.ttf"))?;
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 128, 255]))
+            .save(temp.path().join("plate.png"))?;
+
+        for (root, child) in [("sRGB", "Linear Rec.709"), ("Linear Rec.709", "sRGB")] {
+            std::fs::write(&scene, serde_json::to_vec(&json!({
+                "version": 2, "composition": {"space": "2d", "color_space": root},
+                "render": {"resolution": [400, 110], "background": "black"},
+                "images": {"plate": {"file": "plate.png", "color_space": "sRGB"}},
+                "programs": {
+                    "paint": {"source": "struct Inputs { Image plate; }; float4 paint(PaintContext c, Inputs i) { return sample(i.plate, c.uv, c); }"},
+                    "copy": {"source": "struct Inputs {}; float4 composite(CompositeContext c, Inputs i) { return compositor_sample(c.uv); }"}
+                },
+                "materials": {
+                    "sample": {"program": "paint", "inputs": {"plate": {"image": "plate"}}},
+                    "copy": {"program": "copy"}
+                },
+                "nodes": [
+                    {"name": "child", "composition": {"space": "2d", "color_space": child, "compositor": ["copy"]},
+                     "children": [
+                        {"type": "path", "d": "M0 0H16V16H0Z", "fill": {"material": "sample"}},
+                        {"type": "path", "d": "M16 0H32V16H16Z", "fill": {"image": "plate", "fit": "fill"}},
+                        {"type": "path", "d": "M0 36H32", "fill": "none", "stroke": {"material": "sample"}, "stroke-width": 8},
+                        {"type": "text", "font": "font.ttf", "font-size": 36, "content": "H",
+                         "translation": [32, 0, 0], "fill": {"material": "sample"}},
+                        {"type": "text", "font": "arabic.ttf", "font-size": 80, "content": "مرحبا", "direction": "rtl",
+                         "translation": [96, 0, 0], "fill": {"image": "plate", "fit": "fill"}}
+                    ]},
+                    {"type": "path", "d": "M64 0H96V16H64Z", "fill": {"material": "sample"}}
+                ]
+            }))?)?;
+            crate::shot::Shot { scene: scene.clone(), out: vec![output.clone().into()], ..Default::default() }.render()?;
+            let pixels = image::open(&output)?.to_rgb8();
+            for (x, y) in [(8, 8), (24, 8), (16, 36), (80, 8)] {
+                let pixel = pixels.get_pixel(x, y);
+                assert!(pixel.0.iter().all(|v| v.abs_diff(128) <= 1), "{root} / {child} at ({x}, {y}): {pixel:?}");
+            }
+            for (range, kind) in [(32..64, "programmed"), (96..400, "bitmap brush")] {
+                let glyph = pixels.enumerate_pixels().filter(|(x, _, _)| range.contains(x))
+                    .map(|(_, _, pixel)| pixel[0]).max().unwrap();
+                assert!(glyph.abs_diff(128) <= 1, "{root} / {child} {kind} glyph reached {glyph}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn kept_material_edit_adopts_reordered_image_slots() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let root = tempfile::tempdir()?;
+        let base = root.path();
+        let red = base.join("red.png");
+        let blue = base.join("blue.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&red)?;
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([0, 0, 255, 255])).save(&blue)?;
+        let scene = |first, second| -> Result<Arc<Scene>> {
+            Ok(Arc::new(Scene::from_json(&serde_json::to_vec(&serde_json::json!({
+                "version": 2, "composition": {"space": "2d"}, "render": {"resolution": [16, 8]},
+                "images": {"red": {"file": "red.png"}, "blue": {"file": "blue.png"}},
+                "programs": {"p": {"source": "struct Inputs { Image plate; }; float4 paint(PaintContext c, Inputs i) { return sample(i.plate, float2(0.5,0.5), c); }"}},
+                "materials": {
+                    "left": {"program": "p", "inputs": {"plate": {"image": first}}},
+                    "right": {"program": "p", "inputs": {"plate": {"image": second}}}
+                },
+                "nodes": [
+                    {"name":"l", "type":"path", "d":"M0 0H8V8H0Z", "fill":{"material":"left"}},
+                    {"name":"r", "type":"path", "d":"M8 0H16V8H8Z", "fill":{"material":"right"}}
+                ]
+            }))?)?))
+        };
+        let opened = crate::footage::Opened::default();
+        let call = LookOverrides::new(&Default::default(), None);
+        let mut kept = Kept::prepare(&renderer, scene("red", "blue")?, base, call, Default::default(), &opened)?;
+        let widths = |document: &Document| -> Result<Vec<u32>> {
+            document.frame(&vork_time::Request::Numeric(0.))?.paint_images.slots(document.working()).iter()
+                .map(|slot| Ok(slot.frame.view(&renderer.device, &renderer.queue)?.texture().width())).collect()
+        };
+        assert_eq!(widths(&kept.document)?, [4, 8]);
+        let id = kept.document.id;
+        let paths = ["left", "right"].map(|name| serde_json::json!(["materials", name, "inputs", "plate", "image"]));
+        assert!(kept.revise(&renderer, scene("blue", "red")?, base, call, &opened.next(),
+            &BTreeSet::from([red.as_path(), blue.as_path()]), &paths, None)?);
+        assert_eq!(kept.document.id, id, "material-only shortcut keeps the evaluated document");
+        assert_eq!(widths(&kept.document)?, [8, 4]);
+        assert_eq!(widths(&kept.document)?, [8, 4]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn retained_material_sees_the_new_image_frame() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        for (ordinal, color) in colors.iter().enumerate() {
+            image::RgbaImage::from_pixel(8, 8, image::Rgba(*color))
+                .save(root.path().join(format!("source{ordinal:02}.png")))?;
+        }
+        let scene = root.path().join("scene.json");
+        let output = root.path().join("pictures");
+        std::fs::write(&scene, serde_json::to_vec(&serde_json::json!({
+            "version": 2, "composition": {"space": "2d"},
+            "render": {"resolution": [16, 16], "fps": 3, "duration": 1},
+            "images": {"plate": {"file": "source%02d.png"}},
+            "programs": {"paint": {"source": "struct Inputs { Image plate; }; float4 paint(PaintContext c, Inputs i) { return sample(i.plate, float2(0.5, 0.5), c); }"}},
+            "materials": {"ink": {"program": "paint", "inputs": {"plate": {"image": "plate"}}}},
+            "nodes": [{"type": "path", "d": "M0 0H16V16H0Z", "fill": {"material": "ink"}}]
+        }))?)?;
+        crate::shot::Shot {
+            scene, out: vec![output.clone().into()], frame_start: Some(0), frame_end: Some(2),
+            ..Default::default()
+        }.render()?;
+        for (ordinal, color) in colors.iter().enumerate() {
+            let picture = image::open(output.join(format!("{ordinal:06}.png")))?.to_rgba8();
+            assert_eq!(picture.get_pixel(8, 8).0, *color, "material frame {ordinal}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn canvas_image_sampler_uses_source_texels() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("vork-canvas-sampler-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let palette = [
+            image::Rgba([255, 0, 0, 255]), image::Rgba([0, 255, 255, 255]),
+            image::Rgba([0, 0, 255, 255]), image::Rgba([255, 255, 0, 255]),
+        ];
+        let source = image::RgbaImage::from_fn(7, 5, |x, y| palette[((x + 3 * y) % 4) as usize]);
+        source.save(root.join("source.png"))?;
+        // One frame shares a decoded still among four different sampler states. The
+        // small source exercises the renderer's normal still-image preparation.
+        let scene = root.join("scene.json");
+        let png = root.join("output.png");
+        std::fs::write(&scene, serde_json::to_vec(&serde_json::json!({
+            "version": 2, "composition": {"space": "2d"},
+            "render": {"resolution": [29, 27]},
+            "images": {
+                "nearest": {"file": "source.png", "mag_filter": "nearest"},
+                "wrap": {"file": "source.png", "mag_filter": "nearest",
+                    "wrap_s": "mirrored_repeat", "wrap_t": "clamp_to_edge"},
+                "mip": {"file": "source.png", "mag_filter": "nearest", "min_filter": "linear_mipmap_nearest"},
+                "base": {"file": "source.png", "mag_filter": "nearest", "min_filter": "nearest"}
+            },
+            "nodes": [
+                {"type": "path", "d": "M3 2H10V7H3Z", "fill": {"image": "nearest", "fit": "fill"}},
+                {"type": "path", "d": "M12 2H26V12H12Z", "fill": {"image": "nearest", "fit": "fill"}},
+                {"type": "path", "d": "M3 13H17V23H3Z", "fill": {"image": "wrap"}},
+                {"type": "path", "d": "M3 25H4V26H3Z", "fill": {"image": "mip", "fit": "fill"}},
+                {"type": "path", "d": "M5 25H6V26H5Z", "fill": {"image": "base", "fit": "fill"}}
+            ]
+        }))?)?;
+        drop(crate::shot::Shot {
+            scene, out: vec![png.clone().into()], at: Some("0".parse()?), ..Default::default()
+        }.render()?);
+        let picture = image::open(png)?.to_rgba8();
+        for (origin, scale) in [([3, 2], 1), ([12, 2], 2)] {
+            for y in 0..source.height() * scale {
+                for x in 0..source.width() * scale {
+                    assert_eq!(picture.get_pixel(origin[0] + x, origin[1] + y),
+                        source.get_pixel(x / scale, y / scale), "scale {scale}, pixel {x},{y}");
+                }
+            }
+        }
+        for y in 0..10 {
+            for x in 0..14 {
+                let u = x.min(13 - x);
+                assert_eq!(picture.get_pixel(3 + x, 13 + y), source.get_pixel(u, y.min(4)),
+                    "mirrored S and clamped T at {x},{y}");
+            }
+        }
+        assert!(!palette.contains(picture.get_pixel(3, 25)), "mip blends the palette");
+        assert_eq!(picture.get_pixel(5, 25), source.get_pixel(3, 2), "base mip centre");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn scrolling_rich_text_through_path_clips_plans_without_refusal() -> Result<()> {
         // Reduced from the author-trial feed: nested scrolling rows, rich
         // spans, and an SVG clip whose bounds do not begin at the origin.
@@ -55,7 +317,7 @@
             }))?)?;
             let document = Document::new(&scene, Path::new(env!("CARGO_MANIFEST_DIR")))?;
             let frame = document.snapshot(&vork_time::Request::Numeric(0.))?;
-            let clip = frame.batches().find(|draw| draw.item == 1 && draw.sub == frame.values[1].texts).unwrap();
+            let clip = &frame.draws[1][frame.values[1].texts];
             assert_eq!(clip.spec.unit_transforms[1].off, [300., 0.]);
             assert_eq!(clip.spec.fill_override.as_deref(), Some("white"));
             assert!(clip.spec.stroke_color.is_none());
@@ -152,37 +414,6 @@
     }
 
     #[test]
-    fn unit_opacity_batches_share_layout_payloads() -> Result<()> {
-        // Independent opacity pictures must not duplicate the full layout payloads.
-        let count = 512;
-        for equal in [true, false] {
-            let scene = Scene::from_json(&serde_json::to_vec(&serde_json::json!({
-                "version":2, "composition":{"space":"2d"},
-                "nodes":[{"type":"text", "name":"title", "content":"A".repeat(count),
-                    "font":"../vork-std/tests/fonts/LiberationSans-Regular.ttf", "font-size":12,
-                    "width":1000, "fill":"white", "stroke":"black", "stroke-width":1}],
-                "animation":[{"tracks": (0..count).map(|i| serde_json::json!({
-                    "path":["nodes","title","glyphs",i,"opacity"],
-                    "keys":[[0,if equal || i % 2 == 0 { 0.5 } else { 0.25 }]]
-                })).collect::<Vec<_>>()}]
-            }))?)?;
-            let doc = Document::new(&scene, Path::new(env!("CARGO_MANIFEST_DIR")))?;
-            let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
-            assert_eq!(frame.batches().count(), count);
-            let first = &frame.batches().next().unwrap().spec;
-            assert_eq!(first.unit_transforms.len(), count);
-            for draw in frame.batches() {
-                assert!(Arc::ptr_eq(&first.html, &draw.spec.html));
-                assert!(Arc::ptr_eq(&first.unit_transforms, &draw.spec.unit_transforms));
-                assert!(Arc::ptr_eq(&first.unit_groups, &draw.spec.unit_groups));
-                assert!(Arc::ptr_eq(&first.unit_fill, &draw.spec.unit_fill));
-            }
-            assert_eq!(frame.batches().map(|d| d.spec.unit_range.as_ref().unwrap().len()).sum::<usize>(), count);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn nested_text_opacity_and_seeks_keep_composition() -> Result<()> {
         use crate::canvas_draw::TextPart;
         let scene = Scene::from_json(&serde_json::to_vec(&serde_json::json!({
@@ -209,12 +440,12 @@
         let mut steady_spec = None;
         for time in [0., 0., 0.5, 1., 0.5, 0.] {
             let frame = doc.snapshot(&vork_time::Request::Numeric(time))?;
-            let steady = frame.batches().find(|draw| draw.item == 1).unwrap();
+            let steady = &frame.draws[1][0];
             if let Some(previous) = &steady_spec { assert!(Arc::ptr_eq(previous, &steady.spec)); }
             steady_spec = Some(steady.spec.clone());
             assert_eq!(frame.values[1].text_revision, 1);
             assert_eq!(steady.spec.unit_transforms[0].off, [25., 0.]);
-            let title = frame.batches().find(|draw| draw.item == 0).unwrap();
+            let title = &frame.draws[0][0];
             assert!((title.spec.unit_transforms[0].off[0] - time as f32 * 10.).abs() < 1e-5);
             if time == 0. {
                 let TextPart::Group { opacity: line, children } = &frame.values[0].text_composition[0] else { panic!("line") };
@@ -244,7 +475,7 @@
                     }], "animation":[{"tracks":[{"path":["nodes","title","glyphs",0,"fill"],"keys":[[0,paint]]}]}]
                 }))?)?;
                 let document = Document::new(&scene, &base)?;
-                let text = document.items[0].text.as_ref().unwrap();
+                let text = document.text_item(&document.items[0]).unwrap();
                 assert!(text.fill.iter().all(|p| *p == PaintSource::Color([1., 0., 0., 1.])), "{paint}");
                 assert_eq!(text.stroke, text.fill, "{paint}");
                 // The colours reach Moda with the draw, not in the layout's HTML.

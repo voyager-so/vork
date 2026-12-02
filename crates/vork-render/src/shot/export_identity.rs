@@ -17,11 +17,15 @@ pub(super) fn identify(
 ) -> Option<String> {
     let base = std::path::absolute(if base.as_os_str().is_empty() { Path::new(".") } else { base }).ok()?;
     let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let library = executable.parent()?.join("libraries");
+    let (package, source) = crate::display_program::library_roots(&executable).ok()?;
+    let library = package.join("libraries");
+    let source_library = source.map(|root| root.join("libraries"));
     let mut assets = Vec::with_capacity(files.len());
     for (path, version) in file_versions(files, opened)? {
         let path = std::path::absolute(path).ok()?;
-        let (scope, key) = if let Ok(relative) = path.strip_prefix(&library) {
+        let library_relative = path.strip_prefix(&library).ok()
+            .or_else(|| path.strip_prefix(source_library.as_ref()?).ok());
+        let (scope, key) = if let Some(relative) = library_relative {
             ("library", relative)
         } else if let Ok(relative) = path.strip_prefix(&base) {
             ("scene", relative)
@@ -37,7 +41,7 @@ pub(super) fn identify(
         scene,
         assets,
         (vork_scene::libraries::profile(&profile.name).map(|_| &profile.name), profile.level, profile.version),
-        (scene.render.settings.promotion_denoise, scene.render.settings.bounded_secondary_compilation,
+        (scene.render.settings.explicit_denoise, scene.render.settings.bounded_secondary_compilation,
             scene.render.settings.approximate_field_boundaries),
         default_denoise_keep_samples,
         env!("VORK_EXPORT_BUILD_ID"),

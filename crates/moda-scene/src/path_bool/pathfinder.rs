@@ -79,8 +79,8 @@ use super::bucket::{self, ExactBudget, Hull};
 use super::convert::{flatten_subpath, subpath_to_points};
 use super::overlay::{self, Contours, Exact, Kernel, Polygon};
 use super::solve::{
-    check_output_finite, check_result_points, convert, cubic_count, err, finish_region, normalize,
-    region_bounds, region_is_finite, translate_region, Converted, Lane, Region,
+    check_output_finite, convert, cubic_count, err, finish_region, normalize, region_bounds,
+    region_is_finite, translate_region, Converted, Lane, Region,
 };
 use super::{
     parse_accuracy, parse_operands, BooleanError, BooleanOperand, BooleanOutcome, Bounds, FillRule,
@@ -90,7 +90,7 @@ use super::{
 /// Cap on the pieces one request may answer with: each becomes a scene node.
 pub const MAX_PIECES: usize = 5_000;
 /// Cap on the points summed over every piece. Each piece is separately held to
-/// `MAX_RESULT_POINTS` (the tessellator's per-path cap); this bounds the
+/// This bounds the
 /// envelope as a whole.
 pub const MAX_TOTAL_PIECE_POINTS: usize = 100_000;
 
@@ -549,7 +549,6 @@ fn finish_open(
     if points.len() < 2 {
         return Ok(BooleanOutcome::Empty);
     }
-    check_result_points(points.len())?;
     check_output_finite(&points)?;
     let Some(bounds) = region_bounds(&region) else {
         return Ok(BooleanOutcome::Empty);

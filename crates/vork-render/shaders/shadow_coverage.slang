@@ -147,14 +147,23 @@ public float3 shadow_contained_transmittance<P:IProgram,G:IHitGeometry,V:IVarian
     let table=g.word(REG_RAY_SHADOW_TABLE_WORD);
     if(table==0xffffffffu || VORK_SHADOW_CAPACITY==0) {return float3(1.);}
     let unbounded=g.word(table);let bounds=g.word(table+1u);let identities=g.word(table+2u);
+    let buffer=g.word(table+3u);let end=g.word(table+4u)*REG_SHADOW_BOUND_NODE_WORDS;
+    var node=0u;var unknown=0u;
+    var result=float3(1.);
+#ifdef VORK_BATCH_SHADOW_DOMAINS
+    // Continue the bounds traversal at the first unprocessed node. Each batch
+    // resolves the nearest exit for its own domains in one shared-AS traversal.
+    while(unknown<unbounded || node<end) {
+#endif
     uint selected[VORK_SHADOW_CAPACITY>0 ? VORK_SHADOW_CAPACITY : 1];
     float nearest[VORK_SHADOW_CAPACITY>0 ? VORK_SHADOW_CAPACITY : 1];
     RayIntersection hits[VORK_SHADOW_CAPACITY>0 ? VORK_SHADOW_CAPACITY : 1];
     float3x4 inverses[VORK_SHADOW_CAPACITY>0 ? VORK_SHADOW_CAPACITY : 1];
     var count=0u;var maximum=0.;
-    let buffer=g.word(table+3u);let end=g.word(table+4u)*REG_SHADOW_BOUND_NODE_WORDS;
-    var node=0u;var unknown=0u;
     while(unknown<unbounded || node<end) {
+#ifdef VORK_BATCH_SHADOW_DOMAINS
+        if(count==VORK_SHADOW_CAPACITY) break;
+#endif
         uint solid;var extent=REG_FP32_MAX;
         if(unknown<unbounded) {
             solid=g.word(table+REG_RAY_SHADOW_TABLE_HEADER_WORDS+unknown++);
@@ -185,7 +194,7 @@ public float3 shadow_contained_transmittance<P:IProgram,G:IHitGeometry,V:IVarian
         selected[count]=solid;nearest[count]=REG_FP32_MAX;count++;
         maximum=max(maximum,extent);
     }
-    if(count==0u) {return float3(1.);}
+    if(count==0u) {return result;}
     RayDesc occupancy=ray;occupancy.TMin=0.;occupancy.TMax=maximum;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
     query.TraceRayInline(scene,RAY_FLAG_NONE,REG_RAY_SHADOW_SOLID,occupancy);
@@ -198,12 +207,14 @@ public float3 shadow_contained_transmittance<P:IProgram,G:IHitGeometry,V:IVarian
         hits[slot]=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
         inverses[slot]=query.CandidateWorldToObject3x4();
     }
-    var result=float3(1.);
     for(uint slot=0u;slot<count;slot++) {
         if(nearest[slot]==REG_FP32_MAX) {continue;}
         result*=shadow_candidate_transmittance<P,G,true,true,V>(g,scene,words,hits[slot],inverses[slot],ray,nearest[slot],pixel,sample_index);
         if(!any(result>float3(0.))) {return float3(0.);}
     }
+#ifdef VORK_BATCH_SHADOW_DOMAINS
+    }
+#endif
     return result;
 #endif
 }

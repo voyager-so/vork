@@ -1,6 +1,7 @@
 //! Offline glTF snapshots and native clips use the renderer's loader;
 //! stages requiring a GPU publication are refused before any asset is published.
 use crate::*;
+use vork_limits::{MAX_EXPORT_ANIMATION_SAMPLES, MAX_EXPORT_NODE_SAMPLES, MAX_GLB_BYTES};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use vork_scene::v2::{self, Input};
@@ -343,7 +344,7 @@ impl Writer {
         let default: v2::Material = serde_json::from_value(json!({}))?;
         let material = name.map_or(&default, |n| &scene.materials[n]);
         let address = name.unwrap_or("<default>");
-        if material.program != "std/openpbr" {
+        if material.implementation() != vork_scene::v2::MaterialImplementation::OpenPbr {
             self.issue(
                 "material_program",
                 address,
@@ -589,8 +590,8 @@ impl Export {
             "--frame-end must be at least --frame-start"
         );
         ensure!(
-            !animated || end - start <= 100_000,
-            "animation exceeds 100001 samples; export a shorter range"
+            !animated || end - start < MAX_EXPORT_ANIMATION_SAMPLES,
+            "animation exceeds {MAX_EXPORT_ANIMATION_SAMPLES} samples; export a shorter range"
         );
         let initial_clock = if animated {
             format!(
@@ -818,8 +819,8 @@ impl Export {
             "export selection is empty; select a scene node"
         );
         ensure!(
-            !animated || (selected.len() as u64) * (u64::from(end - start) + 1) <= 1_000_000,
-            "animation exceeds one million node samples; select a smaller subtree or shorter range"
+            !animated || (selected.len() as u64) * (u64::from(end - start) + 1) <= MAX_EXPORT_NODE_SAMPLES,
+            "animation exceeds {MAX_EXPORT_NODE_SAMPLES} node samples; select a smaller subtree or shorter range"
         );
         let mut map = BTreeMap::new();
         let mut output = Vec::<Value>::new();
@@ -838,7 +839,7 @@ impl Export {
             let mut has_sound = n.audio.is_some();
             let mut movie_material = false;
             if payload.contains(&i) {
-                for name in media.node_media(n) {
+                for name in media.node_media_at(i, n) {
                     let path = base.join(scene.images[&name].file.as_ref().unwrap());
                     if crate::footage::is_sequence(&path) { continue; }
                     movie_material = true;
@@ -982,7 +983,7 @@ impl Export {
                         let mesh = if let Some(&mesh) = mesh_ids.get(&key) {
                             mesh
                         } else {
-                            let g = buffers::geometry_v2(&buffers, source, &[], 8, None)?;
+                            let g = buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)?;
                             let mesh = w.mesh(source, &g, &slots, skin.is_some())?;
                             if let Some(skin) = skin {
                                 ensure!(
@@ -1136,11 +1137,13 @@ impl Export {
                         let aspect =
                             scene.render.resolution[0] as f32 / scene.render.resolution[1] as f32;
                         let state = camera_program::State {
+                            node: n.name.as_str().into(),
                             program: std::sync::Arc::new(program),
+                            standard_camera: true,
                             words,
                             offset: 0,
                             focus: -1.,
-                            time,
+                            time: Some(time),
                             evaluated: Default::default(),
                         };
                         let c = state
@@ -1474,8 +1477,8 @@ impl Export {
                 requests.dedup_by(|a, b| a.0 == b.0);
             }
             ensure!(
-                (requests.len() as u64) * selected.len() as u64 <= 1_000_000,
-                "animation exceeds one million node samples; shorten the range"
+                (requests.len() as u64) * selected.len() as u64 <= MAX_EXPORT_NODE_SAMPLES,
+                "animation exceeds {MAX_EXPORT_NODE_SAMPLES} node samples; shorten the range"
             );
             let mut channels = Vec::new();
             let mut samplers = Vec::new();
@@ -1791,8 +1794,9 @@ fn glb(document: &Value, bin: &[u8]) -> Result<Vec<u8>> {
     }
     let bin_size = (bin.len() + 3) & !3;
     let size = 12 + 8 + text.len() + if bin.is_empty() { 0 } else { 8 + bin_size };
-    let size = u32::try_from(size)
-        .context("GLB exceeds the 4 GiB format limit; select a smaller subtree")?;
+    let size = u32::try_from(size).with_context(|| {
+        format!("GLB exceeds the {} GiB format limit; select a smaller subtree", MAX_GLB_BYTES.div_ceil(1 << 30))
+    })?;
     let mut out = Vec::new();
     for word in [0x46546c67, 2, size, text.len() as u32, 0x4e4f534a] {
         out.extend(word.to_le_bytes());
@@ -2038,7 +2042,7 @@ mod tests {
         for (start, end, at) in [
             (5, 4, None),
             (0, 24, Some(vork_time::Clock::from(0.))),
-            (0, 100_001, None),
+            (0, MAX_EXPORT_ANIMATION_SAMPLES, None),
         ] {
             let c = Case::new();
             let mut e = c.export(triangle(), None, "a.glb");

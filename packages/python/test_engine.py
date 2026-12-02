@@ -111,6 +111,42 @@ class EngineDiscovery(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], [str(self.root / 'vork.CMD'), '--version'])
 
 
+class EngineMismatch(unittest.TestCase):
+    def test_windows_hold_guidance_is_specific_to_windows_and_the_held_release(self):
+        executable = os.path.abspath('vork.exe')
+        stdout = 'vork 0.6.3 (commit abcdef; API v2)'
+        generic = 'Install the matching renderer release.'
+        held = (
+            'Install the matching Windows renderer with npm:\n'
+            'npm.cmd install -g @voyager-so/vork@{version}\n'
+            "In PowerShell, run vork.cmd because Restricted blocks npm's vork.ps1 shim.\n"
+            'If the older renderer is still selected, run this in PowerShell before starting Python:\n'
+            '$env:VORK_BIN = (Get-Command vork.cmd -ErrorAction Stop).Source\n'
+            'To keep the renderer from install.ps1, pin the SDK instead:\n'
+            'pip install vork==0.6.3'
+        )
+        for platform, fallback, version, advice in (
+            ('win32', '0.6.3', '0.7.0', held),
+            ('win32', '0.6.3', '0.7.1', held),
+            ('win32', '', '0.7.0', generic),
+            ('linux', '0.6.3', '0.7.0', generic),
+        ):
+            with (
+                self.subTest(platform=platform, fallback=fallback, version=version),
+                patch('vork._engine.sys.platform', platform),
+                patch('vork._engine.VERSION', version),
+                patch('vork._engine.WINDOWS_FALLBACK_VERSION', fallback),
+                patch('vork._engine.find_spec', return_value=None),
+                patch('vork._engine.shutil.which', return_value=executable),
+                patch('vork._engine.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=stdout)),
+                self.assertRaises(RuntimeError) as error,
+            ):
+                engine()
+            self.assertEqual(str(error.exception),
+                             f'vork renderer {executable!r} does not match SDK {version}: '
+                             f'{stdout!r}. {advice.format(version=version)}')
+
+
 @unittest.skipUnless(os.name == 'nt', 'Windows subprocess/PATHEXT contract')
 class WindowsLauncher(unittest.TestCase):
     @classmethod

@@ -246,6 +246,7 @@ static float vork_leaf_opacity;
 static float vork_root_opacity;
 static float vork_root_energy;
 static bool vork_random_leaf;
+static bool vork_only_leaf;
 static bool vork_found_leaf;
 static Closure vork_selected_closure;
 public void vork_begin_blend(uint node) {{
@@ -254,9 +255,12 @@ public void vork_begin_blend(uint node) {{
 }}
 public bool vork_blend_done() {{return vork_found_leaf;}}
 public void vork_continue_blend() {{vork_node_cursor=0u;}}
+void vork_capture_leaf(Blend s,__constref Closure c) {{
+    if(s.node==vork_target_node) {{vork_selected_closure=c;vork_leaf_opacity=s.energy;vork_found_leaf=true;}}
+}}
 public Blend blend(__constref Closure c) {{
     Blend s;s.node=vork_node_cursor++;s.count=1u;s.energy={opacity};s.transparency=1.-s.energy;
-    if(s.node==vork_target_node) {{vork_selected_closure=c;vork_leaf_opacity=s.energy;vork_found_leaf=true;}}
+    vork_capture_leaf(s,c);
     return s;
 }}
 Blend blend_sum(Blend a,Blend b,float wa=1.,float wb=1.) {{
@@ -264,6 +268,7 @@ Blend blend_sum(Blend a,Blend b,float wa=1.,float wb=1.) {{
     s.energy=a.energy*wa+b.energy*wb;s.transparency=a.transparency*wa+b.transparency*wb;
     if(s.node==vork_target_node) {{
         bool left=vork_random_leaf ? (b.energy*wb<=0. || (a.energy*wa>0. && vork_target_energy<a.energy*wa)) : vork_target_index<a.count;
+        if(a.energy*wa>0. && b.energy*wb>0.) vork_only_leaf=false;
         if(left) {{
             vork_target_node=a.node;vork_target_energy=wa>0. ? vork_target_energy/wa : 0.;vork_leaf_scale*=wa;
         }} else {{
@@ -273,14 +278,36 @@ Blend blend_sum(Blend a,Blend b,float wa=1.,float wb=1.) {{
     }}
     return s;
 }}
+// A parent just chose a child. When the expression supplied that child as
+// a Closure, its full value is still in hand in this pass of the DAG.
+void vork_finish_child(Blend node,__constref Closure c) {{
+#if defined(VORK_PATH_SLANG_OUTLINE) && !defined(VORK_PROGRAM_TRACE)
+    if(!vork_found_leaf) vork_capture_leaf(node,c);
+#endif
+}}
+Blend blend_sum(Closure a,Blend b,float wa,float wb) {{
+    let left=blend(a);let result=blend_sum(left,b,wa,wb);
+    vork_finish_child(left,a);
+    return result;
+}}
+Blend blend_sum(Blend a,Closure b,float wa,float wb) {{
+    let right=blend(b);let result=blend_sum(a,right,wa,wb);
+    vork_finish_child(right,b);
+    return result;
+}}
+Blend blend_sum(Closure a,Closure b,float wa,float wb) {{
+    let left=blend(a);let right=blend(b);let result=blend_sum(left,right,wa,wb);
+    vork_finish_child(left,a);vork_finish_child(right,b);
+    return result;
+}}
 public Blend add(Blend a,Blend b) {{return blend_sum(a,b);}}
-public Blend add(Closure a,Blend b) {{return add(blend(a),b);}}
-public Blend add(Blend a,Closure b) {{return add(a,blend(b));}}
-public Blend add(Closure a,Closure b) {{return add(blend(a),blend(b));}}
+public Blend add(Closure a,Blend b) {{return blend_sum(a,b,1.,1.);}}
+public Blend add(Blend a,Closure b) {{return blend_sum(a,b,1.,1.);}}
+public Blend add(Closure a,Closure b) {{return blend_sum(a,b,1.,1.);}}
 public Blend blend(Blend a,Blend b,float weight) {{let f=saturate(weight);return blend_sum(a,b,1.-f,f);}}
-public Blend blend(Closure a,Blend b,float weight) {{return blend(blend(a),b,weight);}}
-public Blend blend(Blend a,Closure b,float weight) {{return blend(a,blend(b),weight);}}
-public Blend blend(Closure a,Closure b,float weight) {{return blend(blend(a),blend(b),weight);}}
+public Blend blend(Closure a,Blend b,float weight) {{let f=saturate(weight);return blend_sum(a,b,1.-f,f);}}
+public Blend blend(Blend a,Closure b,float weight) {{let f=saturate(weight);return blend_sum(a,b,1.-f,f);}}
+public Blend blend(Closure a,Closure b,float weight) {{let f=saturate(weight);return blend_sum(a,b,1.-f,f);}}
 public uint vork_blend_count(Blend s) {{return s.count;}}
 public BlendLobe vork_lobe(Blend s,uint lobe,float u,out float weight,out uint count) {{
     count=s.count;vork_random_leaf=lobe==0xffffffffu;vork_target_index=lobe;
@@ -288,9 +315,15 @@ public BlendLobe vork_lobe(Blend s,uint lobe,float u,out float weight,out uint c
     vork_target_energy=u*s.energy;vork_leaf_scale=!vork_random_leaf && lobe>=s.count ? 0. : 1.;
     if(!vork_random_leaf && lobe>=s.count) vork_target_index=0u;
     vork_leaf_opacity=0.;weight=0.;
+    vork_only_leaf=true;
     BlendLobe selected;selected.leaf=s.node;selected.geometry_opacity=vork_root_opacity;return selected;
 }}
 public float vork_blend_weight() {{return vork_root_opacity>0. ? (vork_random_leaf ? vork_root_energy : vork_leaf_scale*vork_leaf_opacity)/vork_root_opacity : 0.;}}
+// A random walk starts at UINT_MAX and subtracts each skipped left count.
+public float2 vork_picked_leaf() {{
+    let weight=vork_root_opacity>0. ? vork_leaf_scale*vork_leaf_opacity/vork_root_opacity : 0.;
+    return float2((!vork_random_leaf || vork_only_leaf) ? -1. : float(~vork_target_index),weight);
+}}
 public Closure vork_replay_closure(float opacity) {{var c=vork_selected_closure;{set_opacity}return c;}}
 "#)
 }

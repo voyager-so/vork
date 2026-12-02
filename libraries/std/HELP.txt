@@ -1,6 +1,7 @@
 std: "program":"std/<m>"; import std.<m>;
 Geometry builders: box, sphere, grid, cylinder, cone, torus, capsule, revolve,
 rounded_box, text, extrude and sweep. Options: vork help std --all.
+Rounded sweep elbows: vork help geometry.
 Programs: std/hair (curves), std/sky
 (environment). Depth of field: std/camera use_dof; motion blur: render.motion_blur.
 std/agx (default) and std/standard: Blender 5.2.1 view programs; bind at composition.view.
@@ -37,12 +38,14 @@ sweep: {name?:string="sweep",profile:vec2[],path:vec3[],scale?:number|number[]=1
 <!-- generated-shapes:end -->
 
 SHADER REFERENCE
-std/hair: Principled Hair (Chiang); curves only. Physical hair selects path transport
-with Chiang fibre scattering. Inputs below.
+std/hair: Principled Hair (Chiang); curves only. Physical hair needs path transport
+(--profile std/path); raster profiles refuse it. Inputs below.
 std/environment_image: Image image; optional Image lighting_weight; lat-long +Y up, longitude atan2(z,x)/2pi+0.5; lighting_weight.r weights lighting only (unbound = 1).
 std/sky: Nishita scattering atmosphere.
 vork std sky: atmosphere plus declared solar light; sun_size is full angle, sun_intensity scales solar emission.
-vork std environment: {file,output,name?,threshold?,color_space?,fps?}; weight EXR plus environment program and declared sun; threshold defaults to 10.
+vork std environment: {file,output,name?,threshold?,color_space?,fps?,scene_dir?}; weight EXR plus environment program and declared sun; threshold defaults to 10.
+Image references are relative to the working directory by default. Pass an existing scene_dir for a scene saved elsewhere.
+The file and output arguments resolve from the current directory.
 Modules (import std.<m>):
 std.texture: texture_footprint(uv,dx,dy,ctx); texture_sample(image,footprint,ctx).
 texture_normal(image,footprint,ctx,factors,derived,out variance) and texture_tangent(image,footprint,ctx,factors,derived) return world-space vectors.

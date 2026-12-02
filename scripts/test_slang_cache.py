@@ -70,13 +70,13 @@ for _ in range(20):
     def test_real_capture_shadowing_relocation_flags_and_corruption(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); store = root / 'store'; compiler = Path(os.environ['VORK_SLANGC'])
-            roots = [root / name for name in ('one', 'two')]
+            roots = [root / name for name in ('one', 'two spaces')]
             for work in roots:
                 work.mkdir(); (work / 'include').mkdir(); (work / 'src').mkdir()
                 (work / 'src/main.slang').write_text('import value;\nRWStructuredBuffer<uint> result;\n[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID) { result[id.x]=answer(); }\n')
                 (work / 'include/value.slang').write_text('uint answer() { return 7; }\n')
             def args(work, optimize='-O2'):
-                return [str(work/'src/main.slang'), '-I', str(work/'src'), '-I', str(work/'include'), '-target', 'spirv', '-entry', 'main', '-stage', 'compute', optimize, '-o', str(work/'code.spv'), '-reflection-json', str(work/'layout.json')]
+                return [str(work/'src/main.slang'), '-I', str(work/'src'), '-I', str(work/'include'), '-target', 'spirv', '-entry', 'main', '-stage', 'compute', optimize, '-o', str(work/'code.spv'), '-reflection-json', str(work/'layout.json'), '-depfile', str(work/'code.d')]
             one, two = roots
             self.assertEqual(cache.run(store, compiler, args(one)), 0)
             clean = (one/'code.spv').read_bytes()
@@ -84,6 +84,9 @@ for _ in range(20):
             events = lambda: [json.loads(line) for line in (store/'events.jsonl').read_text().splitlines()]
             self.assertEqual([e['event'] for e in events()], ['miss', 'hit'])
             self.assertEqual(clean, (two/'code.spv').read_bytes())
+            deps = (two/'code.d').read_text().replace('\\ ', ' ')
+            self.assertIn(str(two/'include/value.slang'), deps)
+            self.assertNotIn(str(one), deps)
             cached_reflection = (two/'layout.json').read_bytes()
             subprocess.run([str(compiler), *args(two)], check=True)
             self.assertEqual(clean, (two/'code.spv').read_bytes())

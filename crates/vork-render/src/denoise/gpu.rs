@@ -52,9 +52,12 @@ fn pci_bdf(address: [u32; 4]) -> String {
 
 /// Query PCI properties only when the driver advertises VK_EXT_pci_bus_info.
 #[cfg(target_os = "linux")]
-fn adapter_pci(instance: &ash::Instance, physical: ash::vk::PhysicalDevice) -> std::result::Result<Option<[u32; 4]>, String> {
+fn adapter_pci(r: &Renderer, instance: &ash::Instance, physical: ash::vk::PhysicalDevice) -> std::result::Result<Option<[u32; 4]>, String> {
     let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
-        .map_err(|error| format!("could not query Vulkan device extensions: {error}"))?;
+        .map_err(|error| {
+            r.errors.health().session.observe_native(vork_encode::gpu_memory::NativeStatus::Vulkan(error.as_raw()));
+            format!("could not query Vulkan device extensions: {error}")
+        })?;
     if !extensions.iter().any(|extension| unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) } == ash::ext::pci_bus_info::NAME) {
         return Ok(None);
     }
@@ -87,9 +90,12 @@ pub(super) fn select(api: &Api, r: &Renderer) -> std::result::Result<Handle, Str
         if handle.is_null() { return Err(format!("OIDN could not create its {name} device")); }
         unsafe { (api.commit_device)(handle); }
         let mut message = std::ptr::null();
-        if unsafe { (api.error)(handle, &mut message) } != 0 {
+        let code = unsafe { (api.error)(handle, &mut message) };
+        if code != 0 {
+            let status = vork_encode::gpu_memory::NativeStatus::Oidn(code);
+            r.errors.health().session.observe_native(status);
             let message = if message.is_null() { "unknown error".into() } else { unsafe { CStr::from_ptr(message) }.to_string_lossy() };
-            let error = format!("OIDN could not start its {name} device: {message}");
+            let error = format!("OIDN could not start its {name} device: {message} ({status})");
             unsafe { (api.release_device)(handle); }
             return Err(error);
         }
@@ -123,7 +129,7 @@ pub(super) fn select(api: &Api, r: &Renderer) -> std::result::Result<Handle, Str
         for &(device_type, label, identity) in GPU_BACKENDS {
             #[cfg(target_os = "linux")]
             if identity == Identity::PciAddress {
-                adapter = adapter_pci(instance, hal.raw_physical_device())?;
+                adapter = adapter_pci(r, instance, hal.raw_physical_device())?;
             }
             for index in 0..count {
                 if unsafe { (api.physical_int)(index, c"type".as_ptr()) } != device_type { continue; }
@@ -300,6 +306,11 @@ pub(super) struct Workspace {
     // Filters refer to shared storage; drop them first.
     filters: Vec<Filter>,
     shared: Shared,
+    bounds: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    region: [u32; 4],
+    alignment: u32,
+    halo: u32,
     size: [u32;2],
     guides: bool,
 }
@@ -342,12 +353,59 @@ impl Workspace {
             }
             device.check()?;
         }
-        Ok(Self {filters, shared, size, guides})
+        let parameter = |filter: &Filter, name: &CStr| unsafe {
+            (device.api.filter_int)(filter.handle, name.as_ptr()) as u32
+        };
+        let alignment = filters.iter().map(|f| parameter(f, c"tileAlignment")).max().unwrap();
+        let beauty_halo = parameter(filters.last().unwrap(), c"tileOverlap");
+        let guide_halo = filters[..filters.len()-1].iter().map(|f| parameter(f, c"tileOverlap")).max().unwrap_or(0);
+        device.check()?;
+        ensure!(alignment.is_power_of_two(), "unsupported OIDN tile alignment {alignment}");
+        let buffer = |label, usage| r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label), size: 16, usage, mapped_at_creation: false,
+        });
+        let bounds = buffer("OIDN consumed pixel bounds", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+        let readback = buffer("OIDN bounds readback", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        Ok(Self {filters, shared, size, guides, bounds, readback, alignment,
+            halo: beauty_halo + guide_halo, region: [0,0,size[0],size[1]]})
+    }
+
+    fn set_region(&mut self, bounds: [u32; 4]) -> Result<()> {
+        let [width, height] = self.size;
+        // Keep the pooling grid anchored at the full-image origin. Coarser
+        // rounding also lets moving silhouettes reuse committed filters.
+        let grid = self.alignment.max(128);
+        let lower = |v: u32| v.saturating_sub(self.halo) / grid * grid;
+        let upper = |v: u32, limit| (v + self.halo).next_multiple_of(grid).min(limit);
+        let region = [lower(width-bounds[0]), lower(height-bounds[1]),
+                      upper(bounds[2], width), upper(bounds[3], height)];
+        if region == self.region { return Ok(()); }
+        let [x,y,right,bottom] = region;
+        let stride = width as usize * 16;
+        let plane_size = stride * height as usize;
+        for (index, filter) in self.filters.iter().enumerate() {
+            let api = &filter.engine.api;
+            let image = |name: &CStr, plane: usize| unsafe {
+                (api.image)(filter.handle, name.as_ptr(), self.shared.oidn.handle as Handle, 3,
+                    (right-x) as usize, (bottom-y) as usize, plane*plane_size + y as usize*stride + x as usize*16, 16, stride);
+            };
+            if index+1 == self.filters.len() {
+                image(c"color",0); image(c"output",0);
+                if self.guides { image(c"albedo",1); image(c"normal",2); }
+            } else {
+                image(if index == 0 {c"albedo"} else {c"normal"}, index+1);
+                image(c"output", index+1);
+            }
+            unsafe { (api.commit_filter)(filter.handle); }
+            filter.engine.check()?;
+        }
+        self.region = region;
+        Ok(())
     }
 }
 
 pub(crate) fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
-    (0..5).map(|binding| wgpu::BindGroupLayoutEntry {
+    (0..6).map(|binding| wgpu::BindGroupLayoutEntry {
             binding, visibility: wgpu::ShaderStages::COMPUTE, count: None,
             ty: wgpu::BindingType::Buffer {ty: if binding==0 {wgpu::BufferBindingType::Uniform}
                 else {wgpu::BufferBindingType::Storage {read_only: binding==2}}, has_dynamic_offset:false, min_binding_size:None},
@@ -401,9 +459,10 @@ impl Stage {
                 || {
                     // Evicted wgpu handles enqueue native destruction. Reap
                     // those releases before retrying OIDN's external allocator.
-                    if !first { let _=r.device.poll(wgpu::PollType::Poll); }
+                    if !first { let _=crate::gpu_memory::poll(&r.device); }
                     first=false;
-                    Workspace::new(r,&engine.device,stage.size,stage.use_guides)
+                    r.errors.check()?;
+                    r.errors.health().checked(Workspace::new(r,&engine.device,stage.size,stage.use_guides))
                 },
                 |error| {
                     if error.is::<OutOfMemory>() { return true; }
@@ -418,12 +477,13 @@ impl Stage {
             timing.filter_ms+=setup_ms;
             crate::timing::creation(&r.device,"OIDN GPU filters","denoiser workspace",0.,setup_ms);
         }
-        let workspace=engine.gpu_workspace.as_ref().unwrap();
+        let workspace=engine.gpu_workspace.as_mut().unwrap();
         let count=stage.size[0]*stage.size[1];
+        let mut has_filtered_pixels = true;
         for channel in 0..if stage.spectral {3} else {1} {
         let params=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("OIDN preparation parameters"),
             contents:bytemuck::cast_slice(&[count,samples as u32,stage.guide_alpha as u32,stage.size[0],stage.spectral as u32,channel,input_scale.to_bits(),0]),usage:wgpu::BufferUsages::UNIFORM});
-        let buffers=[&params,&stage.accumulation,&stage.guides,&workspace.shared.buffer,&stage.output];
+        let buffers=[&params,&stage.accumulation,&stage.guides,&workspace.shared.buffer,&stage.output,&workspace.bounds];
         let entries:Vec<_>=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect();
         let bindings=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("OIDN preparation"),layout:&self.layout,entries:&entries});
         let dispatch=|encoder:&mut wgpu::CommandEncoder,pipeline:&wgpu::ComputePipeline| {
@@ -437,7 +497,9 @@ impl Stage {
             encoder.copy_buffer_to_buffer(&stage.accumulation,0,stage.staging.as_ref().unwrap(),0,color_bytes);
             encoder.copy_buffer_to_buffer(&stage.guides,0,stage.staging.as_ref().unwrap(),color_bytes,u64::from(count)*32);
         }
+        if channel == 0 { encoder.clear_buffer(&workspace.bounds, 0, None); }
         dispatch(encoder,&self.pack);
+        if channel == 0 { encoder.copy_buffer_to_buffer(&workspace.bounds,0,&workspace.readback,0,16); }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             // wgpu's raw encoding mode cannot share an encoder with validated
@@ -449,12 +511,27 @@ impl Stage {
         workspace.shared.ownership(r,encoder,true);
         let (submission,finish)=segments.interop(r,encoder,"after GPU OIDN");
         timing.finish_ms+=finish;
+        let (tx, rx) = std::sync::mpsc::channel();
+        if channel == 0 {
+            workspace.readback.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
+        }
         r.wait(submission)?;
+        if channel == 0 {
+            rx.recv()??;
+            let bounds = {
+                let data = workspace.readback.get_mapped_range(..);
+                *bytemuck::from_bytes::<[u32;4]>(&data)
+            };
+            workspace.readback.unmap();
+            has_filtered_pixels = bounds[2] != 0;
+            if has_filtered_pixels { workspace.set_region(bounds)?; }
+        }
         timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
         let start=std::time::Instant::now();
         for (index,filter) in workspace.filters.iter().enumerate() {
             // Normal filtering is independent of tristimulus channel; retain
             // its first result while albedo and beauty are repacked.
+            if !has_filtered_pixels { break; }
             if channel>0 && stage.use_guides && index==1 {continue;}
             unsafe { (engine.device.api.execute)(filter.handle); }
             engine.device.check()?;

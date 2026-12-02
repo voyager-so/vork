@@ -281,7 +281,7 @@ pub(crate) fn load_or_encode(
             view_formats: &[],
         },
     );
-    upload_mips(&r.queue, &texture, data, w, h, levels);
+    upload_mips(&r.uploads, &texture, data, w, h, levels);
     Ok(Some(texture.create_view(&Default::default())))
 }
 
@@ -685,7 +685,7 @@ mod tests {
 }
 
 fn upload_mips(
-    queue: &wgpu::Queue,
+    uploads: &crate::upload::Uploads,
     texture: &wgpu::Texture,
     data: &[u8],
     w: u32,
@@ -697,7 +697,7 @@ fn upload_mips(
         let mw = (w >> mip).max(1).div_ceil(EDGE) * EDGE;
         let mh = (h >> mip).max(1).div_ceil(EDGE) * EDGE;
         let length = (mw / EDGE * (mh / EDGE) * BLOCK) as usize;
-        queue.write_texture(
+        uploads.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: mip,
@@ -788,7 +788,7 @@ impl Preparation {
             let joins = (0..count)
                 .map(|_| {
                     let rx = rx.clone();
-                    let queue = r.queue.clone();
+                    let uploads = r.uploads.clone();
                     std::thread::spawn(move || {
                         loop {
                             let job = { rx.lock().unwrap().recv() };
@@ -806,7 +806,7 @@ impl Preparation {
                                 "compressed texture mip layout mismatch"
                             );
                             upload_mips(
-                                &queue,
+                                &uploads,
                                 &job.texture,
                                 &data,
                                 job.w,

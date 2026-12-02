@@ -841,7 +841,6 @@ fn array_chain(chain: &[FilterDraw], device: &wgpu::Device) -> bool {
         d.scissor.is_none()
             && !d.load
             && t.width() <= 512 && t.height() <= 512
-            && d.pipeline.entry != "fs_border"
             && matches!(
                 d.pipeline.format,
                 wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba16Float

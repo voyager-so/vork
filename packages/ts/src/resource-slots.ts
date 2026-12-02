@@ -582,6 +582,9 @@ export const resourceSlots = {
             "content": {
               "ref": "Content"
             },
+            "fill": {
+              "ref": "Paint"
+            },
             "font": {
               "branches": [
                 {
@@ -593,6 +596,9 @@ export const resourceSlots = {
                   }
                 }
               ]
+            },
+            "stroke": {
+              "ref": "Paint"
             }
           }
         },
@@ -700,6 +706,13 @@ export const resourceSlots = {
     },
     "Run": {
       "properties": {
+        "fill": {
+          "branches": [
+            {
+              "ref": "Paint"
+            }
+          ]
+        },
         "font": {
           "branches": [
             {
@@ -713,6 +726,13 @@ export const resourceSlots = {
                   }
                 }
               ]
+            }
+          ]
+        },
+        "stroke": {
+          "branches": [
+            {
+              "ref": "Paint"
             }
           ]
         }
@@ -737,7 +757,116 @@ export const resourceSlots = {
         "keys": {
           "ref": "Keys"
         }
-      }
+      },
+      "keyPrefixes": [
+        {
+          "path": [
+            "nodes",
+            null
+          ],
+          "repeat": false
+        },
+        {
+          "path": [
+            "children",
+            null
+          ],
+          "repeat": true
+        }
+      ],
+      "keyValues": [
+        {
+          "paths": [
+            [
+              "fill"
+            ],
+            [
+              "glyphs",
+              null,
+              "fill"
+            ],
+            [
+              "words",
+              null,
+              "fill"
+            ],
+            [
+              "lines",
+              null,
+              "fill"
+            ]
+          ],
+          "value": {
+            "branches": [
+              {
+                "ref": "Paint"
+              }
+            ]
+          }
+        },
+        {
+          "paths": [
+            [
+              "stroke"
+            ],
+            [
+              "glyphs",
+              null,
+              "stroke"
+            ],
+            [
+              "words",
+              null,
+              "stroke"
+            ],
+            [
+              "lines",
+              null,
+              "stroke"
+            ]
+          ],
+          "value": {
+            "branches": [
+              {
+                "ref": "Paint"
+              }
+            ]
+          }
+        },
+        {
+          "paths": [
+            [
+              "font"
+            ]
+          ],
+          "value": {
+            "branches": [
+              {
+                "branches": [
+                  {
+                    "file": true
+                  },
+                  {
+                    "items": {
+                      "file": true
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "paths": [
+            [
+              "content"
+            ]
+          ],
+          "value": {
+            "ref": "Content"
+          }
+        }
+      ]
     }
   }
 } as const;

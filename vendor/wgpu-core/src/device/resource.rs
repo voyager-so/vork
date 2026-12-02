@@ -701,13 +701,19 @@ impl Device {
 
     pub fn handle_hal_error(&self, error: hal::DeviceError) -> DeviceError {
         match error {
-            hal::DeviceError::OutOfMemory
-            | hal::DeviceError::Lost
+            hal::DeviceError::OutOfMemory => self.lose(DeviceLostReason::OutOfMemory, &error.to_string()),
+            hal::DeviceError::MetalCommandBuffer(code, _) => {
+                self.lose(DeviceLostReason::MetalCommandBuffer(code), &error.to_string());
+            }
+            hal::DeviceError::Lost
             | hal::DeviceError::LostWithReason(_)
             | hal::DeviceError::Unexpected => {
-                self.lose(&error.to_string());
+                self.lose(DeviceLostReason::Unknown, &error.to_string());
             }
-            hal::DeviceError::ResourceLimit(_) => {}
+            hal::DeviceError::CreationFailed(_)
+            | hal::DeviceError::MissingPathSupport(_)
+            | hal::DeviceError::AllocationOutOfMemory(_)
+            | hal::DeviceError::ResourceLimit(_) => {}
         }
         DeviceError::from_hal(error)
     }
@@ -2581,7 +2587,8 @@ impl Device {
     ) -> Result<Arc<BindGroupLayout>, CreateBindGroupLayoutError> {
         self.check_is_valid()?;
 
-        let entry_map = bgl::EntryMap::from_entries(&desc.entries)?;
+        let mut entry_map = bgl::EntryMap::from_entries(&desc.entries)?;
+        entry_map.variable_texture_count = desc.variable_texture_count;
 
         let bgl_result = self.bgl_pool.get_or_init(entry_map, |entry_map| {
             let bgl =
@@ -2829,7 +2836,8 @@ impl Device {
                 })?;
         }
 
-        let bgl_flags = conv::bind_group_layout_flags(self.features);
+        let mut bgl_flags = conv::bind_group_layout_flags(self.features);
+        bgl_flags.set(hal::BindGroupLayoutFlags::VARIABLE_TEXTURE_COUNT, entry_map.variable_texture_count);
 
         let hal_bindings = entry_map.values().copied().collect::<Vec<_>>();
         let hal_desc = hal::BindGroupLayoutDescriptor {
@@ -4850,6 +4858,9 @@ impl Device {
                 hal::PipelineCacheError::Rejected(reason) => {
                     return Err(pipeline::CreatePipelineCacheError::Rejected(reason))
                 }
+                hal::PipelineCacheError::Unavailable(reason) => {
+                    return Err(pipeline::CreatePipelineCacheError::Unavailable(reason))
+                }
             },
         };
         let cache = pipeline::PipelineCache {
@@ -5241,7 +5252,7 @@ impl Device {
         Some(error)
     }
 
-    fn lose(&self, message: &str) {
+    fn lose(&self, reason: DeviceLostReason, message: &str) {
         // Follow the steps at https://gpuweb.github.io/gpuweb/#lose-the-device.
 
         // Mark the device explicitly as invalid. This is checked in various
@@ -5250,7 +5261,7 @@ impl Device {
 
         // 1) Resolve the GPUDevice device.lost promise.
         if let Some(device_lost_closure) = self.device_lost_closure.lock().take() {
-            device_lost_closure(DeviceLostReason::Unknown, message.to_string());
+            device_lost_closure(reason, message.to_string());
         }
 
         // 2) Complete any outstanding mapAsync() steps.

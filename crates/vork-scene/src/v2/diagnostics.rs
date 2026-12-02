@@ -28,6 +28,38 @@ pub fn member(parent: &str, key: &str) -> String {
     if !identifier { format!("{parent}[{key:?}]") } else if parent.is_empty() { key.to_owned() } else { format!("{parent}.{key}") }
 }
 
+/// Describe an authored file and the path used to open it, including for an absent file.
+pub fn file_reference(field: &str, authored: &str, path: &std::path::Path) -> String {
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    if resolved == std::path::Path::new(authored) {
+        format!("{field}: file {authored:?}")
+    } else {
+        format!("{field}: file {authored:?} (resolved to {resolved:?})")
+    }
+}
+
+/// Identify a buffer and its authored file range, if any.
+pub fn buffer_reference(name: &str, buffer: &super::Buffer) -> String {
+    let Some(file) = &buffer.file else { return format!("buffer {name:?}"); };
+    let offset = buffer.offset;
+    let count = buffer.len().map_or_else(|| "to end of file".into(), |count| count.to_string());
+    format!("buffer {name:?}, file {file:?}, byte offset {offset}, count {count}")
+}
+
+/// Identify geometry that uses a buffer, without resolving the authored path.
+pub fn scene_buffer_reference(scene: &super::Scene, name: &str) -> String {
+    let reference = buffer_reference(name, &scene.buffers[name]);
+    let owners: Vec<_> = scene.geometry.iter().filter_map(|(geometry, source)| {
+        let uses = source.attributes.values().chain(source.indices.iter())
+            .chain(source.curve_vertex_counts.iter()).chain(source.widths.iter())
+            .chain(source.ids.iter()).chain(source.count.iter())
+            .chain(source.status.iter().map(|status| &status.buffer))
+            .chain(source.morphs.values().flat_map(|morph| std::iter::once(&morph.POSITION).chain(morph.NORMAL.iter())));
+        uses.into_iter().any(|buffer| buffer == name).then(|| format!("geometry {geometry:?}"))
+    }).collect();
+    if owners.is_empty() { reference } else { format!("{}, {reference}", owners.join(", ")) }
+}
+
 /// Nearest spelling by Unicode edit distance; ties resolve lexically for stable errors.
 /// Dotted paths compare segment by segment, so an omitted intermediate object costs
 /// one (`render.shutter` finds `render.motion_blur.shutter`).

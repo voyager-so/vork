@@ -28,21 +28,35 @@ fn probe(path: &Path, frames: bool) -> Result<Value> {
 }
 
 fn compare(path: &Path) -> Result<()> {
+    compare_index(path, false)
+}
+
+fn compare_index(path: &Path, incomplete: bool) -> Result<()> {
     let info = probe(path, false)?;
     let revision = MediaRevision::open(path)?;
-    let stream = &info["streams"][0];
-    let size = [
-        stream["width"].as_u64().unwrap().try_into()?,
-        stream["height"].as_u64().unwrap().try_into()?,
-    ];
-    let index = PictureIndex::open(&revision, size)?;
+    let streams = revision.streams()?;
+    assert_eq!(streams.video()?["width"], info["streams"][0]["width"]);
+    assert!(std::sync::Arc::ptr_eq(&streams, &revision.streams()?));
+    let index = revision.picture_index()?;
+    assert!(std::sync::Arc::ptr_eq(&index, &revision.picture_index()?));
+    #[cfg(vork_avformat)]
+    let indexed_during_admission = incomplete && native::available();
+    #[cfg(not(vork_avformat))]
+    let indexed_during_admission = { let _ = incomplete; false };
     {
         let state = index.0.lock().unwrap();
-        assert!(matches!(state.tail, Tail::Pending { .. }));
-        assert_eq!(state.len(), 2);
+        if indexed_during_admission {
+            assert!(matches!(state.tail, Tail::Complete));
+        } else {
+            assert!(matches!(state.tail, Tail::Reading(_)));
+            #[cfg(all(vork_avformat, target_os = "linux"))]
+            assert!(matches!(state.tail, Tail::Reading(PictureReader::Native(_))),
+                "libavformat 60 should serve these fixtures");
+            assert_eq!(state.len(), 1);
+        }
     }
     let (origin, covered, count, complete) = index.span_through(|pts, origin| pts <= origin)?;
-    assert!(!complete);
+    assert_eq!(complete, indexed_during_admission);
     assert!(covered > origin && count >= 2);
     let reference = probe(path, true)?;
     assert_eq!(
@@ -65,6 +79,10 @@ fn compare(path: &Path) -> Result<()> {
         }
         assert_eq!(index.anchor(i)?, anchor, "anchor {}", path.display());
         assert_eq!(index.pts(i)?, Some(t), "PTS {}", path.display());
+        if let Some(position) = frames[i]["pkt_pos"].as_str().and_then(|pos| pos.parse().ok()) {
+            assert!(index.matches(i, PictureStamp::PacketPosition(position))?,
+                "packet position {} frame {i}", path.display());
+        }
     }
     let mut times = Vec::new();
     index.visit_timestamps(|t| {
@@ -222,7 +240,7 @@ fn complete_moov_with_a_short_media_payload_uses_displayed_frames() -> Result<()
         pos += size;
     }
     std::fs::write(&path, file)?;
-    compare(&path)
+    compare_index(&path, true)
 }
 
 #[test]
@@ -262,7 +280,7 @@ fn first_picture_reports_its_display_rotation() -> Result<()> {
         &path,
     )?;
     let revision = MediaRevision::open(&path)?;
-    let index = PictureIndex::open(&revision, [64, 48])?;
+    let index = revision.picture_index()?;
     assert_eq!(index.first_rotation(), Some(90));
     #[cfg(target_os = "linux")]
     assert_eq!(index.native_matrix_at(0)?, None);

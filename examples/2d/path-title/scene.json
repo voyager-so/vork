@@ -1,0 +1,108 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 960, 540]},
+  "render": {"resolution": [960, 540], "fps": 24, "duration": 4, "background": "#0e192a"},
+  "programs": {"tidal-ink": {"file": "tidal-ink.slang"}},
+  "nodes": [
+    {"name": "backdrop", "type": "path", "d": "M0 0h960v540h-960Z", "fill": "radial-gradient(ellipse at 54% 48%, #1c4853, #102634 58%, #0e192a)"},
+    {"name": "top-rule", "type": "path", "d": "M62 97H898", "fill": "none", "stroke": "#4a8185", "stroke-width": 1},
+    {"name": "bottom-rule", "type": "path", "d": "M62 433H898", "fill": "none", "stroke": "#4a8185", "stroke-width": 1},
+    {
+      "name": "eyebrow",
+      "type": "text",
+      "content": "THE WATERLINE",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [62, 54, 0],
+      "fill": "#8ed4c5",
+      "font-size": 16,
+      "letter-spacing": 4
+    },
+    {
+      "name": "edition",
+      "type": "text",
+      "content": "01 / 04",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [806, 54, 0],
+      "fill": "#8ed4c5",
+      "font-size": 16,
+      "width": 92,
+      "text-align": "right",
+      "letter-spacing": 2
+    },
+    {
+      "name": "subtitle",
+      "type": "text",
+      "content": "A study in currents",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [62, 451, 0],
+      "fill": "#c7e8d6",
+      "font-size": 24
+    },
+    {
+      "name": "depth-marks",
+      "type": "path",
+      "d": "M67 400V409M106 404V409M145 404V409M184 404V409M223 400V409M262 404V409M301 404V409M340 404V409M379 400V409M418 404V409M457 404V409M496 404V409M535 400V409M574 404V409M613 404V409M652 404V409M691 400V409M730 404V409M769 404V409M808 404V409M847 400V409M886 404V409",
+      "fill": "none",
+      "stroke": "#4a8185",
+      "stroke-width": 1
+    },
+    {
+      "name": "t",
+      "type": "path",
+      "d": "M0 0H184V47H116V212H67V47H0Z",
+      "fill": {"material": {"program": "tidal-ink", "inputs": {"phase": 0.0}}},
+      "translation": [103, 177, 0],
+      "opacity": 0,
+      "fill-rule": "evenodd"
+    },
+    {
+      "name": "i",
+      "type": "path",
+      "d": "M0 0H48V212H0Z",
+      "fill": {"material": {"program": "tidal-ink", "inputs": {"phase": 0.8}}},
+      "translation": [322, 177, 0],
+      "opacity": 0,
+      "fill-rule": "evenodd"
+    },
+    {
+      "name": "d",
+      "type": "path",
+      "d": "M0 0H91C157 0 194 41 194 106S157 212 91 212H0ZM48 45V167H87C124 167 144 144 144 106S124 45 87 45Z",
+      "fill": {"material": {"program": "tidal-ink", "inputs": {"phase": 1.5}}},
+      "translation": [414, 177, 0],
+      "opacity": 0,
+      "fill-rule": "evenodd"
+    },
+    {
+      "name": "e",
+      "type": "path",
+      "d": "M0 0H205V44H48V82H176V125H48V168H205V212H0Z",
+      "fill": {"material": {"program": "tidal-ink", "inputs": {"phase": 2.2}}},
+      "translation": [650, 177, 0],
+      "opacity": 0,
+      "fill-rule": "evenodd"
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [
+        {
+          "path": ["nodes", "t", "translation"],
+          "keys": [[0.1, [103, 177, 0]], [0.7999999999999999, [103, 156, 0]]],
+          "interpolation": "CUBICSPLINE"
+        },
+        {"path": ["nodes", "t", "opacity"], "keys": [[0.1, 0], [0.58, 1]], "interpolation": "CUBICSPLINE"},
+        {
+          "path": ["nodes", "i", "translation"],
+          "keys": [[0.23, [322, 177, 0]], [0.9299999999999999, [322, 156, 0]]],
+          "interpolation": "CUBICSPLINE"
+        },
+        {"path": ["nodes", "i", "opacity"], "keys": [[0.23, 0], [0.71, 1]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "d", "translation"], "keys": [[0.36, [414, 177, 0]], [1.06, [414, 156, 0]]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "d", "opacity"], "keys": [[0.36, 0], [0.84, 1]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "e", "translation"], "keys": [[0.49, [650, 177, 0]], [1.19, [650, 156, 0]]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "e", "opacity"], "keys": [[0.49, 0], [0.97, 1]], "interpolation": "CUBICSPLINE"}
+      ]
+    }
+  ]
+}

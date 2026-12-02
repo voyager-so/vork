@@ -52,7 +52,7 @@ fn edges(kind: &str) -> &'static [(&'static str, &'static str, bool)] {
         "node" => &[("children.*","node",false),("animation.*","layer",false),("geometry","geometry",true),("materials.*","materials",true),
             ("instances.count","buffers",true),("instances.attributes.*","buffers",true),
             ("skin.inverse_bind_matrices","buffers",true),("image","images",true),
-            ("fill.material","materials",true),("stroke.material","materials",true),("medium","materials",true),("material","materials",true),("composition","composition",false)],
+            ("content.*.fill.material","materials",true),("content.*.stroke.material","materials",true),("fill.material","materials",true),("stroke.material","materials",true),("medium","materials",true),("material","materials",true),("composition","composition",false)],
         "composition" => &[("view","materials",true),("compositor.*","composite",false)],
         "geometry" => &[("status.buffer","buffers",true),("ids","buffers",true),("count","buffers",true),("indices","buffers",true),("curve_vertex_counts","buffers",true),("widths","buffers",true),
             ("attributes.*","buffers",true),("morphs.*.POSITION","buffers",true),("morphs.*.NORMAL","buffers",true)],
@@ -96,12 +96,24 @@ fn lower_resource(root: &mut Map<String, Value>, kind: &str, entry: &mut Value, 
         slots(entry, "tracks.*", path, &mut |track, at| {
             let Some(target) = track["path"].as_array() else { return };
             let Some((field, owner)) = target.split_last() else { return };
-            let node_target = matches!(owner, [nodes, _] if nodes == "nodes")
-                || owner.chunks(2).all(|hop| matches!(hop, [children, name] if children == "children" && name.is_string()));
-            if node_target && matches!(field.as_str(), Some("fill" | "stroke"))
+            let segment = super::animation::path_segment;
+            let node = |path: &[Value]| matches!(path, [nodes, name] if nodes == "nodes" && segment(name).is_some())
+                || path.chunks(2).all(|hop| matches!(hop, [children, name] if children == "children" && segment(name).is_some()));
+            let piece = matches!(owner, [parent @ .., unit, index] if node(parent)
+                && unit.as_str().and_then(super::TextUnit::parse).is_some()
+                && segment(index).as_deref().and_then(super::TextUnit::index).is_some());
+            let content = node(owner) && field == "content";
+            if (content || ((node(owner) || piece) && matches!(field.as_str(), Some("fill" | "stroke"))))
                 && let Some(keys) = track["keys"].as_array_mut() {
                 for (index, key) in keys.iter_mut().enumerate() {
-                    if let Some(material) = key.get_mut(1).and_then(|v| v.get_mut("material")) {
+                    let Some(value) = key.get_mut(1) else { continue };
+                    if content {
+                        if !matches!(value, Value::Array(_) | Value::Object(_)) { continue; }
+                        let at = format!("{at}.keys[{index}][1]");
+                        for edge in ["*.fill.material", "*.stroke.material"] {
+                            slots(value, edge, &at, &mut |slot, path| hoist(root, "materials", slot, path, origins));
+                        }
+                    } else if let Some(material) = value.get_mut("material") {
                         hoist(root, "materials", material, &format!("{at}.keys[{index}][1].material"), origins);
                     }
                 }
@@ -213,6 +225,22 @@ pub(super) fn lower(scene: &mut Value) -> Origins {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    #[test]
+    fn inline_content_materials_keep_authored_key_indices() {
+        use serde_json::json;
+        let mut scene = json!({"nodes":[{"type":"text","name":"label","content":"A",
+            "animation":[{"tracks":[{"path":["content"],"keys":[
+                [0,"A"],[1,[{"content":"B","fill":{"material":{"program":"ink"}}}]]
+            ]}]}]}]});
+        let origins = super::lower(&mut scene);
+        let keys = &scene["nodes"][0]["animation"][0]["tracks"][0]["keys"];
+        let material = keys[1][1][0]["fill"]["material"].as_str().unwrap();
+        assert_eq!(keys[0][1], "A");
+        assert_eq!(scene["materials"][material]["program"], "ink");
+        assert_eq!(origins[&format!("materials.{material}")],
+            ["scene.nodes[0].animation[0].tracks[0].keys[1][1][0].fill.material"]);
+    }
+
     #[test]
     fn content_names_sort_nested_object_keys() {
         let first: serde_json::Value = serde_json::from_str(r#"{"z":{"b":1,"a":2},"a":[3,2]}"#).unwrap();

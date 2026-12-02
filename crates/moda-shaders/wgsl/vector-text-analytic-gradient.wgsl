@@ -34,6 +34,7 @@ fn vectorWarpLocal(draw: DrawUniforms, local: vec2<f32>) -> vec3<f32> {
   return vec3<f32>(dot(draw.distort0.xyz, p), dot(draw.distort1.xyz, p), dot(draw.distort2.xyz, p));
 }
 // #include "frame-uniform.wgsl"
+// #include "text-output.wgsl"
 // #include "rect-clip.wgsl"
 @group(0) @binding(1) var<storage, read> draws: array<DrawUniforms>;
 // Quadratic outline segments: 3 control points per curve, em units (y-down, pen origin).
@@ -85,82 +86,31 @@ struct VSOut {
 
 // #include "vector-text-coverage.wgsl"
 
+@group(0) @binding(5) var<storage, read> gradientWords: array<f32>;
+
+fn gradientWord(word: u32) -> f32 {
+  return gradientWords[word];
+}
+
+// #include "gradient-stops.wgsl"
 // #include "gradient-space.wgsl"
+// #include "gradient-geometry.wgsl"
 
 struct GradientUniforms {
   textBounds: vec4<f32>,     // x, y, width, height in local space
   gradientParams: vec4<f32>, // linear: startX, startY, endX, endY; radial: centerX, centerY, radiusX, radiusY (0-100 %)
-  gradientConfig: vec4<f32>, // x=numStops, y=fillType (1=linear, 2=radial), z=rotation(rad), w=flags (include/gradient-space.wgsl)
-  gradientStops: array<vec4<f32>, 8>, // [offset, r, g, blue_alpha_packed]
+  gradientConfig: vec4<f32>, // x=unused, y=fillType (1=linear, 2=radial), z=rotation(rad), w=flags (include/gradient-space.wgsl)
+  stopRange: vec2<u32>,
 };
 
-fn vectorGradientStopColor(stop: vec4<f32>) -> vec4<f32> {
-  let blue = floor(stop.w) / 255.0;
-  let alpha = fract(stop.w) / 0.99999;
-  return vec4<f32>(stop.y, stop.z, blue, alpha);
-}
-
-fn vectorInterpolateGradient(position: f32, numStops: u32) -> vec4<f32> {
-  let safeNumStops = min(numStops, 8u);
-  if (safeNumStops == 0u) {
-    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-  }
-  let firstStop = gradient.gradientStops[0];
-  let t = gsRepeat(position, firstStop.x, gradient.gradientStops[safeNumStops - 1u].x, gradient.gradientConfig.w);
-  if (safeNumStops == 1u || t <= firstStop.x) {
-    return vectorGradientStopColor(firstStop);
-  }
-  let lastStop = gradient.gradientStops[safeNumStops - 1u];
-  if (t >= lastStop.x) {
-    return vectorGradientStopColor(lastStop);
-  }
-  for (var i = 1u; i < safeNumStops; i = i + 1u) {
-    let currStop = gradient.gradientStops[i];
-    let prevStop = gradient.gradientStops[i - 1u];
-    if (t <= currStop.x) {
-      let stopDiff = currStop.x - prevStop.x;
-      var localT = 0.0;
-      if (stopDiff > select(0.001, 0.0, (u32(gradient.gradientConfig.w + 0.5) & 16u) != 0u)) {
-        localT = (t - prevStop.x) / stopDiff;
-      }
-      return gsMix(vectorGradientStopColor(prevStop), vectorGradientStopColor(currStop), localT, gradient.gradientConfig.w);
-    }
-  }
-  return vectorGradientStopColor(lastStop);
-}
-
-fn vectorLinearGradientT(localPos: vec2<f32>) -> f32 {
-  let bounds = gradient.textBounds;
-  let gradStart = gradient.gradientParams.xy * 0.01 * bounds.zw;
-  let gradEnd = gradient.gradientParams.zw * 0.01 * bounds.zw;
-  let gradDir = gradEnd - gradStart;
-  let gradLengthSq = dot(gradDir, gradDir);
-  if (gradLengthSq <= 0.01) { return 0.0; }
-  let posFromOrigin = localPos - bounds.xy;
-  return dot(posFromOrigin - gradStart, gradDir) / gradLengthSq;
-}
-
-fn vectorRadialGradientT(localPos: vec2<f32>) -> f32 {
-  let bounds = gradient.textBounds;
-  let rotation = gradient.gradientConfig.z;
-  let gradCenter = gradient.gradientParams.xy * 0.01 * bounds.zw;
-  let radiusX = max(1.0, gradient.gradientParams.z * 0.01 * bounds.z);
-  let radiusY = max(1.0, gradient.gradientParams.w * 0.01 * bounds.w);
-  let relPos = (localPos - bounds.xy) - gradCenter;
-  let cosR = cos(-rotation);
-  let sinR = sin(-rotation);
-  let rotatedPos = vec2<f32>(relPos.x * cosR - relPos.y * sinR, relPos.x * sinR + relPos.y * cosR);
-  return length(vec2<f32>(rotatedPos.x / radiusX, rotatedPos.y / radiusY));
-}
-
 fn vectorGradientFillColor(localPos: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
-  let fillType = u32(gradient.gradientConfig.y);
-  let numStops = u32(gradient.gradientConfig.x);
-  if (fillType == 1u && numStops > 0u) {
-    return vectorInterpolateGradient(vectorLinearGradientT(localPos), numStops);
-  }
-  if (fillType == 2u && numStops > 0u) {
-    return vectorInterpolateGradient(vectorRadialGradientT(localPos), numStops);
+  let config = gradient.gradientConfig;
+  let range = gradient.stopRange;
+  if ((config.y == 1.0 || config.y == 2.0) && range.y > 0u) {
+    let bounds = gradient.textBounds;
+    let params = gradient.gradientParams;
+    let t = gradientBoxT(localPos - bounds.xy, bounds.zw, config.y, params.xy, params.zw, config.z);
+    return interpolateGradient(t, range, config.w);
   }
   return fallback;
 }
@@ -184,5 +134,5 @@ fn vectorGradientFillColor(localPos: vec2<f32>, fallback: vec4<f32>) -> vec4<f32
   // is node-space — the glyph slides across the fixed fill via its transformed
   // local position, sampling different colors — so only alpha gains the glyph term.
   let alpha = fillColor.a * draw.params.y * in.glyphOpacity * coverage;
-  return vec4<f32>(workingRgb(fillColor.rgb), alpha);
+  return nativeTextOutput(workingRgb(fillColor.rgb), alpha);
 }

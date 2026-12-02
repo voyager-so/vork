@@ -21,8 +21,8 @@ public struct Inputs {
     float aperture_ratio = 1.;
 };
 
-// Blender view plane. A positive focus argument is the evaluated focus-object depth.
-public CameraCalibration camera_calibration(float aspect, float focus, float time, Inputs i) {
+// Blender view plane. A nonnegative focus argument is the evaluated focus-object depth.
+CameraCalibration projective_optics(float aspect, float focus, float time, Inputs i) {
     let span = int(i.fit) == int(SensorFit.Horizontal) ? aspect : int(i.fit) == int(SensorFit.Vertical) ? 1. : (aspect > 1. ? aspect : 1.);
     let sensor = int(i.fit) == int(SensorFit.Vertical) ? i.sensor_height : i.sensor_width;
     let height = sensor / span;
@@ -35,16 +35,40 @@ public CameraCalibration camera_calibration(float aspect, float focus, float tim
     c.aperture = float4(i.use_dof && !ortho ? i.lens*.001/(2.*i.aperture_fstop) : 0.,
         focus >= 0. ? focus : i.focus_distance, float(i.aperture_blades), i.aperture_rotation);
     c.shape = float4(i.aperture_ratio, 0., 0., 0.);
-    let valid = i.lens>0. && i.sensor_width>0. && i.sensor_height>0. && i.ortho_scale>0.
-        && (!i.use_dof || (!ortho && c.aperture.y>i.lens*.001 && i.aperture_fstop>0.
-        && (i.aperture_blades==0 || (i.aperture_blades>=3 && i.aperture_blades<=16))
-        && i.aperture_ratio>=.01 && i.aperture_ratio<=100.));
-    if (!valid) c.clip.w=-1.;
     return c;
 }
 
+CameraCalibration refuse_calibration(CameraCalibrationStatus status, float value) {
+    CameraCalibration c;
+    c.status = status;
+    c.invalid_value = value;
+    return c;
+}
+
+public CameraCalibration camera_calibration(float aspect, float focus, float time, Inputs i) {
+    if (!(i.lens > 0.)) return refuse_calibration(CameraCalibrationStatus.Lens, i.lens);
+    if (!(i.sensor_width > 0.)) return refuse_calibration(CameraCalibrationStatus.SensorWidth, i.sensor_width);
+    if (!(i.sensor_height > 0.)) return refuse_calibration(CameraCalibrationStatus.SensorHeight, i.sensor_height);
+    if (!(i.ortho_scale > 0.)) return refuse_calibration(CameraCalibrationStatus.OrthoScale, i.ortho_scale);
+    if (i.use_dof) {
+        if (i.projection == CameraProjection.Ortho)
+            return refuse_calibration(CameraCalibrationStatus.Projection, float(i.projection));
+        if (focus >= 0.) {
+            if (!(focus > 0.)) return refuse_calibration(CameraCalibrationStatus.FocusObjectDepth, focus);
+        } else if (!(i.focus_distance > 0.)) {
+            return refuse_calibration(CameraCalibrationStatus.FocusDistance, i.focus_distance);
+        }
+        if (!(i.aperture_fstop > 0.)) return refuse_calibration(CameraCalibrationStatus.ApertureFstop, i.aperture_fstop);
+        if (i.aperture_blades != 0 && (i.aperture_blades < 3 || i.aperture_blades > 16))
+            return refuse_calibration(CameraCalibrationStatus.ApertureBlades, float(i.aperture_blades));
+        if (!(i.aperture_ratio >= .01 && i.aperture_ratio <= 100.))
+            return refuse_calibration(CameraCalibrationStatus.ApertureRatio, i.aperture_ratio);
+    }
+    return projective_optics(aspect, focus, time, i);
+}
+
 public CameraRay camera(CameraContext ctx, Inputs i) {
-    let c = camera_calibration(ctx.film_size.x/ctx.film_size.y, ctx.focus_distance, ctx.time, i);
+    let c = projective_optics(ctx.film_size.x/ctx.film_size.y, ctx.focus_distance, ctx.time, i);
     let film = (ctx.uv*float2(2.,-2.)+float2(-1.,1.)-c.screen.zw)/c.screen.xy;
     let lens = aperture_point(polar_disk(ctx.lens_sample),float4(c.aperture.zw,c.shape.x,0.))*c.aperture.x;
     CameraRay r;
@@ -54,7 +78,7 @@ public CameraRay camera(CameraContext ctx, Inputs i) {
         r.direction = ctx.forward;
     } else {
         r.origin += lens.x*ctx.right + lens.y*ctx.up;
-        let aim = film-lens/c.aperture.y;
+        let aim = film - lens / (c.aperture.x > 0. ? c.aperture.y : 1.);
         r.direction = normalize(ctx.forward+aim.x*ctx.right+aim.y*ctx.up);
     }
     let cosine = dot(r.direction, ctx.forward);

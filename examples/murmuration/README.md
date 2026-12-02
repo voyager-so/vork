@@ -8,14 +8,14 @@ the flock. Nearby birds use a compact mesh stream; distant birds use silhouettes
 ```sh
 python3 examples/murmuration/prepare_launch.py /tmp/vork-birds
 vork render /tmp/vork-birds/scene.json --profile std/previs --at 12 --set resolution=320x180 --out /tmp/birds.png
-vork render /tmp/vork-birds/scene.json --profile std/final --frame-start 216 --frame-end 407 --out /tmp/birds.mp4
+vork render /tmp/vork-birds/scene.json --profile /tmp/vork-birds/scene.profile.json --frame-start 216 --frame-end 407 --out /tmp/birds.mp4
 ```
 
 On Apple silicon, frame ranges of this scene can lose the GPU and stop with "frame discarded" ([issue #10](https://github.com/voyager-so/vork/issues/10)); there is no workaround yet and a fix is planned.
 
 The shot starts nine seconds into the simulation; seeking replays that history.
-The README stills came from an earlier draft profile. These commands use the
-shipped profiles and do not reproduce their quality or timing.
+The README stills came from an earlier draft profile. The preview uses std/previs.
+The staged movie profile uses path transport with eight samples and denoising.
 The preview omits the flock's reflections. Keep [CREDITS](CREDITS) with renders.
 No video or downloaded setting assets are committed.
 

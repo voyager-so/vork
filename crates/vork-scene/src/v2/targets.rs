@@ -304,50 +304,27 @@ fn bad_segment<'a>(
 }
 
 impl Scene {
-    /// Images referenced by paint/content keys, indexed once by target node (including ancestor-owned tracks).
-    pub(super) fn keyed_images(&self) -> BTreeMap<String, BTreeSet<String>> {
-        fn images(value: &serde_json::Value, out: &mut BTreeSet<String>) {
-            match value {
-                serde_json::Value::Object(fields) => {
-                    if let Some(name) = fields.get("image").and_then(serde_json::Value::as_str) { out.insert(name.into()); }
-                    for value in fields.values() { images(value, out); }
-                }
-                serde_json::Value::Array(values) => for value in values { images(value, out); },
-                _ => {}
-            }
-        }
-        let mut out = BTreeMap::new();
-        let mut collect = |track: &Track, target: &TrackTarget| {
-            let node = match target {
-                TrackTarget::Node { node, property } if matches!(property, NodeProperty::Fill | NodeProperty::Stroke)
-                    || matches!(property, NodeProperty::Style(p) if p.name() == "content") => node,
-                TrackTarget::Text { node, property, .. } if matches!(property, UnitProperty::Fill | UnitProperty::Stroke) => node,
-                _ => return,
-            };
-            if let Values::Inline(values) = &track.values {
-                let mut found = BTreeSet::new();
-                for value in values { images(value, &mut found); }
-                if !found.is_empty() { out.entry(node.clone()).or_insert_with(BTreeSet::new).extend(found); }
-            }
-        };
-        if let Ok(targets) = self.track_targets() {
-            for (layer, targets) in self.animation.iter().zip(targets) {
-                for (track, target) in layer.tracks.iter().flatten().zip(targets) { collect(track, &target); }
-            }
-        }
-        if let Ok(layers) = self.node_owned_layers() {
-            for owned in layers {
-                for (track, target) in owned.layer.tracks.iter().flatten().zip(owned.targets) { collect(track, &target); }
-            }
-        }
-        out
+    pub fn resolved_tracks(&self) -> Result<Vec<(&Track, TrackTarget)>> {
+        self.resolved_tracks_in(&self.nodes_by_name())
     }
+
+    pub(super) fn resolved_tracks_in(&self, nodes: &NodeIndex<'_>) -> Result<Vec<(&Track, TrackTarget)>> {
+        let mut tracks = Vec::new();
+        for (layer, targets) in self.animation.iter().zip(self.track_targets_in(nodes)?) {
+            tracks.extend(layer.tracks.iter().flatten().zip(targets));
+        }
+        for owned in self.node_owned_layers_in(nodes)? {
+            tracks.extend(owned.layer.tracks.iter().flatten().zip(owned.targets));
+        }
+        Ok(tracks)
+    }
+
     /// Every track's target, per layer in track order (resolved once).
     pub fn track_targets(&self) -> Result<Vec<Vec<TrackTarget>>> {
         self.track_targets_in(&self.nodes_by_name())
     }
     /// [`Self::track_targets`] against a name index the caller already holds.
-    pub(super) fn track_targets_in(&self, nodes: &BTreeMap<&str, &Node>) -> Result<Vec<Vec<TrackTarget>>> {
+    pub(super) fn track_targets_in(&self, nodes: &NodeIndex<'_>) -> Result<Vec<Vec<TrackTarget>>> {
         self.animation
             .iter()
             .map(|layer| {
@@ -360,23 +337,22 @@ impl Scene {
             })
             .collect()
     }
-    pub(super) fn nodes_by_name(&self) -> BTreeMap<&str, &Node> {
-        fn visit<'a>(nodes: &'a [Node], out: &mut BTreeMap<&'a str, &'a Node>) {
+    pub(super) fn nodes_by_name(&self) -> NodeIndex<'_> {
+        fn visit<'a>(nodes: &'a [Node], out: &mut NodeIndex<'a>) {
             for node in nodes {
-                if !node.name.is_empty() {
-                    out.insert(&node.name, node);
-                }
+                let (id, _) = out.push(node);
                 visit(&node.children, out);
+                out.end[id] = out.nodes.len();
             }
         }
-        let mut out = BTreeMap::new();
+        let mut out = NodeIndex::default();
         visit(&self.nodes, &mut out);
         out
     }
     fn resolve_target(
         &self,
         path: &[String],
-        nodes: &BTreeMap<&str, &Node>,
+        nodes: &NodeIndex<'_>,
     ) -> Result<TrackTarget> {
         let area = segment(path, 0, "nodes, materials, animation or render")?;
         match area {
@@ -385,7 +361,7 @@ impl Scene {
                 let node = nodes
                     .get(name)
                     .copied()
-                    .ok_or_else(|| bad_segment(path, 1, "node", nodes.keys().copied()))?;
+                    .ok_or_else(|| bad_segment(path, 1, "node", nodes.names.keys().copied()))?;
                 if let NodeKind::Asset { .. } = &node.kind
                     && path.get(2).map(String::as_str) == Some("nodes")
                 {
@@ -413,7 +389,7 @@ impl Scene {
                 }
                 if let (NodeKind::Text { .. }, Some(unit)) = (&node.kind, path.get(2).and_then(|s| TextUnit::parse(s))) {
                     // The index is checked against the node's pieces by `validate_targets`, which counts them once per node.
-                    let index: usize = segment(path, 3, "a zero-based index")?.parse().map_err(|_| {
+                    let index = TextUnit::index(segment(path, 3, "a zero-based index")?).ok_or_else(|| {
                         anyhow::anyhow!("track {}: segment 3 {:?} is not a zero-based index", display_path(path), path[3])
                     })?;
                     const FIELDS: [&str; 7] = ["translation", "rotation", "scale", "opacity", "fill", "stroke", "transform-origin"];
@@ -452,7 +428,7 @@ impl Scene {
                 let input = segment(path, 3, "an input name")?;
                 end(path, 4)?;
                 anyhow::ensure!(!matches!(material.inputs.get(input), Some(Input::Texture(_))), "track {}: image handles are not numeric inputs; animate a program input instead", display_path(path));
-                if material.program == "std/openpbr" {
+                if material.implementation() == super::MaterialImplementation::OpenPbr {
                     validate::validate_openpbr_input(input)
                         .with_context(|| format!("track {}: segment 3", display_path(path)))?;
                 }
@@ -574,7 +550,7 @@ impl Scene {
         Ok(())
     }
 
-    pub(super) fn validate_targets(&self, nodes: &BTreeMap<&str, &Node>) -> Result<()> {
+    pub(super) fn validate_targets(&self, nodes: &NodeIndex<'_>, drawing: &MediaReaders<'_>) -> Result<()> {
         let camera = |name: &str| validate::validate_camera(name, nodes);
         // A glyph or word index lies within its text node's pieces, counted once per node and unit. Lines exist after
         // wrapping; the renderer checks their count once the text is laid out.
@@ -589,7 +565,7 @@ impl Scene {
         let mut piece_in_range = |path: &[String], target: &TrackTarget| -> Result<()> {
             let TrackTarget::Text { node, unit, index, .. } = target else { return Ok(()) };
             if *unit == TextUnit::Lines || dynamic_pieces.contains(&(node.as_str(), *unit)) { return Ok(()); }
-            let Some((&name, &&Node { kind: NodeKind::Text { ref content, white_space, .. }, .. })) = nodes.get_key_value(node.as_str()) else { return Ok(()) };
+            let Some(&&Node { ref name, kind: NodeKind::Text { ref content, white_space, .. }, .. }) = nodes.get(node.as_str()) else { return Ok(()) };
             let count = *piece_counts.entry((name, *unit)).or_insert_with(|| text::unit_ranges(&text::laid_out_text(content, white_space), *unit).len());
             ensure!(*index < count, "track {}: node {name:?} has {count} {}; index {index} is past the end", display_path(path), unit.segment());
             Ok(())
@@ -612,7 +588,7 @@ impl Scene {
                 );
                 let target = &clip.target;
                 let node = nodes.get(target.as_str()).with_context(|| {
-                    diagnostics::unknown("clip target node", target, nodes.keys().copied())
+                    diagnostics::unknown("clip target node", target, nodes.names.keys().copied())
                 })?;
                 // External clips retarget onto an asset's skin joints by name.
                 ensure!(
@@ -623,7 +599,7 @@ impl Scene {
             for track in layer.tracks.iter().flatten() {
                 let target = self.resolve_target(&track.path, nodes)?;
                 piece_in_range(&track.path, &target)?;
-                self.validate_keys(track, &target, layer.blend, nodes)?;
+                self.validate_keys(track, &target, layer.blend, nodes, drawing)?;
                 match target {
                     TrackTarget::LayerWeight { layer } => ensure!(
                         layer_index < layers[layer.as_str()],
@@ -671,7 +647,7 @@ impl Scene {
         for layer in &owned {
             for (track, target) in layer.layer.tracks.iter().flatten().zip(&layer.targets) {
                 piece_in_range(&track.path, target).map_err(|error| anyhow::anyhow!("node {:?}: {error:#}", layer.owner.name))?;
-                self.validate_keys(track, target, layer.layer.blend, nodes)
+                self.validate_keys(track, target, layer.layer.blend, nodes, drawing)
                     .map_err(|error| anyhow::anyhow!("node {:?}: {error:#}", layer.owner.name))?;
                 if target.is_clock() {
                     let l = layer.layer;
@@ -770,7 +746,8 @@ impl TrackTarget {
 }
 impl Scene {
     /// Key times, value shapes and buffers for one track against its target.
-    fn validate_keys(&self, track: &Track, target: &TrackTarget, blend: Blend, nodes: &BTreeMap<&str, &Node>) -> Result<()> {
+    fn validate_keys<'a>(&'a self, track: &Track, target: &TrackTarget, blend: Blend, nodes: &NodeIndex<'_>,
+        drawing: &MediaReaders<'_>) -> Result<()> {
         let path = display_path(&track.path);
         let buffer = |name: &str, what: &str| -> Result<&Buffer> {
             self.buffers.get(name).with_context(|| {
@@ -840,7 +817,12 @@ impl Scene {
 
                             if let NodeProperty::Style(p) = property {
                                 match p.name() {
-                                    "clip-path" | "mask" => ensure!(value.is_null() || value.as_str().is_some_and(|name|nodes.contains_key(name)),"track {path}: unknown clip-path or mask node {value}"),
+                                    "clip-path" | "mask" => {
+                                        ensure!(value.is_null() || value.as_str().is_some_and(|name| nodes.names.contains_key(name)), "track {path}: unknown clip-path or mask node {value}");
+                                        if p.name() == "clip-path" && let Some(source) = value.as_str() {
+                                            ensure!(!drawing.structure().clip_reads_picture(nodes[source]), "track {path}: clip-path {source:?} contains a group compositor; use a vector shape or an alpha mask");
+                                        }
+                                    }
                                     "stroke-miterlimit" => ensure!(value.as_f64().is_some_and(|v| v >= 1.), "track {path}: stroke-miterlimit must be at least 1"),
                                     "pathLength" => ensure!(value.is_null() || value.as_f64().is_some_and(|v| v > 0.), "track {path}: pathLength must be positive"),
                                     "stroke-dasharray" => ensure!(value.as_array().is_none_or(|a| a.iter().all(|n| n.as_f64().is_some_and(|v| v >= 0.))), "track {path}: dash lengths must be nonnegative"),
@@ -855,7 +837,7 @@ impl Scene {
                         TrackTarget::Text { property: UnitProperty::TransformOrigin, .. } => {text::transform_origin(value.as_str().context("transform-origin keys are CSS strings")?).map_err(|e|anyhow::anyhow!("track {path}: {e}"))?;}
                         TrackTarget::Text { .. } => {
                             let paint:Paint=serde_json::from_value(value.clone()).with_context(||format!("track {path}: invalid paint"))?;
-                            ensure!(!matches!(paint, Paint::Material(_)), "track {path}: program paint is supported on paths only");
+                            self.validate_path_material(&paint).with_context(|| format!("track {path}"))?;
                             if let Paint::Css(css)=&paint {if !css.contains("gradient("){text::paint(css).map_err(|e|anyhow::anyhow!("track {path}: {e}"))?;}}
                             if let Paint::Image(image)=&paint {ensure!(self.images.contains_key(&image.image),"track {path}: unknown image {:?}",image.image);}
                         }
@@ -868,7 +850,7 @@ impl Scene {
         // Program types are reflected at install. Validate the authored numeric
         // shape here; reflection checks its width and storage type before binding.
         let value = if let TrackTarget::Material { material, .. } = target {
-            if self.materials[material].program != "std/openpbr" {
+            if self.materials[material].implementation() != super::MaterialImplementation::OpenPbr {
                 let width = match &track.values {
                     Values::Inline(values) => values.first().and_then(|v| v.as_array()).map_or(1, Vec::len),
                     Values::Buffer(name) => buffer(name, "values")?.element_type.width(),
@@ -1069,9 +1051,9 @@ impl Scene {
         self.node_owned_layers_in(&self.nodes_by_name())
     }
     /// [`Self::node_owned_layers`] against a name index the caller already holds.
-    pub(super) fn node_owned_layers_in(&self, nodes: &BTreeMap<&str, &Node>) -> Result<Vec<NodeOwnedLayer<'_>>> {
+    pub(super) fn node_owned_layers_in(&self, nodes: &NodeIndex<'_>) -> Result<Vec<NodeOwnedLayer<'_>>> {
         let mut out = Vec::new();
-        fn visit<'a>(scene: &'a Scene, list: &'a [Node], path: &mut Vec<usize>, nodes: &BTreeMap<&str, &Node>, out: &mut Vec<NodeOwnedLayer<'a>>) -> Result<()> {
+        fn visit<'a>(scene: &'a Scene, list: &'a [Node], path: &mut Vec<usize>, nodes: &NodeIndex<'_>, out: &mut Vec<NodeOwnedLayer<'a>>) -> Result<()> {
             for (index, node) in list.iter().enumerate() {
                 path.push(index);
                 for layer in &node.animation {
@@ -1098,7 +1080,7 @@ impl Scene {
     /// An owner-relative track path resolved to an absolute target, with rule 12's
     /// ownership: a node never keys its own clock; `active` and `time.speed` are
     /// keyed by the parent (one `children` hop) or the scene.
-    fn resolve_relative(&self, owner: &Node, path: &[String], nodes: &BTreeMap<&str, &Node>) -> Result<TrackTarget> {
+    fn resolve_relative(&self, owner: &Node, path: &[String], nodes: &NodeIndex<'_>) -> Result<TrackTarget> {
         let mut node = owner;
         let mut index = 0;
         let mut hops = 0;
@@ -1252,8 +1234,8 @@ mod tests {
                 "keys":[[0,"A"],[1,[{"content":"B","fill":{"image":"clip"}}]]]}]}]
         })).unwrap();
         let media = doc.media_readers();
-        assert_eq!(media.node_media(&doc.nodes[0].children[0]), vec!["clip"]);
-        assert_eq!(media.node_media(&doc.nodes[1]), vec!["clip"]);
+        assert_eq!(media.node_media_at(1, &doc.nodes[0].children[0]), vec!["clip"]);
+        assert_eq!(media.node_media_at(2, &doc.nodes[1]), vec!["clip"]);
     }
 
     #[test]

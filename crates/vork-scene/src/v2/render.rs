@@ -133,9 +133,9 @@ impl Default for Render {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 
 pub struct Settings {
-    /// Internal render-call intent; promotion may enable OIDN unless explicitly disabled.
+    /// The render call's explicit denoise choice, if it made one.
     #[serde(skip)]
-    pub promotion_denoise: Option<bool>,
+    pub explicit_denoise: Option<bool>,
     /// Low-budget native secondary compilation strategy; never an authored scene knob.
     #[serde(skip)]
     pub bounded_secondary_compilation: bool,
@@ -166,7 +166,7 @@ impl Settings {
         } else { Integrator::Raster(RasterIntegrator::default()) });
         settings.samples = match level { 3 => constants::PREVIS_SAMPLES, 0 => constants::DRAFT_SAMPLES, 1 => constants::FINAL_SAMPLES, _ => constants::PATH_SAMPLES };
         if let Some(samples) = intent.samples { settings.samples = samples.get(); }
-        settings.promotion_denoise = Some(intent.denoise);
+        settings.explicit_denoise = Some(intent.denoise);
         settings.seed = intent.seed;
         settings.bounded_secondary_compilation = level == 0;
         settings.approximate_field_boundaries = matches!(level,0|1|3);
@@ -188,7 +188,7 @@ impl Settings {
     }
     /// Stop denoising: retain film-filtered camera samples.
     pub fn disable_denoiser(&mut self) {
-        self.promotion_denoise = Some(false);
+        self.explicit_denoise = Some(false);
         match &mut self.integrator {
             Integrator::Raster(raster) => { raster.denoiser = None; self.reconstruct = true; }
             Integrator::Path(path) => path.denoiser = None,
@@ -197,16 +197,16 @@ impl Settings {
     /// The default look for a machine without a fast GPU denoiser: draft and final
     /// spend more samples instead. Authored sample budgets stay as they are.
     pub fn without_fast_denoiser(&mut self, level: u8, keep_samples: bool) {
-        let promotion_denoise = self.promotion_denoise;
+        let explicit_denoise = self.explicit_denoise;
         self.disable_denoiser();
-        self.promotion_denoise = promotion_denoise;
+        self.explicit_denoise = explicit_denoise;
         if !keep_samples {
             self.samples = if level == 0 { constants::DRAFT_SAMPLES_WITHOUT_DENOISER } else { constants::FINAL_SAMPLES_WITHOUT_DENOISER };
         }
     }
     /// An integrator's settings with its default sample budget and aperture sampling.
     pub fn with_integrator(integrator: Integrator) -> Self {
-        Self { promotion_denoise: None, bounded_secondary_compilation: false, approximate_field_boundaries: false, previs: false, reconstruct: false, seed: 0, samples: integrator.default_samples(), integrator }
+        Self { explicit_denoise: None, bounded_secondary_compilation: false, approximate_field_boundaries: false, previs: false, reconstruct: false, seed: 0, samples: integrator.default_samples(), integrator }
     }
 }
 // Omitted `integrator` is raster; samples and aperture sampling default by integrator.
@@ -226,7 +226,7 @@ impl<'de> Deserialize<'de> for Settings {
             .map_err(|error| D::Error::custom(error))?;
         let defaults = Self::with_integrator(integrator);
         Ok(Self {
-            promotion_denoise: Some(defaults.integrator.denoiser().is_some()),
+            explicit_denoise: Some(defaults.integrator.denoiser().is_some()),
             bounded_secondary_compilation: false, approximate_field_boundaries: false,
             previs,
             reconstruct,

@@ -1,0 +1,146 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 960, 540]},
+  "render": {"resolution": [960, 540], "fps": 24, "duration": 4, "background": "#244a3e"},
+  "nodes": [
+    {"name": "map", "type": "path", "d": "M0 0h960v540h-960Z", "fill": "linear-gradient(120deg, #0d2a28, #4b6e52)"},
+    {"name": "terrain", "type": "path", "d": "M0 0H548L495 87L371 120L332 220L186 267L88 223L0 298Z", "fill": "#244a3e"},
+    {
+      "name": "waterway",
+      "type": "path",
+      "d": "M580 0C553 107 725 102 666 205S470 254 434 364S483 460 535 540H382C328 411 349 377 378 321S555 213 563 167S486 80 534 0Z",
+      "fill": "#102e37"
+    },
+    {
+      "name": "contour-0",
+      "type": "path",
+      "d": "M-96 186C47 154 57 49 180 34S367 32 381 -107",
+      "fill": "none",
+      "stroke": "#9cb081",
+      "stroke-width": 1,
+      "translation": [0, 0, 0],
+      "opacity": 0.65
+    },
+    {
+      "name": "contour-1",
+      "type": "path",
+      "d": "M-96 186C47 154 57 49 180 34S367 32 381 -107",
+      "fill": "none",
+      "stroke": "#9cb081",
+      "stroke-width": 1,
+      "translation": [25, 23, 0],
+      "opacity": 0.65
+    },
+    {
+      "name": "contour-2",
+      "type": "path",
+      "d": "M-96 186C47 154 57 49 180 34S367 32 381 -107",
+      "fill": "none",
+      "stroke": "#9cb081",
+      "stroke-width": 1,
+      "translation": [49, 45, 0],
+      "opacity": 0.65
+    },
+    {
+      "name": "contour-3",
+      "type": "path",
+      "d": "M-96 186C47 154 57 49 180 34S367 32 381 -107",
+      "fill": "none",
+      "stroke": "#9cb081",
+      "stroke-width": 1,
+      "translation": [73, 68, 0],
+      "opacity": 0.65
+    },
+    {
+      "name": "contour-4",
+      "type": "path",
+      "d": "M-96 186C47 154 57 49 180 34S367 32 381 -107",
+      "fill": "none",
+      "stroke": "#9cb081",
+      "stroke-width": 1,
+      "translation": [98, 92, 0],
+      "opacity": 0.65
+    },
+    {
+      "name": "contour-5",
+      "type": "path",
+      "d": "M-96 186C47 154 57 49 180 34S367 32 381 -107",
+      "fill": "none",
+      "stroke": "#9cb081",
+      "stroke-width": 1,
+      "translation": [122, 114, 0],
+      "opacity": 0.65
+    },
+    {
+      "name": "contour-6",
+      "type": "path",
+      "d": "M-96 186C47 154 57 49 180 34S367 32 381 -107",
+      "fill": "none",
+      "stroke": "#9cb081",
+      "stroke-width": 1,
+      "translation": [147, 136, 0],
+      "opacity": 0.65
+    },
+    {
+      "name": "trail",
+      "type": "path",
+      "d": "M478 191L560 209L614 162L699 187L812 93",
+      "fill": "none",
+      "stroke": "#e2e384",
+      "stroke-width": 2,
+      "stroke-dasharray": [4, 6]
+    },
+    {"name": "marker", "type": "path", "d": "M805 93a7 7 0 1 0 14 0a7 7 0 1 0 -14 0Z", "fill": "#e2e384"},
+    {
+      "name": "elevation",
+      "type": "text",
+      "content": "1,284 m",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [827, 83, 0],
+      "fill": "#eef3be",
+      "font-size": 16
+    },
+    {"name": "reveal", "type": "path", "d": "M0 0h520v110h-520Z", "fill": "white", "scale": [0, 1, 1]},
+    {
+      "name": "lower-third",
+      "type": "node",
+      "children": [
+        {"name": "panel", "type": "path", "d": "M0 0h478v110h-478Z", "fill": "#101d20"},
+        {"name": "accent", "type": "path", "d": "M0 0h8v110h-8Z", "fill": "#e2e384"},
+        {
+          "name": "name",
+          "type": "text",
+          "content": "Cedar Ridge",
+          "font": "../assets/Aileron-Bold.otf",
+          "translation": [29, 16, 0],
+          "fill": "#f5f6ea",
+          "font-size": 44
+        },
+        {
+          "name": "description",
+          "type": "text",
+          "content": "WEST TRAIL  /  FIELD NOTES",
+          "font": "../assets/Aileron-Bold.otf",
+          "translation": [32, 75, 0],
+          "fill": "#cbd392",
+          "font-size": 15,
+          "letter-spacing": 2.5
+        }
+      ],
+      "translation": [56, 370, 0],
+      "clip-path": "reveal"
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [
+        {
+          "path": ["nodes", "reveal", "scale"],
+          "keys": [[0.15, [0, 1, 1]], [0.9, [1, 1, 1]], [3.25, [1, 1, 1]], [3.9, [0, 1, 1]]],
+          "interpolation": "CUBICSPLINE"
+        },
+        {"path": ["nodes", "lower-third", "translation"], "keys": [[0.15, [40, 370, 0]], [0.9, [56, 370, 0]]], "interpolation": "CUBICSPLINE"}
+      ]
+    }
+  ]
+}

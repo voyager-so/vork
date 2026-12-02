@@ -76,7 +76,7 @@ VisibilityOutput fs(Visibility v, uint primitive : SV_PrimitiveID,bool front:SV_
 // Explicit opaque depth keeps hidden fragments out before storage writes.
 void record_transparent(Varying v,uint primitive) {
     let k=visibility_key(v.object,primitive);let pixel=uint2(v.position.xy);
-    let list=FragmentLayout(fragments[2],fragments[3],fragments[4]);
+    let list=fragment_layout();
     let bit=1u<<(v.sample%32u);let pass=v.sample%REG_MERGE_BATCH;
     for (uint layer=0u;layer<pass;layer++) {
         for (var e=fragments[list.head(layer,pixel)];e!=0u;e=fragments[list.record(e-1u)]) {
@@ -85,14 +85,13 @@ void record_transparent(Varying v,uint primitive) {
         }
     }
     uint n;InterlockedAdd(fragments[0],1u,n);
-    if (n>=list.capacity) {InterlockedMax(fragments[1],n+1u);return;}
+    if (n>=list.capacity()) {InterlockedOr(fragments[1],1u);InterlockedMax(fragments[10u+fragments[9]],n==0xffffffffu ? n : n+1u);return;}
     let at=list.record(n);
     fragments[at+1u]=k.x;fragments[at+2u]=k.y;fragments[at+3u]=bit;
     uint next;InterlockedExchange(fragments[list.head(pass,pixel)],n+1u,next);
     fragments[at]=next;
 }
 void triangle_fragments(Varying v,uint primitive) {
-    let list=FragmentLayout(fragments[2],fragments[3],fragments[4]);
     // Program selection is uniform per primitive. The cheap masked-path zero
     // prefilter computes derivatives before any opacity or list divergence.
     if (primitive!=0xffffffffu && material_records[material_record(v.object)].tag.x==0u) {
@@ -102,7 +101,7 @@ void triangle_fragments(Varying v,uint primitive) {
             bool varying;
             // Varying zero coverage affects sample-evaluation policy.
             // Retain its ordinary key so depth and identity ties use one rule.
-            if (transparent_sample_opacity(v,primitive,uint2(list.width,list.height),varying)==0.
+            if (transparent_sample_opacity(v,primitive,uint2(fragments[3],fragments[4]),varying)==0.
                 && !varying && zero_factor) {return;}
         }
     }
@@ -113,17 +112,18 @@ struct TransparentDepth {float depth:SV_Depth;};
 TransparentDepth transparent_fragments_fs(Varying v, uint primitive : SV_PrimitiveID,bool front:SV_IsFrontFace) {
     var depth=v.position.z;
     let descriptor=field_descriptor(v.object);
+    let emitter_depth=camera_emitter_depth(v.sample,uint2(v.position.xy));
     if(descriptor!=0xffffffffu) {
         var hit=camera_field(v.object,v.sample,v.position,front,uint(dot(cross(object_model(v.object)[0].xyz,object_model(v.object)[1].xyz),object_model(v.object)[2].xyz)<0.));
         float3 origin,direction;let size=uint2(fragments[3],fragments[4]);
         let offset=asfloat(fragment_camera_samples[v.sample*2u+3u].zw);
         camera_ray(sample_position(uint2(v.position.xy),offset),size,camera_sample_lens(fragment_camera_samples,v.sample),origin,direction);
-        let list=FragmentLayout(fragments[2],fragments[3],fragments[4]);
+        let list=fragment_layout();
         let stored=fragments[list.depth(v.sample,uint2(v.position.xy),max(frame.sampling.w,1u))];
         depth=field_depth(v.object,hit);
         for(uint crossing=0u;hit.found;crossing++) {
             let z=field_depth(v.object,hit);
-            if(stored!=0u && z>asfloat(~stored)) break;
+            if(z>emitter_depth || (stored!=0u && z>asfloat(~stored))) break;
             record_transparent(v,~crossing);
             hit=field_intersection<FragmentGeometry>(FragmentGeometry(fragment_draw_table,fragment_hit_buffers),descriptor,v.object,origin,direction,hit.t+REG_FP32_GAMMA7*max(1.,abs(hit.t)),camera_far_distance(origin,direction));
         }
@@ -132,7 +132,8 @@ TransparentDepth transparent_fragments_fs(Varying v, uint primitive : SV_Primiti
 #ifdef VORK_SOFTWARE_RASTER
     v=software_visibility_surface(v.object,primitive,v.position,v.sample);depth=v.position.z;
 #endif
-    let list=FragmentLayout(fragments[2],fragments[3],fragments[4]);
+    if(depth>emitter_depth) discard;
+    let list=fragment_layout();
 #ifdef VORK_SOFTWARE_RASTER
     // Storage writes require explicit rejection; late depth testing alone
     // cannot undo a fragment-list insertion.
@@ -167,5 +168,6 @@ VisibilityOutput masked_fs(Varying v, bool front : SV_IsFrontFace, uint primitiv
 [shader("fragment")]
 [earlydepthstencil]
 void transparent_triangles_fs(Varying v, uint primitive : SV_PrimitiveID, bool front : SV_IsFrontFace) {
+    if(frame.shadow_links.w!=0u && v.position.z>camera_emitter_depth(v.sample,uint2(v.position.xy))) discard;
     triangle_fragments(v,primitive);
 }

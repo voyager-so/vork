@@ -63,6 +63,37 @@ class MaterialWriter:
         self.materials = {}
         self.programs = {}
         self.image_keys = {}
+        self.sky_images = {}
+
+    def sky_image(self, node):
+        """Sample an analytic Sky Texture over direction, independent of the surface."""
+        from .world_bake import bake
+        direction = tuple(node.sun_direction)
+        settings = (node.sky_type, direction, float(node.turbidity), float(node.ground_albedo))
+        if settings in self.sky_images:
+            return self.sky_images[settings]
+        key = f'blender_sky_{len(self.sky_images)}'
+        filename = key + '.exr'
+        world = bpy.data.worlds.new('vork Sky Texture lookup')
+        try:
+            world.use_nodes = True
+            tree = world.node_tree
+            tree.nodes.clear()
+            sky = tree.nodes.new('ShaderNodeTexSky')
+            sky.sky_type, sky.sun_direction, sky.turbidity, sky.ground_albedo = settings
+            background = tree.nodes.new('ShaderNodeBackground')
+            output = tree.nodes.new('ShaderNodeOutputWorld')
+            tree.links.new(sky.outputs['Color'], background.inputs['Color'])
+            tree.links.new(background.outputs[0], output.inputs['Surface'])
+            bake(world, self.directory, filename=filename, device='CPU')
+        except (RuntimeError, ValueError) as error:
+            raise UnsupportedMaterial(f'Sky Texture lookup failed: {error}') from error
+        finally:
+            bpy.data.worlds.remove(world)
+        self.images[key] = dict(file=filename, color_space='Linear Rec.709', wrap_s='repeat',
+                                wrap_t='clamp_to_edge', mag_filter='linear', min_filter='linear')
+        self.sky_images[settings] = key
+        return key
 
     def write_display(self, source, view_program, inputs):
         key = '__blender_display_curves'
@@ -122,7 +153,7 @@ class MaterialWriter:
         if color_space not in ('sRGB', 'Linear Rec.709', 'Non-Color'):
             raise UnsupportedMaterial(f'image {image.name!r}: unsupported colour space {color_space!r}')
         wraps = {'REPEAT': 'repeat', 'EXTEND': 'clamp_to_edge', 'MIRROR': 'mirrored_repeat'}
-        if node.extension not in wraps or node.interpolation not in ('Linear', 'Closest'):
+        if node.extension not in wraps or node.interpolation not in ('Linear', 'Closest', 'Cubic'):
             raise UnsupportedMaterial(f'image node {node.name!r}: unsupported extension/interpolation')
         cache = (image.as_pointer(), node.extension, node.interpolation)
         if cache in self.image_keys:
@@ -178,7 +209,7 @@ class MaterialWriter:
         self.images[key] = dict(file=filename, color_space=color_space,
                                 wrap_s=wraps[node.extension], wrap_t=wraps[node.extension],
                                 mag_filter='nearest' if nearest else 'linear',
-                                min_filter='nearest' if nearest else 'linear_mipmap_linear')
+                                min_filter={'Closest':'nearest', 'Cubic':'linear', 'Linear':'linear_mipmap_linear'}[node.interpolation])
         result = (dict(image=key,scale=[1.,1.,1.],offset=[0.,0.,0.],
                        reason='source colour-space role is unavailable',replacement=fallback) if fallback else key)
         self.image_keys[cache] = result
@@ -224,7 +255,7 @@ class MaterialWriter:
         self.images[key] = dict(file=filename, color_space='Non-Color',
                                 wrap_s=wraps[node.extension], wrap_t=wraps[node.extension],
                                 mag_filter='nearest' if nearest else 'linear',
-                                min_filter='nearest' if nearest else 'linear_mipmap_linear')
+                                min_filter={'Closest':'nearest', 'Cubic':'linear', 'Linear':'linear_mipmap_linear'}[node.interpolation])
         result = (dict(image=key,scale=[1.,1.,1.],offset=[0.,0.,0.],
                        reason='source colour-space role is unavailable',replacement=fallback) if fallback else key)
         self.image_keys[cache] = result
@@ -282,6 +313,7 @@ class MaterialWriter:
             return baked[pointer]
         compiler = Compiler(material, self.image, engine=bpy.context.scene.render.engine,
                             best_effort=self.best_effort,
+                            sky_input=self.sky_image if self.best_effort else None,
                             bake_input=bake if bake_object is not None else None,
                             curve_input=self.curve_image if self.curve_lookups else None,
                             available_attributes=available_attributes, attribute_images=attribute_images)

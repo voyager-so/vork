@@ -1,9 +1,6 @@
 // #include "working-color.wgsl"
 // Common constants
 
-// Mathematical constants
-const INVERSE_SQRT_2: f32 = 0.7071067811865476;
-
 // Shader constants
 const AA_PIXEL_EXPANSION: f32 = 0.5;
 const MIN_BLUR_RADIUS: f32 = 0.01;
@@ -51,6 +48,13 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
 }
 
 
+@group(1) @binding(1) var<storage, read> gradientWords: array<f32>;
+
+fn gradientWord(word: u32) -> f32 {
+  return gradientWords[word];
+}
+
+// #include "gradient-stops.wgsl"
 // #include "gradient-space.wgsl"
 
 // Main shader code
@@ -65,8 +69,8 @@ fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
         cornerRadii: vec4<f32>,   // tl,tr,br,bl (rect) or radiusX,radiusY,0,0 (ellipse)
         gradientStart: vec2<f32>,
         gradientEnd: vec2<f32>,
-        gradientMeta: vec4<f32>,  // fillType, numStops, gradientRotation, flags (space + 8 × dither: include/gradient-space.wgsl)
-        gradientStops: array<vec4<f32>, 8>,
+        gradientMeta: vec4<f32>,  // fillType, unused, gradientRotation, flags (space + 8 × dither: include/gradient-space.wgsl)
+        stopRange: vec2<u32>,
         pageClipBounds: vec4<f32>,
         innerShadowColor: vec4<f32>,  // rgb + combined alpha (0 => no inner shadow)
         innerShadowParams: vec4<f32>, // offsetX, offsetY, blur, spread (shape-local px)
@@ -182,56 +186,7 @@ fn sdfCoverage(dist: f32, edgeWidth: f32) -> f32 {
 
 
       
-// Inner (inset) shadow, CSS / Figma semantics: the complement of the silhouette shrunk
-// by the spread and moved by the offset, blurred with a Gaussian of sigma = blur / 2, over
-// the fill. The blur is evaluated exactly per silhouette row (a difference of erfs) and
-// summed over the rows within 4 sigma (Evan Wallace, "Fast rounded rectangle shadows") —
-// the same evaluation as the path-shadow lane, so both lanes agree.
-const INSET_SHADOW_ROWS: i32 = 12;
-
-fn insetErf2(x: vec2<f32>) -> vec2<f32> {
-  let s = sign(x);
-  let a = abs(x);
-  var y = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
-  y = y * y;
-  return s - s / (y * y);
-}
-
-// The shape (half size `size`, radii tl/tr/br/bl — or radii.xy = (rx, ry) for an ellipse)
-// convolved with a Gaussian of `sigma`, at `p`.
-fn insetGaussianShape(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, isEllipse: bool, sigma: f32) -> f32 {
-  let halfW = select(size.x, radii.x, isEllipse);
-  let halfH = select(size.y, radii.y, isEllipse);
-  if (halfW <= 0.0 || halfH <= 0.0) {
-    return 0.0;
-  }
-  let lo = clamp(-4.0 * sigma, p.y - halfH, p.y + halfH);
-  let hi = clamp(4.0 * sigma, p.y - halfH, p.y + halfH);
-  let stepK = (hi - lo) / f32(INSET_SHADOW_ROWS);
-  let invS = INVERSE_SQRT_2 / sigma;
-  let norm = 1.0 / (2.5066282746 * sigma);
-  var total = 0.0;
-  var k = lo + 0.5 * stepK;
-  for (var i = 0; i < INSET_SHADOW_ROWS; i++) {
-    let rowY = p.y - k;
-    var e: vec2<f32>;
-    if (isEllipse) {
-      let t = rowY / halfH;
-      let w = halfW * sqrt(max(0.0, 1.0 - t * t));
-      e = vec2<f32>(w, w);
-    } else {
-      let rl = select(radii.w, radii.x, rowY < 0.0);
-      let rr = select(radii.z, radii.y, rowY < 0.0);
-      let dl = max(abs(rowY) - (size.y - rl), 0.0);
-      let dr = max(abs(rowY) - (size.y - rr), 0.0);
-      e = vec2<f32>(size.x - rl + sqrt(max(0.0, rl * rl - dl * dl)), size.x - rr + sqrt(max(0.0, rr * rr - dr * dr)));
-    }
-    let span = 0.5 * insetErf2(vec2<f32>(p.x + e.x, p.x - e.y) * invS);
-    total += (span.x - span.y) * exp(-0.5 * k * k / (sigma * sigma)) * norm * stepK;
-    k += stepK;
-  }
-  return clamp(total, 0.0, 1.0);
-}
+// #include "shape-inset-shadow.wgsl"
 
 // Composite the inner shadow over a straight-alpha fill rgb and return the new rgb.
 // innerColor: rgb = shadow color, a = innerShadowOpacity (NOT multiplied by node
@@ -273,302 +228,8 @@ fn applyInnerShadow(
 
 
       
-    // Interpolate gradient color at position t
-    fn interpolateGradient(t: f32, numStops: u32, gradientStops: array<vec4<f32>, 8>, flags: f32) -> vec4<f32> {
-      let t_clamped = gsRepeat(t, gradientStops[0].x, gradientStops[max(1u, min(numStops, 8u)) - 1u].x, flags);
-      
-      // Safety: ensure numStops is valid
-      let safeNumStops = min(numStops, 8u);
-      
-      // Handle edge cases
-      if (safeNumStops == 0u) {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-      }
-      if (safeNumStops == 1u) {
-        // Single stop: unpack blue and alpha from w component
-        let stop = gradientStops[0];
-        let blueAlphaPacked = stop.w;
-        let blue = clamp(floor(blueAlphaPacked) / 255.0, 0.0, 1.0);
-        let alpha = clamp(fract(blueAlphaPacked) / 0.99999, 0.0, 1.0);
-        // Clamp color components to valid range
-        return vec4<f32>(
-          clamp(stop.y, 0.0, 1.0),
-          clamp(stop.z, 0.0, 1.0),
-          blue,
-          alpha
-        );
-      }
-      
-      // Get first and last stop colors for extension
-      let firstStop = gradientStops[0];
-      let firstBlueAlpha = firstStop.w;
-      let firstBlue = clamp(floor(firstBlueAlpha) / 255.0, 0.0, 1.0);
-      let firstAlpha = clamp(fract(firstBlueAlpha) / 0.99999, 0.0, 1.0);
-      let firstColor = vec4<f32>(
-        clamp(firstStop.y, 0.0, 1.0),
-        clamp(firstStop.z, 0.0, 1.0),
-        firstBlue,
-        firstAlpha
-      );
-      
-      let lastStop = gradientStops[safeNumStops - 1u];
-      let lastBlueAlpha = lastStop.w;
-      let lastBlue = clamp(floor(lastBlueAlpha) / 255.0, 0.0, 1.0);
-      let lastAlpha = clamp(fract(lastBlueAlpha) / 0.99999, 0.0, 1.0);
-      let lastColor = vec4<f32>(
-        clamp(lastStop.y, 0.0, 1.0),
-        clamp(lastStop.z, 0.0, 1.0),
-        lastBlue,
-        lastAlpha
-      );
-      
-      // If t is before the first stop, use the first stop's color
-      if (t_clamped <= firstStop.x) {
-        return firstColor;
-      }
-      
-      // If t is after the last stop, use the last stop's color
-      if (t_clamped >= lastStop.x) {
-        return lastColor;
-      }
-      
-      // Find the two stops to interpolate between
-      for (var i = 1u; i < safeNumStops; i++) {
-        let currStop = gradientStops[i];
-        let prevStop = gradientStops[i - 1u];
-        
-        if (t_clamped <= currStop.x) {
-          // Interpolate between prevStop and currStop
-          let stopDiff = currStop.x - prevStop.x;
-          var localT = 0.0;
-          
-          // Use a larger threshold to avoid extreme interpolation values
-          if (stopDiff > select(0.001, 0.0, (u32(flags + 0.5) & 16u) != 0u)) {
-            localT = (t_clamped - prevStop.x) / stopDiff;
-          } else {
-            // If stops are too close, just use the color at t position
-            localT = select(0.0, 1.0, t_clamped > (prevStop.x + currStop.x) * 0.5);
-          }
-          
-          // Unpack blue and alpha from both stops
-          let prevBlueAlpha = prevStop.w;
-          let prevBlue = clamp(floor(prevBlueAlpha) / 255.0, 0.0, 1.0);
-          let prevAlpha = clamp(fract(prevBlueAlpha) / 0.99999, 0.0, 1.0);
-          
-          let currBlueAlpha = currStop.w;
-          let currBlue = clamp(floor(currBlueAlpha) / 255.0, 0.0, 1.0);
-          let currAlpha = clamp(fract(currBlueAlpha) / 0.99999, 0.0, 1.0);
-          
-          // Interpolate all components, in the paint's space
-          return gsMix(
-            vec4<f32>(
-              clamp(prevStop.y, 0.0, 1.0),
-              clamp(prevStop.z, 0.0, 1.0),
-              prevBlue,
-              prevAlpha
-            ),
-            vec4<f32>(
-              clamp(currStop.y, 0.0, 1.0),
-              clamp(currStop.z, 0.0, 1.0),
-              currBlue,
-              currAlpha
-            ),
-            localT,
-            flags
-          );
-        }
-      }
-      
-      // Should never reach here, but return last color as fallback
-      return lastColor;
-    }
-    
-    // Calculate linear gradient t value
-    fn calculateLinearGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradStart: vec2<f32>,
-      gradEnd: vec2<f32>,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      
-      // Convert gradient points from percentage (0-100) to local coordinates
-      // Use 0,0 as origin (top-left)
-      let gradStartLocal = (gradStart * 0.01) * vec2<f32>(width, height);
-      let gradEndLocal = (gradEnd * 0.01) * vec2<f32>(width, height);
-      
-      // Calculate gradient vector
-      let gradDir = gradEndLocal - gradStartLocal;
-      let gradLengthSq = dot(gradDir, gradDir);
-      
-      var t = 0.0;
-      // Use a larger epsilon to be extra safe
-      if (gradLengthSq > 0.01) {
-        // Project current position onto gradient line
-        // Convert localPos from centered coordinates to 0,0 origin
-        let posFromOrigin = localPos + halfSize;
-        let projDot = dot(posFromOrigin - gradStartLocal, gradDir);
-        t = projDot / gradLengthSq;
-      }
-      
-      return t;
-    }
-    
-
-    // Diamond gradient t value (E3.1 P6; Figma's GRADIENT_DIAMOND): placed like the
-    // elliptical radial (center, radii, rotation), with the L1 distance in the
-    // radii-normalised frame, so the stop ramp runs out in diamond-shaped rings.
-    fn calculateDiamondGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradCenter: vec2<f32>,
-      gradRadiusX: f32,
-      gradRadiusY: f32,
-      gradRotation: f32,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      let gradCenterLocal = (gradCenter * 0.01) * vec2<f32>(width, height);
-      let relPos = localPos + halfSize - gradCenterLocal;
-      let cosR = cos(-gradRotation);
-      let sinR = sin(-gradRotation);
-      let rotatedPos = vec2<f32>(
-        relPos.x * cosR - relPos.y * sinR,
-        relPos.x * sinR + relPos.y * cosR
-      );
-      let radiusXPixels = max(1.0, (gradRadiusX * 0.01) * width);
-      let radiusYPixels = max(1.0, (gradRadiusY * 0.01) * height);
-      return abs(rotatedPos.x / radiusXPixels) + abs(rotatedPos.y / radiusYPixels);
-    }
-
-    // Calculate elliptical radial gradient t value
-    fn calculateEllipticalRadialGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradCenter: vec2<f32>,
-      gradRadiusX: f32,
-      gradRadiusY: f32,
-      gradRotation: f32,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      
-      // Convert gradient center from percentage to local coordinates
-      let gradCenterLocal = (gradCenter * 0.01) * vec2<f32>(width, height);
-      
-      // Convert localPos from centered coordinates to 0,0 origin
-      let posFromOrigin = localPos + halfSize;
-      
-      // Calculate position relative to gradient center
-      let relPos = posFromOrigin - gradCenterLocal;
-      
-      // Apply rotation (negative to match standard rotation direction)
-      let cosR = cos(-gradRotation);
-      let sinR = sin(-gradRotation);
-      let rotatedPos = vec2<f32>(
-        relPos.x * cosR - relPos.y * sinR,
-        relPos.x * sinR + relPos.y * cosR
-      );
-      
-      // Convert radii from percentage to pixels
-      let radiusXPixels = max(1.0, (gradRadiusX * 0.01) * width);
-      let radiusYPixels = max(1.0, (gradRadiusY * 0.01) * height);
-      
-      // Calculate normalized distance in ellipse space
-      let normalizedPos = vec2<f32>(
-        rotatedPos.x / radiusXPixels,
-        rotatedPos.y / radiusYPixels
-      );
-      
-      // Distance from center in ellipse space
-      let t = length(normalizedPos);
-
-      return t;
-    }
-
-    // Calculate conic (angular) gradient t value.
-    // Sweeps the stop ramp around the center: angle 0 points up (12 o'clock) and
-    // increases clockwise, matching CSS conic-gradient(from <angle>). The result is
-    // wrapped to [0,1) via fract() so the 0deg/360deg seam is continuous in t — any
-    // hard color line there is inherent to the user's first/last stops (as in CSS),
-    // not the math.
-    fn calculateConicGradientT(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      gradCenter: vec2<f32>,
-      startAngle: f32,
-      width: f32,
-      height: f32
-    ) -> f32 {
-      // Convert gradient center from percentage to local coordinates
-      let gradCenterLocal = (gradCenter * 0.01) * vec2<f32>(width, height);
-
-      // Convert localPos from centered coordinates to 0,0 origin
-      let posFromOrigin = localPos + halfSize;
-
-      // Position relative to gradient center
-      let rel = posFromOrigin - gradCenterLocal;
-
-      // atan2(rel.x, -rel.y): 0 at straight up, increasing clockwise in screen
-      // space (y points down). Subtract the start angle so the ramp begins there.
-      let TWO_PI = 6.28318530717958647692;
-      let angle = atan2(rel.x, -rel.y) - startAngle;
-
-      // Wrap to [0,1). fract handles negative angles, so the seam stays seamless.
-      return fract(angle / TWO_PI);
-    }
-
-    // Apply gradient based on fill type
-    fn applyGradient(
-      localPos: vec2<f32>,
-      halfSize: vec2<f32>,
-      width: f32,
-      height: f32,
-      fillType: f32,
-      gradientStart: vec2<f32>,
-      gradientEnd: vec2<f32>,
-      gradientRotation: f32,
-      numStops: u32,
-      gradientStops: array<vec4<f32>, 8>,
-      flags: f32
-    ) -> vec4<f32> {
-      // Safety: ensure width and height are positive
-      let safeWidth = max(1.0, width);
-      let safeHeight = max(1.0, height);
-      
-      // Safety: clamp gradient points to ±100,000 % of the box (gradient.rs MAX_POINT_PERCENTAGE): they may sit
-      // far outside the shape (one gradient spread over several layers)
-      let safeGradientStart = clamp(gradientStart, vec2<f32>(-100000.0, -100000.0), vec2<f32>(100000.0, 100000.0));
-      let safeGradientEnd = clamp(gradientEnd, vec2<f32>(-100000.0, -100000.0), vec2<f32>(100000.0, 100000.0));
-      
-      var t = 0.0;
-      
-      if (fillType == 1.0) {
-        // Linear gradient
-        t = calculateLinearGradientT(localPos, halfSize, safeGradientStart, safeGradientEnd, safeWidth, safeHeight);
-      } else if (fillType == 2.0) {
-        // Radial gradient
-        // For radial gradients, gradientStart is the center point
-        // gradientEnd contains radiusX and radiusY as percentages
-        let gradCenter = safeGradientStart;
-        let gradRadiusX = max(1.0, min(100000.0, gradientEnd.x)); // A positive radius up to 100,000 %
-        let gradRadiusY = max(1.0, min(100000.0, gradientEnd.y)); // A positive radius up to 100,000 %
-        t = calculateEllipticalRadialGradientT(localPos, halfSize, gradCenter, gradRadiusX, gradRadiusY, gradientRotation, safeWidth, safeHeight);
-      } else if (fillType == 4.0) {
-        // Diamond gradient (placed like the radial).
-        let dRadiusX = max(1.0, min(100000.0, gradientEnd.x));
-        let dRadiusY = max(1.0, min(100000.0, gradientEnd.y));
-        t = calculateDiamondGradientT(localPos, halfSize, safeGradientStart, dRadiusX, dRadiusY, gradientRotation, safeWidth, safeHeight);
-      } else if (fillType == 3.0) {
-        // Conic (angular) gradient.
-        // gradientStart is the center point; gradientRotation carries the start angle in radians.
-        t = calculateConicGradientT(localPos, halfSize, safeGradientStart, gradientRotation, safeWidth, safeHeight);
-      }
-
-      return interpolateGradient(t, numStops, gradientStops, flags);
-    }
-  
+// #include "gradient-geometry.wgsl"
+// #include "gradient-fill.wgsl"
 
       @vertex
       fn vertexMain(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VSOut {
@@ -626,7 +287,6 @@ fn applyInnerShadow(
         let height = s.dimensions.y;
         let halfSize = 0.5 * vec2<f32>(width, height);
         let fillType = s.gradientMeta.x;
-        let numStops = u32(s.gradientMeta.y);
         let gradRotation = s.gradientMeta.z;
 
         let gradColorRaw = applyGradient(
@@ -638,8 +298,7 @@ fn applyInnerShadow(
           s.gradientStart,
           s.gradientEnd,
           gradRotation,
-          numStops,
-          s.gradientStops,
+          s.stopRange,
           s.gradientMeta.w
         );
         let gradColor = gsDither(gradColorRaw, inp.position.xy, s.gradientMeta.w);

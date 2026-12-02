@@ -7,7 +7,7 @@ mod spatial;
 use anyhow::{Context, Result, bail, ensure};
 use evaluation::{CpuScene, Pose};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 struct Question {
     kind: String,
@@ -209,17 +209,15 @@ fn run_on_cpu(path: &Path, value: &Value) -> Result<Value> {
     let _warnings = crate::warnings::Collector::quiet().enter();
     let questions = questions(value)?;
     if questions.iter().all(|q| q.kind == "audio") {
-        let bytes = vork_std::load_scene(path)?;
-        let scene =
-            vork_scene::Scene::from_json_for_export(&bytes, &std::fs::read(path)?, Some(path))?;
+        let scene = evaluation::load(path)?;
         return audio_answers(
             &crate::audio::Mix::new(&scene, path.parent().unwrap_or(Path::new(".")))?,
             questions,
         );
     }
     let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let scene = evaluation::load(path, base)?;
-    Reader::new(scene, base, Default::default())?.batch(questions)
+    let scene = evaluation::load(path)?;
+    Reader::new(Arc::new(scene), base, Default::default(), None)?.batch(questions)
 }
 
 /// Session calls consume the last successfully opened document, never reread its JSON file.
@@ -230,7 +228,7 @@ pub fn scene(scene: vork_scene::Scene, base: &Path, value: &Value) -> Result<Val
         if questions.iter().all(|q| q.kind == "audio") {
             return audio_answers(&crate::audio::Mix::new(&scene, base)?, questions);
         }
-        Reader::new(scene, base, Default::default())?.batch(questions)
+        Reader::new(Arc::new(scene), base, Default::default(), None)?.batch(questions)
     })().map_err(crate::failure::scene)
 }
 
@@ -239,19 +237,19 @@ pub(crate) struct Reader(ReaderKind);
 enum ReaderKind {
     Picture(CpuScene),
     Canvas {
-        scene: vork_scene::Scene,
+        scene: Arc<vork_scene::Scene>,
         base: std::path::PathBuf,
         audio: std::cell::OnceCell<crate::audio::Mix>,
         opened: crate::footage::Opened,
     },
 }
 impl Reader {
-    pub fn new(scene: vork_scene::Scene, base: &Path, opened: crate::footage::Opened) -> Result<Self> {
+    pub fn new(scene: Arc<vork_scene::Scene>, base: &Path, opened: crate::footage::Opened, resources: Option<Arc<vork_scene::Scene>>) -> Result<Self> {
         let _warnings = crate::warnings::Collector::quiet().enter();
         if scene.is_canvas() {
-            Ok(Self(ReaderKind::Canvas { scene, base: base.to_owned(), opened, audio: Default::default() }))
+            Ok(Self(ReaderKind::Canvas { scene: resources.unwrap_or(scene), base: base.to_owned(), opened, audio: Default::default() }))
         } else {
-            Ok(Self(ReaderKind::Picture(CpuScene::new(scene, base, opened)?)))
+            Ok(Self(ReaderKind::Picture(CpuScene::new(scene, base, opened, resources.as_deref())?)))
         }
     }
     pub fn ask(&self, value: &Value) -> Result<Value> {
@@ -530,9 +528,10 @@ fn audio_answer(mix: &crate::audio::Mix, question: &Question) -> Result<Value> {
         let root = mix.node(&question.name)?;
         let [start, end] = question.window.unwrap();
         if question.read.as_deref() == Some("spectrum") {
+            use vork_limits::MAX_SPECTRUM_SAMPLES;
             ensure!(
-                (end - start) * vork_audio::SAMPLE_RATE as f64 <= 65536.0000001,
-                "audio: spectrum window must contain at most 65536 samples"
+                (end - start) * vork_audio::SAMPLE_RATE as f64 <= MAX_SPECTRUM_SAMPLES as f64 + 1e-7,
+                "audio: spectrum window must contain at most {MAX_SPECTRUM_SAMPLES} samples"
             );
         }
         let frames = mix.render(time.as_f64() + start, time.as_f64() + end, Some(root))?;

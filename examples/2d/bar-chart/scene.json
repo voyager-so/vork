@@ -1,0 +1,225 @@
+{
+  "version": 2,
+  "composition": {"space": "2d", "viewBox": [0, 0, 960, 540]},
+  "render": {"resolution": [960, 540], "fps": 24, "duration": 4, "background": "#eef1e7"},
+  "nodes": [
+    {"name": "top-rule", "type": "path", "d": "M56 62H904", "fill": "none", "stroke": "#bec6b6", "stroke-width": 1},
+    {
+      "name": "category",
+      "type": "text",
+      "content": "HARBOR TRANSIT",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [56, 29, 0],
+      "fill": "#4f6357",
+      "font-size": 15,
+      "letter-spacing": 2.5
+    },
+    {
+      "name": "title-1",
+      "type": "text",
+      "content": "Ferry",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [53, 94, 0],
+      "fill": "#182a27",
+      "font-size": 64
+    },
+    {
+      "name": "title-2",
+      "type": "text",
+      "content": "ridership",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [53, 160, 0],
+      "fill": "#182a27",
+      "font-size": 64
+    },
+    {
+      "name": "subtitle",
+      "type": "text",
+      "content": "Annual trips, thousands",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [56, 257, 0],
+      "fill": "#4f6357",
+      "font-size": 21
+    },
+    {"name": "footer-rule", "type": "path", "d": "M56 480H904", "fill": "none", "stroke": "#bec6b6", "stroke-width": 1},
+    {
+      "name": "footnote",
+      "type": "text",
+      "content": "Illustrative data",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [56, 496, 0],
+      "fill": "#4f6357",
+      "font-size": 15
+    },
+    {"name": "grid-0", "type": "path", "d": "M376 442H904", "fill": "none", "stroke": "#889c8c", "stroke-width": 1},
+    {
+      "name": "tick-0",
+      "type": "text",
+      "content": "0",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [334, 433.0, 0],
+      "fill": "#4f6357",
+      "font-size": 15,
+      "width": 28,
+      "text-align": "right"
+    },
+    {"name": "grid-10", "type": "path", "d": "M376 366H904", "fill": "none", "stroke": "#d2dacd", "stroke-width": 1},
+    {
+      "name": "tick-10",
+      "type": "text",
+      "content": "10",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [334, 357.0, 0],
+      "fill": "#4f6357",
+      "font-size": 15,
+      "width": 28,
+      "text-align": "right"
+    },
+    {"name": "grid-20", "type": "path", "d": "M376 290H904", "fill": "none", "stroke": "#d2dacd", "stroke-width": 1},
+    {
+      "name": "tick-20",
+      "type": "text",
+      "content": "20",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [334, 281.0, 0],
+      "fill": "#4f6357",
+      "font-size": 15,
+      "width": 28,
+      "text-align": "right"
+    },
+    {"name": "grid-30", "type": "path", "d": "M376 214H904", "fill": "none", "stroke": "#d2dacd", "stroke-width": 1},
+    {
+      "name": "tick-30",
+      "type": "text",
+      "content": "30",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [334, 205.0, 0],
+      "fill": "#4f6357",
+      "font-size": 15,
+      "width": 28,
+      "text-align": "right"
+    },
+    {"name": "grid-40", "type": "path", "d": "M376 138H904", "fill": "none", "stroke": "#d2dacd", "stroke-width": 1},
+    {
+      "name": "tick-40",
+      "type": "text",
+      "content": "40",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [334, 129.0, 0],
+      "fill": "#4f6357",
+      "font-size": 15,
+      "width": 28,
+      "text-align": "right"
+    },
+    {"name": "bar-2021", "type": "path", "d": "M0 -136.8h88v136.8h-88Z", "fill": "#91ada0", "translation": [392, 442, 0], "scale": [1, 0, 1]},
+    {
+      "name": "value-2021",
+      "type": "text",
+      "content": "18",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [392, 272.2, 0],
+      "fill": "#182a27",
+      "font-size": 23,
+      "opacity": 0,
+      "width": 88,
+      "text-align": "center"
+    },
+    {
+      "name": "year-2021",
+      "type": "text",
+      "content": "2021",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [392, 452, 0],
+      "fill": "#4f6357",
+      "font-size": 16,
+      "width": 88,
+      "text-align": "center"
+    },
+    {"name": "bar-2022", "type": "path", "d": "M0 -182.4h88v182.4h-88Z", "fill": "#699785", "translation": [525, 442, 0], "scale": [1, 0, 1]},
+    {
+      "name": "value-2022",
+      "type": "text",
+      "content": "24",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [525, 226.60000000000002, 0],
+      "fill": "#182a27",
+      "font-size": 23,
+      "opacity": 0,
+      "width": 88,
+      "text-align": "center"
+    },
+    {
+      "name": "year-2022",
+      "type": "text",
+      "content": "2022",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [525, 452, 0],
+      "fill": "#4f6357",
+      "font-size": 16,
+      "width": 88,
+      "text-align": "center"
+    },
+    {"name": "bar-2023", "type": "path", "d": "M0 -243.2h88v243.2h-88Z", "fill": "#3f7d66", "translation": [658, 442, 0], "scale": [1, 0, 1]},
+    {
+      "name": "value-2023",
+      "type": "text",
+      "content": "32",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [658, 165.8, 0],
+      "fill": "#182a27",
+      "font-size": 23,
+      "opacity": 0,
+      "width": 88,
+      "text-align": "center"
+    },
+    {
+      "name": "year-2023",
+      "type": "text",
+      "content": "2023",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [658, 452, 0],
+      "fill": "#4f6357",
+      "font-size": 16,
+      "width": 88,
+      "text-align": "center"
+    },
+    {"name": "bar-2024", "type": "path", "d": "M0 -311.6h88v311.6h-88Z", "fill": "#155942", "translation": [791, 442, 0], "scale": [1, 0, 1]},
+    {
+      "name": "value-2024",
+      "type": "text",
+      "content": "41",
+      "font": "../assets/Aileron-Bold.otf",
+      "translation": [791, 97.39999999999998, 0],
+      "fill": "#182a27",
+      "font-size": 23,
+      "opacity": 0,
+      "width": 88,
+      "text-align": "center"
+    },
+    {
+      "name": "year-2024",
+      "type": "text",
+      "content": "2024",
+      "font": "../assets/Aileron-Regular.otf",
+      "translation": [791, 452, 0],
+      "fill": "#4f6357",
+      "font-size": 16,
+      "width": 88,
+      "text-align": "center"
+    }
+  ],
+  "animation": [
+    {
+      "tracks": [
+        {"path": ["nodes", "bar-2021", "scale"], "keys": [[0.1, [1, 0, 1]], [1.1, [1, 1, 1]]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "value-2021", "opacity"], "keys": [[0.7999999999999999, 0], [1.2200000000000002, 1]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "bar-2022", "scale"], "keys": [[0.27, [1, 0, 1]], [1.27, [1, 1, 1]]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "value-2022", "opacity"], "keys": [[0.97, 0], [1.3900000000000001, 1]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "bar-2023", "scale"], "keys": [[0.44, [1, 0, 1]], [1.44, [1, 1, 1]]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "value-2023", "opacity"], "keys": [[1.14, 0], [1.56, 1]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "bar-2024", "scale"], "keys": [[0.61, [1, 0, 1]], [1.6099999999999999, [1, 1, 1]]], "interpolation": "CUBICSPLINE"},
+        {"path": ["nodes", "value-2024", "opacity"], "keys": [[1.31, 0], [1.73, 1]], "interpolation": "CUBICSPLINE"}
+      ]
+    }
+  ]
+}

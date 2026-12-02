@@ -63,6 +63,13 @@ impl Default for Stamps {
 }
 
 impl Stamps {
+    pub(crate) fn mask_heap(&self) -> usize {
+        use std::mem::size_of;
+        self.composition.capacity() * size_of::<u64>() + self.rows.capacity() * size_of::<[u64; GROUPS]>()
+            + self.lists.iter().map(|lists| lists.capacity() * size_of::<DirtyList>()
+                + lists.iter().map(|l| l.rows.capacity() * size_of::<u32>() + l.listed.capacity()).sum::<usize>()).sum::<usize>()
+    }
+
     /// Stamps for `rows` nodes that all changed at `clock`.
     pub fn new(rows: usize, clock: u64) -> Stamps {
         Stamps { clock, composition: Vec::new(), last_composition: clock, rows: vec![[0; GROUPS]; rows], latest: [0; GROUPS], all: clock, lists: Default::default() }

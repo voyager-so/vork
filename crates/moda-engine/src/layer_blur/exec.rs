@@ -146,10 +146,11 @@ pub(crate) fn solid_capture_source_key(
 }
 
 fn capture_samples(group: &LayerBlurGroup) -> u32 {
-    let gaussian_coverage = matches!(group.filters.blur, Some(BlurFilter::Uniform { .. } | BlurFilter::Elliptical { .. }))
+    let preserve_coverage = (matches!(group.filters.blur, Some(BlurFilter::Uniform { .. } | BlurFilter::Elliptical { .. }))
+        || !group.filters.color_matrices.is_empty() || group.filters.preserve_coverage)
         && group.items.iter().any(|item| !matches!(item, crate::seams::DrawItem::Vacant
             | crate::seams::DrawItem::LayerBlurComposite { clip_rrect: None, mask: None, .. }));
-    if gaussian_coverage || group.filters.shadow.is_some() || !group.filters.drop_shadows.is_empty() { 4 } else { 1 }
+    if preserve_coverage || group.filters.shadow.is_some() || !group.filters.drop_shadows.is_empty() { 4 } else { 1 }
 }
 
 /// Crop only the source raster. The first Gaussian or reduction pass restores
@@ -157,7 +158,7 @@ fn capture_samples(group: &LayerBlurGroup) -> u32 {
 /// clamp sampler equivalent to transparent extension at each new edge.
 pub(crate) fn crop_gaussian_source(plan: &mut CoveragePlan, group: &LayerBlurGroup) -> [u32; 2] {
     let f = &group.filters;
-    if !matches!(f.blur, Some(BlurFilter::Uniform { .. })) || f.blur_border != 0
+    if !matches!(f.blur, Some(BlurFilter::Uniform { .. }))
         || f.texture.is_some() || !f.drop_shadows.is_empty() || f.shadow.is_some()
         || !plan.items.iter().all(|item| match item {
             crate::seams::DrawItem::Body { mask: None, paint, .. } => match paint {
@@ -167,7 +168,7 @@ pub(crate) fn crop_gaussian_source(plan: &mut CoveragePlan, group: &LayerBlurGro
                     let stroke_flags = (g.stroke_gradient_meta[3].round() as u32) / 4;
                     (g.gradient_flags.round() as u32 | stroke_flags) & 8 == 0
                 }
-                crate::seams::BodyPaint::Pattern(_) | crate::seams::BodyPaint::Program(_) => false,
+                crate::seams::BodyPaint::Instances { .. } | crate::seams::BodyPaint::Pattern(_) | crate::seams::BodyPaint::Program(_) => false,
             },
             _ => false,
         })
@@ -192,6 +193,15 @@ pub(crate) fn crop_gaussian_source(plan: &mut CoveragePlan, group: &LayerBlurGro
 }
 
 
+/// Plan the filter's silhouette on the same grid as its colour source.
+pub(crate) fn build_shape_capture_plan(node_id: &str, group: &LayerBlurGroup) -> CoveragePlan {
+    let shape = LayerBlurGroup {
+        content: crate::seams::CaptureContent::new(group.coverage.clone(), Vec::new(), group.masks.clone()),
+        ..group.clone()
+    };
+    build_capture_plan(node_id, &shape)
+}
+
 /// Build the isolation-capture mini plan for one group. The plan maps the
 /// padded canvas region 1:1 onto a `width_px × height_px` transparent target
 /// via the ordinary page-local projection (camera = region origin, page_size
@@ -200,9 +210,16 @@ pub(crate) fn crop_gaussian_source(plan: &mut CoveragePlan, group: &LayerBlurGro
 pub fn build_capture_plan(node_id: &str, group: &LayerBlurGroup) -> CoveragePlan {
     // Nested filtered descendants are rendered by the same executor before this
     // group's filter. The owned capture tree follows the scene hierarchy.
-    let [rx, ry, rw, rh] = group.region_canvas;
+    let [mut rx, mut ry, rw, rh] = group.region_canvas;
+    rx += group.filters.source_shift[0];
+    ry += group.filters.source_shift[1];
     let local = super::translation::eligible(group);
     let mut items = group.items.clone();
+    if group.filters.physical_tile {
+        crate::backdrop::blend::retarget_isolation_splits(
+            &mut items, [rx, ry, rw, rh], group.width_px, group.height_px,
+        );
+    }
     if local {
         for item in &mut items {
             if let crate::seams::DrawItem::Body { instance, .. } = item {
@@ -245,7 +262,6 @@ pub fn build_capture_plan(node_id: &str, group: &LayerBlurGroup) -> CoveragePlan
 pub struct LayerBlurRenderer {
     /// The uniform blur's passes, into [`BLUR_FLOAT_FORMAT`] targets.
     blur: Arc<FilterPipeline>,
-    border: Arc<FilterPipeline>,
     integrate: Arc<FilterPipeline>,
     color_matrix: Arc<FilterPipeline>,
     progressive_blur: Arc<FilterPipeline>,
@@ -419,7 +435,6 @@ impl LayerBlurRenderer {
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add };
         let integrate = filter("capture-coverage", "fs", None, Some(wgpu::BlendState { color: add, alpha: add }), BLUR_FLOAT_FORMAT)?;
-        let border = filter("backdrop-blur", "fs_border", None, None, BLUR_FLOAT_FORMAT)?;
         let progressive_blur = filter("progressive-blur", "fs", None, None, frame_format)?;
         let texture = filter("layer-filter-texture", "fs", None, None, frame_format)?;
         let noise = filter("layer-filter-noise", "fs", Some("coverageTexture"), None, frame_format)?;
@@ -464,7 +479,6 @@ impl LayerBlurRenderer {
 
             blur,
             integrate,
-            border,
             color_matrix,
             progressive_blur,
             texture,
@@ -497,7 +511,7 @@ impl LayerBlurRenderer {
         }
         let max = FilterPipeline::max_targets(device);
         for width in (2..=max).rev() {
-            for filter in [&self.blur, &self.border, &self.color_matrix, &self.progressive_blur, &self.texture,
+            for filter in [&self.blur, &self.color_matrix, &self.progressive_blur, &self.texture,
                 &self.noise, &self.shadow_prepare, &self.shadow_composite, &self.shadow_source, &self.feather_source, &self.feather] {
                 if filter.seen(compiler, width) { filter.raster_width(device, width, max); }
             }
@@ -690,28 +704,18 @@ impl LayerBlurRenderer {
                     reach *= 0.5;
                     block /= 2;
                 }
-                let border = filters.blur_border;
-                let padded = extent.map(|n| n + 2 * border);
-                if border > 0 {
-                    current = step_as(padded, BLUR_FLOAT_FORMAT,
-                        &self.border, &border_uniform(-(border as f32)), &current);
-                }
-                let size = padded.map(|n| n as f32);
+                let size = extent.map(|n| n as f32);
                 let passes = backdrop_blur_passes((reach as f64).max(0.5));
                 for direction in 0..2 {
                     for pass in &passes {
                         let uniform = place_source(blur_pass_uniform(pass, direction, size));
-                        current = step_as(padded,
+                        current = step_as(extent,
                             BLUR_FLOAT_FORMAT,
                             &self.blur,
                             &uniform,
                             &current,
                         );
                     }
-                }
-                if border > 0 {
-                    current = step_as(extent, BLUR_FLOAT_FORMAT,
-                        &self.border, &border_uniform(border as f32), &current);
                 }
                 // Following effects address the source in full capture pixels.
                 if extent != [width, height] && (!filters.color_matrices.is_empty()
@@ -721,15 +725,8 @@ impl LayerBlurRenderer {
                 }
             }
             Some(BlurFilter::Elliptical { major, reaches }) => {
-                for (axis, reach) in [major, [-major[1], major[0]]].into_iter().zip(reaches) {
-                    if reach <= 0.5 {
-                        continue;
-                    }
-                    for pass in backdrop_blur_passes(reach as f64) {
-                        let mut uniform = blur_pass_uniform(&pass, 2, size);
-                        uniform[6..8].copy_from_slice(&axis);
-                        current = step_as([width, height], BLUR_FLOAT_FORMAT, &self.blur, &uniform, &current);
-                    }
+                for uniform in elliptical_blur_uniforms(major, reaches, size) {
+                    current = step_as([width, height], BLUR_FLOAT_FORMAT, &self.blur, &uniform, &current);
                 }
             }
             Some(blur @ BlurFilter::Progressive { .. }) => {
@@ -821,7 +818,17 @@ impl LayerBlurRenderer {
                 capture_view,
                 &prepared,
             );
-            let source = self.blur_alpha(scissor, draws, prepared, [width, height], pass.radius_px);
+            let source = if let Some(ellipse) = pass.ellipse {
+                let mut source = prepared;
+                for uniform in elliptical_blur_uniforms(ellipse.major, ellipse.reaches, size) {
+                    let out = FilterSurface::new([width, height], BLUR_FLOAT_FORMAT);
+                    self.run_pass(scissor, draws, &self.blur, &uniform, &source, &out);
+                    source = out;
+                }
+                source
+            } else {
+                self.blur_alpha(scissor, draws, prepared, [width, height], pass.radius_px)
+            };
             draws.push(FilterDraw {
                 pipeline: self.shadow_composite.clone(),
                 parameters: uniform.to_vec(),
@@ -983,7 +990,7 @@ impl LayerBlurRenderer {
             depth,
             opacity,
             0.0,
-            0.0,
+            u8::from(group.filters.physical_tile) as f32,
             rr.rect[0],
             rr.rect[1],
             rr.rect[2],
@@ -1017,12 +1024,6 @@ impl LayerBlurRenderer {
 }
 
 /// Copy on the texel grid, with transparent extension outside the input.
-fn border_uniform(offset: f32) -> Vec<f32> {
-    let mut uniform = vec![0.0; 4 + MAX_BLUR_KERNEL_SIZE * 4];
-    uniform[1] = offset;
-    uniform
-}
-
 /// A unit centre tap addressed by destination pixel position. On halving,
 /// bilinear sampling integrates the four source texels with equal weights.
 fn bilinear_copy_uniform(extent: [u32; 2]) -> Vec<f32> {
@@ -1064,6 +1065,24 @@ pub(crate) fn progressive_blur_uniform(
 }
 
 /// `ShadowUniforms` of `layer-filter-shadow.wgsl`.
+fn elliptical_blur_uniforms(
+    major: [f32; 2],
+    reaches: [f32; 2],
+    size: [f32; 2],
+) -> impl Iterator<Item = Vec<f32>> {
+    [major, [-major[1], major[0]]]
+        .into_iter()
+        .zip(reaches)
+        .filter(|&(_, reach)| reach > 0.5)
+        .flat_map(move |(axis, reach)| {
+            backdrop_blur_passes(f64::from(reach)).into_iter().map(move |pass| {
+                let mut uniform = blur_pass_uniform(&pass, 2, size);
+                uniform[6..8].copy_from_slice(&axis);
+                uniform
+            })
+        })
+}
+
 fn shadow_uniform(pass: &ShadowPass, inner: bool, size: [f32; 2]) -> [f32; 12] {
     [
         size[0],

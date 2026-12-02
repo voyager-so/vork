@@ -234,8 +234,12 @@ fn draw_key(cache: &mut DrawIdentities, items: &[DrawItem]) -> Option<u64> {
             DrawItem::Body { phase, paint, geometry, blend_mode, mask, z, .. } => {
                 (*phase as u8, *blend_mode as u8, z.to_bits(), mask.as_ref().map(|m| m.mask_id)).hash(&mut h);
                 std::mem::discriminant(paint).hash(&mut h);
+                if let BodyPaint::Instances { run, .. } = paint {
+                    run.fingerprint().hash(&mut h);
+                    continue;
+                }
                 if let BodyPaint::Pattern(p) = paint {
-                    (p.texture_slot, &p.texture.key, p.texture.state as u8, p.clamp_sampler).hash(&mut h);
+                    (p.texture_slot, &p.texture.key, p.texture.state as u8, p.sampler).hash(&mut h);
                     let img = &p.texture.image;
                     (img.width, img.height, img.straight).hash(&mut h);
                     if let Some(ext) = &img.external {

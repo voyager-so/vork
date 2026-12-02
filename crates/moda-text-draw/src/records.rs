@@ -8,7 +8,7 @@ pub struct Column<T> {
     // The unchanged tail of regular matrix records can be reproduced exactly
     // from its first record and the strides of its nonconstant words.
     tails: Vec<Option<Box<RecordTail<T>>>>,
-    partial: Vec<PartialMatrix>,
+    partial: Vec<PartialPrefix>,
     /// GPU records, including the suffix whose CPU mirror has been evicted.
     len: usize,
     /// Records a patch asked for and has not committed, by index (`Column::put`).
@@ -21,9 +21,10 @@ struct RecordTail<T> {
     steps: Vec<(usize, u32)>,
 }
 
-struct PartialMatrix {
+struct PartialPrefix {
     index: u32,
-    matrix: [f32; 16],
+    words: [u8; 64],
+    len: u8,
 }
 
 impl<T: bytemuck::Pod> RecordTail<T> {
@@ -64,6 +65,11 @@ impl<T: bytemuck::Pod> Column<T> {
         Self { len: records.len(), records, ..Self::default() }
     }
 
+    /// A complete retained record, when it still has a CPU mirror.
+    pub fn get(&self, index: u32) -> Option<&T> {
+        self.records.get(index as usize)
+    }
+
     /// Before dropping the mirrors, keep inexpensive exact recipes for bridging
     /// neighboring matrix writes. Irregular pages use individual field uploads.
     pub fn retain_tails(&mut self, budget: &mut usize) {
@@ -89,17 +95,26 @@ impl<T: bytemuck::Pod> Column<T> {
 
     /// Only the matrix of an interleaved gradient or pattern record changes.
     pub fn put_matrix(&mut self, index: u32, matrix: &[f32; 16]) -> Result<(), &'static str> {
-        if index as usize >= self.len { return Err("matrix destination"); }
+        self.put_prefix(index, matrix)
+    }
+
+    /// Write only the known prefix when the rest of the GPU slot has no CPU mirror.
+    pub fn put_prefix<P: bytemuck::Pod>(&mut self, index: u32, prefix: &P) -> Result<(), &'static str> {
+        let bytes = bytemuck::bytes_of(prefix);
+        if index as usize >= self.len || bytes.len() > std::mem::size_of::<T>() || bytes.len() > 64 { return Err("record prefix"); }
         let i = index as usize;
+        // A tail reproduces bytes after the matrix, not the intervening words of a shorter prefix.
         let old = self.records.get(i).copied().or_else(|| {
+            if bytes.len() != 64 { return None; }
             Some(self.tails.get(i / PAGE)?.as_ref()?.record((i % PAGE) as u32))
         });
         if let Some(mut record) = old {
-            let bytes = bytemuck::bytes_of_mut(&mut record);
-            bytes[..64].copy_from_slice(bytemuck::bytes_of(matrix));
-            self.pending.push((index, 0..64, record));
+            bytemuck::bytes_of_mut(&mut record)[..bytes.len()].copy_from_slice(bytes);
+            self.pending.push((index, 0..bytes.len(), record));
         } else {
-            self.partial.push(PartialMatrix { index, matrix: *matrix });
+            let mut words = [0; 64];
+            words[..bytes.len()].copy_from_slice(bytes);
+            self.partial.push(PartialPrefix { index, words, len: bytes.len() as u8 });
         }
         Ok(())
     }
@@ -183,7 +198,7 @@ impl<T: bytemuck::Pod> PendingRecords for Column<T> {
     fn commit(&mut self, upload: &mut dyn FnMut(u64, &[u8])) {
         for write in std::mem::take(&mut self.partial) {
             let offset = u64::from(write.index) * std::mem::size_of::<T>() as u64;
-            upload(offset, bytemuck::bytes_of(&write.matrix));
+            upload(offset, &write.words[..usize::from(write.len)]);
         }
         if self.pending.is_empty() { return; }
         if !self.pending.is_sorted_by_key(|(index, ..)| *index) {
@@ -266,6 +281,23 @@ mod tests {
         column.discard();
         commit(&mut column, &mut gpu);
         assert_eq!(gpu, bytemuck::cast_slice::<Slot, u8>(&expected));
+    }
+
+    #[test]
+    fn shorter_placement_prefix_preserves_paint_slot_depth_and_clip_after_eviction() {
+        let initial = vec![[23u32; 16]; 4];
+        let mut expected = initial.clone();
+        let mut gpu = bytemuck::cast_slice::<_, u8>(&initial).to_vec();
+        let mut column = Column::of(initial);
+        column.retain_tails(&mut 4096);
+        column.fit_budget(64);
+        for index in [0, 1, 2] {
+            let prefix = [index + 1; 8];
+            column.put_prefix(index, &prefix).unwrap();
+            expected[index as usize][..8].copy_from_slice(&prefix);
+        }
+        column.commit(&mut |offset, bytes| gpu[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes));
+        assert_eq!(gpu, bytemuck::cast_slice::<_, u8>(&expected));
     }
 
     #[test]

@@ -470,11 +470,11 @@ mod tests {
             let mut scene = fixture.clone();
             let inputs = scene["materials"]["hair"]["inputs"].as_object_mut().unwrap();
             inputs.insert("model".into(), model.into());
-            let installed = r.install(vork_scene::v2::from_test_value(scene)?, Path::new("."))?;
             let physical = model == "chiang";
-            // Physical scattering promotes the complete camera view to path
-            // transport, which reserves no raster fibre capture for either model.
-            assert_eq!(installed.render().settings.integrator.is_path(), physical, "{model:?}");
+            // Physical scattering needs path transport; neither model reserves
+            // a raster fibre capture.
+            if physical { vork_scene::v2::replace_integrator(&mut scene, serde_json::json!({"integrator":"path"})); }
+            let installed = r.install(vork_scene::v2::from_test_value(scene)?, Path::new("."))?;
             assert!(installed.fibre.is_none(), "{model:?}");
             assert_eq!(installed.objects.iter().any(|o| o.material_index[2] != 0), physical, "{model:?}");
         }
@@ -484,8 +484,11 @@ mod tests {
         let mut diffuse = mixed["nodes"][2].clone();
         diffuse["materials"] = serde_json::json!(["diffuse"]);
         mixed["nodes"].as_array_mut().unwrap().push(diffuse);
+        // One physical strand makes a raster request refuse the whole view.
+        let error = r.install(vork_scene::v2::from_test_value(mixed.clone())?, Path::new(".")).err().expect("raster refuses physical hair");
+        assert!(crate::failure::raster_refused(&error), "{error:#}");
+        vork_scene::v2::replace_integrator(&mut mixed, serde_json::json!({"integrator":"path"}));
         let installed = r.install(vork_scene::v2::from_test_value(mixed)?, Path::new("."))?;
-        assert!(installed.render().settings.integrator.is_path(), "one physical strand selects the path owner");
         assert!(installed.fibre.is_none());
         assert_eq!(installed.plan.draws.iter().filter(|d| d.hair).count(), 1);
         assert_eq!(installed.objects.iter().filter(|o| o.material_index[2] != 0).count(), 1);
@@ -499,10 +502,10 @@ mod tests {
         let mut fixture = hair_fixture::with_test_hair(vork_scene::v2::with_test_settings(include_str!("../tests/fixtures/fibre-receiver.json"), include_str!("../tests/presets/fibre-receiver-2172aaaf.json"))?);
         fixture["materials"]["hair"]["inputs"]["model"] = "chiang".into();
         fixture["render"]["resolution"] = serde_json::json!([32,32]);
+        // Physical Hair needs path transport: there is no raster fibre capture
+        // for frame bindings or shadow backing to lease.
+        vork_scene::v2::replace_integrator(&mut fixture, serde_json::json!({"integrator":"path"}));
         let scene = r.install(vork_scene::v2::from_test_value(fixture)?, Path::new("."))?;
-        // Physical Hair is owned by complete-camera path transport: there is no
-        // raster fibre capture for frame bindings or shadow backing to lease.
-        assert!(scene.render().settings.integrator.is_path(), "physical Hair uses the complete-camera path owner");
         assert!(scene.fibre.is_none(), "path-owned physical Hair reserves no raster fibre capture");
         let mut frame = scene.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
         frame.submit(&scene, &r, 0.)?;

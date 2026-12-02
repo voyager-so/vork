@@ -3,6 +3,71 @@
 mod kind;
 pub use kind::FailureKind;
 
+/// A native compile failure whose diagnostic is also stored in the pipeline cache.
+#[derive(Debug)]
+pub struct PipelineFailure(pub String);
+
+impl std::fmt::Display for PipelineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for PipelineFailure {}
+
+impl PipelineFailure {
+    pub fn error(message: String) -> anyhow::Error {
+        anyhow::Error::new(Self(message)).context(FailureKind::Device)
+    }
+}
+
+/// A raster request for a scene with features only path transport draws: each
+/// feature with the objects that use it, each already worded for the author (a
+/// quoted node path, a quoted material, or what an unnamed node is). The renderer names the transport; the
+/// layer that made the request names how to ask for path transport.
+#[derive(Debug)]
+pub struct RasterRefused(pub Vec<(String, Vec<String>)>);
+
+impl std::fmt::Display for RasterRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("raster transport cannot draw ")?;
+        for (index, (feature, objects)) in self.0.iter().enumerate() {
+            if index > 0 { f.write_str(", ")?; }
+            let objects = objects.join(", ");
+            write!(f, "{feature} ({objects})")?;
+        }
+        f.write_str("; render with path transport")
+    }
+}
+impl std::error::Error for RasterRefused {}
+
+/// Whether the error is a raster refusal that path transport would render.
+pub fn raster_refused(error: &anyhow::Error) -> bool {
+    cause::<RasterRefused>(error).is_some()
+}
+
+/// A cached compile failure has the same diagnostic across command boundaries and retries.
+pub fn diagnostic(error: &anyhow::Error) -> String {
+    if let Some(failure) = error.downcast_ref::<PipelineFailure>() {
+        return format!("{}: {failure}", FailureKind::Device);
+    }
+    format!("{error:#}")
+}
+
+pub use vork_encode::gpu_memory::{GpuLost, SessionLoss};
+
+/// An early return may have dropped the last owner of the queue and reported loss
+/// during teardown. Preserve a more specific frame diagnostic if it already carries it.
+pub fn after_gpu<T>(loss: &SessionLoss, result: anyhow::Result<T>) -> anyhow::Result<T> {
+    if let Err(error) = &result {
+        if error.is::<GpuLost>() { return result; }
+    }
+    if let Err(lost) = loss.check() {
+        return Err(match result {
+            Err(error) => device(lost.context(format!("{error:#}"))),
+            Ok(_) => device(lost),
+        });
+    }
+    result
+}
+
 /// The scene category on an error whose words stay the author's diagnostic: it displays as
 /// the error it wraps and continues that error's chain, so the message at every level is the
 /// one written where the scene was refused.
@@ -57,6 +122,7 @@ pub(crate) fn panicked(what: &str, payload: Box<dyn std::any::Any + Send>) -> an
 /// The causes are for crates below vork-render and for results the device hands
 /// back; vork-render code attaches a FailureKind where it knows one.
 pub(crate) fn kind(error: &anyhow::Error) -> Option<FailureKind> {
+    if error.is::<GpuLost>() { return Some(FailureKind::Device); }
     error.downcast_ref::<FailureKind>().copied()
         .or_else(|| error.is::<Authored>().then_some(FailureKind::Scene))
         .or_else(|| error.downcast_ref::<vork_slang::CompilerUnavailable>().map(|_| FailureKind::Setup))
@@ -215,7 +281,7 @@ mod tests {
         assert_eq!(exit_code(&scene(error)), 4);
         // What the device recorded.
         let errors = crate::gpu_memory::Errors::default();
-        errors.frame_complete(Err(anyhow::anyhow!("timestamps unwritten"))).unwrap_err();
+        errors.frame_complete::<()>(Err(anyhow::anyhow!("timestamps unwritten"))).unwrap_err();
         assert_eq!(exit_code(&scene(errors.check().unwrap_err())), 4);
     }
     /// The real construction paths of scene refusals: each still exits 3, and a missing file 5.

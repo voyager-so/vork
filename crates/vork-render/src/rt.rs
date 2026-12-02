@@ -59,23 +59,6 @@ pub(crate) fn gi_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     entries
 }
 
-/// With probes, group 2 reads the irradiance volume at hits (probes.rs).
-pub(crate) fn gi_layout(
-    d: &wgpu::Device,
-    materials: &wgpu::BindGroupLayout,
-    probes: bool,
-) -> wgpu::PipelineLayout {
-    let entries = gi_entries();
-    let group = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("local GI"),
-        entries: &entries,
-    });
-    d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("ray GI layout"),
-        bind_group_layouts: &[Some(&group), Some(materials), probes.then(|| crate::probes::read_layout(d)).as_ref(), Some(&gi_read_layout(d))],
-        immediate_size: 0,
-    })
-}
 pub(crate) fn gi_read_entries()->Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries=vec![hit_buffers_entry(0,wgpu::ShaderStages::COMPUTE)];
     entries.push(pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false}));
@@ -112,7 +95,7 @@ pub(crate) fn reflections_hits_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         visibility: compute,
         ty: wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format: crate::passes::reflections::OUTPUT_FORMAT,
             view_dimension: wgpu::TextureViewDimension::D2Array,
         },
         count: None,
@@ -121,7 +104,11 @@ pub(crate) fn reflections_hits_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     entries.push(pipelines::buffer_entry(18, compute, wgpu::BufferBindingType::Storage {read_only:true}));
     entries.push(pipelines::buffer_entry(19, compute, wgpu::BufferBindingType::Storage {read_only:true}));
     entries.push(pipelines::buffer_entry(20, compute, wgpu::BufferBindingType::Storage {read_only:true}));
-    entries.push(pipelines::buffer_entry(21,compute,wgpu::BufferBindingType::Uniform));
+    let mut range = pipelines::buffer_entry(21, compute, wgpu::BufferBindingType::Uniform);
+    if let wgpu::BindingType::Buffer { has_dynamic_offset, .. } = &mut range.ty {
+        *has_dynamic_offset = true;
+    }
+    entries.push(range);
     entries.push(pipelines::buffer_entry(22,compute,wgpu::BufferBindingType::Storage {read_only:false}));
     entries.push(pipelines::buffer_entry(23,compute,wgpu::BufferBindingType::Storage {read_only:true}));
     for e in &mut entries {
@@ -129,25 +116,11 @@ pub(crate) fn reflections_hits_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     }
     entries
 }
-pub(crate) fn reflections_hits_layout(d: &wgpu::Device, materials: &wgpu::BindGroupLayout, probes: bool) -> wgpu::PipelineLayout {
-    let group = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("ray reflection hits"),
-        entries: &reflections_hits_entries(),
-    });
-    d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("ray reflection hits layout"),
-        bind_group_layouts: &[Some(&group), Some(materials), probes.then(|| crate::probes::read_layout(d)).as_ref(), Some(&reflection_read_layout(d))],
-        immediate_size: 0,
-    })
-}
-
 /// Geometry and reflection records share the hit-table group.
 pub(crate) fn reflection_read_entries()->Vec<wgpu::BindGroupLayoutEntry> {
     vec![hit_buffers_entry(0,wgpu::ShaderStages::COMPUTE),crate::passes::reflections::record_fields_entry(1,true)]
 }
-pub(crate) fn reflection_read_layout(d:&wgpu::Device)->wgpu::BindGroupLayout {
-    d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("reflection hit buffers"),entries:&reflection_read_entries()})
-}
+
 
 /// Raster geometry buffers double as BLAS inputs only in scenes that trace rays.
 pub(crate) fn geometry_usage(rays: bool) -> wgpu::BufferUsages {
@@ -178,7 +151,7 @@ fn hit_record(
     if let Some(splat)=&draw.splats {
         let points=slot(HitBuffer::Static(draw.vertices.clone()));
         let offsets=slot(HitBuffer::Static(splat.attribute_offsets.clone()));
-        return [points,0,splat.stride,offsets,0,points,0,splat.stride,1<<27,0,draw.primitive_start];
+        return [points,0,splat.stride,offsets,u32::from(draw.layout.custom),points,0,splat.stride,1<<27,0,draw.primitive_start];
     }
     let layout = draw.layout;
     let deformed = layout.deform;
@@ -365,24 +338,8 @@ fn surface_transport_required(scene:&Scene)->bool {
     any(&scene.nodes)
 }
 
-/// Automatic diffuse transport is independent of reflection and refraction.
-/// Receiver queries integrate diffuse lighting, with retained irradiance supplying
-/// further bounces when installed. Screen GI cannot supply offscreen transport.
 pub(crate) fn resolve_indirect(scene:&mut Scene,features:wgpu::Features)->Result<()> {
     let required=surface_transport_required(scene);
-    // Retained probe support is planned from CPU geometry. Arbitrary computed
-    // streams can leave that support; the complete provider evaluates each
-    // requested snapshot instead of reusing rest-space masks.
-    fn computed_mesh(scene: &Scene, nodes: &[vork_scene::v2::Node]) -> bool {
-        nodes.iter().any(|node| matches!(&node.kind, vork_scene::v2::NodeKind::Mesh { geometry, .. }
-            if scene.geometry.get(geometry).is_some_and(|g| !matches!(g.topology,vork_scene::v2::Topology::Implicit) && crate::computed_geometry::dynamic(scene, g)))
-            || computed_mesh(scene, &node.children))
-    }
-    if automatic_indirect_requested(scene) && scene.render.settings.integrator.probe_volume().is_some()
-        && computed_mesh(scene, &scene.nodes) {
-        promote_to_path(scene);
-        return Ok(());
-    }
     // An aggregate field cannot separate World receiver classes. Preserve the
     // scene's links with the complete per-receiver query provider instead.
     fn linked_world(nodes:&[vork_scene::v2::Node])->bool {
@@ -403,22 +360,6 @@ pub(crate) fn resolve_indirect(scene:&mut Scene,features:wgpu::Features)->Result
     Ok(())
 }
 
-/// Keep the call's sample budget and denoise intent when retained transport
-/// cannot represent the scene. Never substitute an unoccluded World fill.
-pub(crate) fn promote_to_path(scene:&mut Scene) {
-    let denoiser=scene.render.settings.integrator.raster().and_then(|r|r.denoiser.clone());
-    scene.render.settings.reconstruct=false;
-    scene.render.settings.integrator=vork_scene::Integrator::Path(vork_scene::PathIntegrator {denoiser,..Default::default()});
-}
-
-/// Only the newly owned effects change the default denoise policy. Existing
-/// dry camera/catcher promotions keep the resolved profile's denoiser unchanged.
-fn promote_transport_owner(scene:&mut Scene) {
-    let denoiser=scene.render.settings.promotion_denoise.unwrap_or(true).then(vork_scene::Denoiser::default);
-    if let Some(raster)=scene.render.settings.integrator.raster_mut() {raster.denoiser=denoiser;}
-    promote_to_path(scene);
-}
-
 pub(crate) fn automatic_indirect_requested(scene:&Scene)->bool {
     scene.render.settings.integrator.raster().is_some_and(|r|r.fast_gi.as_ref().is_some_and(|gi|gi.method==vork_scene::FastGiMethod::Auto))
         && surface_transport_required(scene)
@@ -434,7 +375,7 @@ pub(crate) fn may_refract(scene: &Scene) -> bool {
     if assets(&scene.nodes) {return true;}
     let Ok(animated) = materials::animated_inputs(scene) else {return true;};
     scene.materials.iter().any(|(name, material)| {
-        if material.program != "std/openpbr" {return true;}
+        if material.implementation() != vork_scene::v2::MaterialImplementation::OpenPbr {return true;}
         let inputs = animated.get(name).cloned().unwrap_or_default();
         materials::openpbr_values(scene, Some(name), &inputs, |_| Ok(0))
             .map_or(true, |m|m.transmissive)
@@ -444,7 +385,10 @@ pub(crate) fn may_refract(scene: &Scene) -> bool {
 /// Device creation precedes compiled program capabilities. Reserve queries for
 /// possible solid SSS or RGB connections; installation refines unknown programs.
 pub(crate) fn possible_transport_queries(scene: &Scene) -> bool {
-    let Ok(animated)=materials::animated_inputs(scene) else {return true;};
+    possible_material_queries(scene, false)
+}
+
+fn possible_material_queries(scene: &Scene, reserve_previs_path: bool) -> bool {
     // Native emission can request raster ray lighting after installation. Keep
     // pure unlit displays on the device without a ray runtime; imports/programs
     // already reserve queries conservatively above/below.
@@ -454,19 +398,24 @@ pub(crate) fn possible_transport_queries(scene: &Scene) -> bool {
     }
     let mut source = false;
     let mut receiver = scene.render.settings.previs && default_receiver(&scene.nodes);
-    for (name,material) in &scene.materials {
-        if material.program!="std/openpbr" {return true;}
-        let inputs=animated.get(name).cloned().unwrap_or_default();
-        let Ok(record)=materials::openpbr_values(scene,Some(name),&inputs,|_|Ok(0)) else {return true;};
+    let mut used_materials = None;
+    let queries = scan_material_queries(scene, scene.materials.keys().map(String::as_str), |name, record, inputs| {
+        let Some(record) = record else {return true;};
         if record.spatial_subsurface() {return true;}
         if scene.render.settings.previs {
-            let record=materials::openpbr_pending(scene,Some(name),&inputs,record);
+            if reserve_previs_path && record.previs_requires_path(inputs)
+                && used_materials.get_or_insert_with(|| programs::mesh_material_names(scene)).contains(name) {
+                return true;
+            }
+            let record=materials::openpbr_pending(scene,Some(name),inputs,record);
             if !record.zero_opacity() {
                 source |= record.emits();
                 receiver |= record.emission_receiver_mask() != 0;
             }
         }
-    }
+        false
+    });
+    if queries.unwrap_or(true) {return true;}
     may_refract(scene) || (scene.render.settings.previs && source && receiver && surface_transport_required(scene))
 }
 
@@ -485,12 +434,14 @@ pub(crate) fn automatic_refraction_supported(_device_type: wgpu::DeviceType, fea
 pub(crate) fn resolve_refraction(scene: &mut Scene, device_type: wgpu::DeviceType, features: wgpu::Features) {
     if !scene.render.settings.integrator.raster().is_some_and(|r| r.refraction == vork_scene::Refraction::Auto) {return;}
     let transmission = may_refract(scene);
-    let ray = automatic_refraction(scene) && automatic_refraction_supported(device_type, features);
     if let Some(raster) = scene.render.settings.integrator.raster_mut() {
-        if raster.refraction == vork_scene::Refraction::Auto {
-            raster.refraction = if !transmission {vork_scene::Refraction::Environment}
-                else if ray {vork_scene::Refraction::Ray} else {vork_scene::Refraction::Screen};
-        }
+        raster.refraction = if !transmission {
+            vork_scene::Refraction::Environment
+        } else if automatic_refraction_supported(device_type, features) {
+            vork_scene::Refraction::Ray
+        } else {
+            vork_scene::Refraction::Screen
+        };
     }
 }
 
@@ -547,7 +498,7 @@ pub(crate) fn device_needs(scene: &Scene) -> Result<crate::DeviceNeeds> {
     }
     let canvas = scene.is_canvas();
     let mut needs = crate::DeviceNeeds {
-        ray_queries: !canvas && (scene.programs.values().any(may_trace) || uses_rays(scene) || possible_transport_queries(scene) || automatic_refraction(scene)
+        ray_queries: !canvas && (scene.propagation.is_some() || scene.programs.values().any(may_trace) || uses_rays(scene) || possible_material_queries(scene, true) || automatic_refraction(scene)
             || automatic_reflections_requested(scene) || automatic_indirect_requested(scene)),
         prefer_layered_captures: canvas && scene.animation.iter().flat_map(|layer| layer.tracks.iter().flatten()).any(capture_track),
     };
@@ -615,6 +566,9 @@ pub(crate) fn require_adapter(info: &wgpu::AdapterInfo, features: wgpu::Features
 /// Ray techniques are explicit scene choices; a device without ray queries is an
 /// error naming the option, never a silent fallback to another technique.
 pub(crate) fn require(r: &Renderer, scene: &Scene) -> Result<()> {
+    if scene.render.settings.integrator.is_path() && let Some(message) = &r.path_unavailable {
+        bail!(crate::gpu_memory::DeviceLimit(message.clone()));
+    }
     let supported = r
         .device
         .features()
@@ -639,6 +593,14 @@ fn missing(scene: &Scene, supported: bool, adapter: &str) -> Option<String> {
             chosen.join(", ")
         )
     })
+}
+
+/// Driver size arithmetic can wrap before the reported primitive limit. Budget
+/// a 256-byte node pair per triangle; the backend also checks actual bytes.
+pub(crate) fn blas_triangle_budget(limits: &wgpu::Limits) -> u32 {
+    u64::from(limits.max_blas_primitive_count)
+        .min(limits.max_buffer_size / 256)
+        .min(u64::from(u32::MAX / 3)) as u32
 }
 
 fn triangles(
@@ -823,10 +785,10 @@ fn point_shapes(r: &Renderer, draws: &[install::Draw]) -> Result<Vec<Option<Poin
         let indices=mesh.indices.len()/count;
         let positions:Vec<_>=mesh.vertices[..vertices].iter().map(|v|v.NORMAL).collect();
         let connectivity=&mesh.indices[..indices];
-        let mut hash=blake3::Hasher::new();hash.update(bytemuck::cast_slice(&positions));hash.update(bytemuck::cast_slice(connectivity));hash.update(&[u8::from(draw.ray_corners.is_some())]);
+        let mut hash=blake3::Hasher::new();hash.update(bytemuck::cast_slice(&positions));hash.update(bytemuck::cast_slice(connectivity));hash.update(&[u8::from(draw.ray_nonopaque)]);
         let key=hash.finalize();
         let built=if let Some(built)=shared.get(&key) {wgpu::Blas::clone(built)} else {
-            let size=triangles(draw.ray_corners.is_some(),vertices.try_into()?,indices.try_into()?);
+            let size=triangles(draw.ray_nonopaque,vertices.try_into()?,indices.try_into()?);
             let built=blas(&r.device,"shared point shape BLAS",&size);
             let usage=wgpu::BufferUsages::BLAS_INPUT;
             let positions=init(&r.device,"shared point shape positions",bytemuck::cast_slice(&positions),usage);
@@ -851,13 +813,14 @@ fn checked_placement_count(counts:impl IntoIterator<Item=u32>,limit:u32)->Result
 }
 
 /// Material bindings are final only after geometry reuse and primitive groups.
-/// Retain UV/alpha corners here so an opaque first binding cannot make later
-/// transparent bindings opaque to ray queries. Geometry buffers remain shared.
+/// Resolve candidate flags per binding. Retain corners only when scalar
+/// coverage can read them. Geometry buffers remain shared.
 pub(crate) fn prepare_coverage(draws: &mut [install::Draw], materials: &[Material]) -> Result<()> {
     let mut shared = std::collections::HashMap::new();
     for draw in draws {
         let material = &materials[draw.material];
-        if draw.splats.is_some() || (!material.surface_coverage && !material.transmissive) {
+        draw.ray_nonopaque = draw.splats.is_none() && material.needs_nonopaque_triangles();
+        if !draw.ray_nonopaque || !material.ray_coverage_uses_corners {
             draw.ray_corners = None;
             continue;
         }
@@ -867,7 +830,8 @@ pub(crate) fn prepare_coverage(draws: &mut [install::Draw], materials: &[Materia
             let start = draw.primitive_start as usize * 3;
             std::sync::Arc::new(geometry.indices[start..start + draw.count as usize].iter().map(|&i| {
                 let v = &geometry.vertices[i as usize];
-                [v.TEXCOORD_0[0], v.TEXCOORD_0[1], v.TEXCOORD_1[0], v.TEXCOORD_1[1], v.COLOR_0[3]]
+                let uv1 = if v.TANGENT[3].abs() >= 2. { [0.; 2] } else { v.TEXCOORD_1 };
+                [v.TEXCOORD_0[0], v.TEXCOORD_0[1], uv1[0], uv1[1], v.COLOR_0[3]]
             }).collect::<Vec<_>>())
         }).clone());
     }
@@ -925,6 +889,7 @@ pub(crate) fn draw_table(r: &Renderer, draws: &[install::Draw]) -> Result<(wgpu:
     crate::gpu_memory::storage_binding(&r.device.limits(), "camera draw table", words.len() as u64 * 4, "reduce geometry or instance count")?;
     let table = init(&r.device, "decoupled draw table", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE);
     // A binding array needs one element even without draws.
+    r.errors.check()?;
     if buffers.is_empty() {
         buffers.push(HitBuffer::Static(table.clone()));
     }
@@ -958,7 +923,11 @@ fn alpha_table(
     words.resize(words.len().max(slot_words), NO_ALPHA);
     let mut first = std::collections::HashMap::new();
     for (slot, &(draw, _)) in instances.iter().enumerate() {
-        let Some(corners) = &draws[draw].ray_corners else {
+        let source = &draws[draw];
+        let Some(corners) = &source.ray_corners else {
+            if source.ray_nonopaque {
+                words[slot_words * slot] = vork_slang::registry::RAY_MATERIAL_ALPHA;
+            }
             continue;
         };
         let start = *first
@@ -977,8 +946,18 @@ fn alpha_table(
             let leader = draws[draw].evaluation_leader().or_else(||draws[draw].computed.then_some(draw));
             let mut record=hit_record(&draws[draw], buffers, leader, displaced[draw]);
             if let Some(row)=point_rows[slot] {
-                let first=row*points[draw].as_ref().unwrap().indices;
-                record[4]+=first;
+                let shape=points[draw].as_ref().unwrap();
+                let first=row*shape.indices;
+                if draws[draw].layout.points {
+                    // This TLAS instance intersects the first shape's local indices.
+                    // Resolve its pose and attribute row once, when building the hit table.
+                    let poses=record[1]+2;
+                    record[1]=poses+row*10;
+                    record[2]=poses+shape.count*10;
+                    record[6]+=row*record[7];
+                } else {
+                    record[4]+=first;
+                }
                 record[8]|=1<<25;
                 record[10]=first/3;
             }
@@ -1030,7 +1009,11 @@ fn alpha_table(
     if !subsurface_ids.is_empty() {
         words.extend(instances.iter().map(|&(_,object)|subsurface_ids[object as usize]));
     }
-    if !solids.is_empty() {words.push(solids.len() as u32);}
+    if !solids.is_empty() {
+        // Bounds on open or deforming interiors can admit every point.
+        let can_evict=solids.iter().any(|s|s.lo!=Vec3::splat(f32::NEG_INFINITY) || s.hi!=Vec3::splat(f32::INFINITY));
+        words.extend([u32::from(can_evict),solids.len() as u32]);
+    }
     let bounds_offset = words.len() as u32;
     words.extend(solids.iter().flat_map(|s| -> [u32; constants::PATH_SOLID_WORDS] {
         [s.lo.x.to_bits(), s.lo.y.to_bits(), s.lo.z.to_bits(), s.hi.x.to_bits(), s.hi.y.to_bits(), s.hi.z.to_bits(), s.row]
@@ -1065,7 +1048,7 @@ fn alpha_table(
     ensure!(
         bytes <= u64::from(limits.max_storage_buffer_binding_size)
             && bytes <= limits.max_buffer_size,
-        crate::gpu_memory::device_limit("ray table", format_args!("{bytes} bytes"), format_args!("storage binding={} bytes, buffer={} bytes",limits.max_storage_buffer_binding_size,limits.max_buffer_size), "reduce geometry and light count or choose --profile std/draft for a lower sample budget")
+        crate::gpu_memory::device_limit("ray table", format_args!("{bytes} bytes"), format_args!("storage binding={} bytes, buffer={} bytes",limits.max_storage_buffer_binding_size,limits.max_buffer_size), "reduce geometry and light count")
     );
     let table = init(&r.device, "ray table", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE);
     if buffers.is_empty() {
@@ -1080,7 +1063,7 @@ pub(crate) type StaticBlas = std::collections::HashMap<Vec<GeometryKey>, wgpu::B
 
 fn geometry_key(draw: &install::Draw) -> GeometryKey {
     (draw.vertices.clone(),draw.indices.clone(),draw.vertex_offset,draw.index_offset,
-        draw.count,draw.vertex_count,draw.layout.vertex_stride(),draw.ray_corners.is_some())
+        draw.count,draw.vertex_count,draw.layout.vertex_stride(),draw.ray_nonopaque)
 }
 /// A shared position stream still needs separate BLAS for distinct topology or
 /// coverage flags. Static geometry retains its installed ownership separately.
@@ -1092,7 +1075,7 @@ fn evaluated_owners(draws: &[install::Draw]) -> Vec<usize> {
     }).collect()
 }
 fn triangles_size(draw: &install::Draw) -> wgpu::BlasTriangleGeometrySizeDescriptor {
-    triangles(draw.ray_corners.is_some(),draw.vertex_count,draw.count)
+    triangles(draw.ray_nonopaque,draw.vertex_count,draw.count)
 }
 impl Rays {
     pub(crate) fn new(
@@ -1129,14 +1112,14 @@ impl Rays {
             let mut groups = std::collections::BTreeMap::new();
             for (slot,&(draw,object)) in instances.iter().enumerate() {
                 let source=&draws[draw];
-                if !eligible.contains(&(draw,object)) || source.evaluated() || source.ray_corners.is_some() || source.splats.is_some() || points[draw].is_some() {continue;}
+                if !eligible.contains(&(draw,object)) || source.evaluated() || source.ray_nonopaque || source.splats.is_some() || points[draw].is_some() {continue;}
                 let value=&objects[object as usize];
                 let mask=if collapsed(value.model) {0} else {value.metadata[1]};
                 let key=(value.model.to_cols_array().map(f32::to_bits),value.metadata[0],mask,!materials[source.material].transparent,materials[source.material].double_sided);
                 groups.entry(key).or_insert_with(Vec::new).push((slot,draw,object));
             }
             let limits=d.limits();
-            let primitive_limit=u64::from(limits.max_blas_primitive_count).min(constants::RAY_BLAS_BATCH_TRIANGLES);
+            let primitive_limit=u64::from(blas_triangle_budget(&limits)).min(constants::RAY_BLAS_BATCH_TRIANGLES);
             for members in groups.values() {
                 let mut start=0;
                 while start<members.len() {
@@ -1264,7 +1247,7 @@ impl Rays {
             points,
             point_rows,
             shadow_bounds,
-            opaque: draws.iter().all(|draw| draw.ray_corners.is_none() && draw.splats.is_none()),
+            opaque: draws.iter().all(|draw| !draw.ray_nonopaque && draw.splats.is_none()),
             emitters,
             probe_emitters,
             emitter_weights:if path || probe_emitters || gi_emitters || shared_emitter_sources {crate::emitter_weights::Plan::new(r,emitters,topology[1])?} else {None},
@@ -1279,7 +1262,7 @@ impl Rays {
             grouped_instances:ray_grouped,
             instances:ray_instances,
             placement_pipeline: Default::default(),
-            alpha_tested: draws.iter().map(|d| d.ray_corners.is_some() || d.splats.is_some()).collect(),
+            alpha_tested: draws.iter().map(|d| d.ray_nonopaque || d.splats.is_some()).collect(),
             alpha,
             hit_buffers,
             implicit,
@@ -1369,7 +1352,10 @@ impl FrameRays {
                     let blas=installed.points[draw].as_ref().map(|p|&p.blas).or_else(||visibility_blas.get(&slot).copied())
                         .or(installed.blas[draw].as_ref())
                         .or_else(||deformed[owners[draw]].as_ref().map(|(_,b)|b)).expect("ray instance BLAS");
-                    (object,!s.materials[s.draws[draw].material].transparent,s.draws[draw].implicit.is_none(),installed.shadow_solids[slot],blas.clone())
+                    let material = &s.materials[s.draws[draw].material];
+                    let rejected = s.full_coverage_masks != 0 && s.draws[draw].ray_nonopaque && material.fractional_coverage;
+                    let gi_occluder = !material.transparent && !rejected;
+                    (object,gi_occluder,s.draws[draw].implicit.is_none(),installed.shadow_solids[slot],blas.clone())
                 }).collect();
                 let point_poses:Vec<_>=installed.instances.iter().zip(&installed.point_rows).map(|(&(draw,_),row)|row.map(|row| {
                     if let Some(g)=deforms[draw].as_ref().filter(|g|g.point_domain.is_some()) {(g.output.buffer.clone(),(g.output.offset/4) as u32+2+row*10)}
@@ -1567,29 +1553,30 @@ fn surface_stages_required(nodes:&[Node], stages:&std::collections::BTreeMap<Str
     })
 }
 
-fn previs_requires_path<'a>(scene: &Scene, used_materials: impl IntoIterator<Item=&'a str>) -> Result<bool> {
-    if !scene.render.settings.previs {return Ok(false);}
-    let animated=materials::animated_inputs(scene)?;
-    for name in used_materials {
-        if scene.materials[name].program!="std/openpbr" {continue;}
-        let inputs=animated.get(name).cloned().unwrap_or_default();
-        if materials::openpbr_values(scene,Some(name),&inputs,|_|Ok(0))?.previs_requires_path(&inputs) {
-            return Ok(true);
-        }
+/// Scan the caller's effective bindings once. Reservation also uses each record
+/// for emission and scattering, and treats unknown implementations conservatively.
+pub(crate) fn scan_material_queries<'a>(scene: &Scene, bindings: impl IntoIterator<Item = &'a str>,
+    mut requires: impl FnMut(&str, Option<materials::OpenPbrRecord>, &std::collections::BTreeSet<String>) -> bool) -> Result<bool> {
+    let animated = materials::animated_inputs(scene)?;
+    let empty = Default::default();
+    for name in bindings {
+        let inputs = animated.get(name).unwrap_or(&empty);
+        let record = match scene.materials[name].implementation() {
+            vork_scene::v2::MaterialImplementation::OpenPbr => Some(materials::openpbr_values(scene, Some(name), inputs, |_| Ok(0))?),
+            vork_scene::v2::MaterialImplementation::Source(_) => None,
+        };
+        if requires(name, record, inputs) {return Ok(true);}
     }
     Ok(false)
 }
 
-/// Resolve unsupported combinations from scene facts before resources or passes
-/// are chosen. Quality never controls admission; preserve the call budget.
-pub(crate) fn resolve_scene_providers(r:&Renderer, scene:&mut Scene, _base:&Path, facts:crate::install::TransportFacts, stages:&std::collections::BTreeMap<String,crate::programs::Stages>)->Result<()> {
-    fn nodes<'a>(roots:&'a [Node], out:&mut Vec<&'a Node>) {
-        for node in roots {out.push(node); nodes(&node.children,out);}
-    }
-    let mut all=Vec::new(); nodes(&scene.nodes,&mut all);
-    let ies=all.iter().any(|n|matches!(&n.kind,NodeKind::Light {shape,image:Some(_),..} if !matches!(shape,vork_scene::LightShape::Environment)));
-    // Mesh stage reflection is authoritative here, before automatic providers
-    // and effect pipelines are selected. A medium boundary is not a receiver.
+#[cfg(test)]
+fn previs_requires_path<'a>(scene: &Scene, used_materials: impl IntoIterator<Item = &'a str>) -> Result<bool> {
+    if !scene.render.settings.previs {return Ok(false);}
+    scan_material_queries(scene, used_materials, |_, record, inputs| record.is_some_and(|r| r.previs_requires_path(inputs)))
+}
+
+pub(crate) fn resolve_empty_receivers(scene: &mut Scene, stages: &std::collections::BTreeMap<String,crate::programs::Stages>) {
     if !surface_stages_required(&scene.nodes, &stages) {
         if let Some(raster)=scene.render.settings.integrator.raster_mut() {
             raster.fast_gi=None;
@@ -1599,16 +1586,6 @@ pub(crate) fn resolve_scene_providers(r:&Renderer, scene:&mut Scene, _base:&Path
         }
     }
 
-    // Scalar table alpha uses each material's existing raster coverage slot.
-    // Varying coverage and glass retain complete-camera transport until qualified.
-    let previs_coverage=previs_requires_path(scene, stages.keys().map(String::as_str))?;
-    let requires_path=facts.media || facts.hair || ies || previs_coverage || crate::catcher::has_mattes(scene);
-    if requires_path && !scene.render.settings.integrator.is_path() {
-        if facts.media || facts.hair {promote_transport_owner(scene);} else {promote_to_path(scene);}
-    }
-    ensure!(!requires_path || r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY | HIT_BUFFER_FEATURES),
-        crate::gpu_memory::DeviceLimit("effect unavailable: participating media, physical hair and complete-camera transport need hardware ray queries".into()));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1702,13 +1679,51 @@ mod transport_owner_tests {
         let mut scene:Scene=vork_scene::v2::from_test_value(serde_json::json!({"version":2,
             "nodes":[{"type":"camera"}],
             "materials":{"opaque":{},"alpha":{"inputs":{"geometry_opacity":0.35}}}}))?;
-        scene.render.settings=vork_scene::Profile::load("std/previs")?.resolve(&Default::default())?;
+        scene.render.settings=vork_scene::Settings { previs: true, ..Default::default() };
         assert!(!previs_requires_path(&scene,["opaque","alpha"])?);
-        scene.animation=vork_scene::v2::from_test_value::<Scene>(serde_json::json!({"version":2,
+        let mut keyed=vork_scene::v2::from_test_value::<Scene>(serde_json::json!({"version":2,
             "nodes":[{"type":"camera"}],
-            "animation":[{"tracks":[{"path":["materials","alpha","inputs","geometry_opacity"],"keys":[[0,0.35],[1,0.7]]}]}]}))?.animation;
+            "animation":[{"tracks":[{"path":["materials","alpha","inputs","geometry_opacity"],"keys":[[0,0.35],[1,0.7]]}]}]}))?;
+        scene.animation=std::mem::take(&mut keyed.animation);
         assert!(previs_requires_path(&scene,["opaque","alpha"])?);
         assert!(!previs_requires_path(&scene,["opaque"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn previs_reserves_rays_for_declared_propagation() -> Result<()> {
+        let mut document: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/previs-keyed-opacity.json"))?;
+        document.as_object_mut().unwrap().remove("animation");
+        document["programs"] = serde_json::json!({"bend": {"source":
+            "struct Inputs {}; PropagationStep propagation(PropagationContext c, Inputs i) { PropagationStep s; s.direction=c.direction; s.distance=0.125; return s; }"}});
+        let needs = |document| -> Result<bool> {
+            let mut scene = crate::test_scene(document, Path::new("."))?;
+            scene.render.settings = vork_scene::Settings { previs: true, ..Default::default() };
+            Ok(device_needs(&scene)?.ray_queries)
+        };
+        assert!(!needs(document.clone())?);
+        document["propagation"] = serde_json::json!({"program":"bend","bounds":[[-1,-1,-1],[1,1,1]]});
+        assert!(needs(document)?);
+        Ok(())
+    }
+
+    #[test]
+    fn previs_reserves_rays_for_bound_keyed_opacity() -> Result<()> {
+        let document = serde_json::from_str(include_str!("../tests/fixtures/previs-keyed-opacity.json"))?;
+        let mut keyed = crate::test_scene(document, Path::new("."))?;
+        keyed.render.settings = vork_scene::Settings { previs: true, ..Default::default() };
+
+        let mut constant = keyed.clone();
+        constant.animation.clear();
+        assert!(!device_needs(&constant)?.ray_queries);
+
+        let mut unused = keyed.clone();
+        let NodeKind::Mesh { materials, .. } = &mut unused.nodes[0].kind else { unreachable!("fixture sphere") };
+        materials.clear();
+        assert!(!device_needs(&unused)?.ray_queries);
+
+        assert!(!possible_transport_queries(&keyed));
+        assert!(device_needs(&keyed)?.ray_queries);
         Ok(())
     }
 
@@ -1751,7 +1766,7 @@ mod transport_owner_tests {
                     }
                 }
                 let mut scene:Scene=vork_scene::v2::from_test_value(document)?;
-                scene.render.settings=vork_scene::Profile::load("std/previs")?.resolve(&Default::default())?;
+                scene.render.settings=vork_scene::Settings { previs: true, ..Default::default() };
                 scene.render.settings.samples=512;
                 let mut installed=r.install(scene,Path::new("."))?;
                 assert!(!installed.render.settings.integrator.is_path());
@@ -1779,35 +1794,4 @@ mod transport_owner_tests {
         Ok(())
     }
 
-    #[test]
-    fn dry_promotions_preserve_the_resolved_denoiser() -> Result<()> {
-        for profile in ["std/previs", "std/draft", "std/final"] {
-            let mut scene:Scene=vork_scene::v2::from_test_value(serde_json::json!({"version":2,"nodes":[{"type":"camera"}]}))?;
-            scene.render.settings=vork_scene::Profile::load(profile)?.resolve(&Default::default())?;
-            let denoiser=scene.render.settings.integrator.denoiser().cloned();
-            promote_to_path(&mut scene);
-            assert!(scene.render.settings.integrator.is_path());
-            assert_eq!(scene.render.settings.integrator.denoiser(),denoiser.as_ref());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn promoted_views_keep_budget_and_explicit_denoise_opt_out() -> Result<()> {
-        for profile in ["std/previs", "std/draft", "std/final"] {
-            for intent in [None, Some(false), Some(true)] {
-                let mut scene:Scene=vork_scene::v2::from_test_value(serde_json::json!({"version":2,"nodes":[{"type":"camera"}]}))?;
-                let mut explicit=serde_json::Map::new();
-                explicit.insert("samples".into(),serde_json::json!(17));
-                if let Some(denoise)=intent {explicit.insert("denoise".into(),serde_json::json!(denoise));}
-                scene.render.settings=vork_scene::Profile::load(profile)?.resolve(&explicit)?;
-                promote_transport_owner(&mut scene);
-                assert!(scene.render.settings.integrator.is_path());
-                assert!(!scene.render.settings.reconstruct);
-                assert_eq!(scene.render.settings.samples,17);
-                assert_eq!(scene.render.settings.integrator.denoiser().is_some(),intent.unwrap_or(true));
-            }
-        }
-        Ok(())
-    }
 }

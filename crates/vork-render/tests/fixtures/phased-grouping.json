@@ -1,0 +1,287 @@
+{
+  "version": 2,
+  "render": {"resolution": [
+      96,
+      64
+    ],
+    "duration": 0.25,
+    "background": [
+      0.04,
+      0.06,
+      0.09
+    ]
+  },
+  "nodes": [
+    {
+      "type": "mesh",
+      "name": "a",
+      "children": [],
+      "geometry": "geometry_cards",
+      "materials": [
+        "cards_surface"
+      ]
+    },
+    {
+      "type": "mesh",
+      "scale": [20,1,20],
+      "name": "ground",
+      "children": [],
+      "geometry": "unit_plane",
+      "materials": [
+        "ground_surface"
+      ]
+    },
+    {
+      "type": "mesh",
+      "name": "crowd",
+      "instances": {
+        "attributes": {
+          "time_offset": "offsets",
+          "TRANSLATION": "copies_translation"
+        }
+      },
+      "children": [],
+      "geometry": "geometry_cards",
+      "materials": [
+        "cards_surface"
+      ]
+    },
+    {"type":"camera","translation":[7,5,11],"rotation":[-0.14237286150455475,0.27649664878845215,0.04145907610654831,0.9495055079460144],"name":"shot_camera","children":[],"material":{"program":"std/camera","inputs":{"lens":50,"projection":"persp"}}},
+    {"type":"light","name":"key","children":[],"shape":"sun","rotation":[-0.274656742811203,0.15385645627975464,0.04457065463066101,0.9481061697006226],"energy":4}
+  ],
+  "buffers": {
+    "vertices": {
+      "type": "vec3",
+      "data": [
+        [
+          -1,
+          0,
+          0
+        ],
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          1,
+          2,
+          0
+        ],
+        [
+          -1,
+          2,
+          0
+        ]
+      ]
+    },
+    "normals": {
+      "type": "vec3",
+      "data": [
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ]
+    },
+    "uv": {
+      "type": "vec2",
+      "data": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ]
+    },
+    "triangles": {
+      "type": "u32",
+      "data": [
+        0,
+        1,
+        2,
+        0,
+        2,
+        3
+      ]
+    },
+    "offsets": {
+      "type": "f32",
+      "data": [
+        0.3,
+        0.6
+      ]
+    },
+    "unit_plane_position": {
+      "type": "vec3",
+      "data": [
+        [
+          -0.5,
+          0.0,
+          0.5
+        ],
+        [
+          0.5,
+          0.0,
+          0.5
+        ],
+        [
+          0.5,
+          0.0,
+          -0.5
+        ],
+        [
+          -0.5,
+          0.0,
+          -0.5
+        ]
+      ]
+    },
+    "unit_plane_normal": {
+      "type": "vec3",
+      "data": [
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ]
+      ]
+    },
+    "unit_plane_uv0": {
+      "type": "vec2",
+      "data": [
+        [
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0
+        ]
+      ]
+    },
+    "unit_plane_indices": {
+      "type": "u32",
+      "data": [
+        0,
+        1,
+        2,
+        0,
+        2,
+        3
+      ]
+    },
+    "copies_translation": {
+      "type": "vec3",
+      "data": [
+        [0.0,0.0,-0.6],
+        [2.5,0.0,-1.2]
+      ]
+    }
+  },
+  "geometry": {
+    "geometry_cards": {
+      "attributes": {
+        "POSITION": "vertices",
+        "NORMAL": "normals",
+        "TEXCOORD_0": "uv"
+      },
+      "indices": "triangles"
+    },
+    "unit_plane": {
+      "topology": "triangles",
+      "attributes": {
+        "POSITION": "unit_plane_position",
+        "NORMAL": "unit_plane_normal",
+        "TEXCOORD_0": "unit_plane_uv0"
+      },
+      "indices": "unit_plane_indices"
+    }
+  },
+  "materials": {
+    "cards_surface": {
+      "inputs": {
+        "base_color": [
+          0.8,
+          0.3,
+          0.07
+        ]
+      }
+    },
+    "ground_surface": {
+      "inputs": {
+        "base_color": [
+          0.18,
+          0.2,
+          0.22
+        ]
+      }
+    }
+  },
+  "animation": [
+    {
+      "tracks": [
+        {
+          "path": [
+            "materials",
+            "cards_surface",
+            "inputs",
+            "base_color"
+          ],
+          "keys": [[0,[0.8,0.3,0.07]],[1,[0.07,0.3,0.8]]],
+          "interpolation": "LINEAR"
+        }
+      ]
+    }
+  ]
+}

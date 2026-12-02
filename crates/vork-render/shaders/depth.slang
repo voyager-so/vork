@@ -24,10 +24,6 @@ import software_surface;
 [shader("vertex")]
 Varying main_vs([[vk::location(0)]] VertexIn v, uint object : SV_VulkanInstanceID, [[vk::location(REG_CAMERA_INSTANCE_LOCATION)]] uint mapped : CAMERA_INSTANCE) {let id=camera_object(object,mapped);return vertex(point_vertex(v,id),id);}
 [shader("vertex")]
-float4 opaque_depth_vs([[vk::location(0)]] float3 p : POSITION, uint vertex_index : SV_VertexID, uint object : SV_VulkanInstanceID, [[vk::location(REG_CAMERA_INSTANCE_LOCATION)]] uint mapped : CAMERA_INSTANCE) : SV_Position {
-    let id=camera_object(object,mapped);return opaque_depth(point_position(p,id,vertex_index),id);
-}
-[shader("vertex")]
 OpaqueDepth opaque_single_depth_vs([[vk::location(0)]] float3 p : POSITION, uint vertex_index : SV_VertexID, uint object : SV_VulkanInstanceID, [[vk::location(REG_CAMERA_INSTANCE_LOCATION)]] uint mapped : CAMERA_INSTANCE) {
     let id=camera_object(object,mapped);return opaque_single_depth(point_position(p,id,vertex_index),id);
 }

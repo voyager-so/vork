@@ -9,13 +9,15 @@ export interface EnvironmentImageOptions {
   name?: string;
   threshold?: number;
   fps?: number;
+  /** Existing scene directory for relative image references. Defaults to the working directory. */
+  sceneDir?: string;
   colorSpace?: 'sRGB' | 'Linear Rec.709' | 'Non-Color';
 }
 /** Preprocess HDR lighting into an ordinary image program and declared sun. */
 export function environmentImage(options: EnvironmentImageOptions): EnvironmentFragment {
-  checkOptions(options, ['file','output','name','threshold','fps','colorSpace']);
-  const {colorSpace, ...rest} = options;
-  return stdCommand('environment', {...rest, color_space: colorSpace}) as EnvironmentFragment;
+  checkOptions(options, ['file','output','name','threshold','fps','colorSpace','sceneDir']);
+  const {colorSpace, sceneDir, ...rest} = options;
+  return stdCommand('environment', {...rest, color_space: colorSpace, scene_dir: sceneDir}) as EnvironmentFragment;
 }
 /** Nishita atmosphere and an ordinary solar emitter. */
 export function sky(options: {name?: string; sunElevation?: number; sunRotation?: number; altitude?: number; airDensity?: number; aerosolDensity?: number; ozoneDensity?: number; sunSize?: number; sunIntensity?: number} = {}): EnvironmentFragment {

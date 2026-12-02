@@ -1,4 +1,4 @@
-//! Run on NVIDIA's Linux Vulkan driver to exercise both ray admission and readback.
+//! Hidden CUDA regression coverage for device admission and video readback.
 #![cfg(target_os = "linux")]
 
 use std::{
@@ -6,9 +6,11 @@ use std::{
     process::{Command, Output},
 };
 
+mod support;
+
 fn render(root: &Path, scene: &str, profile: &str, denoise: bool) -> Output {
     std::fs::write(root.join("scene.json"), scene).unwrap();
-    let binary = std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into());
+    let binary = support::binary();
     Command::new(binary)
         .current_dir(root)
         .env("CUDA_VISIBLE_DEVICES", "")
@@ -39,12 +41,10 @@ fn hidden_cuda_ray_device_is_refused_before_video_starts() {
     let previous = b"previous output";
     std::fs::write(root.join("movie.mp4"), previous).unwrap();
 
-    let output = render(
-        &root,
-        include_str!("../../../examples/first-scene.json"),
-        "std/draft",
-        false,
-    );
+    let mut scene: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/first-scene.json")).unwrap();
+    scene["render"]["duration"] = serde_json::json!(0.04);
+    let output = render(&root, &scene.to_string(), "std/draft", false);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(4), "{stderr}");
     assert!(
@@ -56,7 +56,7 @@ fn hidden_cuda_ray_device_is_refused_before_video_starts() {
 }
 
 #[test]
-#[ignore = "requires Linux NVIDIA Vulkan, FFmpeg with libx264, ffprobe, OIDN and pinned Slang"]
+#[ignore = "requires Linux Vulkan, FFmpeg with libx264, ffprobe, OIDN and pinned Slang"]
 fn hidden_cuda_exports_a_non_ray_world_with_libx264() {
     let root =
         std::env::temp_dir().join(format!("vork-hidden-cuda-readback-{}", std::process::id()));
@@ -69,13 +69,15 @@ fn hidden_cuda_exports_a_non_ray_world_with_libx264() {
             {"type":"camera","translation":[3,2,5],"target":[0,0,0]},
             {"type":"mesh","geometry":{"std":"sphere"},"materials":["source"]}
         ],
-        "render":{"resolution":[320,240],"duration":0.125}
+        "render":{"resolution":[320,240],"fps":24,"duration":0.125}
     }"#;
     let output = render(&root, scene, "std/previs", true);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("Video encoder: FFmpeg libx264 (readback)"),
+        stderr
+            .lines()
+            .any(|line| line.starts_with("Video encoder: FFmpeg libx264 (")),
         "{stderr}"
     );
     let metadata: serde_json::Value =

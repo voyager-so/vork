@@ -73,23 +73,38 @@ pub(crate) struct Geometry {
     pub(crate) uv_sets: u8,
     pub(crate) attributes: std::collections::BTreeMap<String, Vec<[f32; 4]>>,
 }
+/// Decode a generated triangle mesh with a shape-specific cached vertex layout.
+pub(crate) fn decode_cached_mesh<PackedVertex: Pod>(
+    payload: &[u8],
+    uv_sets: u8,
+    mut convert: impl FnMut(PackedVertex) -> Vertex,
+) -> Option<Geometry> {
+    let header = payload.get(..16)?;
+    let vertices = usize::try_from(u64::from_ne_bytes(header[..8].try_into().ok()?)).ok()?;
+    let indices = usize::try_from(u64::from_ne_bytes(header[8..].try_into().ok()?)).ok()?;
+    let vertex_end = 16usize.checked_add(vertices.checked_mul(size_of::<PackedVertex>())?)?;
+    let end = vertex_end.checked_add(indices.checked_mul(4)?)?;
+    if end != payload.len() || indices % 3 != 0 {
+        return None;
+    }
+    let vertices: Vec<Vertex> = payload[16..vertex_end]
+        .chunks_exact(size_of::<PackedVertex>())
+        .map(|bytes| convert(bytemuck::pod_read_unaligned(bytes)))
+        .collect();
+    let indices: Vec<u32> = payload[vertex_end..]
+        .chunks_exact(4)
+        .map(bytemuck::pod_read_unaligned)
+        .collect();
+    if indices.iter().any(|&i| i as usize >= vertices.len()) {
+        return None;
+    }
+    Some(Geometry::new(vertices, indices, uv_sets))
+}
+
 /// A position's identity for welding attribute-split vertices: its bits, with
 /// both zeros one key.
 pub(crate) fn weld_key(position: [f32; 3]) -> [u32; 3] {
     position.map(|v| if v == 0. { 0 } else { v.to_bits() })
-}
-/// Keys that weld positions within `epsilon` (per axis) of an earlier one to
-/// it: computed seams (a UV sphere's) differ by a few ulps.
-pub(crate) fn weld_within(positions: &[[f32; 3]], epsilon: f32) -> Vec<[u32; 3]> {
-    let cell = |p: [f32; 3]| p.map(|v| (v / epsilon).floor() as i64);
-    let mut grid = std::collections::HashMap::<[i64; 3], Vec<[f32; 3]>>::new();
-    positions.iter().map(|&p| {
-        let c = cell(p);
-        let near = (0..27).flat_map(|n| grid.get(&[c[0] + n % 3 - 1, c[1] + n / 3 % 3 - 1, c[2] + n / 9 - 1]).into_iter().flatten())
-            .find(|r| (0..3).all(|k| (r[k] - p[k]).abs() <= epsilon)).copied();
-        let representative = near.unwrap_or_else(|| {grid.entry(c).or_default().push(p); p});
-        weld_key(representative)
-    }).collect()
 }
 /// An undirected edge between welded positions, smaller endpoint first.
 pub(crate) type Edge = [[u32; 3]; 2];
@@ -98,10 +113,15 @@ pub(crate) type Edge = [[u32; 3]; 2];
 /// oriented manifold uses every edge (2, 0). Triangles that repeat a welded
 /// position bound nothing and are left out; the flag says whether any did.
 pub(crate) fn edge_uses(indices: &[u32], key: impl Fn(u32) -> [u32; 3]) -> (std::collections::HashMap<Edge, (u32, i32)>, bool) {
-    let mut edges = std::collections::HashMap::<Edge, (u32, i32)>::new();
+    triangle_edge_uses(indices.chunks_exact(3).map(|triangle| [0, 1, 2].map(|k| key(triangle[k]))))
+}
+
+pub(crate) fn triangle_edge_uses<K: Ord + std::hash::Hash + Copy>(
+    triangles: impl Iterator<Item = [K; 3]>,
+) -> (std::collections::HashMap<[K; 2], (u32, i32)>, bool) {
+    let mut edges = std::collections::HashMap::<[K; 2], (u32, i32)>::new();
     let mut degenerate = false;
-    for triangle in indices.chunks_exact(3) {
-        let corners = [0, 1, 2].map(|k| key(triangle[k]));
+    for corners in triangles {
         if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] {degenerate = true; continue;}
         for k in 0..3 {
             let (a, b) = (corners[k], corners[(k + 1) % 3]);
