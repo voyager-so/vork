@@ -2,12 +2,13 @@
 
 Linux NVIDIA L4, four CPUs and 32 GiB per worker, seed 11.
 Draft and final vork build `81ae2b075`.
+`std/draft` was retired in 0.8.0 and now selects `std/final`; the draft rows record the old four-sample preset.
 Binary SHA-256: `e4d4e5fb585de30ea7f9e69e874ddee1951e046a6dc9441ee1563c90bfe5e115`.
 
 Raw logs, measurements and contact sheets are not in this repository.
 Ranges give the smallest and largest observed times. The measured final profile
-used eight samples with OIDN, and draft used four with OIDN. Preview and path
-results come from earlier builds. See the [benchmark inputs and rerun recipes](README.md).
+used eight samples with OIDN, and draft used four with OIDN. Preview
+results come from an earlier build. See the [benchmark inputs and rerun recipes](README.md).
 
 ## Timing and picture scope
 
@@ -147,43 +148,3 @@ boundaries from vork, and describe the preview profile only.
 | repo-B-turntable-previs-video | 4.612 [4.563–4.712], n=3 | unmeasured |
 | repo-B-walking-previs-still | 1.346 [1.281–1.441], n=5 | comparison not published |
 | repo-B-walking-previs-video | 2.190 [2.190–2.238], n=3 | unmeasured |
-
-## Carried-forward std/path
-
-These 1080p stills used adaptive sampling up to 4,096 samples, a 0.01 threshold
-and a minimum of 64 samples. The two renderers implement the stopping
-criterion differently.
-
-| Scene | Path s (prior freeze measured) | Cycles s (reused measured) | Comparison |
-|---|---|---|---|
-| B-blocking | 23.878 [23.572–24.036], n=5 | 5.258 | 4.54× slower |
-| B-push-in | 22.251 [22.001–22.710], n=5 | 4.425 | 5.03× slower |
-| B-turntable | 17.215 [17.154–17.457], n=5 | 5.555 | 3.10× slower |
-| B-walking | 10.917 [10.516–11.373], n=5 | 3.108 | 3.51× slower |
-| B-interior | 53.205 [52.855–53.624], n=5 | unmeasured | unmeasured |
-| B-street | 38.007 [37.355–38.097], n=5 | unmeasured | unmeasured |
-| B-rack-focus | 24.222 [23.723–24.240], n=5 | unmeasured | unmeasured |
-| B-car-pan | 26.901 [26.469–27.347], n=5 | 4.632 | 5.81× slower |
-| B-crowd | 37.296 [36.321–38.150], n=5 | unmeasured | unmeasured |
-| B-night | 31.860 [31.616–31.875], n=5 | 16.041 | 1.99× slower |
-| C-Sponza | unmeasured | unmeasured | unmeasured |
-| C-ABeautifulGame | 19.670 [19.083–19.877], n=5 | unmeasured | unmeasured |
-| C-SheenChair | 11.430 [11.278–12.093], n=5 | 2.962 | 3.86× slower |
-| C-ToyCar | 18.029 [17.679–18.128], n=5 | 4.777 | 3.77× slower |
-| C-Lantern | 9.460 [9.455–9.715], n=5 | unmeasured | unmeasured |
-| C-ClearcoatWicker | 11.271 [10.567–12.110], n=5 | unmeasured | unmeasured |
-| C-GlassVaseFlowers | 20.911 [20.892–21.124], n=5 | unmeasured | unmeasured |
-| C-GlamVelvetSofa | 9.602 [9.101–9.651], n=5 | unmeasured | unmeasured |
-| C-StainedGlassLamp | 47.721 [47.603–48.002], n=5 | unmeasured | unmeasured |
-| C-IridescenceLamp | 13.817 [13.311–14.477], n=5 | unmeasured | unmeasured |
-| C-AnisotropyBarnLamp | 14.637 [14.430–15.085], n=5 | unmeasured | unmeasured |
-| C-CommercialRefrigerator | 29.737 [29.626–30.129], n=5 | unmeasured | unmeasured |
-| C-CesiumMilkTruck | 10.516 [10.467–10.869], n=5 | unmeasured | unmeasured |
-| C-RecursiveSkeletons | 11.373 [10.469–11.487], n=5 | unmeasured | unmeasured |
-| C-MorphStressTest | 10.413 [10.162–11.473], n=5 | unmeasured | unmeasured |
-| C-NodePerformanceTest | 47.134 [47.034–49.791], n=5 | unmeasured | unmeasured |
-| D-empty | 10.868 [10.583–10.971], n=5 | unmeasured | unmeasured |
-| D-cube | 9.253 [9.156–9.604], n=5 | 2.558 | 3.62× slower |
-| D-Duck | 10.008 [9.349–10.715], n=5 | unmeasured | unmeasured |
-
-These path timings were measured on an earlier build, not the renderer identified above. Re-run both tools with the supplied inputs before drawing conclusions about current performance.
