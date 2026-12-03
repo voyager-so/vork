@@ -3,7 +3,7 @@
 use crate::*;
 use vork_limits::{MAX_EXPORT_ANIMATION_SAMPLES, MAX_EXPORT_NODE_SAMPLES, MAX_GLB_BYTES};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use vork_scene::v2::{self, Input};
 
 /// One evaluated snapshot or inclusive frame-range clip. Loss permission names a diagnostic code.
@@ -38,6 +38,26 @@ struct Writer {
     issues: Vec<Value>,
     dispositions: Vec<Value>,
 }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct MeshBinding<'a> {
+    geometry: &'a str,
+    materials: Vec<usize>,
+    joint_count: Option<usize>,
+}
+
+/// References into this export's binary buffer, before a node binds its materials.
+struct EncodedGeometry {
+    attributes: Value,
+    ranges: Vec<EncodedRange>,
+    vertex_count: u64,
+    triangle_count: u64,
+}
+
+struct EncodedRange {
+    material_slot: usize,
+    index_accessor: usize,
+}
+
 // Every mesh attribute is encoded as tightly packed f32 values.
 fn mesh_attributes(
     source: &v2::Geometry,
@@ -135,16 +155,14 @@ impl Writer {
         );
         id
     }
-    fn mesh(
+    fn encode_geometry(
         &mut self,
         source: &v2::Geometry,
         geometry: &geometry::Geometry,
-        slots: &[usize],
+        slot_count: usize,
         skinned: bool,
-    ) -> Result<usize> {
+    ) -> Result<EncodedGeometry> {
         let vertices = &geometry.vertices;
-        self.vertex_count += vertices.len() as u64;
-        self.triangle_count += (geometry.indices.len() / 3) as u64;
         ensure!(
             !vertices.is_empty() && !geometry.indices.is_empty(),
             "cannot export an empty mesh"
@@ -215,16 +233,39 @@ impl Writer {
                 "mesh tangents must be unit XYZ orthogonal to NORMAL with handedness +1 or -1"
             );
         }
-        let mut primitives = Vec::new();
-        for (range, slot) in buffers::groups(source, geometry.indices.len(), slots.len())? {
-            if range.is_empty() {
-                continue;
+        let mut ranges = Vec::new();
+        for (range, material_slot) in buffers::groups(source, geometry.indices.len(), slot_count)? {
+            if !range.is_empty() {
+                ranges.push(EncodedRange {
+                    material_slot,
+                    index_accessor: self.indices(&geometry.indices[range]),
+                });
             }
-            let indices = self.indices(&geometry.indices[range]);
-            primitives.push(
-                json!({"attributes":attributes,"indices":indices,"material":slots[slot],"mode":4}),
-            );
         }
+        Ok(EncodedGeometry {
+            attributes,
+            ranges,
+            vertex_count: vertices.len() as u64,
+            triangle_count: (geometry.indices.len() / 3) as u64,
+        })
+    }
+
+    fn bind_mesh(&mut self, geometry: &EncodedGeometry, slots: &[usize]) -> Result<usize> {
+        let mut primitives = Vec::with_capacity(geometry.ranges.len());
+        for range in &geometry.ranges {
+            let material = slots
+                .get(range.material_slot)
+                .context("geometry material range references a missing material slot")?;
+            primitives.push(json!({
+                "attributes": geometry.attributes,
+                "indices": range.index_accessor,
+                "material": material,
+                "mode": 4,
+            }));
+        }
+        // The report counts vertices and triangles per glTF mesh definition.
+        self.vertex_count += geometry.vertex_count;
+        self.triangle_count += geometry.triangle_count;
         let id = self.meshes.len();
         self.meshes.push(json!({"primitives":primitives}));
         Ok(id)
@@ -862,6 +903,7 @@ impl Export {
         let mut roots = Vec::new();
         let mut material_ids = BTreeMap::new();
         let mut mesh_ids = BTreeMap::new();
+        let mut unskinned_geometry = BTreeMap::new();
         let mut skins = Vec::new();
         let media = scene.media_readers();
         for &i in &selected {
@@ -1022,27 +1064,39 @@ impl Export {
                                 "node {address}: skin needs joints and cannot use instances; expand skinned instances into separate meshes"
                             );
                         }
-                        let key = format!(
-                            "{geometry}:{slots:?}:{:?}",
-                            skin.as_ref().map(|s| s.joints.len())
-                        );
-                        let mesh = if let Some(&mesh) = mesh_ids.get(&key) {
+                        let binding = MeshBinding {
+                            geometry,
+                            materials: slots,
+                            joint_count: skin.as_ref().map(|s| s.joints.len()),
+                        };
+                        let mesh = if let Some(&mesh) = mesh_ids.get(&binding) {
                             mesh
                         } else {
-                            let g = if curves {
-                                crate::curves::export_mesh(&scene, geometry, &buffers, |vertices, indices| {
-                                    // Header and chunk headers add 28 bytes before the JSON payload.
-                                    ensure!(
-                                        w.curve_mesh_end(source, vertices, indices) + 28 <= MAX_GLB_BYTES as u64,
-                                        "curve mesh exceeds the glTF binary size limit; select a smaller subtree"
-                                    );
-                                    Ok(())
-                                })?
-                            } else {
-                                buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)?
+                            let slots = &binding.materials;
+                            let decode = |w: &Writer| {
+                                if curves {
+                                    crate::curves::export_mesh(
+                                        &scene,
+                                        geometry,
+                                        &buffers,
+                                        |vertices, indices| {
+                                            // Header and chunk headers add 28 bytes before the JSON payload.
+                                            ensure!(
+                                                w.curve_mesh_end(source, vertices, indices) + 28
+                                                    <= MAX_GLB_BYTES as u64,
+                                                "curve mesh exceeds the glTF binary size limit; select a smaller subtree"
+                                            );
+                                            Ok(())
+                                        },
+                                    )
+                                } else {
+                                    buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)
+                                }
                             };
-                            let mesh = w.mesh(source, &g, &slots, skin.is_some())?;
-                            if let Some(skin) = skin {
+                            let mesh = if let Some(skin) = skin {
+                                let g = decode(&w)?;
+                                let encoded = w.encode_geometry(source, &g, slots.len(), true)?;
+                                let mesh = w.bind_mesh(&encoded, slots)?;
                                 ensure!(
                                     instances.is_none(),
                                     "node {address}: skinned instances are not qualified; expand into individual meshes"
@@ -1109,8 +1163,23 @@ impl Export {
                                     primitive["attributes"]["JOINTS_0"] = ja.into();
                                     primitive["attributes"]["WEIGHTS_0"] = wa.into();
                                 }
-                            }
-                            mesh_ids.insert(key, mesh);
+                                mesh
+                            } else {
+                                let encoded = match unskinned_geometry.entry(geometry.as_str()) {
+                                    Entry::Occupied(entry) => entry.into_mut(),
+                                    Entry::Vacant(entry) => {
+                                        let g = decode(&w)?;
+                                        entry.insert(w.encode_geometry(
+                                            source,
+                                            &g,
+                                            slots.len(),
+                                            false,
+                                        )?)
+                                    }
+                                };
+                                w.bind_mesh(encoded, slots)?
+                            };
+                            mesh_ids.insert(binding, mesh);
                             mesh
                         };
                         if let Some(instances) = instances {
@@ -2106,7 +2175,7 @@ mod tests {
             crate::curves::EXPORT_UV_SETS,
         );
         let expected = writer.curve_mesh_end(source, 3, 3);
-        writer.mesh(source, &geometry, &[0], false).unwrap();
+        writer.encode_geometry(source, &geometry, 1, false).unwrap();
         assert_eq!(expected, writer.bin.len() as u64);
         let vertices = MAX_GLB_BYTES as u64 / 48;
         assert!(vertices * 40 + 12 < MAX_GLB_BYTES as u64);
@@ -2351,6 +2420,130 @@ mod tests {
         let node = doc.nodes().find(|n| n.name() == Some("mirror")).unwrap();
         assert_eq!(node.transform().decomposed().2, [-1., 2., 1.]);
     }
+    #[test]
+    fn material_variants_share_geometry_and_keep_each_range_binding() {
+        let c = Case::new();
+        let mut scene = json!({
+            "version": 2,
+            "buffers": {"p":{"type":"vec3","data":[
+                [0,0,0],[1,0,0],[0,1,0], [1,0,0],[1,1,0],[0,1,0]
+            ]}},
+            "geometry": {"panel":{"attributes":{"POSITION":"p"},"material_ranges":[
+                {"start":0,"count":3,"material_index":1},
+                {"start":3,"count":3,"material_index":0}
+            ]}},
+            "materials": {"red":{"inputs":{"base_color":[1,0,0]}},
+                          "blue":{"inputs":{"base_color":[0,0,1]}}},
+            "nodes":[{"type":"mesh","name":"plain","geometry":"panel","materials":["red","red"]}]
+        });
+        let control = c.export(scene.clone(), None, "control.glb").run().unwrap();
+        let nodes = scene["nodes"].as_array_mut().unwrap();
+        nodes.push(
+            json!({"type":"mesh","name":"striped","geometry":"panel","materials":["red","blue"]}),
+        );
+        nodes.push(json!({"type":"mesh","name":"repeat","geometry":"panel","materials":["red","blue"],"translation":[2,0,0]}));
+        nodes.push(json!({"type":"mesh","name":"swapped","geometry":"panel","materials":["blue","red","red"]}));
+        for out in ["panels.glb", "panels.gltf"] {
+            let export = c.export(scene.clone(), None, out);
+            let report = export.run().unwrap();
+            let doc = import::open(&export.out).unwrap();
+            assert_eq!(doc.meshes().len(), 3);
+            let mesh = |name| {
+                doc.nodes()
+                    .find(|n| n.name() == Some(name))
+                    .unwrap()
+                    .mesh()
+                    .unwrap()
+            };
+            assert_eq!(mesh("repeat").index(), mesh("striped").index());
+            let plain = mesh("plain");
+            for (name, expected) in [
+                ("plain", ["red", "red"]),
+                ("striped", ["blue", "red"]),
+                ("swapped", ["red", "blue"]),
+            ] {
+                let mesh = mesh(name);
+                assert_eq!(mesh.primitives().len(), 2);
+                for ((p, original), material) in
+                    mesh.primitives().zip(plain.primitives()).zip(expected)
+                {
+                    assert_eq!(p.material().name(), Some(material));
+                    assert_eq!(
+                        p.indices().unwrap().index(),
+                        original.indices().unwrap().index()
+                    );
+                    assert!(
+                        p.attributes()
+                            .map(|(sem, a)| (sem, a.index()))
+                            .eq(original.attributes().map(|(sem, a)| (sem, a.index())))
+                    );
+                }
+            }
+            assert_eq!(
+                report["counts"]["buffer_bytes"],
+                control["counts"]["buffer_bytes"]
+            );
+            assert_eq!(report["counts"]["vertices"], 18);
+            assert_eq!(report["counts"]["triangles"], 6);
+        }
+
+        // An independent authored geometry still owns its accessors.
+        scene["geometry"]["other"] = scene["geometry"]["panel"].clone();
+        scene["nodes"][1]["geometry"] = json!("other");
+        let export = c.export(scene, None, "independent.glb");
+        export.run().unwrap();
+        let doc = import::open(&export.out).unwrap();
+        let position = |name| {
+            doc.nodes()
+                .find(|n| n.name() == Some(name))
+                .unwrap()
+                .mesh()
+                .unwrap()
+                .primitives()
+                .next()
+                .unwrap()
+                .get(&gltf::Semantic::Positions)
+                .unwrap()
+                .index()
+        };
+        assert_ne!(position("plain"), position("striped"));
+    }
+
+    #[test]
+    fn skin_attributes_follow_the_skin_on_each_material_variant() {
+        let c = Case::new();
+        let mut scene = moving_skin();
+        scene["materials"] = json!({"other": {}});
+        scene["geometry"]["rigid"] = json!({"attributes":{"POSITION":"p"}});
+        let mut variant = scene["nodes"][0]["children"][0].clone();
+        variant["name"] = json!("variant");
+        variant["materials"] = json!(["other"]);
+        scene["nodes"].as_array_mut().unwrap().extend([
+            json!({"type":"mesh","name":"rigid","geometry":"rigid"}),
+            variant,
+        ]);
+        let mut export = c.export(scene, None, "mixed.glb");
+        export.frame_end = Some(2);
+        export.run().unwrap();
+        let doc = import::open(&export.out).unwrap();
+        assert_eq!(doc.nodes().filter(|n| n.skin().is_some()).count(), 2);
+        for node in doc.nodes().filter(|n| n.mesh().is_some()) {
+            let primitive = node.mesh().unwrap().primitives().next().unwrap();
+            assert_eq!(
+                primitive.get(&gltf::Semantic::Joints(0)).is_some(),
+                node.skin().is_some()
+            );
+            assert_eq!(
+                primitive.get(&gltf::Semantic::Weights(0)).is_some(),
+                node.skin().is_some()
+            );
+            assert_eq!(
+                primitive.get(&gltf::Semantic::Normals).is_some(),
+                node.skin().is_none()
+            );
+        }
+    }
+
     #[test]
     fn unsupported_shader_never_overwrites_an_existing_asset() {
         let c = Case::new();

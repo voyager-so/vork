@@ -32,7 +32,16 @@ Above 100001 source frames or 1000000 node samples, reduce the range or subtree.
 <!-- generated-limits:end -->
 
 Native triangles and standard shapes preserve hierarchy, mesh sharing, material
-ranges, normals, UVs and authored tangents. Static instance TRS columns become
+ranges, normals, UVs and authored tangents. When nodes reference the same unskinned
+geometry with different materials, GLB and glTF store the vertex data and each
+index range once. Each material combination gets a mesh whose primitives reference
+those same accessors and bind the materials in the node's slot order. For example,
+twelve colors on one sphere use one copy of the sphere data and twelve mesh
+definitions. Matching bindings reuse the mesh definition too. Separate geometry
+IDs and skinned meshes retain their own encoding. In the export report, vertices
+and triangles count each mesh definition. `buffer_bytes` counts binary storage.
+
+Static instance TRS columns become
 nodes sharing meshes; zero-scale instances stay hidden. Live counts, time-offset
 instances and compute-written columns are refused. Native unbound colors are preserved
 as _VORK_COLOR_0 rather than introducing glTF's implicit color multiplication.
