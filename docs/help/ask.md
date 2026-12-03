@@ -11,6 +11,9 @@ image + read: info.
 Use an asset node's file path, or any path relative to SCENE (absolute paths work).
 For a bare file in a POSIX shell, run this from its directory.
   printf '%s\n' '{"version":2,"nodes":[]}' | vork ask - '[{"asset":"model.glb","read":"info"}]'
+materials[].base_color_factor is the imported material's linear RGBA multiplier for
+base color, before textures and scene overrides. It defaults to [1,1,1,1].
+For FBX, the factor comes from the converted material.
 Read bounds.vork for imported geometry and bounds.asset for geometry in the asset frame.
 Each is [min,max] in the rest pose, or null for empty bounds.
 For FBX, both bounds are in vork's frame (metres, +Y up): the importer converts FBX units

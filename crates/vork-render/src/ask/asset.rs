@@ -346,7 +346,11 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
         .take(DETAIL_LIMIT)
         .map(|index| {
             let material = index.and_then(|index| document.materials().nth(index));
+            let base_color_factor = material.as_ref().map_or([1.0; 4], |m| {
+                m.pbr_metallic_roughness().base_color_factor()
+            });
             json!({"index":index,"name":material.as_ref().and_then(|m| name(m.name())),
+            "base_color_factor":base_color_factor,
             "has_textures":material.as_ref().is_some_and(|m| material_has_textures(m, import::fbx::is_file(authored)))})
         })
         .collect::<Vec<_>>();

@@ -225,6 +225,33 @@ fn asset_info_reports_the_import_convention_without_claiming_model_facing() {
 }
 
 #[test]
+fn asset_info_distinguishes_base_color_edits_on_the_same_material() {
+    let f = Fixture::new(json!({"version":2,"materials":{"white":{}},
+        "nodes":[{"type":"asset","file":"coral.gltf","materials":{"*":"white"}}]}));
+    let coral = [0.75, 0.25, 0.125, 0.5];
+    let blue = [0.03125, 0.0625, 0.875, 0.5];
+    for (file, factor) in [("coral.gltf", coral), ("blue.gltf", blue)] {
+        let model = json!({
+            "asset":{"version":"2.0"}, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}},{"attributes":{"POSITION":0},"material":0}]}],
+            "materials":[{"name":"Coral","pbrMetallicRoughness":{"baseColorFactor":factor}}],
+            "buffers":[{"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]
+        });
+        std::fs::write(f.0.join(file), model.to_string()).unwrap();
+    }
+    let reports = f.ask(json!([{"asset":"coral.gltf","read":"info"},{"asset":"blue.gltf","read":"info"}]));
+    for (report, factor) in [(&reports[0], coral), (&reports[1], blue)] {
+        let materials = &report["materials"];
+        assert_eq!(materials[0]["index"], Value::Null);
+        assert_eq!(materials[0]["base_color_factor"], json!([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(materials[1]["name"], "Coral");
+        assert_eq!(materials[1]["base_color_factor"], json!(factor));
+    }
+}
+
+#[test]
 fn asset_info_caps_node_rows_but_keeps_all_placements_in_bounds() {
     let f = Fixture::new(json!({"version":2,"nodes":[]}));
     let mut positions = Vec::new();

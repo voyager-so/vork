@@ -10,7 +10,7 @@
   ],
   "node_count": 2,
   "materials": [
-    {"index": 0, "name": "Paint", "has_textures": true}
+    {"index": 0, "name": "Paint", "has_textures": true, "base_color_factor": [1.0, 1.0, 1.0, 1.0]}
   ],
   "material_count": 1,
   "clips": [
