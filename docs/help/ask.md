@@ -23,6 +23,11 @@ Counts sum distinct imported meshes and their vertices
 after flat-normal generation. Instances count mesh placements (one per capture).
 Clip durations are in seconds from zero. Node rows include file and parent indices and
 a column-major transform from node-local coordinates to the vork import frame.
+primitive_materials lists each primitive's material before scene overrides. Match mesh
+to nodes[].mesh and material to materials[].index. A null material selects the default.
+Rows are ordered by mesh, then by primitive (its zero-based index within the mesh).
+FBX uses indices from the converted document. Shared meshes appear once.
+primitive_material_count includes rows beyond the limit. Gaussian captures have zero rows.
 Full totals and overall bounds are always returned. Lists show up to 1024 entries
 each. Long names and warning details are shortened.
 {"text":"title","read":"size"}: canvas layout box, line_count, lines with

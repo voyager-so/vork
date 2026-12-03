@@ -340,6 +340,16 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
         finish(&mut ancestors, &mut nodes);
     }
 
+    let primitive_material_count: usize = meshes.values().map(Vec::len).sum();
+    let primitive_materials: Vec<_> = meshes
+        .iter()
+        .flat_map(|(&mesh, primitives)| {
+            primitives.iter().enumerate().map(move |(index, primitive)| {
+                json!({"mesh":mesh,"primitive":index,"material":primitive.material()})
+            })
+        })
+        .take(DETAIL_LIMIT)
+        .collect();
     let material_count = materials.len();
     let materials = materials
         .into_iter()
@@ -380,6 +390,7 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
         "format":if crate::import::fbx::is_file(authored) {"fbx"} else {"gltf"},"source_to_vork":Mat4::IDENTITY.to_cols_array(),
         "import_convention":{"up":[0,1,0],"front":[0,0,1],"meters_per_unit":1},
         "bounds":bounds,"counts":counts,"nodes":nodes,"node_count":node_count,
+        "primitive_materials":primitive_materials,"primitive_material_count":primitive_material_count,
         "materials":materials,"material_count":material_count,"clips":clips,"clip_count":clip_count,
     }))
 }
@@ -401,6 +412,7 @@ fn gaussian(path: &Path) -> Result<Value> {
         "format":if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("spz")) {"spz"} else {"ply"},
         "source_to_vork":Mat4::IDENTITY.to_cols_array(),"import_convention":null,
         "bounds":Spaces {asset:bounds,vork:bounds},"counts":counts,"nodes":[],"node_count":0,
+        "primitive_materials":[],"primitive_material_count":0,
         "materials":[],"material_count":0,"clips":[],"clip_count":0,
     }))
 }

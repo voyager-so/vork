@@ -9,6 +9,10 @@
     {"index": 1, "parent": 0, "name": "Copy", "mesh": 0, "camera": null, "light": null, "bounds": {"asset": [[1.0, 0.0, -3.0], [4.0, 2.0, -2.0]], "vork": [[1.0, 0.0, -3.0], [4.0, 2.0, -2.0]]}, "transform": [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 3.0, 0.0, -2.0, 1.0]}
   ],
   "node_count": 2,
+  "primitive_materials": [
+    {"mesh": 0, "primitive": 0, "material": 0}
+  ],
+  "primitive_material_count": 1,
   "materials": [
     {"index": 0, "name": "Paint", "has_textures": true}
   ],

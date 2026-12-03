@@ -191,6 +191,51 @@ fn asset_info_checks_the_complete_source_report_with_or_without_a_scene_referenc
 }
 
 #[test]
+fn asset_info_distinguishes_material_swaps_on_shared_meshes() {
+    let f = Fixture::new(json!({
+        "version":2,"materials":{"white":{"inputs":{"base_color":[1,1,1]}}},
+        "nodes":[{"type":"asset","file":"original.gltf","materials":{"*":"white"}}]
+    }));
+    let original = include_str!("fixtures/ask-asset/primitive-materials.gltf");
+    let mut swapped: Value = serde_json::from_str(original).unwrap();
+    swapped["meshes"][1]["primitives"][0]["material"] = json!(2);
+    swapped["meshes"][2]["primitives"][0]["material"] = json!(0);
+    std::fs::write(f.0.join("original.gltf"), original).unwrap();
+    std::fs::write(f.0.join("swapped.gltf"), swapped.to_string()).unwrap();
+
+    let reports = f.ask(json!([
+        {"asset":"original.gltf","read":"info"}, {"asset":"swapped.gltf","read":"info"}
+    ]));
+    assert_eq!(reports[0]["materials"], reports[1]["materials"]);
+    for (report, body, cap) in [(&reports[0], 0, 2), (&reports[1], 2, 0)] {
+        assert_eq!(report["primitive_material_count"], 3);
+        assert_eq!(report["primitive_materials"], json!([
+            {"mesh":1,"primitive":0,"material":body},
+            {"mesh":1,"primitive":1,"material":null},
+            {"mesh":2,"primitive":0,"material":cap}
+        ]));
+    }
+}
+
+#[test]
+fn asset_info_caps_primitive_material_rows_across_meshes() {
+    let f = Fixture::new(json!({"version":2,"nodes":[]}));
+    let mut source: Value =
+        serde_json::from_str(include_str!("fixtures/ask-asset/primitive-materials.gltf")).unwrap();
+    let body = source["meshes"][1]["primitives"][0].clone();
+    let cap = source["meshes"][2]["primitives"][0].clone();
+    source["meshes"][1]["primitives"] = json!(vec![body; 1023]);
+    source["meshes"][2]["primitives"] = json!([cap, cap]);
+    std::fs::write(f.0.join("large.gltf"), source.to_string()).unwrap();
+
+    let answer = f.ask(json!([{"asset":"large.gltf","read":"info"}]));
+    assert_eq!(answer[0]["primitive_material_count"], 1025);
+    let rows = answer[0]["primitive_materials"].as_array().unwrap();
+    assert_eq!(rows.len(), 1024);
+    assert_eq!(rows[1023], json!({"mesh":2,"primitive":0,"material":2}));
+}
+
+#[test]
 fn asset_info_reports_the_import_convention_without_claiming_model_facing() {
     let f = Fixture::new(json!({"version":2,"nodes":[]}));
     // The Tripo deer's measured bounds, represented by two triangles facing -Z.
@@ -337,6 +382,8 @@ fn gaussian_assets_share_cpu_transforms_and_support_bounds() {
     assert_eq!(info["format"], "ply");
     assert_eq!(info["counts"], json!({"vertices":0,"triangles":0,"instances":1,"splats":1,"flat_normal_primitives":0}));
     assert_eq!(info["nodes"], json!([]));
+    assert_eq!(info["primitive_materials"], json!([]));
+    assert_eq!(info["primitive_material_count"], 0);
     assert_eq!(info.get("import_convention"), Some(&Value::Null));
     near(&info["bounds"]["asset"], &json!([[-2,2.-y/3.,3.-z/4.],[4,2.+y/3.,3.+z/4.]]));
     assert_eq!(info["bounds"]["asset"], info["bounds"]["vork"]);
