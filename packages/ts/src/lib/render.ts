@@ -18,6 +18,8 @@ export interface RenderOptions {
   frameEnd?: number;
   /** Render settings profile: `std/final` (default), `std/previs`, `std/path` or a profile file. */
   profile?: string;
+  /** Upper bound for the camera memory planner in MiB. Defaults to device headroom. */
+  cameraMemoryMiB?: number;
   /** Render-call fields; scene content and animation are authored in the scene. */
   set?: { resolution?: [number, number];
     fps?: number | string; seed?: number; samples?: number; denoise?: boolean; camera?: string };
@@ -111,13 +113,14 @@ function completionRecord(output: string, frameStart?: number, frameEnd?: number
 }
 /** The `vork render` command line for a scene file and options. */
 function renderArguments(scene: string, options: RenderOptions): string[] {
-  checkOptions(options, ['out','at','frameStart','frameEnd','profile','set','channels']);
+  checkOptions(options, ['out','at','frameStart','frameEnd','profile','cameraMemoryMiB','set','channels']);
   const args = ['render', scene];
   for (const out of Array.isArray(options.out) ? options.out : [options.out]) args.push('--out', typeof out === 'string' ? out : JSON.stringify(out));
   if (options.at !== undefined) args.push('--at', String(options.at));
   if (options.frameStart !== undefined) args.push('--frame-start', String(options.frameStart));
   if (options.frameEnd !== undefined) args.push('--frame-end', String(options.frameEnd));
   if (options.profile !== undefined) args.push('--profile', options.profile);
+  if (options.cameraMemoryMiB !== undefined) args.push('--camera-memory-mib', String(options.cameraMemoryMiB));
   for (const [key, value] of Object.entries(options.set ?? {})) {
     checkOptions({[key]: value}, callKeys);
     args.push('--set', `${key}=${JSON.stringify(value)}`);

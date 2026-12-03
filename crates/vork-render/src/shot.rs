@@ -1755,6 +1755,13 @@ impl Shot {
                     (renderer.camera_memory / constants::CAMERA_RECORD_MEMORY_SHARE).into();
             }
             report["camera_memory_override_lowered"] = renderer.camera_memory_override_lowered.into();
+            let bands = slots.iter()
+                .filter_map(|slot| slot.view.decoupled.as_ref())
+                .map(|view| view.bands)
+                .max();
+            if let Some(bands) = bands {
+                report["camera_shading_bands"] = bands.into();
+            }
             report["probe_field"] = installed.probes.as_ref().map(|p| p.diagnostics()).into();
             report["compiled_pipeline_count"] = renderer.pipeline_timings().len().into();
             report["program_pipeline_count"] = renderer.program_pipelines.lock().unwrap().len().into();

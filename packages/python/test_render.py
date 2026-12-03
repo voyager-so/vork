@@ -38,15 +38,15 @@ class RenderExposure(unittest.TestCase):
             self.assertEqual(result['warnings'], chunk['warnings'])
             self.assertEqual(whole.read_bytes(), before)
 
-    def test_rational_output_rates_reach_the_cli(self):
+    def test_render_time_and_camera_budget_reach_the_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             output = os.path.join(directory, 'frame.png')
             with open(output + '.meta.json', 'w') as stream:
                 json.dump({'warnings': []}, stream)
             with patch('vork._engine.engine', return_value='vork'), patch('subprocess.run') as run:
-                render('shot.json', output, at=0.5, set={'fps': '30000/1001'})
+                render('shot.json', output, at=0.5, camera_memory_mib=4096, set={'fps': '30000/1001'})
             self.assertEqual(run.call_args.args[0][1:],
-                             ['render', 'shot.json', '--out', output, '--at', '0.5', '--set', 'fps="30000/1001"'])
+                             ['render', 'shot.json', '--out', output, '--at', '0.5', '--camera-memory-mib', '4096', '--set', 'fps="30000/1001"'])
 
     def test_returns_full_precision_per_output_and_keeps_cli_stdout_visible(self):
         summary = {'frames': 2, 'coverage': 0.5, 'clipped': 0.123456789, 'near_black': 0.2, 'mean': 0.41,

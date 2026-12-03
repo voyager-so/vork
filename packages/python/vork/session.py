@@ -30,9 +30,11 @@ class Session:
     VORK_BIN selects the executable.
     """
 
-    def __init__(self, *, gpu: Optional[Union[int, str]] = None):
+    def __init__(self, *, gpu: Optional[Union[int, str]] = None, camera_memory_mib: Optional[int] = None):
         executable = _engine()
         args = [executable, 'session'] + (['--gpu', str(gpu)] if gpu is not None else [])
+        if camera_memory_mib is not None:
+            args += ['--camera-memory-mib', str(camera_memory_mib)]
         try:
             self._process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                              text=True, encoding='utf-8')

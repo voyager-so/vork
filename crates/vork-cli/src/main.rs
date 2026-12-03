@@ -22,7 +22,7 @@ mod session;
 mod ask;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, num::NonZeroU32, path::PathBuf};
 use vork_render::shot::{Output, Shot};
 #[derive(Parser)]
 #[command(
@@ -115,6 +115,9 @@ enum Command {
         /// Hardware GPU index in PCI bus order, or cpu for software rendering; default the high-performance GPU. Also VORK_GPU.
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
+        /// Cap the memory available to camera planning in MiB (default: device headroom).
+        #[arg(long, value_name = "MIB")]
+        camera_memory_mib: Option<NonZeroU32>,
     },
     /// Validate scene installation without opening a GPU or rendering.
     Check {
@@ -203,6 +206,9 @@ enum Command {
         /// folder unless two would write the same frame or sidecar.
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
+        /// Cap the memory available to camera planning in MiB (default: device headroom).
+        #[arg(long, value_name = "MIB")]
+        camera_memory_mib: Option<NonZeroU32>,
     },
 }
 fn channel(value: &str) -> Result<String, String> {
@@ -338,7 +344,7 @@ fn run() -> Result<()> {
     #[cfg(target_os = "linux")]
     if supervise::worker() || matches!(command, Command::Setup { warmup_worker: true, .. }) {
         let gpu = match &command {
-            Command::Setup { warmup_worker: true, gpu, .. } | Command::Session { gpu } => Some(*gpu),
+            Command::Setup { warmup_worker: true, gpu, .. } | Command::Session { gpu, .. } => Some(*gpu),
             Command::Render { gpu, out, .. } if out.iter().any(|destination| {
                 let file = &destination.file;
                 file.as_os_str().as_encoded_bytes().ends_with(b"/")
@@ -372,8 +378,10 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Skills(args) = &command {
         return args.run();
     }
-    if matches!(command, Command::Render { .. }) && !supervise::worker() {
-        return supervise::render();
+    if let Command::Render { camera_memory_mib, .. } = &command
+        && !supervise::worker()
+    {
+        return supervise::render(*camera_memory_mib);
     }
     if matches!(command, Command::Render { diagnostics: true, .. }) {
         vork_slang::progress::line(format!(
@@ -476,8 +484,8 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Ask(args) = &command {
         return args.run();
     }
-    if let Command::Session { gpu } = command {
-        return session::run(gpu);
+    if let Command::Session { gpu, camera_memory_mib } = command {
+        return session::run(gpu, camera_memory_mib);
     }
     if let Command::Check { scene, profile, shaders, set } = &command {
         let profile = vork_scene::Profile::load(profile.as_deref().unwrap_or(vork_scene::DEFAULT_PROFILE))

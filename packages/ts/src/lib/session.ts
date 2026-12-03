@@ -25,7 +25,7 @@ export type SessionRenderResult = RenderResult & {
   /** True for an early picture that is not the final one; never delivery. */
   provisional: boolean;
 } & Record<typeof REUSE_FIELD, SessionReuse>;
-export interface SessionRenderOptions extends RenderOptions {
+export interface SessionRenderOptions extends Omit<RenderOptions, 'cameraMemoryMiB'> {
   /** The first picture available instead of the final one; the result says `provisional: true`. */
   provisional?: boolean;
 }
@@ -36,6 +36,8 @@ export interface SessionOpenOptions {
 export interface SessionOptions {
   /** Hardware GPU index in PCI bus order, or "cpu"; default the high-performance GPU. */
   gpu?: number | 'cpu';
+  /** Upper bound for the camera memory planner in MiB for this session. */
+  cameraMemoryMiB?: number;
 }
 /** A kept-alive `vork session` worker: the GPU, compiled pipelines and the installed scene
  * survive between renders. open a scene, render, close. To edit, open again with the whole
@@ -51,8 +53,9 @@ export class Session {
   private closed = false;
   private terminalError?: string;
   constructor(options: SessionOptions = {}) {
-    checkOptions(options, ['gpu']);
+    checkOptions(options, ['gpu', 'cameraMemoryMiB']);
     const args = ['session', ...(options.gpu !== undefined ? ['--gpu', String(options.gpu)] : [])];
+    if (options.cameraMemoryMiB !== undefined) args.push('--camera-memory-mib', String(options.cameraMemoryMiB));
     this.child = spawn(engine(), args, { stdio: ['pipe', 'pipe', 'inherit'] });
     this.child.on('error', () => {});
     this.replies = createInterface({ input: this.child.stdout!, crlfDelay: Infinity })[Symbol.asyncIterator]();

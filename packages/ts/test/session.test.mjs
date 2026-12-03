@@ -31,7 +31,7 @@ test('Session speaks the worker protocol and surfaces refusals as errors', async
   writeExecutable(executable,WORKER,{mode:0o700});
   const module=new URL('../dist/index.js',import.meta.url).href;
   const source=`import {Session} from ${JSON.stringify(module)};
-   const s=new Session({gpu:'cpu'});
+   const s=new Session({gpu:'cpu',cameraMemoryMiB:512});
    const out=[];
    out.push(await s.open('shot.json'));
    out.push(await s.render({out:'a.png',at:0.5,profile:'std/draft',set:{samples:4,denoise:false,camera:'side view'}}));
@@ -61,7 +61,7 @@ test('Session speaks the worker protocol and surfaces refusals as errors', async
   assert.match(result[9].error,/unknown option "root"/);
   assert.match(result[10].error,/session is closed/);
   const {argv,requests}=JSON.parse(await readFile(capture,'utf8'));
-  assert.deepEqual(argv,['session','--gpu','cpu']);
+  assert.deepEqual(argv,['session','--gpu','cpu','--camera-memory-mib','512']);
   assert.deepEqual(requests,[
    {id:1,op:'open',scene:'shot.json'},
    {id:2,op:'render',out:['a.png'],at:0.5,profile:'std/draft',set:{samples:4,denoise:false,camera:'side view'}},

@@ -4,6 +4,7 @@ pub(crate) mod lifetime;
 use anyhow::{Context, Result};
 use std::{
     io::{BufRead, BufReader, Read, Write},
+    num::NonZeroU32,
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
 };
@@ -32,6 +33,15 @@ impl Journal {
 
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    fn renderer_command(&self, camera_memory_mib: Option<NonZeroU32>) -> Result<Command> {
+        let mut command = self.command()?;
+        command.args(std::env::args_os().skip(1));
+        if let Some(mib) = camera_memory_mib {
+            command.env("VORK_CAMERA_MEMORY_BYTES", (u64::from(mib.get()) << 20).to_string());
+        }
+        Ok(command)
     }
 
     pub fn command(&self) -> Result<Command> {
@@ -192,10 +202,9 @@ pub fn worker() -> bool {
     std::env::var_os(JOURNAL).is_some()
 }
 
-pub fn render() -> Result<()> {
+pub fn render(camera_memory_mib: Option<NonZeroU32>) -> Result<()> {
     let journal = Journal::new()?;
-    let mut command = journal.command()?;
-    command.args(std::env::args_os().skip(1));
+    let mut command = journal.renderer_command(camera_memory_mib)?;
     #[cfg(windows)]
     crate::interrupt::install()?;
     let status = command.status().context("run render worker")?;
@@ -263,12 +272,11 @@ pub struct SessionWorker {
 }
 
 impl SessionWorker {
-    pub fn spawn() -> Result<Self> {
+    pub fn spawn(camera_memory_mib: Option<NonZeroU32>) -> Result<Self> {
         let journal = Journal::new()?;
-        let mut command = journal.command()?;
+        let mut command = journal.renderer_command(camera_memory_mib)?;
         let stop = std::sync::Arc::new(SessionStop::map(journal.path(), true)?);
         command.env("VORK_SESSION_STOP_DIR", journal.path());
-        command.args(std::env::args_os().skip(1));
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.spawn().context("start session worker")?;
         let input = child.stdin.take();

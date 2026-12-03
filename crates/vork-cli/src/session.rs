@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use vork_render::shot::Shot;
 use vork_render::shot::worker::{REUSE_KEY, Reuse, Source, Worker};
@@ -473,7 +474,7 @@ impl ReadAhead {
 
 /// The parent speaks the public protocol. One worker owns the hot device and
 /// installation across requests. Only an explicit open can publish a revision after worker loss.
-fn supervised() -> Result<()> {
+fn supervised(camera_memory_mib: Option<NonZeroU32>) -> Result<()> {
     let mut stdin = session_input()?;
     let mut stdout = std::io::stdout().lock();
     let mut worker: Option<crate::supervise::SessionWorker> = None;
@@ -496,7 +497,7 @@ fn supervised() -> Result<()> {
         if request.line.trim().is_empty() { continue; }
         if let Some(reply) = request.superseded_reply() { write_reply(&mut stdout, &reply)?; continue; }
         if worker.is_none() {
-            let next = crate::supervise::SessionWorker::spawn()?;
+            let next = crate::supervise::SessionWorker::spawn(camera_memory_mib)?;
             revision_offset = revision;
             installs_offset = installs;
             worker = Some(next);
@@ -728,8 +729,8 @@ fn exit_lost(stdin: &mut BufReader<std::fs::File>, mut reply: impl FnMut(serde_j
 }
 
 /// Serve requests until close, EOF or a reported device loss.
-pub fn run(gpu: Option<vork_render::GpuSelection>) -> Result<()> {
-    if !crate::supervise::worker() { return supervised(); }
+pub fn run(gpu: Option<vork_render::GpuSelection>, camera_memory_mib: Option<NonZeroU32>) -> Result<()> {
+    if !crate::supervise::worker() { return supervised(camera_memory_mib); }
     let _journal = crate::supervise::events(false)?;
     if let Some(index) = gpu { vork_render::select_gpu(index); }
     serve(Worker::render)

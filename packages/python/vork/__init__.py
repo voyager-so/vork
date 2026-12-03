@@ -473,7 +473,7 @@ def std(function: str, argument: Any = None, **options: Any) -> Any:
 @_helper_options
 def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], *, at: Optional[float] = None,
                      frame_start: Optional[int] = None, frame_end: Optional[int] = None,
-                     profile: Optional[str] = None,
+                     profile: Optional[str] = None, camera_memory_mib: Optional[int] = None,
                      set: Optional[dict] = None,
                      channels: Optional[Sequence[str]] = None) -> list:
     """The `vork render` command line; channels default to color, ["all"] selects all.
@@ -491,6 +491,8 @@ def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict
         args += ['--frame-end', str(frame_end)]
     if profile is not None:
         args += ['--profile', str(profile)]
+    if camera_memory_mib is not None:
+        args += ['--camera-memory-mib', str(camera_memory_mib)]
     for key, value in (set or {}).items():
         if key not in _CALL_KEYS:
             raise TypeError('unknown render-call field: ' + key)
@@ -571,7 +573,7 @@ def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], **opti
     """Render, print the CLI exposure report, and return full-precision statistics per output.
 
     Options are render-time choices (at, frame_start, frame_end, profile,
-    set, channels). EXR and control-only outputs have no exposure entry.
+    camera_memory_mib, set, channels). EXR and control-only outputs have no exposure entry.
     VORK_BIN selects the executable; the scene file is unchanged.
     """
     _run_engine(_render_arguments(scene, out, **options),

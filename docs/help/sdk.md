@@ -29,6 +29,10 @@ they require current meta.json with warnings. SDK CLI phases forward stderr prog
 SDK render at and environmentImage/environment_image fps take numbers. Scene
 clock fields, CLI --at and --set fps also accept rational strings.
 
+Set camera_memory_mib=4096 on Python render() or Session(), or cameraMemoryMiB: 4096
+on TypeScript render() or new Session(), to cap camera planning at 4 GiB.
+A kept session uses that budget for every scene and camera edit.
+
 For two looks at the generated starter in one Python process:
     import json
     from pathlib import Path

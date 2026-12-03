@@ -1,5 +1,5 @@
 RENDER
-vork render SCENE --out PATH [--at SECONDS | [--frame-start N] [--frame-end N]] [--profile P]
+vork render SCENE --out PATH [--at SECONDS | [--frame-start N] [--frame-end N]] [--profile P] [--camera-memory-mib MIB]
   [--set KEY=VALUE ...] [--channels LIST] [--exr-codec CODEC] [--png-depth 8|16] [--diagnostics]
 <!-- generated-call-keys:start -->
 --set KEY=VALUE accepts resolution, fps, seed, samples, denoise, camera.
@@ -31,6 +31,12 @@ Output a Display P3 canvas to Display P3 to keep its gamut; default sRGB clips i
 A canvas with a view, compositor, world or linear working space uses floating
 point until output; otherwise it uses 8-bit. RGB backgrounds affect camera
 escapes and opacity passthrough; light the scene with an environment.
+
+--camera-memory-mib MIB caps the device headroom used to plan camera buffers.
+For example, 4096 gives the planner at most 4 GiB. The renderer may shade
+the view in more bands to use less temporary storage. Other GPU allocations
+are separate. Omitting the option keeps automatic planning. The option
+overrides VORK_CAMERA_MEMORY_BYTES for this render or session.
 
 SESSION
 CLI session framing is private. Use SDK Session to retain the GPU, pipelines and scene (vork help sdk).

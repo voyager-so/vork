@@ -30,17 +30,17 @@ test('render preserves exposure and warnings', async () => {
  } finally {await rm(directory,{recursive:true,force:true});}
 });
 
-test('render preserves rational output rates in the child arguments', async () => {
+test('render forwards rational output rates and the camera memory budget', async () => {
  const directory=await mkdtemp(join(tmpdir(),'vork-sdk-clocks-'));
  try {
   const output=join(directory,'frame.png'),capture=join(directory,'args.json'),executable=join(directory,'vork');
   await writeFile(output+'.meta.json',JSON.stringify({warnings:[]}));
   writeExecutable(executable,'#!/usr/bin/env node\nrequire("fs").writeFileSync(process.env.VORK_ARGS_CAPTURE,JSON.stringify(process.argv.slice(2)));\n',{mode:0o700});
   const module=new URL('../dist/index.js',import.meta.url).href;
-  const source=`import {render} from ${JSON.stringify(module)}; render('shot.json',{out:${JSON.stringify(output)},at:0.5,set:{fps:'30000/1001'}});`;
+  const source=`import {render} from ${JSON.stringify(module)}; render('shot.json',{out:${JSON.stringify(output)},at:0.5,cameraMemoryMiB:4096,set:{fps:'30000/1001'}});`;
   execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,VORK_BIN:executable,VORK_ARGS_CAPTURE:capture}});
   assert.deepEqual(JSON.parse(await readFile(capture,'utf8')),
-   ['render','shot.json','--out',output,'--at','0.5','--set','fps="30000/1001"']);
+   ['render','shot.json','--out',output,'--at','0.5','--camera-memory-mib','4096','--set','fps="30000/1001"']);
  } finally {await rm(directory,{recursive:true,force:true});}
 });
 
