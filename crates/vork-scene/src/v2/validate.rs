@@ -705,10 +705,10 @@ impl Scene {
                         }
                     }
                     NodeKind::Asset {
-                        file, materials, ..
+                        file, materials, nodes
                     } => {
                         ensure!(!file.is_empty(), "asset {:?}: file is empty", n.name);
-                        for m in materials.values() {
+                        for m in super::AssetNodeOverrides::material_names(materials, nodes) {
                             ensure!(
                                 scene.materials.contains_key(m),
                                 "{}",
@@ -1329,7 +1329,7 @@ impl<'a> MediaReaders<'a> {
         if !self.has_media { return Vec::new(); }
         let materials: Vec<&String> = match &node.kind {
             NodeKind::Mesh { materials, .. } => materials.iter().collect(),
-            NodeKind::Asset { materials, .. } => materials.values().collect(),
+            NodeKind::Asset { materials, nodes, .. } => super::AssetNodeOverrides::material_names(materials, nodes).collect(),
             NodeKind::Camera { material, .. } => material.iter().collect(),
             NodeKind::Light { material, medium, .. } => material.iter().chain(medium).collect(),
             _ => Vec::new(),

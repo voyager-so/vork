@@ -132,7 +132,7 @@ fn global_solver_consumers(scene: &v2::Scene, sources: &[Option<&v2::Node>]) -> 
         };
         match &node.kind {
             v2::NodeKind::Mesh { materials, .. } => materials.iter().for_each(&mut surface),
-            v2::NodeKind::Asset { materials, .. } => materials.values().for_each(&mut surface),
+            v2::NodeKind::Asset { materials, nodes, .. } => v2::AssetNodeOverrides::material_names(materials, nodes).for_each(&mut surface),
             _ => {}
         }
         if let v2::NodeKind::Mesh { instances: Some(instances), .. } = &node.kind {

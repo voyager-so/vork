@@ -49,7 +49,7 @@ fn edges(kind: &str) -> &'static [(&'static str, &'static str, bool)] {
         "scene" => &[("nodes.*","node",false),("composition","composition",false),("animation.*","layer",false),
             ("geometry.*","geometry",false),("materials.*","materials",false),("images.*","images",false),
             ("buffers.*","buffers",false),("programs.*","programs",false)],
-        "node" => &[("children.*","node",false),("animation.*","layer",false),("geometry","geometry",true),("materials.*","materials",true),
+        "node" => &[("children.*","node",false),("animation.*","layer",false),("geometry","geometry",true),("materials.*","materials",true),("nodes.*.materials.*","materials",true),
             ("instances.count","buffers",true),("instances.ids","buffers",true),("instances.attributes.*","buffers",true),
             ("skin.inverse_bind_matrices","buffers",true),("image","images",true),
             ("content.*.fill.material","materials",true),("content.*.stroke.material","materials",true),("fill.material","materials",true),("stroke.material","materials",true),("medium","materials",true),("material","materials",true),("composition","composition",false)],

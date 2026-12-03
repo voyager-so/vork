@@ -84,7 +84,7 @@ Wrap = Literal['repeat', 'clamp_to_edge', 'mirrored_repeat']
 AdaptiveSampling = TypedDict('AdaptiveSampling', {'enabled': bool, 'noise_threshold': float}, total=False)
 Aov = TypedDict('Aov', {'name': Required[str], 'type': Required['AovType']}, total=False)
 AovBinding = TypedDict('AovBinding', {'aov': Required[str]}, total=False)
-AssetNodeOverrides = TypedDict('AssetNodeOverrides', {'light_link_tags': Union[list[str], None], 'pass_index': Union[int, None], 'visible': bool, 'visible_camera': bool, 'visible_diffuse': bool, 'visible_glossy': bool, 'visible_shadow': bool, 'visible_transmission': bool}, total=False)
+AssetNodeOverrides = TypedDict('AssetNodeOverrides', {'light_link_tags': Union[list[str], None], 'materials': dict[str, 'NameOr'], 'pass_index': Union[int, None], 'visible': bool, 'visible_camera': bool, 'visible_diffuse': bool, 'visible_glossy': bool, 'visible_shadow': bool, 'visible_transmission': bool}, total=False)
 AttributeBinding = TypedDict('AttributeBinding', {'attribute': Required[str], 'channel': Union['Channel', None], 'factor': Union['Factor', None]}, total=False)
 Audio = TypedDict('Audio', {'file': Union[str, None], 'gain': float}, total=False)
 InlineBuffer = TypedDict('InlineBuffer', {'count': Union[int, None], 'data': Required[Union['InlineDataSchema']], 'dims': None, 'file': None, 'grid': Union[str, None], 'offset': int, 'type': Required['BufferType']}, total=False)

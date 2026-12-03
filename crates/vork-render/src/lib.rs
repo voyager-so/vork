@@ -2374,9 +2374,9 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
                 materials.extend(composition.compositor.iter().map(|entry| entry.material().as_str()));
             }
             match &node.kind {
-                NodeKind::Asset {file,materials:bindings,..} => {
+                NodeKind::Asset {file,materials:bindings,nodes} => {
                     paths.entry(file).or_insert_with(|| format!("asset node {:?}.file", node.name));
-                    materials.extend(bindings.values().map(String::as_str));
+                    materials.extend(vork_scene::AssetNodeOverrides::material_names(bindings, nodes).map(String::as_str));
                 }
                 NodeKind::Mesh {materials:bindings,..} => materials.extend(bindings.iter().map(String::as_str)),
                 NodeKind::Camera {material:Some(material),..} => materials.push(material),

@@ -47,6 +47,15 @@ export const resourceSlots = {
     }
   },
   "defs": {
+    "AssetNodeOverrides": {
+      "properties": {
+        "materials": {
+          "values": {
+            "ref": "NameOr"
+          }
+        }
+      }
+    },
     "Audio": {
       "properties": {
         "file": {
@@ -485,6 +494,11 @@ export const resourceSlots = {
             "materials": {
               "values": {
                 "ref": "NameOr"
+              }
+            },
+            "nodes": {
+              "values": {
+                "ref": "AssetNodeOverrides"
               }
             }
           }

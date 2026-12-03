@@ -423,7 +423,7 @@ export interface Composition {
   preserveAspectRatio?: string | null;
   space?: Space;
   /**
-   * A resource name or inline definition.
+   * Local view material. Omission selects AgX for worlds, Standard for canvases; never inherited.
    */
   view?: string | Material;
   /**
@@ -1038,6 +1038,9 @@ export interface AssetNode {
  */
 export interface AssetNodeOverrides {
   light_link_tags?: string[] | null;
+  materials?: {
+    [k: string]: NameOr;
+  };
   pass_index?: number | null;
   visible?: boolean;
   visible_camera?: boolean;

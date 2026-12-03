@@ -27,8 +27,8 @@ pub(super) struct CpuScene {
 }
 
 pub(super) struct Imported {
-    pub root: usize,
     pub document: gltf::Document,
+    pub material_slots: import::bindings::MaterialSlots,
     pub buffers: Vec<gltf::buffer::Data>,
 }
 
@@ -101,6 +101,7 @@ impl CpuScene {
                 continue;
             }
             let gltf = import::open(&path)?;
+            let material_slots = import::bindings::MaterialSlots::new(&nodes[root].node.kind, Some(&gltf.document))?;
             let mut resolved = overrides.clone();
             import::identity::bind_node_overrides(&gltf.document, import::fbx::is_file(&path), &mut resolved)?;
             let overrides = &resolved;
@@ -196,8 +197,8 @@ impl CpuScene {
             }
             assets.push(asset);
             imports.push(Imported {
-                root,
                 document: gltf.document,
+                material_slots,
                 buffers: payload,
             });
         }

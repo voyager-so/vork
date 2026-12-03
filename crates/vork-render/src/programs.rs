@@ -611,7 +611,7 @@ pub(crate) fn normalize_launch_bindings(r:&Renderer, scene:&mut v2::Scene, base:
             }
             let (bindings,curves,implicit):(Vec<&mut String>,bool,bool)=match &mut node.kind {
                 v2::NodeKind::Mesh {materials,geometry,..}=>(materials.iter_mut().collect(),matches!(scene.geometry[geometry].topology,v2::Topology::Curves),matches!(scene.geometry[geometry].topology,v2::Topology::Implicit)),
-                v2::NodeKind::Asset {materials,..}=>(materials.values_mut().collect(),false,false),
+                v2::NodeKind::Asset {materials,nodes,..}=>(materials.values_mut().chain(nodes.values_mut().flat_map(|node| node.materials.values_mut())).collect(),false,false),
                 _=>(Vec::new(),false,false),
             };
             for binding in bindings {
@@ -706,7 +706,7 @@ fn launch_analysis_programs<'a>(scene: &'a v2::Scene, stages: &std::collections:
             let bindings: Vec<&String> = match &node.kind {
                 v2::NodeKind::Mesh { materials, geometry, .. }
                     if scene.render.settings.object_grey || !matches!(scene.geometry[geometry].topology, v2::Topology::Curves) || computed => materials.iter().collect(),
-                v2::NodeKind::Asset { materials, .. } => materials.values().collect(),
+                v2::NodeKind::Asset { materials, nodes, .. } => v2::AssetNodeOverrides::material_names(materials, nodes).collect(),
                 _ => Vec::new(),
             };
             for binding in bindings {
@@ -749,7 +749,7 @@ pub(crate) fn mesh_material_names(scene: &v2::Scene) -> std::collections::BTreeS
         for node in nodes {
             match &node.kind {
                 v2::NodeKind::Mesh { materials, .. } => names.extend(materials.iter().cloned()),
-                v2::NodeKind::Asset { materials, .. } => names.extend(materials.values().cloned()),
+                v2::NodeKind::Asset { materials, nodes, .. } => names.extend(v2::AssetNodeOverrides::material_names(materials, nodes).cloned()),
                 _ => {}
             }
             visit(&node.children, names);
@@ -1248,7 +1248,7 @@ fn validate_bound_geometry(
                     materials.iter().collect(),
                     matches!(scene.geometry[geometry].topology, v2::Topology::Curves),
                 ),
-                v2::NodeKind::Asset { materials, .. } => (materials.values().collect(), false),
+                v2::NodeKind::Asset { materials, nodes, .. } => (v2::AssetNodeOverrides::material_names(materials, nodes).collect(), false),
                 _ => (Vec::new(), false),
             };
             for name in materials {

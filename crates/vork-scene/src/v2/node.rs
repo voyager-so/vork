@@ -478,6 +478,9 @@ pub enum NodeKind {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-help-extra" = "node.asset.nodes.<name>.visible: bool; default true\nnode.asset.nodes.<name>.visible_camera: bool; default true\nnode.asset.nodes.<name>.visible_shadow: bool; default true\nnode.asset.nodes.<name>.visible_diffuse: bool; default true\nnode.asset.nodes.<name>.visible_glossy: bool; default true\nnode.asset.nodes.<name>.visible_transmission: bool; default true"))]
 pub struct AssetNodeOverrides {
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    #[schemars(with = "Table<NameOr<Material>>", extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.materials", "x-help" = "Material bindings on this imported mesh node. They take precedence over asset.materials."))]
+    pub materials: Table<String>,
     #[serde(default, flatten)]
     pub visibility: Option<Visibility>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.light_link_tags", "x-help" = "string[]|null; replaces inherited tags"))]
@@ -485,6 +488,12 @@ pub struct AssetNodeOverrides {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.asset.nodes.<name>.pass_index", "x-help" = format!("u32|null; {MIN_OBJECT_ID}..{MAX_OBJECT_ID}; object ID")))]
     pub pass_index: Option<u32>,
 }
+impl AssetNodeOverrides {
+    pub fn material_names<'a>(materials: &'a Table<String>, nodes: &'a Table<Self>) -> impl Iterator<Item = &'a String> {
+        materials.values().chain(nodes.values().flat_map(|node| node.materials.values()))
+    }
+}
+
 /// Aiming references a node origin or a fixed point in world coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]

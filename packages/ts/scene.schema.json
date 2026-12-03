@@ -109,6 +109,15 @@
           "x-help-path": "node.asset.nodes.<name>.light_link_tags",
           "x-source": "vork (explicit contract/technique choice)"
         },
+        "materials": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NameOr"
+          },
+          "type": "object",
+          "x-help": "Material bindings on this imported mesh node. They take precedence over asset.materials.",
+          "x-help-path": "node.asset.nodes.<name>.materials",
+          "x-source": "vork (explicit contract/technique choice)"
+        },
         "pass_index": {
           "format": "uint32",
           "maximum": 65535,

@@ -139,7 +139,7 @@ impl Scene {
                 if included {
                     let materials: Vec<&String> = match &node.kind {
                         NodeKind::Mesh { materials, .. } => materials.iter().collect(),
-                        NodeKind::Asset { materials, .. } => materials.values().collect(),
+                        NodeKind::Asset { materials, nodes, .. } => super::AssetNodeOverrides::material_names(materials, nodes).collect(),
                         _ => Vec::new(),
                     };
                     for name in materials {

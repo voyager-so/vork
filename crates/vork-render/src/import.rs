@@ -1,4 +1,6 @@
 //! glTF document compatibility and geometry conversion into static upload pages.
+pub(crate) mod bindings;
+pub(crate) use bindings::NodeMaterialSlots;
 pub(crate) mod fbx;
 pub(crate) mod identity;
 use anyhow::{Context, Result, bail, ensure};
@@ -559,6 +561,7 @@ pub(crate) struct GeometryUpload<'a> {
     pub(crate) buffers: &'a [gltf::buffer::Data],
     pub(crate) draws: &'a mut Vec<Draw>,
     pub(crate) object: u32,
+    pub(crate) node_slots: &'a NodeMaterialSlots,
     pub(crate) material_map: &'a [usize],
     pub(crate) materials: &'a [materials::PendingMaterial],
     pub(crate) default: usize,
@@ -566,7 +569,7 @@ pub(crate) struct GeometryUpload<'a> {
     pub(crate) placeholder: &'a wgpu::Buffer,
     pub(crate) min: &'a mut Vec3,
     pub(crate) max: &'a mut Vec3,
-    pub(crate) meshes: std::collections::HashMap<usize, std::ops::Range<usize>>,
+    pub(crate) meshes: std::collections::HashMap<(usize, Vec<[u32; 2]>), std::ops::Range<usize>>,
     pub(crate) path: Vec<(usize, String)>,
 }
 /// Packed geometry is a storage binding for camera and ray-hit reconstruction,
@@ -580,6 +583,10 @@ fn admit_geometry_streams(limits: &wgpu::Limits, node_name: &str, bytes: [u64; 3
     Ok(limit)
 }
 impl GeometryUpload<'_> {
+    fn material_id(&self, node: usize, source: Option<usize>) -> usize {
+        self.node_slots.slot(node, source).map_or(self.default, |slot| self.material_map[slot])
+    }
+
     pub(crate) fn upload(
         &mut self,
         geometry: &std::sync::Arc<crate::geometry::Geometry>,
@@ -760,9 +767,17 @@ impl GeometryUpload<'_> {
             let shared = !self.animated
                 && node.skin().is_none()
                 && mesh.primitives().all(|p| p.morph_targets().len() == 0);
-            if shared && let Some(range) = self.meshes.get(&mesh.index()).cloned() {
+            // A shared mesh can require different packed UV sets on each occurrence.
+            let mesh_key = shared.then(|| {
+                let uv_sets = if self.node_slots.is_empty() { Vec::new() } else {
+                    mesh.primitives().map(|p| self.materials[self.material_id(node.index(), p.material().index())].uv_sources).collect()
+                };
+                (mesh.index(), uv_sets)
+            });
+            if let Some(range) = mesh_key.as_ref().and_then(|key| self.meshes.get(key)).cloned() {
                 for i in range {
                     let mut draw = self.draws[i].clone();
+                    draw.material = self.material_id(node.index(), draw.material_slot);
                     draw.local = transform;
                     draw.gltf_node = (node.index(), node.name().unwrap_or("").to_owned());
                     draw.gltf_path = self.path.clone();
@@ -782,8 +797,7 @@ impl GeometryUpload<'_> {
                 let generate_flat = supplied_normals.is_none();
                 let normals = supplied_normals.map(|values|values.collect::<Vec<_>>())
                     .unwrap_or_else(||vec![[0.;3];positions.len()]);
-                let material = prim.material().index()
-                    .map_or(self.default, |i| self.material_map[i]);
+                let material = self.material_id(node.index(), prim.material().index());
                 let uv_sources = self.materials[material].uv_sources;
                 let mut uv = vec![[[0.; 2]; 2]; positions.len()];
                 let mut uv_sets = 0;
@@ -994,9 +1008,8 @@ impl GeometryUpload<'_> {
             for draw in &mut self.draws[draw_start..] {
                 draw.generated_bounds = generated_bounds;
             }
-            if shared {
-                self.meshes
-                    .insert(mesh.index(), draw_start..self.draws.len());
+            if let Some(key) = mesh_key {
+                self.meshes.insert(key, draw_start..self.draws.len());
             }
         }
         for child in node.children() {

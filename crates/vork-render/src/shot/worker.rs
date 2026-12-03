@@ -1861,7 +1861,12 @@ pub(crate) fn retain_authored_bindings(installed: &mut InstalledScene, authored:
                         if !matches!(&new.kind, NodeKind::Mesh { materials, .. } if materials.get(slot) == Some(name)) { remove(name); }
                     }
                 }
-                NodeKind::Asset { materials, .. } => {
+                NodeKind::Asset { materials, nodes, .. } => {
+                    for (node, overrides) in nodes {
+                        for (slot, name) in &overrides.materials {
+                            if !matches!(&new.kind, NodeKind::Asset { nodes, .. } if nodes.get(node).and_then(|n| n.materials.get(slot)) == Some(name)) { remove(name); }
+                        }
+                    }
                     for (slot, name) in materials {
                         if !matches!(&new.kind, NodeKind::Asset { materials, .. } if materials.get(slot) == Some(name)) { remove(name); }
                     }

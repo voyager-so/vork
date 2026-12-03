@@ -161,6 +161,7 @@ node.file (asset): file-path; JSON shape: string
 node.materials (asset): Imported material bindings (named or inline). See vork help nodes.; default {}; JSON shape: {name: string|Material object}
 node.nodes (asset): Imported node overrides. See vork help nodes.; default {}; JSON shape: {name: AssetNodeOverrides object}
 node.nodes.<name>.light_link_tags (asset): string[]|null; replaces inherited tags; JSON shape: string[]|null
+node.nodes.<name>.materials (asset): Material bindings on this imported mesh node. They take precedence over asset.materials.; JSON shape: {name: string|Material object}
 node.nodes.<name>.pass_index (asset): u32|null; 1..65535; object ID; JSON shape: integer|null
 node.audio: {file,gain}|null; file relative to scene; gain defaults to 1 and scales source plus children; active mutes, visible does not; node time controls playback and pitch; JSON shape: Audio object|null
 node.audio.file: file-path|null; mono/stereo; relative to scene; omitted = movie soundtracks and children; JSON shape: string|null

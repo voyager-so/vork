@@ -18,6 +18,12 @@ Assets load .glb, .gltf and .fbx files. FBX animation stack names select clips. 
 - Name#N for same-name siblings. Their full paths include this suffix too.
 For example, a glTF node override can use /Car/Wheel#3. An FBX material named Paint/Red
 can use /Materials/Paint%2FRed. The * material binding sets all slots before specific overrides.
+Set materials on an imported mesh node to change one part of an asset.
+  {"type":"asset","file":"bottle.glb","nodes":{"Cap":{"materials":{"Paint":"blue"}}}}
+Here blue is a scene material. Inline materials work too. The cap uses blue even if
+another node uses the same mesh and Paint slot. Other nodes keep the asset-wide
+binding or the file's material. A node's * binding includes unassigned primitives.
+To change a child mesh, address it by its own node name.
 In the scene, prefix an imported node's unique leaf name with the asset node's name and /,
 for example car/Wheel. FBX leaves keep the escapes above. An unnamed node or repeated
 leaf uses asset/#N, for example car/#73 for FBX source ID 73 or car/#3 for glTF index 3.

@@ -433,11 +433,6 @@ impl CpuScene {
         let Some(mesh) = source.mesh() else {
             return Ok(Vec::new());
         };
-        if let NodeKind::Asset { materials, .. } = &self.nodes[imported.root].node.kind {
-            for material in materials.values() {
-                self.displacement(material)?;
-            }
-        }
         let sampled = self.assets[asset].pose_with_plan(&pose.samples, &self.animation);
         let palette = source
             .skin()
@@ -449,6 +444,9 @@ impl CpuScene {
         };
         let mut result = Vec::new();
         for primitive in mesh.primitives() {
+            if let Some(name) = imported.material_slots.on_node(local, primitive.material().index()) {
+                self.displacement(name)?;
+            }
             let mut primitive = ImportedPrimitive::read(primitive, &imported.buffers)?;
             let (points, indices) = primitive.points(
                 &imported.buffers,

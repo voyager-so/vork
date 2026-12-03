@@ -1,5 +1,6 @@
 //! InstalledScene: the immutable GPU scene built once per shot.
 use super::*;
+use crate::import::bindings::asset_material_slots;
 use vork_slang::registry::{FLAG_LIT_HOOK, FLAG_LIT_IGNORES_RGB, FLAG_TERMINAL_LIT};
 use vork_slang::registry::{
     OBJECT_ATTRIBUTE_ROW_WORD, OBJECT_HEADER_WORDS, PRIMITIVE_ID_AFFINE, PRIMITIVE_ID_EXPLICIT,
@@ -74,9 +75,16 @@ pub(crate) fn medium_use_sites(nodes: &[Node], media: &std::collections::BTreeSe
                 NodeKind::Mesh { materials, .. } => for (index, material) in materials.iter().enumerate() {
                     slot(format!("materials[{index}]"), material);
                 },
-                NodeKind::Asset { materials, .. } => for (name, material) in materials {
-                    slot(format!("materials[{name:?}]"), material);
-                },
+                NodeKind::Asset { materials, nodes, .. } => {
+                    for (name, material) in materials {
+                        slot(format!("materials[{name:?}]"), material);
+                    }
+                    for (node, overrides) in nodes {
+                        for (name, material) in &overrides.materials {
+                            slot(format!("nodes[{node:?}].materials[{name:?}]"), material);
+                        }
+                    }
+                }
                 NodeKind::Light { medium: Some(material), .. } => slot("medium (world medium)".into(), material),
                 _ => {},
             }
@@ -204,7 +212,7 @@ fn bound_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<Stri
                     }
                     let mut computed_carrier = false;
                     for slot in native_material_slots(geometry) {
-                        if let Some(name) = bindings.select(Some(slot)) {
+                        if let Some(name) = bindings.source.select(Some(slot)) {
                             if stages.get(name).is_some_and(|stage| stage.medium && stage.surface)
                                 && !scene.render.settings.approximate_path_looks {
                                 ensure!(matches!(geometry.topology, vork_scene::Topology::Triangles),
@@ -223,13 +231,13 @@ fn bound_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<Stri
                 NodeKind::Asset {file,materials,..} if crate::splats::is_file(file) => {
                     if let Some(name) = splat_material(materials)? {medium("materials".into(), &name);}
                 }
-                NodeKind::Asset {file,materials,..} if !materials.is_empty() => {
+                NodeKind::Asset {file,materials,nodes} if !materials.is_empty() || nodes.values().any(|n| !n.materials.is_empty()) => {
                     let path=base.join(file);
                     if !documents.contains_key(&path) {documents.insert(path.clone(),crate::import::open_for_install(&path, None, false).with_context(||format!("read installed material bindings from {}",path.display()))?.document);}
                     let doc=&documents[&path];
                     let bindings=MaterialBindings::compile(scene,node,Some(doc),stages)?;
-                    for slot in imported_material_slots(doc)? {
-                        if let Some(name)=bindings.select(slot) {medium(format!("materials[{slot:?}]"),name);}
+                    for slot in imported_material_slots(doc, &bindings.source.node_slots)? {
+                        if let Some(name)=bindings.source.select(slot) {medium(format!("materials[{slot:?}]"),name);}
                     }
                 }
                 NodeKind::Light {shape:vork_scene::LightShape::Environment,medium,..} => {
@@ -260,48 +268,10 @@ fn bound_effects(scene:&Scene,base:&Path,stages:&std::collections::BTreeMap<Stri
 /// Authored material names bound to a mesh's material slots (glTF material
 /// indices or native geometry groups); unbound imported slots keep glTF materials.
 struct MaterialBindings {
-    slots: Vec<Option<String>>,
-    default: Option<String>,
+    source: import::bindings::MaterialSlots,
     /// Program instances of the bound non-OpenPBR materials.
     programs: std::collections::BTreeMap<String, std::sync::Arc<programs::Instance>>,
 }
-fn asset_material_slots(
-    materials: &std::collections::BTreeMap<String, String>,
-    doc: Option<&gltf::Document>,
-    count: usize,
-    fbx: bool,
-) -> Result<(Vec<Option<String>>, Option<String>)> {
-    let mut slots = vec![None; count];
-    let default = materials.get("*").cloned();
-    slots.fill(default.clone());
-    let mut specific = vec![false; slots.len()];
-    if materials.keys().any(|key| key != "*") {
-        let identities = doc.map(|doc| crate::import::identity::materials(doc, fbx)).transpose()?;
-        for (key, material) in materials.iter().filter(|(key, _)| key.as_str() != "*") {
-            let slot = match &identities {
-                Some(entries) => entries.resolve(key)?,
-                None => {
-                    let index = key.strip_prefix('#').and_then(|s| s.parse::<usize>().ok())
-                        .context("asset material bindings require a glTF document")?;
-                    ensure!(index < count, "unknown imported material index {key}");
-                    index
-                }
-            };
-            ensure!(!specific[slot], "multiple remaps target imported material #{slot}");
-            specific[slot] = true;
-            slots[slot] = Some(material.clone());
-        }
-    }
-    if fbx && let Some(doc) = doc {
-        for material in doc.materials() {
-            if let Some(source) = crate::import::fbx::source_slot(&material) {
-                slots[material.index().unwrap()] = slots[source].clone();
-            }
-        }
-    }
-    Ok((slots, default))
-}
-
 pub(crate) fn splat_material(materials: &std::collections::BTreeMap<String, String>) -> Result<Option<String>> {
     let (mut slots, _) = asset_material_slots(materials, None, 1, false)?;
     Ok(slots.pop().flatten())
@@ -309,21 +279,9 @@ pub(crate) fn splat_material(materials: &std::collections::BTreeMap<String, Stri
 
 impl MaterialBindings {
     fn compile(input: &Scene, source: &Node, doc: Option<&gltf::Document>, stages: &std::collections::BTreeMap<String, programs::Stages>) -> Result<Self> {
-        let splats=matches!(&source.kind,NodeKind::Asset {file,..} if crate::splats::is_file(file));
-        let mut slots = vec![None; doc.map_or(usize::from(splats), |doc| doc.materials().len())];
-        let mut default = None;
-        match &source.kind {
-            NodeKind::Mesh { materials, .. } => {
-                slots = materials.iter().cloned().map(Some).collect();
-                if slots.is_empty() { slots.push(None); }
-            }
-            NodeKind::Asset { file, materials, .. } => {
-                (slots, default) = asset_material_slots(materials, doc, slots.len(), crate::import::fbx::is_file(file.as_ref()))?;
-            }
-            _ => {}
-        }
+        let source = import::bindings::MaterialSlots::new(&source.kind, doc)?;
         let mut programs = std::collections::BTreeMap::new();
-        for name in slots.iter().flatten().chain(default.iter()) {
+        for name in source.slots.iter().flatten().chain(source.default.iter()) {
             if stages.get(name).is_none_or(|s| s.surface)
                 && !programs.contains_key(name)
                 && let Some(program) = programs::instance(input, name)?
@@ -331,17 +289,7 @@ impl MaterialBindings {
                 programs.insert(name.clone(), std::sync::Arc::new(program));
             }
         }
-        Ok(Self {
-            slots,
-            default,
-            programs,
-        })
-    }
-    fn select(&self, slot: Option<usize>) -> Option<&str> {
-        match slot.and_then(|slot| self.slots.get(slot)) {
-            Some(name) => name.as_deref(),
-            None => self.default.as_deref(),
-        }
+        Ok(Self { source, programs })
     }
 }
 
@@ -677,14 +625,14 @@ pub struct InstalledScene {
 // hardware transport or path is the complete provider when these overlap.
 /// Material slots reachable from the same glTF scene used by GeometryUpload.
 /// Other document scenes and unreferenced meshes do not create scene programs.
-fn imported_material_slots(doc:&gltf::Document)->Result<std::collections::BTreeSet<Option<usize>>> {
-    fn visit(node:gltf::Node,slots:&mut std::collections::BTreeSet<Option<usize>>) {
-        if let Some(mesh)=node.mesh() {for p in mesh.primitives() {slots.insert(p.material().index());}}
-        for child in node.children() {visit(child,slots);}
+fn imported_material_slots(doc:&gltf::Document, routing: &import::NodeMaterialSlots)->Result<std::collections::BTreeSet<Option<usize>>> {
+    fn visit(node:gltf::Node, routing: &import::NodeMaterialSlots, slots:&mut std::collections::BTreeSet<Option<usize>>) {
+        if let Some(mesh)=node.mesh() {for p in mesh.primitives() {slots.insert(routing.slot(node.index(), p.material().index()));}}
+        for child in node.children() {visit(child,routing,slots);}
     }
     let scene=doc.default_scene().or_else(||doc.scenes().next()).context("glTF has no scene")?;
     let mut slots=std::collections::BTreeSet::new();
-    for node in scene.nodes() {visit(node,&mut slots);}
+    for node in scene.nodes() {visit(node,routing,&mut slots);}
     Ok(slots)
 }
 
@@ -944,11 +892,12 @@ impl InstalledScene {
         textures.canvases = options.canvases.clone();
         textures.fps = render.fps;
         let mut imported_materials=std::collections::BTreeMap::new();
+        let mut asset_bindings = std::collections::HashMap::new();
         let embedded_clip_files: std::collections::HashSet<_> = nodes.iter().filter_map(|node| {
             let NodeKind::Asset { file, .. } = &node.node.kind else { return None; };
             animation.clips_for_asset(&node.node.name).any(|(_, clip)| clip.file.is_none()).then(|| file.clone())
         }).collect();
-        for node in &nodes {
+        for (node_id, node) in nodes.iter().enumerate() {
             let NodeKind::Asset {file,..}=&node.node.kind else {continue;};
             if crate::splats::is_file(file) {continue;}
             let asset_key=(format!("asset:{file}"), false, false);
@@ -956,12 +905,12 @@ impl InstalledScene {
                 let path = base.join(file);
                 let ((doc,buffers,images),keys)=materials::load_cached_selected(&path,&r.disk_cache,&mut image_decoders,r.device.limits().max_texture_dimension_2d, Some(&opened.files), embedded_clip_files.contains(file.as_str()), |doc| {
                     if !render.settings.object_grey || crate::import::fbx::is_file(path.as_ref()) { return Ok(None); }
-                    let reachable = imported_material_slots(doc)?;
                     let mut images = std::collections::BTreeSet::new();
                     for other in &nodes {
                         if !matches!(&other.node.kind, NodeKind::Asset {file: other_file,..} if other_file == file) { continue; }
                         let bindings = MaterialBindings::compile(input, &other.node, Some(doc), stages)?;
-                        for material in doc.materials().filter(|m| reachable.contains(&m.index()) && bindings.select(m.index()).is_none()) {
+                        let reachable = imported_material_slots(doc, &bindings.source.node_slots)?;
+                        for material in doc.materials().filter(|m| reachable.contains(&m.index()) && bindings.source.select(m.index()).is_none()) {
                             if material.alpha_mode() != gltf::material::AlphaMode::Opaque
                                 && let Some(texture) = material.pbr_metallic_roughness().base_color_texture() {
                                 images.insert(texture.texture().source().index());
@@ -979,16 +928,17 @@ impl InstalledScene {
             let doc=doc.as_deref().unwrap();
             if !scene_inputs {continue;}
             let bindings=MaterialBindings::compile(input,&node.node,Some(doc), stages)?;
-            let reachable=imported_material_slots(doc)?;
+            let reachable=imported_material_slots(doc, &bindings.source.node_slots)?;
             for source in std::iter::once(None).chain(doc.materials().map(Some)) {
                 let slot=source.as_ref().and_then(|m|m.index());
                 let key=(file.clone(),slot);
-                if !reachable.contains(&slot) || bindings.select(slot).is_some() || imported_materials.contains_key(&key) {continue;}
+                if !reachable.contains(&slot) || bindings.source.select(slot).is_some() || imported_materials.contains_key(&key) {continue;}
                 let path = base.join(file);
                 let fbx = crate::import::fbx::is_file(&path).then_some((path.as_path(), buffers.as_slice()));
                 let material = materials::install_gltf_surface(&mut textures, doc, source.as_ref(), images, keys, render.settings.object_grey, fbx)?;
                 imported_materials.insert(key,material);
             }
+            asset_bindings.insert(node_id, bindings);
         }
         for node in &mut nodes {
             let NodeKind::Asset {file,nodes: overrides,..} = &mut node.node.kind else {continue};
@@ -1001,8 +951,8 @@ impl InstalledScene {
         for node in nodes.iter().filter(|_|scene_inputs) {
             match &node.node.kind {
                 NodeKind::Mesh { materials, .. } => program_material_names.extend(materials.iter()),
-                NodeKind::Asset { materials, .. } => {
-                    program_material_names.extend(materials.values())
+                NodeKind::Asset { materials, nodes, .. } => {
+                    program_material_names.extend(vork_scene::AssetNodeOverrides::material_names(materials, nodes))
                 }
                 _ => {}
             }
@@ -1244,7 +1194,7 @@ impl InstalledScene {
         let mut roots = Vec::new();
         let mut source_cache = animation::SourceCache::default();
         let mut animation_sources = std::collections::HashMap::<String, Asset>::new();
-        let mut material_ranges = std::collections::HashMap::<String, (Vec<usize>, usize)>::new();
+        let mut material_ranges = std::collections::HashMap::<String, (Vec<usize>, usize, import::NodeMaterialSlots)>::new();
         let mut material_ids = std::collections::HashMap::new();
         // Record index of each authored material name, shared by all its uses.
         let mut signatures = std::collections::BTreeMap::new();
@@ -1260,10 +1210,7 @@ impl InstalledScene {
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
         );
         let mut splat_clouds=std::collections::HashMap::<_,std::sync::Arc<vork_splat::Cloud>>::new();
-        let mut geometry_ranges = std::collections::HashMap::<
-            (_, bool, Option<usize>, Option<Vec<[u32; 2]>>),
-            std::ops::Range<usize>,
-        >::new();
+        let mut geometry_ranges = std::collections::HashMap::<_, std::ops::Range<usize>>::new();
         let mut point_columns = std::collections::HashMap::new();
         let mut point_placements = std::collections::HashMap::new();
         for (node_id, node) in nodes.iter().enumerate() {
@@ -1295,10 +1242,11 @@ impl InstalledScene {
                     format!("mesh:{geometry}"),
                     format!("mesh:{geometry}:{}", serde_json::to_string(materials)?),
                 ),
-                (_, Some((path, materials, _))) => (
-                    format!("asset:{path}"),
-                    format!("asset:{path}:{}", serde_json::to_string(materials)?),
-                ),
+                (_, Some((path, materials, nodes))) => {
+                    let local: Vec<_> = nodes.iter().filter(|(_, n)| !n.materials.is_empty())
+                        .map(|(node, n)| (node, &n.materials)).collect();
+                    (format!("asset:{path}"), format!("asset:{path}:{}", serde_json::to_string(&(materials, local))?))
+                }
                 _ => unreachable!(),
             };
             let is_splat=asset_source.is_some_and(|(path,..)|crate::splats::is_file(path));
@@ -1463,15 +1411,24 @@ impl InstalledScene {
             } else {
                 assets[asset_id.expect("glTF asset registered")].animated()
             };
-            let (material_map, default_material) = if let Some(range) =
+            let (material_map, default_material, node_slots) = if let Some(range) =
                 material_ranges.get(&material_key)
             {
                 range.clone()
             } else {
-                let bindings = MaterialBindings::compile(input, &node.node, doc.as_deref(), stages)?;
-                if let Some(doc) = &doc {
-                    for primitive in doc.meshes().flat_map(|m| m.primitives()) {
-                        if let Some(name) = bindings.select(primitive.material().index())
+                let bindings = match asset_bindings.remove(&node_id) {
+                    Some(bindings) => bindings,
+                    None => MaterialBindings::compile(input, &node.node, doc.as_deref(), stages)?,
+                };
+                if let Some(doc) = &doc
+                    && bindings.source.slots.iter().flatten().chain(&bindings.source.default)
+                        .any(|name| input.materials[name].inputs.values().any(|v| v.attribute_binding().is_some()))
+                {
+                    for (node, primitive) in doc.nodes().flat_map(|node| {
+                        let index = node.index();
+                        node.mesh().into_iter().flat_map(move |mesh| mesh.primitives().map(move |p| (index, p)))
+                    }) {
+                        if let Some(name) = bindings.source.on_node(node, primitive.material().index())
                             && let Some(material) = input.materials.get(name)
                         {
                             for (input_name,value) in &material.inputs {
@@ -1486,7 +1443,7 @@ impl InstalledScene {
                     }
                 }
                 if is_splat {
-                    if let Some(name)=bindings.select(Some(0)) {
+                    if let Some(name)=bindings.source.select(Some(0)) {
                         let material=&input.materials[name];
                         for (input_name,value) in &material.inputs {
                             let Some(binding)=value.attribute_binding() else {continue;};
@@ -1511,7 +1468,7 @@ impl InstalledScene {
                 let mut make_material = |source: Option<&gltf::Material<'_>>,
                                          slot: Option<usize>|
                  -> Result<usize> {
-                    let Some(name) = bindings.select(slot) else {
+                    let Some(name) = bindings.source.select(slot) else {
                         let material = if doc.is_some() {
                             let key=(asset_source.unwrap().0.clone(),source.and_then(|m|m.index()));
                             imported_materials[&key].clone()
@@ -1679,6 +1636,7 @@ impl InstalledScene {
                     Ok(index)
                 };
                 let mut map = Vec::new();
+                let mut needs_default = false;
                 if is_splat {
                     map.push(make_material(None,Some(0))?);
                 } else if let Some((_, slots)) = native_mesh {
@@ -1687,20 +1645,25 @@ impl InstalledScene {
                     }
                 } else {
                     let document=doc.as_ref().context("asset requires a glTF document")?;
-                    let reachable=imported_material_slots(document)?;
+                    let reachable=imported_material_slots(document, &bindings.source.node_slots)?;
+                    needs_default = reachable.contains(&None);
                     for material in document.materials() {
                         // Keep glTF's document indices for the geometry uploader;
                         // unreachable slots are never read and need no installation.
                         map.push(if reachable.contains(&material.index()) {make_material(Some(&material),material.index())?} else {0});
                     }
+                    for slot in map.len()..bindings.source.slots.len() {
+                        map.push(if reachable.contains(&Some(slot)) { make_material(None, Some(slot))? } else { 0 });
+                    }
                 }
                 let default = if native_mesh.is_some() || is_splat {
                     map.first().copied().context("native mesh requires material slots")?
-                } else if imported_material_slots(doc.as_ref().unwrap())?.contains(&None) {
+                } else if needs_default {
                     make_material(None,None)?
                 } else {0};
-                material_ranges.insert(material_key, (map.clone(), default));
-                (map, default)
+                let range = (map, default, bindings.source.node_slots);
+                material_ranges.insert(material_key, range.clone());
+                range
             };
             // Bind geometry is immutable even for animated instances. Only
             // the asset binding, palettes and frame outputs are instance-private.
@@ -1711,8 +1674,14 @@ impl InstalledScene {
                 native_binding.as_ref().map(|binding| binding.joints.len()),
                 // Imported UVs are packed according to the effective material.
                 // Reuse geometry only when its source-to-packed mapping agrees.
-                doc.as_ref().map(|_| material_map.iter().copied().chain([default_material])
-                    .map(|id| materials.get(id).map_or([0, 1], |m| m.uv_sources)).collect()),
+                doc.as_ref().map(|doc| {
+                    let layout = |slot: Option<usize>| {
+                        let id = slot.map_or(default_material, |index| material_map[index]);
+                        materials.get(id).map_or([0, 1], |m| m.uv_sources)
+                    };
+                    let base: Vec<_> = doc.materials().map(|m| layout(m.index())).chain([layout(None)]).collect();
+                    (base, node_slots.uv_overrides(layout))
+                }),
             );
             if let Some(range) = geometry_ranges.get(&geometry_key) {
                 for i in range.clone() {
@@ -1738,8 +1707,7 @@ impl InstalledScene {
                         vertex_count: source.vertex_count,
                         ray_nonopaque: false,
                         ray_corners: None,
-                        material: source
-                            .material_slot
+                        material: node_slots.slot(source.gltf_node.0, source.material_slot)
                             .map_or(default_material, |slot| material_map[slot]),
                         material_slot: source.material_slot,
                         object,
@@ -1800,6 +1768,7 @@ impl InstalledScene {
                 buffers: &buffers,
                 draws: &mut draws,
                 object,
+                node_slots: &node_slots,
                 material_map: &material_map,
                 materials: &materials,
                 default: default_material,
@@ -1891,7 +1860,7 @@ impl InstalledScene {
             if missing == 0 { continue; }
             let uv = material.uv_sources[missing.trailing_zeros() as usize];
             let node = &nodes[roots[draw.object as usize].node].node;
-            if let NodeKind::Asset { file, materials: overrides, .. } = &node.kind
+            if let NodeKind::Asset { file, materials: overrides, nodes } = &node.kind
                 && !crate::splats::is_file(file)
             {
                 let ((doc, ..), ..) = &**decoded.get(&(format!("asset:{file}"), false, false))
@@ -1899,15 +1868,18 @@ impl InstalledScene {
                 let doc = doc.as_ref().context("missing glTF document")?;
                 let mesh = doc.nodes().nth(draw.gltf_node.0).and_then(|node| node.mesh())
                     .context("missing imported glTF mesh")?;
-                let (slots, default) = asset_material_slots(overrides, Some(doc), doc.materials().len(),crate::import::fbx::is_file(file.as_ref()))?;
-                let name = match draw.material_slot {
-                    Some(slot) => slots[slot].clone().unwrap_or_else(|| {
-                        doc.materials().nth(slot).and_then(|m| m.name()).map_or_else(
-                            || format!("#{slot}"), |name| format!("{name:?} (#{slot})"),
-                        )
-                    }),
-                    None => default.unwrap_or_else(|| "default".into()),
+                let fbx = crate::import::fbx::is_file(file.as_ref());
+                let names = |bindings| -> Result<Option<String>> {
+                    let (slots, default) = asset_material_slots(bindings, Some(doc), doc.materials().len(), fbx)?;
+                    Ok(draw.material_slot.map_or(default, |slot| slots[slot].clone()))
                 };
+                let local = nodes.get(&format!("#{}", draw.gltf_node.0))
+                    .map(|n| names(&n.materials)).transpose()?.flatten();
+                let name = local.or(names(overrides)?).unwrap_or_else(|| match draw.material_slot {
+                    Some(slot) => doc.materials().nth(slot).and_then(|m| m.name()).map_or_else(
+                        || format!("#{slot}"), |name| format!("{name:?} (#{slot})")),
+                    None => "default".into(),
+                });
                 let mesh_name = mesh.name().map_or_else(
                     || format!("#{}", mesh.index()), |name| format!("{name:?} (#{})", mesh.index()),
                 );
@@ -2184,7 +2156,7 @@ impl InstalledScene {
             let refuse = |what: String| anyhow::anyhow!("node {:?}: {what} reads time, and a program's time under a node clock is not in this release; key its inputs instead", node.node.name);
             let materials: Vec<&String> = match &node.node.kind {
                 NodeKind::Mesh { materials, .. } => materials.iter().collect(),
-                NodeKind::Asset { materials, .. } => materials.values().collect(),
+                NodeKind::Asset { materials, nodes, .. } => vork_scene::AssetNodeOverrides::material_names(materials, nodes).collect(),
                 _ => Vec::new(),
             };
             for material in materials {
