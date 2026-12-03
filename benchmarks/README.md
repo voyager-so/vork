@@ -1,6 +1,6 @@
 # Rendering benchmarks
 
-**Draft and final measurements are recorded in [RESULTS.md](RESULTS.md).** Preview and path timings there are explicitly carried forward.
+**Draft and final measurements are recorded in [RESULTS.md](RESULTS.md).** Preview timings there are carried forward from an earlier build. Path timings are not recorded there.
 
 The ten small scenes cover blocking, a moving car proxy, crowd, interior,
 night lights, camera push-in, rack focus, street, turntable and walking animation.
