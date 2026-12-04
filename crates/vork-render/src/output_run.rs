@@ -712,19 +712,36 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn native_output_stem(dir: &Path) -> std::io::Result<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+
+        // Some Unix volumes reject non-UTF-8 names. Probe the test's own directory.
+        let raw = dir.join(OsStr::from_bytes(b"shot-\xff"));
+        match fs::File::create_new(&raw) {
+            Ok(_) => {
+                fs::remove_file(&raw)?;
+                Ok(raw)
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => Ok(dir.join("shot-λ")),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn overlapping_native_exr_range_withdraws_the_completed_record() -> Result<()> {
-        use std::os::unix::ffi::OsStrExt;
         let root = tempfile::tempdir()?;
-        let path = root.path().join(OsStr::from_bytes(b"shot-\xff-%06d.exr"));
+        let stem = native_output_stem(root.path())?;
+        let path = stem.with_extension("%06d.exr");
         let paths = std::slice::from_ref(&path);
         let run = OutputRun::begin(paths, Some(0..=9), true)?;
         let manifest = sidecar(&path, "meta.json", Some(&(0..=9)));
+        assert_eq!(manifest, stem.with_extension("000000-000009.exr.meta.json"));
         run.complete(&[(manifest.clone(), b"old success".to_vec())])?;
         drop(run);
+        assert_eq!(fs::read(&manifest)?, b"old success");
         let _rewrite = OutputRun::begin(paths, Some(2..=3), true)?;
-        assert!(!manifest.exists());
-        assert_eq!(manifest.file_name().unwrap().as_bytes(), b"shot-\xff-000000-000009.exr.meta.json");
+        assert!(!manifest.try_exists()?);
         Ok(())
     }
 
@@ -1198,18 +1215,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_still_filenames_are_cleaned_when_color_is_deselected() -> Result<()> {
-        use std::os::unix::ffi::OsStringExt;
-        let root = std::env::temp_dir().join(format!("vork-output-native-{}", std::process::id()));
-        fs::create_dir_all(&root)?;
-        let path = root.join(std::ffi::OsString::from_vec(b"still-\xff.png".to_vec()));
+        let root = tempfile::tempdir()?;
+        let path = native_output_stem(root.path())?.with_extension("png");
         fs::write(&path, "previous color")?;
-        let run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
+        let _run = OutputRun::begin(std::slice::from_ref(&path), None, false)?;
         assert!(
-            !path.exists(),
+            !path.try_exists()?,
             "deselected color must not survive a new run"
         );
-        drop(run);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
