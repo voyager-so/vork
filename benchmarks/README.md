@@ -68,3 +68,23 @@ corresponding compute programs for birds2, skim, dive and reveal. The page shows
 how to render the full vork clips and explains how the recorded Blender
 sparse-frame projections exclude simulation cost. [RESULTS.md](RESULTS.md) records the `std/draft` and
 `std/final` measurements from build `81ae2b075` under their original preset names.
+
+## Matched video comparisons
+
+Use two or more representative motion windows and a fresh output directory.
+The command requires `ffmpeg` with the `ssim` filter and `ffprobe` on PATH.
+
+```sh
+python3 benchmarks/compare_render.py shot.json --vork vork --out /tmp/shot-ab \
+  --window 12-23 --window 100-111 --resolution 960x540 --reference 12 --candidate 8
+```
+
+Frame ranges include both endpoints. Each window gets a discarded warmup for
+each sample count, then three alternating-order pairs. The scene, seed, filter,
+profile and dimensions are shared. `comparison.json` records each command, the
+render-loop time and device, per-window median paired reduction, worst decoded
+RGB SSIM and new frozen transitions. Scores, clips and renderer metadata stay
+alongside the report. The default acceptance criteria require 10% shorter
+render-loop time and SSIM of at least 0.985 on every frame of every tested window,
+with no new freeze. Read `accepted` separately from successful measurement.
+Playback and visual review of the intended edit still matter, especially at cuts.

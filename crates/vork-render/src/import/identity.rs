@@ -283,6 +283,14 @@ mod tests {
     }
 
     #[test]
+    fn skin_joint_is_an_aim_target() -> Result<()> {
+        let (doc, _, _) = gltf::import_slice(include_bytes!("../../tests/goldens/skinned-box.gltf"))?;
+        let joint = doc.skins().next().unwrap().joints().next().unwrap();
+        let address = format!("actor/{}", joint.name().unwrap());
+        super::assert_scene_target(&doc, false, &address, joint.index())
+    }
+
+    #[test]
     fn gltf_override_addresses() -> Result<()> {
         let doc = gltf::Gltf::from_slice(br##"{"asset":{"version":"2.0"},"nodes":[{"name":"A/%#","children":[1,2]},{"name":"Part"},{"name":"Part"}],"materials":[{"name":"Coat"},{"name":"Coat"}]}"##)?.document;
         let nodes = nodes(&doc, false)?;

@@ -82,3 +82,40 @@ completion and validation. This metadata does not affect rendering and is never
 fetched by vork. `vork init` includes it automatically. SDK writers preserve an explicit `$schema`
 but do not insert one. SDK render helpers require the current completion metadata
 contract, including its `warnings` list.
+
+## Animate a joint and cut to another camera
+
+`Timeline` writes regular v2 animation tracks. Use the names of nodes in the scene
+and the imported joint's name, path or index address (such as `#12`).
+
+```python
+from vork.timeline import Timeline
+
+edit = Timeline(fps=24)
+edit.camera_cut('Wide', frame=0)
+edit.camera_cut('Hand detail', frame=48)
+edit.pose_keyframe_insert('Athlete', 'RightHand', 'rotation_quaternion',
+                          [1, 0, 0, 0], frame=0)
+edit.pose_keyframe_insert('Athlete', 'RightHand', 'rotation_quaternion',
+                          [0.9238795, 0, 0.3826834, 0], frame=12)
+scene.setdefault('animation', []).append(edit.layer())
+```
+
+Frame zero starts at time zero. A cut takes effect at the start of its frame.
+Use an exact rate such as `'30000/1001'` for fractional FPS. Inserting a key twice
+at the same frame replaces it. Each call to `layer()` returns an independent snapshot.
+For other properties use `keyframe_insert(path, value, frame=...)`. The helper supports
+`LINEAR` and `STEP`, and camera cuts use `STEP`.
+
+Joint transforms are **absolute local values in the imported asset's axes**.
+Blender's pose-channel deltas need the rest transform applied before insertion.
+`location` and `scale` take three numbers. `rotation_quaternion` accepts Blender's
+WXYZ order and emits a normalized XYZW rotation. Convert scene axes separately
+when importing Blender coordinates. Vork's up axis is Y.
+
+`vork.rig.solve_two_bone(root, target, pole, upper=..., lower=...)` computes
+elbow and tip positions in the coordinate system of the inputs. A target
+outside the limb's reach returns the nearest reachable point and sets
+`reachable=False`. An optional `previous_bend` direction stabilizes a collinear
+pole. Use the returned positions and the rig's bind axes to construct the
+local joint rotations you key. The solver preserves both segment lengths.

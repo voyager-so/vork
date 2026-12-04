@@ -24,7 +24,10 @@ leaf uses asset/#N, for example car/#73 for FBX source ID 73 or car/#3 for glTF 
 Use the scene name for node queries, targets and focus. Imported tracks take the asset
 and the node key as separate path segments.
 Inspect an asset with vork ask (vork help ask).
-Imported joints are not target, focus or attachment addresses.
+To aim at or focus on a skinned joint, use its scene name, for example
+`"target":"athlete/RightHand"` or `"focus_object":"athlete/RightHand"`.
+The renderer uses the posed joint origin, including the asset's scene transform.
+Direct parenting of scene objects to imported joints is unsupported.
 Keep even unselected glTF nodes acyclic; repair child references at the reported node index
 or re-export.
 

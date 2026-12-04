@@ -401,7 +401,6 @@ pub(super) fn import(
     out: &mut Vec<EvalNode>,
     camera_materials: &mut vork_scene::v2::Table<vork_scene::v2::Material>,
 ) -> Result<()> {
-    let joints: std::collections::HashSet<_> = doc.skins().flat_map(|s| s.joints().map(|n| n.index())).collect();
     fn visit(
         node: gltf::Node<'_>,
         parent: Mat4,
@@ -410,7 +409,6 @@ pub(super) fn import(
         world: Mat4,
         names: &[String],
         targets: &std::collections::HashSet<&str>,
-        joints: &std::collections::HashSet<usize>,
         animated: bool,
         overrides: &::vork_scene::v2::Table<::vork_scene::v2::AssetNodeOverrides>,
         path: &mut Vec<(usize, String)>,
@@ -420,7 +418,7 @@ pub(super) fn import(
         let local = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         path.push((node.index(), node.name().unwrap_or("").to_owned()));
         let name = &names[node.index()];
-        if node.camera().is_none() && node.light().is_none() && targets.contains(name.as_str()) && !joints.contains(&node.index()) {
+        if node.camera().is_none() && node.light().is_none() && targets.contains(name.as_str()) {
             out.push(EvalNode {
                 node: serde_json::from_value(serde_json::json!({"name":name}))?,
                 parent: Some(root), world: world * local, dynamic: animated, camera: None,
@@ -490,7 +488,7 @@ pub(super) fn import(
         }
         for child in node.children() {
             visit(
-                child, local, root, asset, world, names, targets, joints, animated, overrides, path, out, camera_materials,
+                child, local, root, asset, world, names, targets, animated, overrides, path, out, camera_materials,
             )?;
         }
         path.pop();
@@ -507,7 +505,7 @@ pub(super) fn import(
             root,
             asset,
             world,
-            names, targets, &joints,
+            names, targets,
             doc.animations().next().is_some(),
             overrides,
             &mut Vec::new(),
