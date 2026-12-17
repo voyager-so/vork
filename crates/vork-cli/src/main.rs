@@ -1041,7 +1041,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
                 &cwd,
             )
             .map_err(vork_render::failure::scene)?;
-            std_command::write_builder(response, output.as_deref(), true, true)?;
+            std_command::write_builder(response, output.as_deref(), true, true, &source_base)?;
         } else {
             let mut packed_counts = std::collections::BTreeMap::new();
             let mut staged_words = std::collections::BTreeMap::new();

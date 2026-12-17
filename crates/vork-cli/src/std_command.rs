@@ -182,25 +182,27 @@ impl GeoArgs {
                     "scene.{table} must be an object when present"
                 );
             }
-            match &self.builder {
-                GeoBuilder::Fracture(_) => Ok(GeoOutput::Json(serde_json::to_string(&vork_render::fracture(&scene, options, &base)?)?)),
-                GeoBuilder::Ocean(_) => vork_std::ocean::evaluate(options).map(GeoOutput::Json),
-                GeoBuilder::Terrain(_) => vork_render::bake_terrain(&serde_json::to_string(&options)?).map(GeoOutput::Json),
-                GeoBuilder::Boolean(_) | GeoBuilder::Bevel(_) => model_geometry(function, scene, options, &base, argument),
+            let output = match &self.builder {
+                GeoBuilder::Fracture(_) => GeoOutput::Json(serde_json::to_string(&vork_render::fracture(&scene, options, &base)?)?),
+                GeoBuilder::Ocean(_) => GeoOutput::Json(vork_std::ocean::evaluate(options)?),
+                GeoBuilder::Terrain(_) => GeoOutput::Json(vork_render::bake_terrain(&serde_json::to_string(&options)?)?),
+                GeoBuilder::Boolean(_) | GeoBuilder::Bevel(_) => model_geometry(function, scene, options, &base, argument)?,
                 GeoBuilder::Scatter(_) if options.get("volume_count").is_some() => {
-                    Ok(GeoOutput::Json(serde_json::to_string(&vork_render::scatter_volume(&scene, options, &base)?)?))
+                    GeoOutput::Json(serde_json::to_string(&vork_render::scatter_volume(&scene, options, &base)?)?)
                 }
-                GeoBuilder::Scatter(_) => vork_std::scatter::evaluate(&scene, options, &base).map(GeoOutput::Scatter),
-            }
+                GeoBuilder::Scatter(_) => GeoOutput::Scatter(vork_std::scatter::evaluate(&scene, options, &base)?),
+            };
+            Ok((output, base))
         })
         .map_err(vork_render::failure::scene)?;
+        let (result, base) = result;
         let destination = argument.output.as_deref();
         match result {
             GeoOutput::Published => Ok(()),
-            GeoOutput::Json(result) => write_builder(serde_json::from_str(&result)?, destination, argument.inline, false),
-            GeoOutput::Scatter(fragment) if argument.inline => write_builder(fragment.into_inline()?, destination, true, false),
+            GeoOutput::Json(result) => write_builder(serde_json::from_str(&result)?, destination, argument.inline, false, &base),
+            GeoOutput::Scatter(fragment) if argument.inline => write_builder(fragment.into_inline()?, destination, true, false, &base),
             GeoOutput::Scatter(fragment) => {
-                let bytes = crate::scene_writer::write_scatter(fragment, destination, &std::env::current_dir()?)
+                let bytes = crate::scene_writer::write_scatter(fragment, destination, &base)
                     .map_err(vork_render::failure::scene)?;
                 print_builder(bytes)
             }
@@ -213,11 +215,12 @@ pub(crate) fn write_builder(
     destination: Option<&Path>,
     inline: bool,
     simulation_reply: bool,
+    base: &Path,
 ) -> Result<()> {
     let bytes = if inline {
         Some(serde_json::value_to_vec(&document)?)
     } else {
-        crate::scene_writer::write(document, destination, &std::env::current_dir()?, simulation_reply)
+        crate::scene_writer::write(document, destination, base, simulation_reply)
             .map_err(vork_render::failure::scene)?
     };
     print_builder(bytes)
