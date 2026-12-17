@@ -190,7 +190,7 @@ fn distribution_ffmpeg_movie_clocks_are_exact() {
 
 #[test]
 fn clock_preflight_checks_every_packet_timestamp() {
-    let clock = Clock { packet_clock: true, movie_timescale: true, fps_mode: true };
+    let clock = Clock { packet_clock: true, prescale: true, movie_timescale: true, fps_mode: true };
     let path = Path::new("clip.mp4");
     let frame = 8_388_609u64;
     let fps: Time = "1073741824/1073741823".parse().unwrap();
@@ -377,6 +377,30 @@ fn clock_preflight_selects_fps_mode_on_ffmpeg_without_vsync() {
     assert!(!old.fps_mode);
     let error = Clock::from_help(&ffmpeg9.replace("-fps_mode", "-absent")).err().unwrap().to_string();
     assert!(error.contains("-fps_mode or -vsync"), "{error}");
+}
+
+#[test]
+fn clock_preserves_track_ticks_on_ffmpeg_with_setts_prescale() {
+    let help = "-enc_time_base[:<stream_spec>] <ratio>\n-fps_mode[:<stream_spec>]\n  -movie_timescale <int>\n  -video_track_timescale <int>\nsetts_bsf AVOptions:\n  -pts <string>\n  -dts <string>\n  -duration <string>\n  -time_base <rational>\n  -prescale <boolean>\n\n";
+    let modern = Clock::from_help(help).unwrap();
+    let mut command = Command::new("ffmpeg");
+    modern.apply(&mut command, "30000/1001".parse().unwrap());
+    let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+    let value = |key| args[args.iter().position(|s| *s == key).unwrap() + 1];
+    assert_eq!(
+        value("-bsf:v"),
+        "setts=time_base=1/30000:prescale=1:pts=N*1001:dts=N*1001:duration=1001"
+    );
+    // FFmpeg 5.1-8 wrote the expression result directly in the output time base.
+    let old = Clock::from_help(&help.replace("  -prescale <boolean>\n", "")).unwrap();
+    let mut command = Command::new("ffmpeg");
+    old.apply(&mut command, "30000/1001".parse().unwrap());
+    let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+    let value = |key| args[args.iter().position(|s| *s == key).unwrap() + 1];
+    assert_eq!(
+        value("-bsf:v"),
+        "setts=time_base=1/30000:pts=N*1001:dts=N*1001:duration=1001"
+    );
 }
 
 #[test]
