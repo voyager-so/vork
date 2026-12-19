@@ -130,6 +130,8 @@ cd my-shot
 vork skills add
 vork render scene.json --profile std/previs --out preview.png
 # Open preview.png and revise scene.json.
+
+[![Spark](https://spark.entire.vc/badges/voyager-so-vork/spark.svg?style=flat&theme=orange&metric=none)](https://spark.entire.vc/tools/voyager-so-vork?utm_source=github&utm_medium=readme&utm_campaign=badge&utm_content=flat-orange-none)
 vork render scene.json --profile std/final --out final.png
 ```
 
