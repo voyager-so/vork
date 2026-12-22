@@ -125,6 +125,7 @@ pub(super) fn readback_command(
 #[derive(Clone, Copy)]
 struct Clock {
     packet_clock: bool,
+    prescale: bool,
     movie_timescale: bool,
     fps_mode: bool,
 }
@@ -184,6 +185,7 @@ impl Clock {
         );
         Ok(Self {
             packet_clock: time_base,
+            prescale: has(setts, "-prescale"),
             movie_timescale: has(&help, "-movie_timescale"),
             fps_mode,
         })
@@ -231,10 +233,14 @@ impl Clock {
         // One packet per input frame, with B frames disabled. Keep setts in
         // the track clock 1/p: FFmpeg 5.1 uses that clock when writing filtered
         // packets, even when setts advertises a different output timebase.
+        // FFmpeg 9 rescaled the expression result from the input time base to
+        // the requested output base, multiplying rational-rate ticks by q a
+        // second time; prescale=1 evaluates directly in the output time base.
         let q = fps.denominator();
         let expression = if self.packet_clock {
+            let prescale = if self.prescale { "prescale=1:" } else { "" };
             format!(
-                "setts=time_base=1/{}:pts=N*{q}:dts=N*{q}:duration={q}",
+                "setts=time_base=1/{}:{prescale}pts=N*{q}:dts=N*{q}:duration={q}",
                 fps.numerator()
             )
         } else {
