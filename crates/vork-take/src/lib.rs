@@ -449,6 +449,16 @@ impl Writer {
         if let Some(last) = self.index.outputs.get(name).and_then(|s| s.last()) {
             ensure!(last.time < time, "sample times must increase within an output");
         }
+        let frame = self.index.outputs.get(name).map_or(0, Vec::len);
+        // A keyframe boundary starts new spans for every column of this
+        // output, including columns the boundary sample omits or changes
+        // topology. Without clearing them, a later sample can append a patch
+        // to an older span across the boundary and exceed the format limit.
+        if frame.is_multiple_of(KEYFRAME_INTERVAL)
+            && let Some(keys) = &mut self.keys
+        {
+            keys.retain(|(output, _), _| output.as_str() != name);
+        }
         let mut columns = Vec::with_capacity(arrays.len());
         for (array, data) in arrays {
             ensure!(
@@ -459,7 +469,6 @@ impl Writer {
             let span = Span { array: array.clone(), patches: Vec::new(), offset };
             if matches!(topology, Topology::Instances { .. }) && let Some(keys) = &mut self.keys {
                 let key = (name.to_owned(), array.semantic.clone());
-                let frame = self.index.outputs.get(name).map_or(0, Vec::len);
                 let stride = usize::from(array.components) * 4;
                 if !frame.is_multiple_of(KEYFRAME_INTERVAL) && array.count <= u32::MAX.into()
                     && let Some(previous) = keys.get_mut(&key)
@@ -1167,6 +1176,53 @@ mod tests {
         for frame in (0..65).rev() {
             let at = Germ::point(quarter(frame as i64).exact());
             assert_eq!(reader.read_column("pieces", &at, "ROTATION")?.1, poses(frame));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_keyframe_boundary_resets_spans_for_missing_columns_and_topology_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let array = Array { components: 1, count: 128, scalar: Scalar::U32, semantic: "id".into() };
+        let other = Array { components: 1, count: 128, scalar: Scalar::U32, semantic: "other".into() };
+        let bytes = |value: u32| {
+            let mut data = vec![0u8; 128 * 4];
+            data[..4].copy_from_slice(&value.to_le_bytes());
+            data
+        };
+        for (path, boundary_arrays) in [
+            ("topology.vtake", false),
+            ("missing.vtake", true),
+        ] {
+            let path = dir.path().join(path);
+            let mut writer = Writer::new(dir.path(), "g".into())?;
+            writer.compact_instances();
+            for frame in 0..=31 {
+                writer.append(
+                    "x",
+                    quarter(frame),
+                    Topology::Instances { certified: true },
+                    &[(array.clone(), &bytes(frame as u32))],
+                )?;
+            }
+            if boundary_arrays {
+                writer.append("x", quarter(32), Topology::Instances { certified: true }, &[(other.clone(), &bytes(0))])?;
+            } else {
+                writer.append("x", quarter(32), Topology::Points, &[(array.clone(), &bytes(0))])?;
+            }
+            writer.append(
+                "x",
+                quarter(33),
+                Topology::Instances { certified: true },
+                &[(array.clone(), &bytes(33))],
+            )?;
+            writer.publish(&path)?;
+            let reader = Reader::open(&path, "g")?;
+            assert_eq!(
+                reader.read_column("x", &Germ::point(quarter(33).exact()), "id")?.1,
+                bytes(33),
+                "{path:?}",
+            );
         }
         Ok(())
     }
