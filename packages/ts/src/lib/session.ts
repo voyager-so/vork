@@ -59,6 +59,13 @@ export class Session {
     if (options.gpuMemoryMiB !== undefined) args.push('--gpu-memory-mib', String(options.gpuMemoryMiB));
     this.child = spawn(engine(), args, { stdio: ['pipe', 'pipe', 'inherit'] });
     this.child.on('error', error => { this.spawnError ??= error; });
+    // A worker that exits while a request is being written closes its pipe.
+    // Attach a permanent listener so that write failure cannot become an
+    // unhandled 'error' event on stdin; the request callback reports it instead.
+    this.child.stdin?.on('error', error => {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EPIPE' && code !== 'ERR_STREAM_DESTROYED') this.spawnError ??= error;
+    });
     this.replies = createInterface({ input: this.child.stdout!, crlfDelay: Infinity })[Symbol.asyncIterator]();
   }
   /** Install the whole scene, a file path or a scene object; omitted fields are defaults. Opening again
@@ -107,8 +114,11 @@ export class Session {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    await this.request({ op: 'close' }, true);
-    this.child.stdin!.end();
+    try {
+      await this.request({ op: 'close' }, true);
+    } finally {
+      this.child.stdin?.end();
+    }
   }
   private request(body: Record<string, unknown>, closing = false): Promise<Record<string, unknown>> {
     if (this.terminalError && !closing) return Promise.reject(new Error(this.terminalError));
@@ -124,7 +134,11 @@ export class Session {
         if (closing) return {};
         throw new Error(this.terminalError);
       }
-      if (this.spawnError) launchError(this.spawnError);
+      if (this.spawnError) {
+        if (closing) return {};
+        launchError(this.spawnError);
+      }
+      if (closing && (this.child.exitCode !== null || this.child.signalCode !== null)) return {};
       // Request-local handlers, removed when the request settles so a long
       // session does not accumulate listeners on the child.
       let onError!: (error: Error) => void;
@@ -139,7 +153,11 @@ export class Session {
       exit.catch(() => {});
       try {
         const written = new Promise<void>((resolve, reject) => {
-          this.child.stdin!.write(line, error => error ? reject(error) : resolve());
+          try {
+            this.child.stdin!.write(line, error => error ? reject(error) : resolve());
+          } catch (error) {
+            reject(error);
+          }
         });
         await Promise.race([written, exit]);
         const answer = await Promise.race([this.replies.next(), exit]);
@@ -151,6 +169,11 @@ export class Session {
           throw new Error(`${reply.kind}: ${reply.error}`);
         }
         return reply;
+      } catch (error) {
+        // Closing is cleanup: a worker that exited or lost its pipe has already
+        // released the session, so there is no clearer error to report.
+        if (closing) return {};
+        throw error;
       } finally {
         this.child.off('error', onError);
         this.child.off('close', onExit);

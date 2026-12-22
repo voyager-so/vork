@@ -200,6 +200,28 @@ test('A queued Session request sends the values its arguments had at the call', 
  } finally { await rm(directory,{recursive:true,force:true}); }
 });
 
+test('closing a Session after its worker exits succeeds without an unhandled pipe error', async () => {
+ const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-session-close-dead-'));
+ try {
+  const executable = join(directory, 'vork');
+  writeExecutable(executable, '#!/usr/bin/env node\nprocess.stdin.once("data", () => process.exit(3));\n', {mode:0o700});
+  const module = new URL('../dist/index.js', import.meta.url).href;
+  const source = `import {Session} from ${JSON.stringify(module)};
+   const s = new Session();
+   const result = [];
+   try { await s.open('shot.json'); } catch (error) { result.push(error.message); }
+   try { await s.close(); result.push('closed'); } catch (error) { result.push('close failed: ' + error.message); }
+   await s.close();
+   console.log(JSON.stringify(result));`;
+  const output = execFileSync(process.execPath, ['--input-type=module','-e',source], {
+    env:{...process.env,VORK_BIN:executable}, encoding:'utf8', timeout:10000
+  });
+  const result = JSON.parse(output.trim());
+  assert.match(result[0], /vork session ended .*before replying to open/);
+  assert.equal(result[1], 'closed');
+ } finally { await rm(directory,{recursive:true,force:true}); }
+});
+
 test('Session retains the terminal reply for queued and later requests', async () => {
  const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-session-loss-'));
  try {
