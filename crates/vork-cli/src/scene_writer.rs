@@ -247,32 +247,24 @@ fn pack_buffer(
 
 type BufferObject<'a> = (String, &'a mut Map<String, Value>, BufferType);
 
-fn buffers<'a>(value: &'a mut Value, path: &str, out: &mut Vec<BufferObject<'a>>) {
-    match value {
-        Value::Object(object) => {
-            if let Some(kind) = object.get("type").and_then(Value::as_str)
-                && (object.get("data").is_some_and(Value::is_array)
-                    || object.get("file").is_some_and(Value::is_string))
-                && let Ok(layout) = BufferType::deserialize(serde::de::value::StrDeserializer::<
-                    serde::de::value::Error,
-                >::new(kind))
-            {
-                out.push((path.to_owned(), object, layout));
-                return;
-            }
-            for (key, child) in object {
-                buffers(child, &format!("{path}.{key}"), out);
-            }
+fn buffers<'a>(scene: &'a mut Value, out: &mut Vec<BufferObject<'a>>) {
+    let Some(table) = scene.get_mut("buffers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (name, child) in table {
+        let Value::Object(object) = child else { continue };
+        let Some(kind) = object.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if !object.get("data").is_some_and(Value::is_array) {
+            continue;
         }
-        // Numeric arrays cannot contain buffer declarations.
-        Value::Array(values) => {
-            for (index, child) in values.iter_mut().enumerate() {
-                if child.is_object() || child.is_array() {
-                    buffers(child, &format!("{path}[{index}]"), out);
-                }
-            }
+        if let Ok(layout) = BufferType::deserialize(serde::de::value::StrDeserializer::<
+            serde::de::value::Error,
+        >::new(kind))
+        {
+            out.push((format!("scene.buffers.{name}"), object, layout));
         }
-        _ => {}
     }
 }
 
@@ -376,7 +368,7 @@ fn externalize(
     }
 
     let mut objects = Vec::new();
-    buffers(scene, "scene", &mut objects);
+    buffers(scene, &mut objects);
     let mut references = Vec::new();
     for (name, object, layout) in objects {
         let Some(data) = object.get("data").and_then(Value::as_array) else {
@@ -640,6 +632,46 @@ fn persist_json(
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+
+    #[test]
+    fn externalize_only_packs_top_level_scene_buffers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let extras = serde_json::json!({
+            "type": "f32",
+            "data": vec![0.5; 2048],
+            "nested": {"type": "vec3", "data": vec![[0.0, 0.0, 0.0]; 1024]},
+        });
+        let scene = serde_json::json!({
+            "version": 2,
+            "nodes": [{
+                "type": "mesh",
+                "name": "box",
+                "extras": extras,
+                "children": [{"name": "child", "extras": {"type": "u32", "data": vec![7; 4096]}}],
+            }],
+            "simulation": {
+                "solvers": [{
+                    "library": "sim/rigid",
+                    "options": {"type": "f32", "data": vec![1.0; 2048]},
+                }],
+            },
+            "buffers": {
+                "mesh": {"type": "f32", "data": vec![0.25; 2048]},
+            },
+        });
+        let destination = root.path().join("shot.json");
+        assert!(write(scene.clone(), Some(&destination), root.path(), false)?.is_none());
+        let saved: Value = serde_json::from_slice(&fs::read(&destination)?)?;
+        assert_eq!(saved["nodes"][0]["extras"], scene["nodes"][0]["extras"]);
+        assert_eq!(saved["nodes"][0]["children"][0]["extras"], scene["nodes"][0]["children"][0]["extras"]);
+        assert_eq!(saved["simulation"]["solvers"][0]["options"], scene["simulation"]["solvers"][0]["options"]);
+        assert_eq!(saved["buffers"]["mesh"]["count"], 2048);
+        assert!(saved["buffers"]["mesh"]["data"].is_null());
+        let sidecar = saved["buffers"]["mesh"]["file"].as_str().unwrap();
+        assert!(sidecar.starts_with("shot.json.buffers."), "{sidecar}");
+        assert!(root.path().join(sidecar).is_file());
+        Ok(())
+    }
 
     #[test]
     fn failed_json_publication_reclaims_its_staging_file() -> Result<()> {
