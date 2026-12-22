@@ -869,6 +869,41 @@ fn scatter_asset_placements_match_mesh_with_only_referenced_columns() {
     assert_eq!(std::path::Path::new(file).file_name().unwrap(), "tree.gltf");
 }
 
+#[test]
+fn geo_scene_paths_follow_the_scene_and_output_directories() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    std::fs::create_dir_all(root.join("scenes")).unwrap();
+    std::fs::write(root.join("scenes/tree.gltf"), b"{}").unwrap();
+    let scene = json!({
+        "version": 2,
+        "nodes": [{"name": "tree", "type": "asset", "file": "tree.gltf"}],
+        "geometry": {"surface": {"attributes": {
+            "POSITION": {"type": "vec3", "data": [[0, 0, 0], [0, 0, 2], [2, 0, 0]]}
+        }}}
+    });
+    std::fs::write(root.join("scenes/scene.json"), scene.to_string()).unwrap();
+    let options = json!({
+        "name": "forest", "geometry": "surface", "instance": "tree", "density": 8, "seed": 1
+    }).to_string();
+    let scatter = |args: &[&str]| {
+        let output = Command::new(support::binary())
+            .current_dir(root)
+            .args(["geo", "scatter", &options, "--scene", "scenes/scene.json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    scatter(&["--output", "out/forest.json"]);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(root.join("out/forest.json")).unwrap()).unwrap();
+    assert_eq!(saved["nodes"][0]["children"][0]["file"], "../scenes/tree.gltf");
+    let direct: Value = serde_json::from_slice(&scatter(&[])).unwrap();
+    assert_eq!(direct["nodes"][0]["children"][0]["file"], "scenes/tree.gltf");
+}
+
 /// A standalone geo call reads its operands by their fields: a malformed
 /// buffer and image that share the operand's name are not its resources.
 #[test]
