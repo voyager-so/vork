@@ -13,6 +13,21 @@ from ._engine import engine as _engine, _missing
 # The reply field carrying the reuse class (reused, updated, reinstalled, reloaded, replaced or recompiled); named once so a rename is one edit.
 _REUSE_FIELD = 'reuse'
 _SessionT = TypeVar('_SessionT', bound='Session')
+_PathLike = Union[str, 'os.PathLike[str]']
+_RenderDestination = Union[_PathLike, dict[str, Any]]
+
+
+def _normalize_output(destination: Any) -> Any:
+    if isinstance(destination, dict):
+        if isinstance(destination.get('file'), os.PathLike):
+            return {**destination, 'file': os.fspath(destination['file'])}
+        return destination
+    return os.fspath(destination) if isinstance(destination, os.PathLike) else str(destination)
+
+
+def _normalize_outputs(out: Union[_RenderDestination, Sequence[_RenderDestination]]) -> list[Any]:
+    items = [out] if isinstance(out, (str, os.PathLike, dict)) else out
+    return [_normalize_output(path) for path in items]
 
 
 class SessionError(RuntimeError):
@@ -75,7 +90,7 @@ class Session:
     def __exit__(self, *exc):
         self.close()
 
-    def open(self, scene: Union[str, 'os.PathLike[str]', Mapping[str, Any]], *, base: Optional[str] = None) -> dict:
+    def open(self, scene: Union[str, 'os.PathLike[str]', Mapping[str, Any]], *, base: Optional[Union[str, 'os.PathLike[str]']] = None) -> dict:
         """Install the whole scene: a file path, or a scene dict whose relative files resolve against base
         (default the current directory). Omitted fields are defaults. Opening again replaces the document;
         a failed open keeps the previous revision. Returns {'revision', 'reuse', 'changed'}."""
@@ -98,14 +113,14 @@ class Session:
             raise RuntimeError('vork ask returned an invalid answer list')
         return answers
 
-    def render(self, out: Union[str, dict, Sequence[Union[str, dict]]], *, at: Optional[Union[float, str]] = None,
+    def render(self, out: Union[_RenderDestination, Sequence[_RenderDestination]], *, at: Optional[Union[float, str]] = None,
                frame_start: Optional[int] = None, frame_end: Optional[int] = None,
-               profile: Optional[str] = None, set: Optional[dict] = None,
+               profile: Optional[_PathLike] = None, set: Optional[dict] = None,
                channels: Optional[Sequence[str]] = None, provisional: bool = False) -> dict:
         """Render the open document with today's render options. provisional=True returns the
         first picture available (one sample, no denoise), labelled; render again for the final.
         Use file destinations for this SDK. The raw session protocol also supports binary replies."""
-        body: dict[str, Any] = {'op': 'render', 'out': [p if isinstance(p, dict) else str(p) for p in ([out] if isinstance(out, (str, dict)) else out)]}
+        body: dict[str, Any] = {'op': 'render', 'out': _normalize_outputs(out)}
         if any(isinstance(destination, dict) and 'reply' in destination for destination in body['out']):
             raise TypeError('Python Session.render requires file destinations. Use the raw session protocol for binary replies.')
         for key, value in (set or {}).items():

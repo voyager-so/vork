@@ -214,6 +214,35 @@ class RenderExposure(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs, {'check': True})
             self.assertEqual(result, {'exposure': exposures, 'warnings': [warning, degradation]})
 
+    def test_accepts_pathlike_outputs_and_file_destinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scene = root / 'shot.json'
+            single = root / 'still.png'
+            second = root / 'clip.mp4'
+            dict_dest = {'file': second, 'channels': ['color']}
+
+            def renderer(arguments, **_):
+                Path(arguments[-1]).write_text('{"warnings": []}')
+                return subprocess.CompletedProcess(arguments, 0)
+
+            with patch('vork._engine.engine', return_value='vork'), patch('subprocess.run', side_effect=renderer) as run:
+                render(scene, single)
+                self.assertEqual(run.call_args.args[0][1:-1],
+                                 ['render', str(scene), '--out', str(single), '--report-file'])
+                render(scene, dict_dest)
+                self.assertEqual(run.call_args.args[0][1:-1],
+                                 ['render', str(scene), '--out',
+                                  json.dumps({'file': str(second), 'channels': ['color']}, separators=(',', ':')),
+                                  '--report-file'])
+                # Caller's destination dict is not mutated.
+                self.assertIsInstance(dict_dest['file'], Path)
+                render(scene, [single, dict_dest])
+                self.assertEqual(run.call_args.args[0][1:-1],
+                                 ['render', str(scene), '--out', str(single), '--out',
+                                  json.dumps({'file': str(second), 'channels': ['color']}, separators=(',', ':')),
+                                  '--report-file'])
+
 
 if __name__ == '__main__':
     unittest.main()

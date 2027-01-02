@@ -8,7 +8,13 @@ import tempfile
 from typing import Any, Optional, Sequence, Union, TypedDict
 from .types import Scene
 from ._validate import helper_options as _helper_options
-from .session import Session, SessionError
+from .session import (
+    Session,
+    SessionError,
+    _PathLike as PathLike,
+    _RenderDestination as RenderDestination,
+    _normalize_outputs,
+)
 from .ask import ask
 from . import take
 
@@ -41,9 +47,9 @@ def std(function: str, argument: Any = None, **options: Any) -> Any:
 
 
 @_helper_options
-def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], *, at: Optional[Union[float, str]] = None,
+def _render_arguments(scene: PathLike, out: Union[RenderDestination, Sequence[RenderDestination]], *, at: Optional[Union[float, str]] = None,
                      frame_start: Optional[int] = None, frame_end: Optional[int] = None, gpu_memory_mib: Optional[int] = None,
-                     profile: Optional[str] = None,
+                     profile: Optional[PathLike] = None,
                      set: Optional[dict] = None,
                      channels: Optional[Sequence[str]] = None) -> list:
     """The `vork render` command line; channels default to color, ["all"] selects all.
@@ -53,8 +59,8 @@ def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict
     args = ['render', str(scene)]
     if gpu_memory_mib is not None:
         args += ['--gpu-memory-mib', str(gpu_memory_mib)]
-    for path in [out] if isinstance(out, (str, dict)) else out:
-        args += ['--out', json.dumps(path, allow_nan=False, separators=(',', ':')) if isinstance(path, dict) else str(path)]
+    for path in _normalize_outputs(out):
+        args += ['--out', json.dumps(path, allow_nan=False, separators=(',', ':')) if isinstance(path, dict) else path]
     if at is not None:
         args += ['--at', str(at)]
     if frame_start is not None:
@@ -103,9 +109,9 @@ class RenderResult(TypedDict):
 
 
 @_helper_options
-def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], *, at: Optional[Union[float, str]] = None,
+def render(scene: PathLike, out: Union[RenderDestination, Sequence[RenderDestination]], *, at: Optional[Union[float, str]] = None,
            frame_start: Optional[int] = None, frame_end: Optional[int] = None, gpu_memory_mib: Optional[int] = None,
-           profile: Optional[str] = None, set: Optional[dict] = None,
+           profile: Optional[PathLike] = None, set: Optional[dict] = None,
            channels: Optional[Sequence[str]] = None) -> RenderResult:
     """Render, print the CLI exposure report, and return full-precision statistics per output.
 
