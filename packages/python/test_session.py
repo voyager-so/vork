@@ -30,16 +30,17 @@ for line in sys.stdin:
             reply = {'id': r['id'], 'ok': True, 'revision': revision, 'reuse': 'reinstalled' if revision == 1 else 'updated',
                      'changed': [] if revision == 1 else [['nodes', 'key', 'energy']]}
     elif r['op'] == 'render':
-        if r['out'][0] == 'lost.png':
+        first_out = r['out'][0]['file'] if isinstance(r['out'][0], dict) else r['out'][0]
+        if first_out == 'lost.png':
             print(json.dumps({'id': r['id'], 'ok': False, 'kind': 'device', 'error': 'injected frame timeout',
                               'terminal_error': 'the GPU was lost; restart the session'}), flush=True)
             sys.exit(4)
-        if r['out'][0].endswith('.jpg'):
+        if first_out.endswith('.jpg'):
             reply = {'id': r['id'], 'ok': False, 'kind': 'usage', 'error': 'unrecognized extension'}
         else:
             renders = sum(1 for q in requests if q['op'] == 'render')
             reply = {'id': r['id'], 'ok': True, 'revision': revision, 'reuse': 'reinstalled' if renders == 1 else 'updated', 'installs': 1,
-                     'provisional': r.get('provisional') is True, 'result': {'warnings': [{'code': 'x', 'requested': {}, 'dropped': 'y'}], 'exposure': [{'output': r['out'][0], 'exposure': {'frames': 1}}], 'frames': 1}}
+                     'provisional': r.get('provisional') is True, 'result': {'warnings': [{'code': 'x', 'requested': {}, 'dropped': 'y'}], 'exposure': [{'output': first_out, 'exposure': {'frames': 1}}], 'frames': 1}}
     else:
         reply = {'id': r['id'], 'ok': True}
     if reply['ok'] and r['op'] == 'open':
@@ -100,6 +101,27 @@ class SessionProtocol(unittest.TestCase):
             self.assertEqual([r['op'] for r in requests], ['open', 'render', 'close'])
             self.assertEqual(requests[1]['out'], ['still.png'])
             self.assertEqual(requests[1]['at'], '1/24')
+
+    def test_render_accepts_pathlike_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / 'vork'
+            capture = root / 'requests.json'
+            write_executable(executable, WORKER)
+            single = root / 'still.png'
+            second = root / 'second.png'
+            dict_dest = {'file': second}
+            with patch.dict(os.environ, {'VORK_BIN': str(executable), 'VORK_ARGS_CAPTURE': str(capture)}):
+                with Session() as session:
+                    session.open(root / 'scene.json')
+                    session.render(single)
+                    session.render(dict_dest)
+                    session.render([single, dict_dest])
+            self.assertIsInstance(dict_dest['file'], Path)
+            requests = json.loads(capture.read_text())['requests']
+            self.assertEqual(requests[1]['out'], [str(single)])
+            self.assertEqual(requests[2]['out'], [{'file': str(second)}])
+            self.assertEqual(requests[3]['out'], [str(single), {'file': str(second)}])
 
     def test_invalid_json_input_preserves_error_and_worker(self):
         with tempfile.TemporaryDirectory() as directory:
