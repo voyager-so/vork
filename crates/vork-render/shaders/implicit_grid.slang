@@ -133,6 +133,13 @@ float implicit_boundary_value<G:IImplicitGrid>(G grid,float threshold,float3 p) 
  return sum;
 }
 
+// Visibility and shading compile the same crossing in different stages.
+// At a grazing cell face, rounding t*direction before cancelling the origin
+// can move the segment to the other side of the surface. Round only once.
+float3 implicit_ray_point(float3 origin,float3 direction,float t) {
+    return fma(direction,float3(t),origin);
+}
+
 // Grid samples are cell centres in local [-1,1]^3. Direction is NOT normalized: retaining
 // the caller's parameterization preserves world ray distances under affine TRS.
 // Apple M1/M2-family GPUs compile this march as a call, never inlined: their
@@ -160,11 +167,11 @@ ImplicitGridHit vork_device_call_implicit_grid_hit<G:IImplicitGrid>(G grid,float
     if(!implicit_bounds(origin,direction,box_near,box_far,entry_normal,exit_normal)) return hit;
     float near=max(minimum,box_near),far=min(maximum,box_far);
     if(near>far) return hit;
-    if(near==box_near && implicit_boundary_value(grid,threshold,origin+near*direction)<0.) {
+    if(near==box_near && implicit_boundary_value(grid,threshold,implicit_ray_point(origin,direction,near))<0.) {
         hit.found=true;hit.boundary=true;hit.distance=near;hit.gradient=entry_normal;return hit;
     }
     float3 scale=float3(dims)*.5;
-    float3 position=(origin+near*direction+1.)*scale-.5;
+    float3 position=(implicit_ray_point(origin,direction,near)+1.)*scale-.5;
     int3 cell=int3(floor(position));
     [unroll] for(uint axis=0u;axis<3u;axis++) {
         if(direction[axis]<0. && position[axis]==float(cell[axis])) cell[axis]--;
@@ -206,8 +213,8 @@ ImplicitGridHit vork_device_call_implicit_grid_hit<G:IImplicitGrid>(G grid,float
         // overflow the threshold subtraction or the polynomial coefficients.
         if(magnitude>0. && low_value<=threshold && high_value>=threshold) {
             IMPLICIT_UNROLL for(uint i=0u;i<8u;i++) values.values[i]=values.values[i]/magnitude-threshold/magnitude;
-            float3 a=clamp((origin+near*direction+1.)*scale-.5-float3(cell),0.,1.);
-            float3 b=clamp((origin+end*direction+1.)*scale-.5-float3(cell),0.,1.);
+            float3 a=clamp((implicit_ray_point(origin,direction,near)+1.)*scale-.5-float3(cell),0.,1.);
+            float3 b=clamp((implicit_ray_point(origin,direction,end)+1.)*scale-.5-float3(cell),0.,1.);
             // DDA crossing identities retain exact local faces without
             // rounding the candidate's global index or snapping near roots.
             for(uint axis=0u;axis<3u;axis++) {
@@ -233,7 +240,7 @@ ImplicitGridHit vork_device_call_implicit_grid_hit<G:IImplicitGrid>(G grid,float
         }
         }
         if(end>=far) {
-            if(far==box_far && implicit_boundary_value(grid,threshold,origin+far*direction)<0.) {
+            if(far==box_far && implicit_boundary_value(grid,threshold,implicit_ray_point(origin,direction,far))<0.) {
                 hit.found=true;hit.boundary=true;hit.distance=far;hit.gradient=exit_normal;
             }
             return hit;
@@ -241,7 +248,7 @@ ImplicitGridHit vork_device_call_implicit_grid_hit<G:IImplicitGrid>(G grid,float
         // Advance every tied axis, including zero-length visits on cell faces.
         // Each iteration advances a cell: there is no authored or silent cap.
         if(stride>1u) {
-            let p=(origin+end*direction+1.)*scale-.5;
+            let p=(implicit_ray_point(origin,direction,end)+1.)*scale-.5;
             var next=int3(floor(p));
             [unroll] for(uint axis=0u;axis<3u;axis++) {
                 if(direction[axis]<0. && p[axis]==float(next[axis])) next[axis]--;

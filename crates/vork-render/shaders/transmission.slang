@@ -54,10 +54,10 @@ float4 opaque_point<O:ITransmission>(float2 pixel) {
 // A screen hit must be a surface crossed after the solid exit. Opaque foreground
 // pixels (labels/caps) cannot serve as a refracted background merely by projecting there.
 struct TransmissionHit { float2 uv; bool found; float distance; };
-TransmissionHit transmission_hit<O:ITransmission>(float3 origin, float3 direction) {
+TransmissionHit transmission_hit<O:ITransmission>(float3 origin, float3 direction, float limit) {
     let missed=TransmissionHit(float2(0.),false,0.);
     if (!O.has_receivers()) {return missed;}
-    float3 start,end;if (!screen_ray_segment(origin,direction,frame,start,end)) {return missed;}
+    float3 start,end;if (!screen_ray_segment(origin,direction,limit,frame,start,end)) {return missed;}
     let delta=end-start;let begin=0.;let finish=1.;
     let size=float2(O.size());
     let length_squared=dot(delta,delta);
@@ -203,7 +203,10 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
 #ifndef VORK_NO_SCREEN_REFRACTION
                 if (local_fallback) {
                     // A submerged opaque receiver can terminate the interior segment before the liquid exits.
-                    let receiver=transmission_hit<O>(exit,inside);
+                    // Clip before projection. Interior hits beyond the next interface
+                    // cannot contribute. Open volumes still use the whole ray.
+                    let limit=boundary.found ? boundary.distance : REG_FP32_MAX;
+                    let receiver=transmission_hit<O>(exit,inside,limit);
                     if (receiver.found && (!boundary.found || receiver.distance<=boundary.distance)) {
                         interior_hit=receiver;interior_world=exit+inside*receiver.distance;chord+=receiver.distance;break;
                     }
@@ -249,7 +252,7 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
             var hit_world=exit;
 #ifndef VORK_NO_SOLID_TRANSMISSION_BOUNCES
             if (V.has_solid_transmission && !c.geometry_thin_walled && escaped) {
-                hit=transmission_hit<O>(exit,out_dir);
+                hit=transmission_hit<O>(exit,out_dir,REG_FP32_MAX);
                 hit_world=exit+out_dir*hit.distance;
             }
             if (interior_hit.found) {hit=interior_hit;hit_world=interior_world;}

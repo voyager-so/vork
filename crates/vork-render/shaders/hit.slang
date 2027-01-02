@@ -129,8 +129,8 @@ public HitSurface hit_surface<V:IVariant, P:IProgram, G:IHitGeometry>(G g,uint i
     return hit_surface<V,P,G>(g,instance,primitive,object,world_to_object,barycentrics,direction,pixel,Lobe(0u,0.));
 }
 // `lobe` selects a mixed surface's lobe (surface.slang Lobe).
-public HitSurface hit_surface<V:IVariant, P:IProgram, G:IHitGeometry>(G g,uint instance, uint primitive, uint object, float3x4 world_to_object, float2 barycentrics, float3 direction, float2 pixel, Lobe lobe) {
-    return triangle_surface<V,P>(hit_triangle<G>(g,instance,primitive,object,world_to_object),primitive,barycentrics,direction,pixel,lobe);
+public HitSurface hit_surface<V:IVariant, P:IProgram, G:IHitGeometry>(G g,uint instance, uint primitive, uint object, float3x4 world_to_object, float2 barycentrics, float3 direction, float2 pixel, Lobe lobe, bool is_camera_ray=false) {
+    return triangle_surface<V,P>(hit_triangle<G>(g,instance,primitive,object,world_to_object),primitive,barycentrics,direction,pixel,lobe,float3(0.),is_camera_ray);
 }
 public Varying triangle_varying<let load_attributes:bool=true>(HitTriangle t,uint primitive,float2 barycentrics) {
     let b=finite_barycentrics(barycentrics);
@@ -158,9 +158,9 @@ public HitSurface triangle_point<let need_shadow_offset:bool=true, let load_attr
     return h;
 }
 // The surface of an already loaded triangle `t` (primitive `primitive`) at `barycentrics`.
-public HitSurface triangle_surface<V:IVariant, P:IProgram,let decode_table:bool=true>(HitTriangle t, uint primitive, float2 barycentrics, float3 direction, float2 pixel, Lobe lobe, float3 filter=float3(0.), uint opacity_use=MATERIAL_AT_POINT) {
+public HitSurface triangle_surface<V:IVariant, P:IProgram,let decode_table:bool=true>(HitTriangle t, uint primitive, float2 barycentrics, float3 direction, float2 pixel, Lobe lobe, float3 filter=float3(0.), bool is_camera_ray=false, uint opacity_use=MATERIAL_AT_POINT) {
     var h=triangle_point(t,primitive,barycentrics,direction,pixel,P.gradient_material(t.object));
-    h.k.material_filter=filter;h.k.opacity_use=opacity_use;
+    h.k.is_camera_ray=is_camera_ray;h.k.material_filter=filter;h.k.opacity_use=opacity_use;
     h.s=surface_at<V,P,decode_table>(h.v,h.entering,-direction,h.k,lobe);
     if (!h.entering) {h.face=-h.face;}
     return h;

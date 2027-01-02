@@ -3,8 +3,9 @@ import vork_constants;
 import vork_sampling;
 import subsurface_capture;
 import decoupled_slots;
-void diffuse_range(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint at, int2 p, uint2 size, float2 projection, bool orthographic, uint budget, uint phase, uint begin, uint end, inout float3 sum, inout float3 ambient_sum, inout float3 weights, out float3 color, out float3 ambient) {
-    let c=load_diffusion(records,layout.diffusion(at));let object=slots[at];let d=c.radius;
+void diffuse_range(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, SlotPool info, uint at, int2 p, uint2 size, float2 projection, bool orthographic, uint budget, uint phase, uint begin, uint end, inout float3 sum, inout float3 ambient_sum, inout float3 weights, out float3 color, out float3 ambient) {
+    // All probes use the same pool, including all four donors of each tap.
+    let c=load_diffusion(records,layout.payload_index(slots,at,info)*REG_VISIBILITY_DIFFUSION_WORDS);let object=slots[at];let d=c.radius;
     let max_d=max(d.r,max(d.g,d.b));color=float3(0.);ambient=float3(0.);
     if (!(max_d>0.) || !all(isfinite(d))) {return;}
     let depth=select(orthographic,1.,-c.position.z);
@@ -31,7 +32,7 @@ void diffuse_range(StructuredBuffer<uint> slots, StructuredBuffer<uint> records,
         let angle=u.y*6.283185307179586;
         let q=float2(p)+float2(cos(angle),sin(angle))*r*pixels_per_meter;
         let proposal=radial_pdf(r,float3(max_d)).r;
-        let tap=diffusion_footprint(slots,records,layout,size,q,object,c,r,proposal,footprint);
+        let tap=diffusion_footprint(slots,records,layout,info,size,q,object,c,r,proposal,footprint);
         sum+=tap.light;ambient_sum+=tap.ambient;weights+=tap.weight;
     }
     if (end<count) {return;}
@@ -44,5 +45,5 @@ void diffuse_range(StructuredBuffer<uint> slots, StructuredBuffer<uint> records,
 // Numerical callers can still evaluate the same complete integral in one call.
 void diffuse(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint at, int2 p, uint2 size, float2 projection, bool orthographic, uint budget, uint phase, out float3 color, out float3 ambient) {
     var sum=float3(0.);var ambient_sum=float3(0.);var weights=float3(0.);
-    diffuse_range(slots,records,layout,at,p,size,projection,orthographic,budget,phase,0u,REG_SUBSURFACE_BASE_PROBES+budget,sum,ambient_sum,weights,color,ambient);
+    diffuse_range(slots,records,layout,layout.pool_info(slots),at,p,size,projection,orthographic,budget,phase,0u,REG_SUBSURFACE_BASE_PROBES+budget,sum,ambient_sum,weights,color,ambient);
 }

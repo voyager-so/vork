@@ -1008,6 +1008,7 @@ impl Scene {
                     NodeKind::Light {
                         shape,
                         falloff_smooth,
+                        attenuation,
                         emitter_shape,
                         spot_size,
                         spot_blend,
@@ -1027,6 +1028,16 @@ impl Scene {
                         lightgroup,
                         ..
                     } => {
+                        if let Some(a) = attenuation {
+                            ensure!(!matches!(shape, LightShape::Sun | LightShape::Environment),
+                                "light {:?}: attenuation applies only to local lights", n.name);
+                            let valid = |start: f32, end: f32| (start == 0. && end == 0.)
+                                || (0. <= start && start < end && end.is_finite());
+                            ensure!(valid(a.near_start, a.near_end) && valid(a.far_start, a.far_end)
+                                && (a.near_end > 0. || a.far_end > 0.)
+                                && (a.far_end == 0. || a.near_end <= a.far_start),
+                                "light {:?}: attenuation needs ordered nonnegative start/end distances for at least one fade, with near_end <= far_start when both are set", n.name);
+                        }
                         ensure!(falloff_smooth.is_finite() && *falloff_smooth >= 0.,
                             "light {:?}: falloff_smooth must be finite and nonnegative", n.name);
                         ensure!(*falloff_smooth == 0. || !matches!(shape, LightShape::Sun | LightShape::Environment),
@@ -2717,6 +2728,30 @@ mod document_rule_tests {
         let material = |pass: u32| json!({"m": {"pass_index": pass, "graph": {"surface": {"op": "open_pbr_surface", "base_color": [1, 0, 0]}}}});
         assert_eq!(refusal(|scene| scene["materials"] = material(1)), None);
         assert!(refusal(|scene| scene["materials"] = material(0)).unwrap().contains("material m: pass_index must be in 1..65535"));
+    }
+
+    #[test]
+    fn local_attenuation_intervals_are_ordered_and_optional() {
+        let check = |shape: &str, attenuation: Value| refusal(|scene| {
+            scene["nodes"].as_array_mut().unwrap().push(json!({
+                "type":"light", "shape":shape, "attenuation":attenuation
+            }));
+        });
+        for window in [
+            json!({"near_end":2}),
+            json!({"far_end":1,"curve":"smootherstep"}),
+            json!({"near_end":1,"far_start":1,"far_end":2})
+        ] {
+            assert_eq!(check("point", window.clone()), None);
+            assert!(check("sun", window).is_some());
+        }
+        for invalid in [
+            json!({}), json!({"near_start":-1,"near_end":2}),
+            json!({"far_start":2,"far_end":2}),
+            json!({"near_end":2,"far_start":1,"far_end":4})
+        ] {
+            assert!(check("rectangle", invalid).is_some());
+        }
     }
 
     #[test]

@@ -168,6 +168,14 @@
       "type": "object",
       "x-help-extra": "node.asset.nodes.<name>.visible: bool; default true\nnode.asset.nodes.<name>.visible_camera: bool; default true\nnode.asset.nodes.<name>.visible_shadow: bool; default true\nnode.asset.nodes.<name>.visible_diffuse: bool; default true\nnode.asset.nodes.<name>.visible_glossy: bool; default true\nnode.asset.nodes.<name>.visible_transmission: bool; default true"
     },
+    "AttenuationCurve": {
+      "enum": [
+        "linear",
+        "smoothstep",
+        "smootherstep"
+      ],
+      "type": "string"
+    },
     "AttributeBinding": {
       "additionalProperties": false,
       "description": "Install-resolved named float vertex data. Custom programs declare Attribute<float>\nthrough Attribute<float4>; read_attribute returns value, dx and dy. Missing or\nincompatible streams on any bound geometry fail install.",
@@ -2361,6 +2369,36 @@
         }
       ]
     },
+    "LightAttenuation": {
+      "additionalProperties": false,
+      "properties": {
+        "curve": {
+          "$ref": "#/$defs/AttenuationCurve",
+          "default": "linear"
+        },
+        "far_end": {
+          "default": 0.0,
+          "format": "float",
+          "type": "number"
+        },
+        "far_start": {
+          "default": 0.0,
+          "format": "float",
+          "type": "number"
+        },
+        "near_end": {
+          "default": 0.0,
+          "format": "float",
+          "type": "number"
+        },
+        "near_start": {
+          "default": 0.0,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "LightShape": {
       "enum": [
         "sun",
@@ -4259,6 +4297,19 @@
               "x-help-path": "node.animation",
               "x-source": "vork (node-owned animation)"
             },
+            "attenuation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LightAttenuation"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-help": "local lights only. Fade in from near_start to near_end and out from far_start to far_end in scene units at the sampled distance. Omit either pair to disable that fade. Ordered intervals cannot overlap. Curve defaults to linear, with smoothstep and smootherstep options",
+              "x-help-path": "light.attenuation",
+              "x-source": "Arnold light_decay"
+            },
             "audio": {
               "anyOf": [
                 {
@@ -6074,6 +6125,9 @@
             "indirect_clamp": 0.0,
             "transmission": {
               "bounces": null
+            },
+            "volume": {
+              "bounces": null
             }
           },
           "description": "Total and per-lobe bounds on transport after primary visibility."
@@ -6859,6 +6913,12 @@
           "default": {
             "bounces": null
           }
+        },
+        "volume": {
+          "$ref": "#/$defs/Lobe",
+          "default": {
+            "bounces": null
+          }
         }
       },
       "type": "object"
@@ -7611,7 +7671,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.11/packages/ts/scene.schema.json",
+  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.10.0/packages/ts/scene.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {

@@ -1,4 +1,6 @@
 blender: "program":"blender/<m>"; import blender.<m>; prefer std/openpbr for new scenes.
+For rendering inside Blender, see https://github.com/voyager-so/vork/tree/main/integrations/blender/
+
 Programs: blender/filmic: composition.view material; look, exposure and gamma inputs.
 Diffuse_BSDF uses EEVEE (Lambert); Roughness is Cycles-only in Blender.
 <!-- all -->

@@ -42,7 +42,7 @@ typealias RefractionShadows<V:IVariant,P:IProgram> = HitShadows<V,P,RefractionSh
 #else
 typealias RefractionShadows<V:IVariant,P:IProgram> = HitShadows<V,P,RefractionShadowScene<V>,false,false,false>;
 #endif
-DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 direction,float2 pixel,uint event,uint only_object=0xffffffffu) {
+DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 direction,float2 pixel,uint event,bool camera,uint only_object=0xffffffffu) {
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(ray_scene,RAY_FLAG_FORCE_NON_OPAQUE,event,ray);
@@ -50,7 +50,7 @@ DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 di
     // the acceleration structure's traversal, which differs between builds, so a
     // tie keeps the lower (object, primitive): the same surface every frame.
     // Every triangle is a candidate here, so the choice never depends on order.
-    DielectricHit h={};h.t=-1.;
+    DielectricHit h={};h.t=-1.;h.is_camera_ray=camera;
     let candidate_limit=ray_query_candidate_allowance();
     var progress=ray_query_progress(candidate_limit);
     for(uint trips=0u;query.Proceed();trips++) {
@@ -60,7 +60,7 @@ DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 di
         let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
         if(only_object!=0xffffffffu && candidate.instance_custom_data!=only_object) continue;
         let owner=V.has_solid_transmission && instance_has_solid_owner<ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),candidate.instance_index,camera_config.boundaries.xy);
-        if(!candidate_accepts<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_alpha,candidate,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),direction,pixel,owner)) {continue;}
+        if(!candidate_accepts<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_alpha,candidate,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),direction,pixel,owner,h.is_camera_ray)) {continue;}
         let t=query.CandidateTriangleRayT();
         if(h.t>=0. && (t>h.t || (t==h.t && (candidate.instance_custom_data>h.object || (candidate.instance_custom_data==h.object && candidate.primitive_index>=h.primitive))))) {continue;}
         query.CommitNonOpaqueTriangleHit();
@@ -104,7 +104,7 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
     if(V.has_solid_transmission && N>1u) {
         let error=boundary_search_error<ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),identity,primary.world,surface_position_error(primary.object,primary.world),tables);
         let interval=error+abs(direction)*boundary_distance_error(error,facet,direction);
-        if(boundary_contact_possible<ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),identity,primary.world,interval,tables)) current_hit=refraction_boundary<V,P>(camera_origin,direction,pixel,REG_RAY_CAMERA,primary.object);
+        if(boundary_contact_possible<ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),identity,primary.world,interval,tables)) current_hit=refraction_boundary<V,P>(camera_origin,direction,pixel,REG_RAY_CAMERA,true,primary.object);
     }
     var events=0u;var undeflected=true;
     var sampler=path_sampler(seed,sample_index,frame.integrator.z,camera_config.seed);
@@ -182,7 +182,7 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
         let remaining=REG_REFRACTION_WALK_STEPS-skipped_hits-interfaces;
         for(uint skipped=0u;;skipped++) {
             if(loop_exhausted(skipped,remaining,REG_LOOP_SITE_REFRACTION_WALK,interfaces+skipped_hits)) {occupancy.clear();return radiance;}
-            let hit=refraction_boundary<V,P>(origin,direction,pixel,next_event);
+            let hit=refraction_boundary<V,P>(origin,direction,pixel,next_event,undeflected);
             if(hit.t<0.) {occupancy.clear();return radiance+throughput*refraction_environment(v.object,direction,0.,next_event);}
             sampler.vertex++;let pick=path_scatter(sampler).w;
             var h=dielectric_surface<V,P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),hit,direction,pixel,Lobe(select(P.lobes,LOBE_PICK,0u),pick));

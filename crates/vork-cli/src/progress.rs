@@ -6,6 +6,16 @@ pub struct Monitor {
     stop: mpsc::Sender<bool>,
     worker: Option<thread::JoinHandle<()>>,
 }
+pub(crate) fn preparation_stage(s: &progress::State, stage: Option<&str>) -> Option<String> {
+    if let Some((label, age)) = &s.active_compile && age.as_secs() >= 1 {
+        let mut text = format!("Preparing {label} ({}s elapsed)", age.as_secs());
+        if age.as_secs() >= 5 {
+            text.push_str(" — first use can take tens of seconds");
+        }
+        return Some(text);
+    }
+    stage.map(str::to_owned)
+}
 fn line(start: Instant) -> String {
     let (s, done, install_stage) = progress::snapshot_with_install_stage();
     format_line(start.elapsed(), &s, done, install_stage)
@@ -18,9 +28,9 @@ fn format_line(elapsed: Duration, s: &progress::State, done: usize, install_stag
     if let Some((current, target)) = s.simulation {
         line.push_str(&format!(" — simulating t={current:.3} of {target:.3} s"));
     }
-    if let Some(stage) = install_stage {
+    if let Some(stage) = preparation_stage(s, install_stage) {
         line.push_str(" — ");
-        line.push_str(stage);
+        line.push_str(&stage);
     }
     let rendering = s.samples_total > 0 && matches!(s.phase, progress::Phase::Render(_));
     let waiting = if s.samples_recorded == s.samples_total { "; waiting for GPU/output" } else { "" };
@@ -86,6 +96,19 @@ impl Drop for Monitor { fn drop(&mut self) { self.join(false); } }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_shows_the_slow_pipeline_then_returns_to_the_install_stage() {
+        let mut state = progress::State::default();
+        let stage = Some("loading");
+        state.active_compile = Some(("lighting".into(), Duration::from_millis(10)));
+        assert_eq!(preparation_stage(&state, stage).as_deref(), stage);
+        state.active_compile = Some(("lighting".into(), Duration::from_secs(8)));
+        let slow = preparation_stage(&state, stage).unwrap();
+        assert!(slow.contains("lighting") && slow.contains("8s"));
+        state.active_compile = None;
+        assert_eq!(preparation_stage(&state, stage).as_deref(), stage);
+    }
 
     fn rendering(frames: usize, done: usize, recorded: usize, passes: usize) -> String {
         let state = progress::State {

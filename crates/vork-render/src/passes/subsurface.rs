@@ -74,6 +74,8 @@ impl Resources {
         slots: &wgpu::Buffer,
         shader_errors: &wgpu::Buffer,
         records: &wgpu::Buffer,
+        compact: bool,
+        shade_scratch: &super::decoupled::Scratch,
         receiver: Option<&(wgpu::TextureView,wgpu::Buffer)>,
         recorder: &mut graph::Recorder,
     ) -> Result<Self> {
@@ -94,7 +96,7 @@ impl Resources {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let (pipeline, composite) = pipelines(r, s.pipelines.raster_samples);
+        let (pipeline, composite) = pipelines(r, s.pipelines.raster_samples, compact);
         let compute_layout = pipeline.get_bind_group_layout(0);
         let composite_layout = composite.get_bind_group_layout(0);
         let ranges = diffusion_ranges(samples)?;
@@ -109,7 +111,15 @@ impl Resources {
         let sums=u64::from(vork_slang::renderer_registry::REG_SUBSURFACE_ACCUMULATION_WORDS);
         let bytes=if ranges.len()>1 {records.size()/u64::from(constants::VISIBILITY_DIFFUSION_WORDS)*sums} else {sums*4};
         gpu_memory::storage_binding(&d.limits(),"diffusion accumulation",bytes, "reduce resolution or request fewer samples")?;
-        let accumulation=s.transients.buffer(d,"diffusion accumulation",bytes,wgpu::BufferUsages::STORAGE);
+        // The first probe batch initializes every live sum. No clear or copy
+        // is needed when the preceding shade has left results in this page.
+        let dedicated;
+        let accumulation=if bytes<=shade_scratch.bytes {
+            wgpu::BindingResource::Buffer(shade_scratch.binding())
+        } else {
+            dedicated=s.transients.buffer(d,"diffusion accumulation",bytes,wgpu::BufferUsages::STORAGE);
+            dedicated.as_entire_binding()
+        };
         let dispatch = |records: &wgpu::Buffer, color: &wgpu::TextureView, ambient: &wgpu::TextureView| {
             ranges.iter().enumerate().map(|(index,_)| {
                 let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -122,7 +132,7 @@ impl Resources {
                         entry(5,wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer:&parameters,offset:(index*stride*4) as u64,size:std::num::NonZeroU64::new(16),
                         })),
-                        entry(6,accumulation.as_entire_binding()),
+                        entry(6,accumulation.clone()),
                         entry(7,shader_errors.as_entire_binding()),
                     ],
                 });
@@ -142,7 +152,7 @@ impl Resources {
                 wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             );
             dispatches.extend(dispatch(capture,&color,&ambient));
-            let (_, composite) = pipelines_for_receiver(r, s.pipelines.raster_samples, true);
+            let (_, composite) = pipelines_for_receiver(r, s.pipelines.raster_samples, true, compact);
             let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("opaque receiver diffusion correction"),
                 layout: &composite.get_bind_group_layout(0),
@@ -235,13 +245,15 @@ pub(crate) fn compose(encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewS
 pub(crate) fn pipelines(
     r: &Renderer,
     samples: u32,
+    compact: bool,
 ) -> (wgpu::ComputePipeline, wgpu::RenderPipeline) {
-    pipelines_for_receiver(r, samples, false)
+    pipelines_for_receiver(r, samples, false, compact)
 }
 fn pipelines_for_receiver(
     r: &Renderer,
     samples: u32,
     receiver: bool,
+    compact: bool,
 ) -> (wgpu::ComputePipeline, wgpu::RenderPipeline) {
     let d = &r.device;
     let layout = |composite| {
@@ -258,7 +270,11 @@ fn pipelines_for_receiver(
             immediate_size: 0,
         })
     };
-    let compute = &native::SUBSURFACE_SINGLE_SUBSURFACE_DIFFUSE;
+    let compute = if compact {
+        &native::SUBSURFACE_SINGLE_SUBSURFACE_DIFFUSE_COMPACT
+    } else {
+        &native::SUBSURFACE_SINGLE_SUBSURFACE_DIFFUSE
+    };
     let module = native::shader_module(d, compute);
     let pipeline = r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("Burley diffusion"),
@@ -352,6 +368,7 @@ mod tests {
         let r=Renderer::new()?;
         let initialize=r#"import decoupled_slots;import subsurface_capture;
 [[vk::binding(0,0)]] RWStructuredBuffer<uint> records;
+[[vk::binding(1,0)]] StructuredBuffer<uint> slots;
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let layout=SlotLayout(8u,64u);
     var rec=DiffusionReceiver(float3(1.,.5,.25),float3(.2,.1,.05),float3(1e6,5e5,2.5e5),float3(1e6,.5,.25),float3(0.,0.,-1.),1.,1.);
@@ -359,7 +376,7 @@ mod tests {
     if (id.x==2u) {rec.light=float3(1e27);rec.radius=float3(65504.,0.,0.);rec.albedo=float3(1.);}
     if (id.x==3u) {rec.radius=float3(10.);rec.albedo=float3(1.);rec.position=float3(0.,0.,0.);}
     if (id.x==4u) {rec.radius=float3(10.);rec.albedo=float3(1.);rec.position=float3(0.,0.,-1e-35);}
-    store_diffusion(records,layout.diffusion(layout.dense(id.x,0u)),rec);
+    store_diffusion(records,layout.diffusion(slots,layout.dense(id.x,0u)),rec);
 }"#;
         let source=r#"import vork_constants;import subsurface_diffusion;import subsurface_capture;import decoupled_slots;
 [[vk::binding(0,0)]] StructuredBuffer<uint> slots;
@@ -367,7 +384,7 @@ mod tests {
 [[vk::binding(2,0)]] RWStructuredBuffer<float4> result;
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let layout=SlotLayout(8u,64u);let at=layout.first(slots,id.x);
-    let loaded=load_diffusion(records,layout.diffusion(at));
+    let loaded=load_diffusion(records,layout.diffusion(slots,at));
     let ortho=id.x<3u;
     let projection=id.x==1u ? float2(1e6) : float2(2.);
     float3 c,a;
@@ -376,7 +393,8 @@ mod tests {
     result[id.x*3u+1u]=float4(c,0.);
     result[id.x*3u+2u]=float4(a,0.);
 }"#;
-        let init_entries=[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:false})];
+        let init_entries=[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:false}),
+            pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:true})];
         let init_pipeline=medium::test_pipeline(&r,initialize,&medium::Native::default(),&init_entries,(1,1,1))?;
         let entries=[
             pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:true}),
@@ -388,7 +406,7 @@ mod tests {
         for pixel in 0..8 {slots[(pixel*constants::VISIBILITY_SLOTS*stride) as usize]=1;}
         let input=gpu_memory::buffer_init(&r.device,"extreme diffusion slots",bytemuck::cast_slice(&slots),wgpu::BufferUsages::STORAGE);
         let capture=r.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:8*u64::from(constants::VISIBILITY_SLOTS*constants::VISIBILITY_DIFFUSION_WORDS)*4,usage:wgpu::BufferUsages::STORAGE,mapped_at_creation:false});
-        let init_bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&init_pipeline.get_bind_group_layout(0),entries:&[entry(0,capture.as_entire_binding())]});
+        let init_bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&init_pipeline.get_bind_group_layout(0),entries:&[entry(0,capture.as_entire_binding()),entry(1,input.as_entire_binding())]});
         let output_bytes=5*3*16;
         let output=r.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:output_bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let readback=r.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:output_bytes,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});

@@ -9,6 +9,7 @@ pub(crate) fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         pipelines::buffer_entry(12,stages,wgpu::BufferBindingType::Storage {read_only:false}),
         pipelines::buffer_entry(13,stages,wgpu::BufferBindingType::Uniform),
         pipelines::buffer_entry(14,stages,wgpu::BufferBindingType::Storage {read_only:true}),
+        pipelines::buffer_entry(16,stages,wgpu::BufferBindingType::Storage {read_only:true}),
         pipelines::buffer_entry(15,stages,wgpu::BufferBindingType::Storage {read_only:false}),
     ]);
     for e in &mut entries {e.visibility=stages;}
@@ -68,9 +69,11 @@ impl Slot {
             let groups=first.div_ceil(vork_slang::registry::EMITTER_WEIGHT_GROUP);let width=groups.min(max);let height=groups.div_ceil(width);
             // The storage admission bounds the tree well below a two-dimensional dispatch's capacity.
             assert!(height<=max,"mesh-source tree dispatch exceeds device dimensions");
-            let config=init(d,"mesh-source area level",bytemuck::cast_slice(&[plan.base,first,first,width,crate::materials::value_word(vork_scene::v2::OPENPBR.iter().position(|p|p.name=="emission_color").unwrap()) as u32,crate::materials::value_word(vork_scene::v2::OPENPBR.iter().position(|p|p.name=="emission_luminance").unwrap()) as u32,crate::materials::PROGRAM_EMISSION_GUIDE_WORD as u32,0, tree.map_or(0,|t| t.offset), leaves, tree.map_or(0,|t| t.instance), tree.map_or(0,|t| t.object), tree.map_or(0,|t| t.count),0,0,0]),wgpu::BufferUsages::UNIFORM);
+            let input = |name: &str| vork_scene::v2::OPENPBR_TABLE.iter().position(|p|p.name==name).unwrap() as u32;
+            let config=init(d,"mesh-source area level",bytemuck::cast_slice(&[plan.base,first,first,width,
+                input("emission_color"),input("emission_luminance"),crate::materials::PROGRAM_EMISSION_GUIDE_WORD as u32,0, tree.map_or(0,|t| t.offset), leaves, tree.map_or(0,|t| t.instance), tree.map_or(0,|t| t.object), tree.map_or(0,|t| t.count),0,0,0]),wgpu::BufferUsages::UNIFORM);
             let mut entries=pipelines::ray_globals(s,&lighting.uniform,objects,&lighting.lights,&lighting.cluster_config,&lighting.cluster_lights, &lighting.analytic_light_tree);
-            entries.extend([entry(11,s.rays.as_ref().unwrap().alpha.as_entire_binding()),entry(12,self.buffer.as_entire_binding()),entry(13,config.as_entire_binding()),entry(14,materials.records.as_entire_binding()),entry(15,materials.shader_errors.as_entire_binding())]);
+            entries.extend([entry(11,s.rays.as_ref().unwrap().alpha.as_entire_binding()),entry(12,self.buffer.as_entire_binding()),entry(13,config.as_entire_binding()),entry(14,materials.records.as_entire_binding()),entry(16,materials.records.as_entire_binding()),entry(15,materials.shader_errors.as_entire_binding())]);
             self.steps.push(Step {areas:first==leaves,bind:d.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("mesh-source area level"),layout:&plan.layout,entries:&entries}),dispatch:[width,height,1]});
             if first==1 {break;} first/=2;
         }

@@ -28,19 +28,29 @@ fn progress_snapshot_tracks_nested_install_stages() {
     let (snapshot, completed) = progress::snapshot();
     assert_eq!((snapshot.simulation, completed), (Some((1.25, 2.0)), 1));
     let earlier_samples = progress::sample_counter().unwrap();
-    let earlier_job = progress::Job::start(true);
+    let earlier_job = progress::Job::pipeline("previous");
     drop(collection);
     assert!(progress::sample_counter().is_none());
 
     let _next = progress::enable(Phase::Render("next"));
     let _next_replay = progress::simulation(0.5, 1.0).unwrap();
     earlier_samples.store(9, std::sync::atomic::Ordering::Relaxed);
+    let first = progress::Job::pipeline("first");
+    let other = progress::Job::pipeline("other");
+    let last = progress::Job::front_end().named("last");
     drop(earlier_job);
+    drop(other);
+    let active = || progress::snapshot().0.active_compile.map(|(name, _)| name);
+    assert_eq!(active().as_deref(), Some("pipeline first"));
+    drop(first);
+    assert_eq!(active().as_deref(), Some("Slang front end last"));
+    drop(last);
+    assert_eq!(active(), None);
     replay.at(1.9);
     drop(replay);
     let (state, _) = progress::snapshot();
     assert_eq!(state.samples_done.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert_eq!(state.pipelines_done, 0);
+    assert_eq!(state.pipelines_done, 2);
     assert_eq!(state.simulation, Some((0.5, 1.0)));
 }
 

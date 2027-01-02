@@ -256,8 +256,8 @@ float3 screen_world_error(float4 clip,float4x4 inverse_vp) {
     let h=mul(clip,inverse_vp);let p=h.xyz/h.w;
     let error=REG_FP32_GAMMA7*mul(abs(clip),abs(inverse_vp))
         +abs(inverse_vp[2])*abs(clip.z)*REG_FP32_EPSILON;
-    if (abs(h.w)<=error.w) {return float3(REG_FP32_MAX);}
-    return (error.xyz+abs(p)*error.w)/(abs(h.w)-error.w)+REG_FP32_GAMMA7*abs(p);
+    let bound=(error.xyz+abs(p)*error.w)/(abs(h.w)-error.w)+REG_FP32_GAMMA7*abs(p);
+    return select(abs(h.w)<=error.w,float3(REG_FP32_MAX),bound);
 }
 float3 screen_world_error(float2 uv,float z,float4x4 inverse_vp) {
     return screen_world_error(float4(uv*float2(2.,-2.)+float2(-1.,1.),z,1.),inverse_vp);
@@ -269,15 +269,15 @@ float3 screen_world_error(float3 world,Frame frame) {
 float2 screen_projection_error(float3 world,float3 error,float4x4 vp) {
     let h=mul(float4(world,1.),vp);let ndc=h.xy/h.w;
     let e=mul(float4(error,0.),abs(vp))+REG_FP32_GAMMA7*mul(float4(abs(world),1.),abs(vp));
-    if (abs(h.w)<=e.w) {return float2(REG_FP32_MAX);}
-    return .5*((e.xy+abs(ndc)*e.w)/(abs(h.w)-e.w)+REG_FP32_GAMMA7*abs(ndc));
+    let bound=.5*((e.xy+abs(ndc)*e.w)/(abs(h.w)-e.w)+REG_FP32_GAMMA7*abs(ndc));
+    return select(abs(h.w)<=e.w,float2(REG_FP32_MAX),bound);
 }
 
-// Clip the complete world ray against the camera frustum before dividing by w.
+// Clip the requested world ray segment against the camera frustum before dividing by w.
 // Interpolating in homogeneous clip space avoids catastrophic world-coordinate
 // cancellation at the near plane. Explicit view-depth planes preserve the
 // authored finite range even when the FP32 projection rounds to infinite-far.
-bool screen_ray_segment(float3 origin,float3 direction,Frame frame,out float3 start,out float3 end) {
+bool screen_ray_segment(float3 origin,float3 direction,float limit,Frame frame,out float3 start,out float3 end) {
     start=float3(0.);end=float3(0.);
     let a=mul(float4(origin,1.),frame.vp);
     let b=mul(float4(direction,0.),frame.vp);
@@ -288,7 +288,7 @@ bool screen_ray_segment(float3 origin,float3 direction,Frame frame,out float3 st
         float2(a.w+a.y,b.w+b.y),float2(a.w-a.y,b.w-b.y),
         float2(a.z,b.z),float2(a.w-a.z,b.w-b.z),
         float2(depth-frame.params.x,slope),float2(frame.params.y-depth,-slope));
-    var lo=0.;var hi=REG_FP32_MAX;
+    var lo=0.;var hi=limit;
     for (uint plane=0u;plane<8u;plane++) {
         let value=planes[plane].x;let derivative=planes[plane].y;
         if (derivative==0.) {if (value<0.) {return false;}}

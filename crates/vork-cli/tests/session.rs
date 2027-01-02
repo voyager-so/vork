@@ -4734,11 +4734,27 @@ fn certified_medium_shutter_scene() -> serde_json::Value {
 
 #[test]
 fn thin_numeric_medium_source_edit_rechecks_spatial_admission() {
+    check_numeric_medium_edit(false);
+}
+
+#[test]
+fn numeric_medium_edit_reuses_multiple_carriers() {
+    check_numeric_medium_edit(true);
+}
+
+fn check_numeric_medium_edit(multiple: bool) {
     if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
     use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let mut document = certified_medium_shutter_scene();
+    if multiple {
+        let nodes = document["nodes"].as_array_mut().unwrap();
+        let mut other = nodes.last().unwrap().clone();
+        other["name"] = json!("second");
+        other["translation"] = json!([1,0,0]);
+        nodes.push(other);
+    }
     let source = |factor| format!("import vork; struct Inputs {{float density;}}; MediumCoefficients medium(MediumContext c, Inputs i) {{
         MediumCoefficients m = {{}}; m.absorption = float3(i.density * {factor}.0 * max(0.0, 1.0 + c.position.z)); return m; }}");
     document["materials"]["fog"]["inputs"] = json!({"density": 1.0});
@@ -6108,4 +6124,149 @@ fn progressive_sample_budget_with_animated_shutter_refuses_zero_shutter_as_usage
 
     assert_eq!(session.send(json!({"id": 6, "op": "close"}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn live_update_is_atomic_and_linear_pixels_keep_the_pipe_framed() {
+    use serde_json::json;
+    use std::io::Read;
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::start();
+    let hello = session.send(json!({"op":"hello"}));
+    for feature in ["update", "rgba32f", "shared_rgba32f"] {
+        assert!(hello["features"].as_array().unwrap().contains(&json!(feature)));
+    }
+    let opened = session.open(1, &scene(40., 0.5), root.path());
+    assert_eq!(opened["ok"], true, "{opened}");
+    let revision = &opened["revision"];
+    let bad = session.send(json!({"op":"update","revision":revision,
+        "replace":[["/nodes/2/energy",400],["/nodes/99/energy",1]]}));
+    assert_eq!(bad["ok"], false, "{bad}");
+    let edited = session.send(json!({"op":"update","revision":revision,
+        "replace":[["/nodes/0/translation/0",0.2]]}));
+    assert_eq!(edited["ok"], true, "{edited}");
+    assert_eq!(edited["changed"].as_array().unwrap().len(), 1, "{edited}");
+    let stale = session.send(json!({"op":"update","revision":revision,
+        "replace":[["/nodes/2/energy",40]]}));
+    assert_eq!(stale["ok"], false, "{stale}");
+    for id in [2, 3] {
+        let mut request = json!({"id":id,"op":"render","out":{"reply":"rgba32f","denoise":false},"set":{"samples":1}});
+        if id == 2 {
+            request["sample_budget"] = json!(2);
+            request["profile"] = json!("std/path");
+        } else { request["continue_from"] = json!(2); }
+        let reply = session.send(request);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(reply["warnings"].as_array().unwrap().iter().any(|warning|
+            warning["code"] == "session_edit_refused" && warning["subject"]["operation"] == "update"));
+        assert_eq!(reply["revision"], edited["revision"]);
+        assert_eq!(reply["result"]["samples"], id - 1);
+        assert_eq!(reply["result"]["pixels"]["bytes"], 64*48*16);
+        let mut pixels = vec![0; 64*48*16];
+        session.replies.read_exact(&mut pixels).unwrap();
+        assert!(pixels.chunks_exact(4).all(|c| f32::from_le_bytes(c.try_into().unwrap()).is_finite()));
+        assert!(pixels.chunks_exact(16).any(|c| f32::from_le_bytes(c[..4].try_into().unwrap()) > 0.));
+    }
+    assert_eq!(session.send(json!({"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn live_mesh_files_update_two_draws_together() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut doc = scene(60., 0.5);
+    let mut edits = Vec::new();
+    for (i, name) in ["left", "right"].into_iter().enumerate() {
+        let mesh = format!("{name}_mesh");
+        doc["nodes"][i]["geometry"] = json!(mesh);
+        doc["nodes"][i]["translation"] = json!([i as f32 - 0.5, 1, 0]);
+        doc["geometry"][&mesh] = json!({"attributes":{"POSITION":name}});
+        let original = format!("{name}-old.bin");
+        let edited = format!("{name}-new.bin");
+        doc["buffers"][name] = json!({"type":"vec3","file":original,"count":3});
+        for (file, height) in [(&original, 0.4f32), (&edited, 0.8)] {
+            let vertices = [-0.4, -0.4, 0., 0.4, -0.4, 0., 0., height + i as f32 * 0.1, 0.];
+            std::fs::write(root.path().join(file), vertices.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        }
+        edits.push(json!([format!("/buffers/{name}/file"), edited]));
+    }
+    let render = |session: &mut Session| {
+        let reply = session.send(json!({"op":"render","profile":"std/path","out":{"reply":"rgba8"},
+            "set":{"samples":2,"denoise":false,"seed":12}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        read_rgba8(session, &reply)
+    };
+    let mut session = Session::start();
+    let open = session.open(1, &doc, root.path());
+    assert_eq!(open["ok"], true, "{open}");
+    let before = render(&mut session);
+    let edit = session.send(json!({"op":"update","revision":open["revision"],"replace":edits}));
+    assert_eq!(edit["reuse"], "updated", "{edit}");
+    let after = render(&mut session);
+    assert_ne!(before, after);
+    for pair in edits {
+        *doc.pointer_mut(pair[0].as_str().unwrap()).unwrap() = pair[1].clone();
+    }
+    // A modifier can change the triangle count and file together.
+    let expanded = [-0.4f32,-0.4,0., 0.4,-0.4,0., 0.4,0.8,0.,
+                    -0.4,-0.4,0., 0.4,0.8,0., -0.4,0.8,0.];
+    std::fs::write(root.path().join("expanded.bin"),
+        expanded.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).unwrap();
+    let resized = session.send(json!({"op":"update","revision":edit["revision"],
+        "replace":[["/buffers/left/count",6],["/buffers/left/file","expanded.bin"],
+                   ["/buffers/right/file","expanded.bin"],["/buffers/right/count",6]]}));
+    assert_eq!(resized["reuse"], "updated", "{resized}");
+    let enlarged = render(&mut session);
+    assert_ne!(after, enlarged);
+    assert_eq!(session.send(json!({"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+    let mut fresh = Session::start();
+    assert_eq!(fresh.open(1, &doc, root.path())["ok"], true);
+    assert_rgba8_matches(&after, &render(&mut fresh), "multiple mesh updates");
+    assert_eq!(fresh.send(json!({"op":"close"}))["ok"], true);
+    assert!(fresh.child.wait().unwrap().success());
+    for name in ["left", "right"] {
+        doc["buffers"][name]["count"] = json!(6);
+        doc["buffers"][name]["file"] = json!("expanded.bin");
+    }
+    let mut fresh = Session::start();
+    assert_eq!(fresh.open(1, &doc, root.path())["ok"], true);
+    assert_rgba8_matches(&enlarged, &render(&mut fresh), "resized mesh file");
+    assert_eq!(fresh.send(json!({"op":"close"}))["ok"], true);
+    assert!(fresh.child.wait().unwrap().success());
+}
+
+#[test]
+fn live_world_rgb_and_environment_change_together() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut doc = scene(60., 0.5);
+    doc["render"]["background"] = json!([0.1,0.2,0.3]);
+    doc["nodes"].as_array_mut().unwrap().push(json!({"name":"sky","type":"light",
+        "shape":"environment","energy":1,"color":[0.1,0.2,0.3]}));
+    let mut kept = Session::start();
+    assert_eq!(kept.open(1, &doc, root.path())["ok"], true);
+    let render = |session: &mut Session| {
+        let reply = session.send(json!({"op":"render","profile":"std/path","out":{"reply":"rgba8"},
+            "set":{"samples":2,"denoise":false,"seed":12}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        (read_rgba8(session, &reply), reply)
+    };
+    let (before, _) = render(&mut kept);
+    let rgb = json!([0.8,0.1,0.1]);
+    doc["render"]["background"] = rgb.clone();
+    doc["nodes"][4]["color"] = rgb;
+    let edit = kept.open(2, &doc, root.path());
+    assert_eq!(edit["reuse"], "updated", "{edit}");
+    let (after, delivery) = render(&mut kept);
+    assert_eq!(delivery["install_reused"], true, "{delivery}");
+    assert_ne!(before, after);
+    assert_eq!(kept.send(json!({"op":"close"}))["ok"], true);
+    assert!(kept.child.wait().unwrap().success());
+    let mut fresh = Session::start();
+    assert_eq!(fresh.open(1, &doc, root.path())["ok"], true);
+    assert_rgba8_matches(&after, &render(&mut fresh).0, "world colour");
+    assert_eq!(fresh.send(json!({"op":"close"}))["ok"], true);
+    assert!(fresh.child.wait().unwrap().success());
 }

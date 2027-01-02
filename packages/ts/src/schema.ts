@@ -195,6 +195,7 @@ export type AimTarget = string | [number, number, number];
  * A resource name or inline definition.
  */
 export type NameOr5 = string | Geometry;
+export type AttenuationCurve = "linear" | "smoothstep" | "smootherstep";
 /**
  * Geometry of a finite point or spot emitter, as seen by the receiver.
  */
@@ -1501,6 +1502,7 @@ export interface LightNode {
    * Layers evaluated on this node's clock; paths start at this node.
    */
   animation?: NodeLayer[];
+  attenuation?: LightAttenuation | null;
   /**
    * Sound source and gain over this node's complete subtree mix.
    */
@@ -1622,6 +1624,13 @@ export interface LightNode {
   visible_glossy?: boolean;
   visible_shadow?: boolean;
   visible_transmission?: boolean;
+}
+export interface LightAttenuation {
+  curve?: AttenuationCurve;
+  far_end?: number;
+  far_start?: number;
+  near_end?: number;
+  near_start?: number;
 }
 /**
  * 2D canvas only (END-STATE-API §7, text): CSS's names for the properties of text; the origin
@@ -2078,6 +2087,7 @@ export interface Secondary {
   glossy?: Lobe;
   indirect_clamp?: number;
   transmission?: Lobe;
+  volume?: Lobe;
 }
 export interface Lobe {
   bounces?: number;

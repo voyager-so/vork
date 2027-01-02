@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: CC0-1.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+ <rect width="64" height="64" rx="15" fill="#142235"/>
+ <path fill="#8ff4cb" d="M9 15h13l10 27 10-27h13L40 50H24Z"/>
+</svg>

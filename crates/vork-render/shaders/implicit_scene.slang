@@ -71,7 +71,7 @@ FieldHit field_intersection<G:IHitGeometry>(G g,uint descriptor,uint object,floa
     grid.acceleration=g.word(descriptor+4u+4u*g.word(descriptor+3u));
     let strictly_positive=g.load(grid.acceleration,0u)==2u;
     let root=vork_device_call_implicit_grid_hit(grid,0.,p,d,minimum,maximum,strictly_positive);
-    FieldHit h={};h.found=root.found && root.valid;h.t=root.distance;h.local=p+d*h.t;
+    FieldHit h={};h.found=root.found && root.valid;h.t=root.distance;if(h.found) h.local=implicit_ray_point(p,d,h.t);
     if(REG_LOOP_CENSUS_ENABLED!=0u && root.cells_visited>0u) {
         let dims=grid.dimensions();
         loop_exhausted(root.cells_visited-1u,dims.x+dims.y+dims.z+2u,REG_LOOP_SITE_FIELD_MARCH);
@@ -133,9 +133,9 @@ HitSurface field_point(uint object,FieldHit hit,float3 direction,float2 pixel,bo
 #endif
     return h;
 }
-HitSurface field_surface<V:IVariant,P:IProgram>(uint object,FieldHit hit,float3 direction,float2 pixel,Lobe lobe,uint opacity_use=MATERIAL_AT_POINT) {
+HitSurface field_surface<V:IVariant,P:IProgram>(uint object,FieldHit hit,float3 direction,float2 pixel,Lobe lobe,bool is_camera_ray=false,uint opacity_use=MATERIAL_AT_POINT) {
     var h=field_point(object,hit,direction,pixel,P.gradient_material(object));
-    h.k.opacity_use=opacity_use;
+    h.k.is_camera_ray=is_camera_ray;h.k.opacity_use=opacity_use;
     h.s=surface_at<V,P>(h.v,h.entering,-direction,h.k,lobe);
     if(!h.entering) h.face=-h.face;
     return h;

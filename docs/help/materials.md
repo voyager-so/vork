@@ -71,10 +71,10 @@ Roughness stays constant.
 Solid glass requires closed mesh boundaries; model hollow vessels with a shell.
 Assign material.priority for overlapping solids (vork help field material.priority).
 The owner supplies IOR/absorption; lower-priority boundaries pass through. In std/path,
-each submerged lower-priority crossing shares the internal 64-crossing per-path transparent
+each submerged lower-priority crossing shares the internal 255-crossing per-path transparent
 safety limit (alongside cutouts and thin transparent sheets), while straight/matched solid
 crossings use min(secondary.bounces, secondary.transmission.bounces) (12 in std/path);
-grazing rays along overlapping liquid/glass shells can exhaust the 64-crossing submerged
+grazing rays along overlapping liquid/glass shells can exhaust the 255-crossing submerged
 limit and emit transparent_crossing_limit. Touching faces cross directly between media;
 thin sheets have no interior.
 With transmission_depth=0, a closed solid shows the authored transmission_color;

@@ -448,7 +448,7 @@ impl super::Stage {
         let pixels = w * h;
         let Ok(engine) = r.denoiser.lock() else { return 0 };
         let Some(engine) = engine.as_ref() else { return 0 };
-        let reuse = engine.gpu_workspace.as_ref().filter(|_| !self.outgrows(engine));
+        let reuse = engine.gpu_workspace.as_ref().filter(|_| self.gpu_workspace_plan(engine) == WorkspacePlan::Reuse);
         let retained = reuse.map_or(0, |workspace| workspace.capacity);
         // Host transfer holds an OIDN buffer, packed GPU buffer and readback.
         let copies = if engine.device.transfer == Transfer::Host { 3 } else { 1 };
@@ -457,8 +457,28 @@ impl super::Stage {
             .saturating_mul(copies).saturating_add(meter)
     }
 
-    fn outgrows(&self, engine: &super::Engine) -> bool {
-        engine.gpu_workspace.as_ref().is_none_or(|w| w.size!=self.size || w.guides!=self.use_guides)
+    pub(super) fn gpu_workspace_plan(&self, engine: &super::Engine) -> WorkspacePlan {
+        workspace_plan(engine.gpu_workspace.as_ref().map(|w| (w.size, w.guides)), (self.size, self.use_guides))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspacePlan { Fresh, Replace, Reuse }
+
+impl WorkspacePlan {
+    /// Replacing filters releases opaque native allocations before measuring
+    /// headroom. Only a fresh workspace proves a minimum from current usage.
+    pub(crate) fn minimum_usage(self, retained: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        if self != Self::Fresh { return None; }
+        Some(retained()?.saturating_add(1 << 20))
+    }
+}
+
+fn workspace_plan(current: Option<([u32; 2], bool)>, requested: ([u32; 2], bool)) -> WorkspacePlan {
+    match current {
+        None => WorkspacePlan::Fresh,
+        Some(key) if key == requested => WorkspacePlan::Reuse,
+        Some(_) => WorkspacePlan::Replace,
     }
 }
 
@@ -490,13 +510,6 @@ impl Stage {
             }))
         }).cloned()
     }
-    /// Whether the next run allocates OIDN's filters and shared planes.
-    pub(super) fn needs_workspace(&self, stage: &super::Stage, r: &Renderer) -> bool {
-        // Capacity is a high-water mark. Only a missing or incompatible
-        // workspace is known to need allocation before measuring visibility.
-        // Actual growth is handled after the bounds submission in run().
-        r.denoiser.lock().is_ok_and(|engine| engine.as_ref().is_some_and(|engine| stage.outgrows(engine)))
-    }
     pub(super) fn run(&self, stage: &super::Stage, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
         samples: usize, input_scale: f32, timing: &mut Timing, segments: &mut crate::command_finish::Segments,
         tiles: Option<&crate::secondary_tiles::SecondaryTiles>) -> Result<()> {
@@ -520,7 +533,7 @@ impl Stage {
             };
             // Growth follows the completed bounds submission. Only a
             // workspace from an incompatible stage can still be in use.
-            if engine.gpu_workspace.is_some() && stage.outgrows(engine) { retire()?; }
+            if stage.gpu_workspace_plan(engine) == WorkspacePlan::Replace { retire()?; }
             engine.gpu_workspace=None;
             let mut first=true;
             engine.gpu_workspace=Some(r.residency.retry(
@@ -566,7 +579,7 @@ impl Stage {
 
         // The filters report tile alignment and overlap only after commit.
         // Bootstrap on a single pixel before allocating the measured region.
-        if stage.outgrows(engine) { allocate(engine,encoder,segments,timing,[1,1])?; }
+        if stage.gpu_workspace_plan(engine) != WorkspacePlan::Reuse { allocate(engine,encoder,segments,timing,[1,1])?; }
         let workspace=engine.gpu_workspace.as_ref().unwrap();
         let started=std::time::Instant::now();
         encoder.clear_buffer(&workspace.bounds, 0, None);
@@ -708,6 +721,20 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_fresh_filters_can_prove_a_shortage_before_shading() {
+        let film = ([3840, 2160], true);
+        let budget = 8_u64 << 30;
+        let minimum = |current| workspace_plan(current, film).minimum_usage(|| Some(budget));
+        assert!(minimum(None).is_some_and(|needed| needed > budget));
+        assert_eq!(minimum(Some(film)), None);
+        assert_eq!(workspace_plan(Some(film), film), WorkspacePlan::Reuse);
+        for previous in [([1920, 1080], true), (film.0, false)] {
+            assert_eq!(minimum(Some(previous)), None);
+            assert_eq!(workspace_plan(Some(previous), film), WorkspacePlan::Replace);
+        }
+    }
+
     #[test]
     fn compact_planes_include_neighborhood_and_preserve_pooling_origin() {
         let pixels = 3840 * 2160;

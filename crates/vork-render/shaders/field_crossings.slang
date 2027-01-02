@@ -59,13 +59,13 @@ CrossingReply next_crossing<S:ICrossingSource>(S source,CrossingKey previous,
         uint2 state=uint2(asuint(source.minimum()),0u);
         if(previous.index!=~0u) state=cursors.load_cursor(i);
         if(state.y==~0u) continue;
-        float start=asfloat(state.x);
-        if(i==previous.index) {
-            if(!source.advance(i,state.y,previous.t,start)) {
-                cursors.save_cursor(i,uint2(0u,~0u));
-                continue;
-            }
-            state=uint2(asuint(start),state.y+1u);
+        // Retain the exact consumed distance for attenuation. Reconstruct
+        // the next lower bound only for streams that already returned a hit.
+        if(i==previous.index) state=uint2(asuint(previous.t),state.y+1u);
+        float start=source.minimum();
+        if(state.y!=0u && !source.advance(i,state.y-1u,asfloat(state.x),start)) {
+            cursors.save_cursor(i,uint2(0u,~0u));
+            continue;
         }
         let candidate=source.first(i,start);
         if(!candidate.found()) state.y=~0u;

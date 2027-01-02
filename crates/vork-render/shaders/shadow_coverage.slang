@@ -152,6 +152,117 @@ public RasterShadowVisibility shadow_candidate_transmittance<P:IProgram,G:IHitGe
 
 
 import implicit_scene;
+import field_crossings;
+import secondary_field_candidates;
+
+// Shadow links select casters independently of camera and GI visibility.
+// An origin inside the bounds needs the first outward normal even when
+// the exit is beyond the light. Later queries stop at the light.
+struct ShadowFieldQuery<G:IHitGeometry> : ICrossingSource {
+    G geometry;
+    uint2 fields;
+    RayDesc ray;
+    uint groups;
+    bool all_casters;
+
+    __init(G geometry,uint2 fields,RayDesc ray,uint groups,bool all_casters) {
+        this.geometry=geometry;this.fields=fields;this.ray=ray;
+        this.groups=groups;this.all_casters=all_casters;
+    }
+    uint count() { return fields.y; }
+    float minimum() { return ray.TMin; }
+    uint object_at(uint i) { return geometry.word(fields.x+3u*i+1u); }
+    uint descriptor_at(uint i) { return geometry.word(fields.x+3u*i+2u); }
+    bool eligible(uint i) {
+        let object=object_at(i);
+        return (objects[object].metadata.y&REG_RAY_SHADOW)!=0u && !collapsed_endpoint(objects[object].model)
+            && (all_casters || links_intersect(objects[object].metadata.x,groups));
+    }
+    CrossingReply first(uint i,float start) {
+        let object=object_at(i);
+        let inside=start==ray.TMin && local_bounds_hold((float3x4)object_normal(object),
+            float3(-1.),float3(1.),ray.Origin+ray.Direction*ray.TMin);
+        let root=field_intersection<G>(geometry,descriptor_at(i),object,ray.Origin,ray.Direction,
+            start,inside ? REG_FP32_MAX : ray.TMax);
+        if(!root.found || (root.t>ray.TMax && dot(ray.Direction,root.normal)<=0.)) return crossing_miss();
+        return crossing_reply(i,object,root.t,root.local,root.normal,root.shading_normal);
+    }
+    bool advance(uint i,uint consumed,float t,out float start) {
+        start=t+REG_FP32_GAMMA7*max(1.,abs(t));
+        return start<ray.TMax && !loop_exhausted(consumed,field_root_limit(geometry,descriptor_at(i)),REG_LOOP_SITE_SHADOW_FIELD);
+    }
+};
+
+import field_queue;
+public bool shadow_field_overlap<G:IHitGeometry>(G geometry,StructuredBuffer<uint> words,RayDesc ray,uint groups,bool all_casters) {
+    let fields=ShadowFieldQuery<G>(geometry,ray_fields(words),ray,groups,all_casters);
+    let segment=FieldRequest(ray.Origin,ray.TMin,ray.Direction,ray.TMax,REG_RAY_SHADOW,~0u);
+    for(uint i=0u;i<fields.count();i++) {
+        if(fields.eligible(i) && field_overlaps(segment,(float3x4)object_normal(fields.object_at(i)))) return true;
+    }
+    return false;
+}
+
+// Return the lookahead to callers that retain the stream locally.
+RasterShadowVisibility shadow_field_boundary<P:IProgram,G:IHitGeometry,V:IVariant>(
+    ShadowFieldQuery<G> source,uint i,FieldHit root,float previous,uint sample_index,
+    out bool looked_ahead,out CrossingReply following) {
+    looked_ahead=false;
+    following=crossing_miss();
+    let ray=source.ray;
+    let object=source.object_at(i);
+    let descriptor=source.descriptor_at(i);
+    let distance=root.t;
+    let beyond=distance>ray.TMax;
+    let h=field_surface<Unspecialized,P>(object,root,ray.Direction,float2(0.),Lobe(0u,0.));
+    let c=h.s.closure;let opacity=h.s.discarded ? 0. : c.geometry_opacity*objects[object].opacity.x;
+    let absorbing=shadow_absorbing_solid(c);
+    if(beyond && !absorbing) return RasterShadowVisibility(float3(1.));
+    var transmission=float3(0.);
+    if(c.geometry_thin_walled || c.transmission_weight>0.) {
+        transmission=beyond ? float3(1.) : transport_shadow_transmittance<V>(c,-ray.Direction,h.s.geometric,h.face,shadow_sheet_sample(ray,distance,object,descriptor,sample_index))*h.s.weight;
+    }
+    if(absorbing && !h.entering) {
+        transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,max(min(distance,ray.TMax)-previous,0.));
+    }
+    // A closed chord is charged at its exit. An open final chord
+    // extends from this entry to the finite or distant light.
+    if(absorbing && h.entering && !beyond) {
+        looked_ahead=true;
+        let start=distance+REG_FP32_GAMMA7*max(1.,abs(distance));
+        if(start<ray.TMax) following=source.first(i,start);
+        if(!following.found()) {
+            transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,ray.TMax-distance);
+        }
+    }
+    return c.geometry_thin_walled
+        ? sheet_shadow_visibility(c,opacity,transmission)
+        : RasterShadowVisibility(1.-opacity+opacity*transmission);
+}
+
+public RasterShadowVisibility ordered_field_shadow<P:IProgram,G:IHitGeometry,V:IVariant>(
+    G geometry,StructuredBuffer<uint> words,RayDesc ray,uint groups,bool all_casters,uint sample_index,
+    RWStructuredBuffer<float4> planes,uint capacity,uint slot) {
+    let source=ShadowFieldQuery<G>(geometry,ray_fields(words),ray,groups,all_casters);
+    TransferCursors cursors={planes,capacity,slot};
+    var result=RasterShadowVisibility(float3(1.));
+    var key=crossing_miss().key();
+    let limit=field_visit_limit(source.geometry,source.fields);
+    for(uint count=0u;;count++) {
+        let reply=next_crossing(source,key,cursors);
+        if(!reply.found()) break;
+        if(loop_exhausted(count,limit,REG_LOOP_SITE_SHADOW_FIELD)) return RasterShadowVisibility(float3(0.));
+        key=reply.key();
+        let previous=asfloat(cursors.load_cursor(key.index).x);
+        bool looked_ahead;
+        CrossingReply following;
+        result.attenuate(shadow_field_boundary<P,G,V>(source,key.index,unpack_field_hit(reply),
+            previous,sample_index,looked_ahead,following));
+        if(!any(result.diffuse>float3(0.))) return RasterShadowVisibility(float3(0.));
+    }
+    return result;
+}
+
 #ifdef VORK_FIELD_OUTLINE
 [noinline]
 #endif
@@ -160,49 +271,27 @@ public RasterShadowVisibility field_shadow_transmittance<P:IProgram,G:IHitGeomet
     return RasterShadowVisibility(float3(1.));
 #else
     let fields=ray_fields(words);var result=RasterShadowVisibility(float3(1.));
-    let origin=ray.Origin+ray.Direction*ray.TMin;
-    for(uint i=0u;i<fields.y;i++) {
-        let at=fields.x+i*3u;let object=g.word(at+1u);let descriptor=g.word(at+2u);
-        if((objects[object].metadata.y&REG_RAY_SHADOW)==0u || collapsed_endpoint(objects[object].model)
-            || (!all_casters && !links_intersect(objects[object].metadata.x,groups))) continue;
-        let inverse=(float3x4)object_normal(object);
-        let maximum=local_bounds_hold(inverse,float3(-1.),float3(1.),origin) ? REG_FP32_MAX : ray.TMax;
-        var root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,ray.TMin,maximum);
+    let source=ShadowFieldQuery<G>(g,fields,ray,groups,all_casters);
+    for(uint i=0u;i<source.count();i++) {
+        if(!source.eligible(i)) continue;
+        let descriptor=source.descriptor_at(i);
+        var root=unpack_field_hit(source.first(i,source.minimum()));
         var previous=ray.TMin;
         let limit=field_root_limit(g,descriptor);
         for(uint crossing=0u;root.found;crossing++) {
             if(loop_exhausted(crossing,limit,REG_LOOP_SITE_SHADOW_FIELD)) return RasterShadowVisibility(float3(0.));
             let distance=root.t;
-            let beyond=distance>ray.TMax;
-            if(beyond && dot(ray.Direction,root.normal)<=0.) break;
-            let h=field_surface<Unspecialized,P>(object,root,ray.Direction,float2(0.),Lobe(0u,0.));
-            let c=h.s.closure;let opacity=h.s.discarded ? 0. : c.geometry_opacity*objects[object].opacity.x;
-            let absorbing=shadow_absorbing_solid(c);
-            if(beyond && !absorbing) break;
-            var transmission=float3(0.);
-            if(c.geometry_thin_walled || c.transmission_weight>0.) {
-                transmission=beyond ? float3(1.) : transport_shadow_transmittance<V>(c,-ray.Direction,h.s.geometric,h.face,shadow_sheet_sample(ray,distance,object,descriptor,sample_index))*h.s.weight;
-            }
-            if(absorbing && !h.entering) {
-                transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,max(min(distance,ray.TMax)-previous,0.));
-            }
-            let incoming=result;
-            let visibility=c.geometry_thin_walled
-                ? sheet_shadow_visibility(c,opacity,transmission)
-                : RasterShadowVisibility(1.-opacity+opacity*transmission);
-            result.attenuate(visibility);
+            bool looked_ahead;
+            CrossingReply following;
+            result.attenuate(shadow_field_boundary<P,G,V>(source,i,root,previous,sample_index,looked_ahead,following));
             if(!any(result.diffuse>float3(0.))) return RasterShadowVisibility(float3(0.));
-            if(beyond) break;
-            let minimum=distance+REG_FP32_GAMMA7*max(1.,abs(distance));
-            root.found=false;
-            if(minimum<ray.TMax) root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,minimum,ray.TMax);
-            // A closed chord is charged at its exit. An open final chord
-            // extends from this entry to the finite or distant light.
-            if(absorbing && h.entering && !root.found) {
-                transmission*=transmission_attenuation(c.transmission_color,c.transmission_depth,max(ray.TMax-distance,0.));
-                result=incoming;
-                result.attenuate(RasterShadowVisibility((1.-opacity)+opacity*transmission));
+            if(distance>=ray.TMax) break;
+            if(!looked_ahead) {
+                let start=distance+REG_FP32_GAMMA7*max(1.,abs(distance));
+                if(start>=ray.TMax) break;
+                following=source.first(i,start);
             }
+            root=unpack_field_hit(following);
             previous=distance;
         }
     }

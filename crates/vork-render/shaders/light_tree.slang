@@ -230,6 +230,39 @@ public struct FamilyLobes {
         return response(center*rsqrt(d2),dot(extent,extent)/d2);
     }
 };
+// Relative illumination estimates for finite clusters of lamps or triangles.
+public float2 finite_group_estimate(float3 center,float3 half,float3 facing,float power,float4 receiver,FamilyLobes lobes) {
+        let near=max(abs(center)-half,float3(0.));
+        let distances=max(float2(dot(near,near),dot(center,center)+dot(half,half)/6.),float2(REG_LIGHT_TREE_MIN_DISTANCE_SQUARED));
+        let inverse=rsqrt(distances);
+        // Project the box on the receiver's normal and on the mean facing. Each
+        // projection has a largest value and a mean of its positive part, so a
+        // box that straddles a horizon keeps the part above it.
+        var projected=float2(dot(receiver.xyz,center),-dot(facing,center));
+        if(receiver.w>0.) projected.x=abs(projected.x);
+        let spread=float2(dot(abs(receiver.xyz),half),dot(abs(facing),half));
+        let largest=max(projected+spread,0.);
+        let mean=select(projected>=spread,projected,largest*largest/(4.*max(spread,float2(1e-20))));
+        float2 incidence=1.;
+        if(any(receiver.xyz!=0.)) incidence=clamp(float2(largest.x,mean.x)*inverse,.1,1.);
+        let directed=length(facing);
+        let emission=max(1.-directed+4.*min(float2(largest.y,mean.y)*inverse,directed),.1);
+        // Mean square extent of the box, so a group beside the reflection keeps
+        // less mass than one that contains it.
+        if(lobes.directional())
+            power*=lobes.response(center*rsqrt(max(dot(center,center),1e-12)),dot(half,half)/(3.*distances.y));
+        return (power/(4.*REG_PI))*incidence*emission*(inverse*inverse);
+}
+public float group_branch(float2 x,float2 y,float fallback) {
+        let sum=x+y;
+        if(all(sum>0.) && all(isfinite(sum))) {
+            // Division may round x/x below one, so a dark sibling is exact.
+            let left=select(y<=0. || x==sum,float2(1.),saturate(x/sum));
+            return .5*(left.x+left.y);
+        }
+        let near=light_tree_branch_ratio(x.x,y.x,fallback);
+        return .5*(near+light_tree_branch_ratio(x.y,y.y,near));
+}
 public interface ILightTreePairImportance {
     float branch(LightTreeChild left, LightTreeChild right, float fallback);
 }

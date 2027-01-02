@@ -5,6 +5,15 @@ use vork_scene::v2::{
     material_graph::{NumericType, Program, Resource},
 };
 
+impl super::Instance {
+    /// The shared evaluator can return a transparent closure for another graph.
+    /// Lowering checks both leaves of a mix, and an edit that changes either
+    /// coverage or transmission invalidates the retained transport binding.
+    pub(crate) fn graph_blocks_shadows(&self) -> bool {
+        self.graph.as_ref().is_some_and(|graph| !graph.opacity && !graph.transmission)
+    }
+}
+
 /// Descriptor addresses are relative to the shared surface input base. The
 /// evaluator's source and input ABI are independent of graph and resource counts.
 pub(super) fn pack(
@@ -117,6 +126,10 @@ mod tests {
                 },
             ))
         };
+        for name in ["solid", "paint", "partial", "glass", "even", "uneven"] {
+            let binding = super::super::instance(&scene, name)?.unwrap();
+            assert_eq!(binding.graph_blocks_shadows(), matches!(name, "solid" | "paint"), "{name}");
+        }
         let solid = facts("solid")?;
         assert!(solid.same_transport(&facts("paint")?));
         assert!(!solid.same_transport(&facts("partial")?));

@@ -2,9 +2,10 @@
 //!
 //! One request per line, one reply per line, in order; renderer progress and
 //! warnings keep going to stderr. The device, pipeline caches and the installed
-//! scene live for the whole session; editing is `open` again with the whole
+//! scene live for the whole session. Edit via `update` or `open` the whole
 //! document. The framing is a public, versioned contract (`docs/help/session.md`,
 //! `vork help session`): `hello` reports [`PROTOCOL`] and [`FEATURES`].
+mod shared;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,7 +18,7 @@ use vork_render::shot::worker::{REUSE_KEY, Reuse, Source, Worker};
 pub const PROTOCOL: u32 = 1;
 /// What this build supports, by name, for a client to check instead of the version.
 /// A listed name keeps its meaning while `PROTOCOL` stays the same.
-pub const FEATURES: &[&str] = &["rgba8", "supersedes", "progressive", "view", "ray", "extras", "object_index", "clip", "progress", "camera_view", "camera_view_target", "error_codes", "request_warnings", "frame_budget", "jpeg"];
+pub const FEATURES: &[&str] = &["rgba8", "supersedes", "progressive", "view", "ray", "extras", "object_index", "clip", "progress", "camera_view", "camera_view_target", "error_codes", "request_warnings", "frame_budget", "jpeg", "update", "rgba32f", "shared_rgba32f"];
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -32,6 +33,12 @@ enum Request {
         document: Option<serde_json::Value>,
         #[serde(default)]
         base: Option<PathBuf>,
+    },
+    Update {
+        revision: u64,
+        replace: Vec<(String, serde_json::Value)>,
+        #[serde(default)]
+        progress: bool,
     },
     Render(RenderRequest),
     Ask { questions: serde_json::Value },
@@ -156,6 +163,7 @@ impl RenderRequest {
             settings.insert("denoise".into(), false.into());
         }
         let mut pixels = false;
+        let mut linear = false;
         let mut ids = false;
         let mut quality = None;
         let mut files = Vec::new();
@@ -170,9 +178,14 @@ impl RenderRequest {
                     quality = jpeg_quality(&destination).map_err(usage)?;
                     pixels = true;
                 }
+                Some("rgba32f") if !pixels && fields.keys().all(|k| matches!(k.as_str(), "reply" | "shared")) => {
+                    if let Some(slot) = fields.get("shared") { shared::Slot::parse(slot).map_err(usage)?; }
+                    linear = true;
+                    pixels = true;
+                }
                 Some("rgba8") if !pixels && fields.len() == 1 => pixels = true,
                 Some("object_index") if !ids && fields.len() == 1 => ids = true,
-                _ => return Err(usage(anyhow::anyhow!("reply destinations accept one colour (rgba8 or jpeg) and one object_index"))),
+                _ => return Err(usage(anyhow::anyhow!("reply destinations accept one colour (rgba8, rgba32f or jpeg) and one object_index"))),
             }
         }
         if (pixels || ids) && !files.is_empty() {
@@ -196,6 +209,7 @@ impl RenderRequest {
                 [(pixels, vork_render::shot::Output::Color), (ids, vork_render::shot::Output::ObjectIndex)]
                     .into_iter().filter_map(|(wanted, output)| wanted.then_some(output)).collect()
             } else { super::render_channels(self.channels, &out)? },
+            reply_linear: linear,
             reply_pixels: pixels.then(Default::default),
             reply_ids: ids.then(Default::default),
             out,
@@ -219,6 +233,7 @@ impl RenderRequest {
 }
 
 struct Exposure {
+    linear: bool,
     id: serde_json::Value,
     options: serde_json::Value,
     window: vork_render::shot::SampleWindow,
@@ -284,11 +299,13 @@ impl Exposure {
         let denoise = destination.as_object_mut().and_then(|fields| fields.remove("denoise"))
             .filter(|flag| !flag.is_null())
             .map(|flag| flag.as_bool().context("out.denoise must be a boolean")).transpose()?;
-        let reply_pixels = *destination == serde_json::json!({"reply":"rgba8"}) || jpeg_quality(destination)?.is_some();
+        let linear = destination["reply"] == "rgba32f";
+        anyhow::ensure!(prior.is_none_or(|p| p.linear == linear), "continuation changed linear readback precision");
+        let reply_pixels = *destination == serde_json::json!({"reply":"rgba8"}) || linear || jpeg_quality(destination)?.is_some();
         anyhow::ensure!(reply_pixels && value["provisional"] != true,
             "a progressive exposure requires a single colour reply still and an explicit sample count");
         value["set"]["samples"] = u32::try_from(budget)?.into();
-        Ok(Some(Self { id:id.clone(), options, window:vork_render::shot::SampleWindow {first,end,budget,denoise} }))
+        Ok(Some(Self { linear, id:id.clone(), options, window:vork_render::shot::SampleWindow {first,end,budget,denoise} }))
     }
 }
 
@@ -307,7 +324,7 @@ impl RequestProgress {
             let (s, _, stage) = vork_slang::progress::snapshot_with_install_stage();
             let event = serde_json::json!({
                 "id": id, "event": "progress", "elapsed_ms": start.elapsed().as_millis() as u64,
-                "phase": s.phase.to_string(), "stage": stage,
+                "phase": s.phase.to_string(), "stage": crate::progress::preparation_stage(&s, stage),
                 "jobs_done": s.shaders_done, "jobs_total": s.shaders_started,
                 "pipelines_done": s.pipelines_done, "pipelines_total": s.pipelines_started,
             });
@@ -595,7 +612,7 @@ impl Header {
             let start = raw.get().as_ptr() as usize - line.as_ptr() as usize;
             start..start + raw.get().len()
         };
-        let op = match &*envelope.op { "open" => Op::Open, "close" => Op::Close, "render" => Op::Render, _ => Op::Other };
+        let op = match &*envelope.op { "open" | "update" => Op::Open, "close" => Op::Close, "render" => Op::Render, _ => Op::Other };
         Some(Self { op, id: envelope.id.map(span), supersedes: envelope.supersedes.map(span) })
     }
 }
@@ -690,7 +707,7 @@ impl PendingLine {
             Some(header) => header.op == Op::Open,
             // The operation may still be readable if a render-specific field
             // could not be decoded (e.g. a repeated id).
-            None => has_open_operation(&pending.line),
+            None => edit_operation(&pending.line).is_some(),
         };
         pending.is_close = admission.header.as_ref().is_some_and(|header| header.op == Op::Close);
         // A null id or supersedes reads as absent, as before.
@@ -986,6 +1003,35 @@ fn supervised() -> Result<()> {
     supervised_with(stdin, stdout, crate::supervise::SessionWorker::spawn)
 }
 
+// A replacement worker counts from one again. Translate only the envelope
+// field, preserving the original JSON (including duplicate keys) for validation.
+fn local_update_revision(line: &mut String, offset: u64) {
+    #[derive(Deserialize)]
+    struct Edit<'a> {
+        op: String,
+        #[serde(borrow)]
+        revision: &'a serde_json::value::RawValue,
+    }
+    let Ok(edit) = parse_request_header::<Edit>(line) else { return };
+    if edit.op != "update" { return; }
+    let raw = edit.revision.get();
+    let Ok(public) = serde_json::from_str::<u64>(raw) else { return };
+    let start = raw.as_ptr() as usize - line.as_ptr() as usize;
+    // Zero is never an installed revision. Older generations stay stale.
+    line.replace_range(start..start + raw.len(), &public.saturating_sub(offset).to_string());
+}
+
+#[test]
+fn recovered_updates_use_the_public_revision_namespace() {
+    for (public, local) in [(1, 0), (7, 0), (8, 1), (12, 5)] {
+        let mut line = serde_json::json!({"op":"update","revision":public,"replace":[["/revision",8]]}).to_string();
+        local_update_revision(&mut line, 7);
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["revision"], local);
+        assert_eq!(parsed["replace"][0][1], 8);
+    }
+}
+
 fn supervised_with(
     mut stdin: BufReader<std::fs::File>,
     mut stdout: impl Write,
@@ -997,7 +1043,7 @@ fn supervised_with(
     let mut revision_offset = 0;
     let mut installs_offset = 0;
     let mut incoming = ReadAhead::default();
-    let mut latest_edit_refused = false;
+    let mut latest_edit_refused = None;
     loop {
         if let Some(active) = &worker {
             if let Some(reason) = incoming.wait(&mut stdin, || active.terminal_reason())? {
@@ -1013,6 +1059,9 @@ fn supervised_with(
             revision_offset = revision;
             installs_offset = installs;
             worker = Some(next);
+        }
+        if revision_offset != 0 && request.is_open {
+            local_update_revision(&mut request.line, revision_offset);
         }
         let active = worker.as_mut().unwrap();
         let stop = active.stop.clone();
@@ -1074,24 +1123,24 @@ fn supervised_with(
             }
             if reply.get("changed").is_some() {
                 // A successful open publishes a revision, even for an identical document.
-                latest_edit_refused = false;
-            } else if latest_edit_refused && let Some(rendered) = reply.get_mut("result") {
+                latest_edit_refused = None;
+            } else if let Some(operation) = latest_edit_refused && let Some(rendered) = reply.get_mut("result") {
                 let message = format!("Rendered revision {revision}. The latest session edit was refused.");
                 rendered["warnings"].as_array_mut().expect("render reply warnings").push(serde_json::json!(
                     vork_render::RenderWarning {
                         code: "session_edit_refused",
-                        requested: serde_json::json!({"operation": "open"}),
+                        requested: serde_json::json!({"operation": operation}),
                         dropped: message.clone(),
                     }
                 ));
                 let warnings = reply.as_object_mut().unwrap().entry("warnings").or_insert_with(|| serde_json::json!([]));
                 warnings.as_array_mut().unwrap().push(serde_json::json!({
-                    "code":"session_edit_refused", "subject":{"operation":"open"}, "message":message
+                    "code":"session_edit_refused", "subject":{"operation":operation}, "message":message
                 }));
                 let _ = writeln!(std::io::stderr(), "WARNING: {message}");
             }
         } else if request.is_open {
-            latest_edit_refused = true;
+            latest_edit_refused = edit_operation(&request.line);
         }
         if staged.is_empty() {
             write_reply(&mut stdout, &reply)?;
@@ -1120,11 +1169,15 @@ fn parse_request_header<'a, T: Deserialize<'a>>(line: &'a str) -> serde_json::Re
     serde_json::from_str(line)
 }
 
-fn has_open_operation(line: &str) -> bool {
+fn edit_operation(line: &str) -> Option<&'static str> {
     #[derive(Deserialize)]
     struct Operation { op: String }
     // Skip the document so even a request refused at the scene depth limit can be identified.
-    parse_request_header::<Operation>(line).is_ok_and(|request| request.op == "open")
+    match parse_request_header::<Operation>(line).ok()?.op.as_str() {
+        "open" => Some("open"),
+        "update" => Some("update"),
+        _ => None,
+    }
 }
 
 /// An unreadable envelope is distinct from a complete request with no usable id:
@@ -1384,10 +1437,12 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
         let previous_generation = worker.exposure_generation();
         let closing = matches!(&request, Request::Close {});
         let mut jpeg_bytes = None;
+        let mut linear = false;
+        let mut shared = None;
         let mut pixel_sink = None;
         let mut id_sink = None;
         let phase = match &request {
-            Request::Open { progress: true, .. } => Some(vork_slang::progress::Phase::Setup("opening scene")),
+            Request::Update { progress: true, .. } | Request::Open { progress: true, .. } => Some(vork_slang::progress::Phase::Setup("opening scene")),
             Request::Render(r) if r.progress => Some(vork_slang::progress::Phase::Render("preparing render")),
             _ => None,
         };
@@ -1402,7 +1457,16 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
                 opened["ok"] = true.into();
                 Ok(opened)
             }),
-            Request::Render(request) => { let provisional = request.provisional; request.delivery().and_then(|(mut shot, quality)| {
+            Request::Update { revision, replace, .. } => worker.update(revision, replace).map(|opened| serde_json::json!({
+                "id": id, "ok": true, "revision": opened.revision, REUSE_KEY: opened.reuse.name(),
+                "changed": opened.changed, "_internal": opened.preparation, "_delivery_scene": worker.delivery_scene(),
+            })),
+            Request::Render(request) => {
+                let provisional = request.provisional;
+                let slot = request.out.iter().find_map(|out| out.get("shared")).cloned();
+                request.delivery().and_then(|(mut shot, quality)| {
+                linear = shot.reply_linear;
+                if linear { shared = slot.as_ref().map(shared::Slot::parse).transpose()?; }
                 if let Some(exposure) = &pending_exposure {
                     let mut window = exposure.window;
                     let overrides = vork_scene::CallOverrides::resolve(shot.settings.clone()).map_err(usage)?;
@@ -1440,15 +1504,22 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
                 if let Some(sink) = &pixel_sink {
                     let bytes = sink.get().context("still completed without pixels")?;
                     let [width, height]: [u32; 2] = serde_json::from_value(report["resolution"].clone())?;
-                    anyhow::ensure!(u64::from(width) * u64::from(height) == (bytes.len() / 4) as u64 && bytes.len() % 4 == 0,
-                        "RGBA8 readback size disagrees with render resolution");
+                    let stride = if linear { 16 } else { 4 };
+                    anyhow::ensure!(u64::from(width) * u64::from(height) == (bytes.len() / stride) as u64 && bytes.len() % stride == 0,
+                        "colour readback size disagrees with render resolution");
                     let (format, len) = if let Some(quality) = jpeg {
                         let encoded = vork_render::jpeg::encode(width, height, bytes, quality)?;
                         let len = encoded.len();
                         jpeg_bytes = Some(encoded);
                         ("jpeg", len)
-                    } else { ("rgba8", bytes.len()) };
+                    } else if let Some(slot) = &shared {
+                        slot.publish(bytes)?;
+                        ("rgba32f", 0)
+                    } else if linear { ("rgba32f", bytes.len()) } else { ("rgba8", bytes.len()) };
                     rendered["result"]["pixels"] = serde_json::json!({"format":format,"width":width,"height":height,"bytes":len});
+                    if let Some(slot) = &shared {
+                        rendered["result"]["pixels"]["shared"] = serde_json::json!({"name":slot.name,"bytes":bytes.len()});
+                    }
                 }
                 if let Some(sink) = &id_sink {
                     let ids = sink.get().context("still completed without object IDs")?;
@@ -1481,7 +1552,7 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
                 let ok = value["ok"] == true;
                 reply(with_warnings(value))?;
                 // Binary replies follow the line in a fixed order: colour, then object IDs.
-                if ok && let Some(bytes) = jpeg_bytes.as_ref().or_else(|| pixel_sink.as_ref().and_then(|sink| sink.get())) {
+                if ok && shared.is_none() && let Some(bytes) = jpeg_bytes.as_ref().or_else(|| pixel_sink.as_ref().and_then(|sink| sink.get())) {
                     stdout.write_all(bytes).map_err(crate::output::error)?;
                 }
                 if ok && let Some(ids) = id_sink.as_ref().and_then(|sink| sink.get()) {

@@ -1251,6 +1251,7 @@ pub(crate) fn admit_geometry_streams(limits: &wgpu::Limits, node_name: &str, byt
 pub(crate) struct GeometryPages {
     pub(crate) pages: Vec<crate::geometry::GeometryPage>,
     reusable: Vec<usize>,
+    pub(crate) sealed: Vec<usize>,
 }
 
 impl GeometryPages {
@@ -1259,8 +1260,11 @@ impl GeometryPages {
         indices: &[u32], limit: usize, expanded_points: bool,
     ) -> (usize, u64, u64) {
         use crate::geometry::GeometryPage;
-        if expanded_points {
+        // A stream at the packing limit gets a dedicated page. Transfer
+        // ownership of the packed columns and never append after upload.
+        if expanded_points || vertices.len().max(attributes.len()).max(indices.len() * 4) >= limit {
             let page = self.pages.len();
+            self.sealed.push(page);
             self.pages.push(GeometryPage { layout, vertices, attributes, indices: indices.to_vec() });
             return (page, 0, 0);
         }

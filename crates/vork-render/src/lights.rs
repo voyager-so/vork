@@ -162,7 +162,7 @@ pub(super) struct Light {
     pub emitter_u: [f32; 4],  // area edge + ellipse flag
     pub emitter_v: [f32; 4],  // area edge + spread tangent
     pub emission: [f32; 4], // source rotation quaternion xyz (positive w), profile table address
-    pub falloff: [f32; 4], // smoothing in squared metres, finite shape, reserved, reserved
+    pub falloff: [f32; 4], // smoothing in squared metres, finite shape, attenuation word address, reserved
     pub projection: [f32; 4], // world width/tan(half angle), range, glTF flag, min/max offset
 }
 impl Light {

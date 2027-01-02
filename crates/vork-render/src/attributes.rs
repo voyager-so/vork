@@ -32,7 +32,21 @@ pub(crate) fn names(scene: &v2::Scene) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(names.into_iter().collect())
+    let mut names: Vec<_> = names.into_iter().collect();
+    // Immutable vertex rows end at their last populated slot. Prefer
+    // columns shared by many geometries, with lexical ties. Count schemas,
+    // not vertices, so a retained mesh can resize without renumbering
+    // slots used by the other draws and their material records.
+    if names.len() > 1 {
+        let mut coverage = std::collections::HashMap::new();
+        for geometry in scene.geometry.values() {
+            for name in geometry.attributes.keys() {
+                *coverage.entry(name.as_str()).or_insert(0usize) += 1;
+            }
+        }
+        names.sort_by_key(|name| std::cmp::Reverse(coverage.get(name.as_str()).copied().unwrap_or(0)));
+    }
+    Ok(names)
 }
 
 pub(crate) fn arity(ty: v2::BufferType) -> Result<u32> {

@@ -29,6 +29,7 @@ bool point_covers(RayGeometry g,RayIntersection hit,float3x4 inverse,float3 dire
     let r=objects[hit.instance_custom_data].material_index;
     let tri=gaussian_triangle<RayGeometry>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,position);
     var point=triangle_point(tri,hit.primitive_index,float2(0.),direction,float2(0.),ClosestCoverage.gradient_material(hit.instance_custom_data));
+    point.k.is_camera_ray=coverage_io[38]!=0u;
     point.k.material_filter=float3(0.);
     if(!material_covers_side<Unspecialized>(point.v,point.entering)) return false;
     let alpha=material_records[r].tag.x==0u ? table_hit_opacity(point.v,point.k) :
@@ -95,6 +96,7 @@ void path_coverage() {
         let plane=curve_surface_plane<RayGeometry>(g,hit.instance_index,hit.instance_custom_data,hit.primitive_index,
             hit.barycentrics.y,mul(inverse,float4(position,1.)),direction,inverse,weights);
         var point=triangle_point(plane,hit.primitive_index,weights,direction,float2(0.),ClosestCoverage.gradient_material(hit.instance_custom_data));
+        point.k.is_camera_ray=coverage_io[38]!=0u;
         if(!material_covers_side<Unspecialized>(point.v,point.entering)) { coverage_io[0]=0u; return; }
         point.k.material_filter=float3(0.);
         let alpha=material_records[r].tag.x==0u ? table_hit_opacity(point.v,point.k) :
@@ -112,7 +114,8 @@ void path_coverage() {
         let texture_scale=material_texture_scale;
         material_texture_scale=0.;
         let tri=hit_triangle<RayGeometry>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse);
-        let point=triangle_point<false>(tri,hit.primitive_index,hit.barycentrics,direction,pixel,ClosestCoverage.gradient_material(hit.instance_custom_data));
+        var point=triangle_point<false>(tri,hit.primitive_index,hit.barycentrics,direction,pixel,ClosestCoverage.gradient_material(hit.instance_custom_data));
+        point.k.is_camera_ray=coverage_io[38]!=0u;
         float alpha;
         if (record.tag.x==0u) {
             alpha=table_hit_opacity(point.v,point.k);

@@ -4,6 +4,7 @@ use super::*;
 use naga::{Expression as E, Statement as S};
 use std::{cell::RefCell, collections::HashMap};
 mod interval;
+pub(crate) mod grid;
 pub(crate) use interval::carrier_majorant;
 
 #[derive(Clone, Debug)]
@@ -58,6 +59,9 @@ impl<'a> IntoIterator for &'a Parts {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
+    GridPosition,
+    RawGrid(usize),
+    Density((usize, bool), f64),
     Unknown,
     /// Used only when estimating the scale of authored emission.
     UnitDirection,
@@ -179,7 +183,7 @@ impl Value {
         match self {
             Self::Parts(parts) => Self::Parts(parts.into_iter().map(Self::zero_or_unknown).collect()),
             Self::Number(n) if n == 0. => self,
-            Self::Number(_) | Self::NumberRange(..) | Self::ShellPosition {..} => Self::Unknown,
+            Self::GridPosition | Self::RawGrid(_) | Self::Density(..) | Self::Number(_) | Self::NumberRange(..) | Self::ShellPosition {..} => Self::Unknown,
             v => v,
         }
     }
@@ -195,7 +199,7 @@ impl Value {
         }
     }
     fn independent(&self) -> bool {
-        match self {Self::Unknown|Self::Position|Self::ShellPosition{..}|Self::Time=>false,
+        match self {Self::GridPosition|Self::RawGrid(_)|Self::Density(..)|Self::Unknown|Self::Position|Self::ShellPosition{..}|Self::Time=>false,
             Self::Parts(parts)=>parts.iter().all(Self::independent),_=>true}
     }
     fn merge(&self, other: &Self) -> Self {
@@ -430,7 +434,31 @@ fn compare<T: PartialOrd>(op: naga::BinaryOperator, a: T, b: T) -> Option<Value>
         _ => return None,
     }))
 }
+// An abstract call returns its value, updated pointer arguments, effect
+// stores and diagnostics. Locals and expression scratch die with the call.
+struct Call {
+    depth: usize,
+    inputs: Vec<Value>,
+    value: Value,
+    outputs: Vec<Value>,
+    effects: BTreeMap<usize, Value>,
+    failures: std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>,
+}
+
+fn same_argument(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Parts(x), Value::Parts(y)) => x.ptr_eq(y) || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| same_argument(x, y))),
+        (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
+        (Value::NumberRange(a, b), Value::NumberRange(c, d)) => a.to_bits() == c.to_bits() && b.to_bits() == d.to_bits(),
+        (Value::PossiblyNaN(x), Value::PossiblyNaN(y)) => same_argument(x, y),
+        (Value::Density(..) | Value::ShellPosition { .. } | Value::RangedWord(_), _) => false,
+        _ => a == b,
+    }
+}
+
 struct Evaluation<'a> {
+    calls: RefCell<HashMap<naga::Handle<naga::Function>, Call>>,
+    grid: bool,
     module: &'a naga::Module,
     // Function addresses are stable for this traversal of the borrowed module,
     // including the entry function outside the module's function arena.
@@ -444,6 +472,27 @@ struct Evaluation<'a> {
 }
 
 impl Evaluation<'_> {
+    // Keep only the last invocation per function in a single evaluation.
+    // Words, live inputs and analysis mode are fixed for this traversal.
+    // Depth matters because some analyses stop at a fixed call depth.
+    fn reuse(&self, callee: naga::Handle<naga::Function>, depth: usize, inputs: &[Value], evaluate: impl FnOnce() -> (Value, State)) -> (Value, State) {
+        if let Some(call) = self.calls.borrow().get(&callee)
+            && call.depth == depth && call.inputs.len() == inputs.len()
+            && call.inputs.iter().zip(inputs).all(|(a,b)| same_argument(a,b))
+        {
+            return (call.value.clone(), State {
+                arguments: call.outputs.clone(), effects: call.effects.clone(),
+                proof_failures: call.failures.clone(), ..Default::default()
+            });
+        }
+        let (value, after) = evaluate();
+        self.calls.borrow_mut().insert(callee, Call {
+            depth, inputs: inputs.to_vec(), value: value.clone(), outputs: after.arguments.clone(),
+            effects: after.effects.clone(), failures: after.proof_failures.clone(),
+        });
+        (value, after)
+    }
+
     /// Name the call `statement`, note the coordinates of a sample, and remember those of its arguments.
     fn enter_call(&self, function: &naga::Function, statement: &naga::Statement, callee: &naga::Function, arguments: &[naga::Handle<E>], values: &[Value]) {
         let origins: Vec<_> = arguments.iter().map(|&h| interval::canonical_operand(function, &|| self.places(function), h)).collect();
@@ -729,6 +778,7 @@ fn expression(
         },
         E::Splat { size, value } => Value::parts(vec![get(*value); *size as usize]),
         E::Binary { op, left, right } => match (get(*left), get(*right)) {
+            (a,b) if evaluation.grid && !matches!((&a,&b),(Value::Integer(_),Value::Integer(_))) => grid::binary(*op,a,b),
             (Value::Bool(a),Value::Bool(b)) if state.numeric || state.certified => match op {
                 naga::BinaryOperator::LogicalAnd => Value::Bool(a && b),
                 naga::BinaryOperator::LogicalOr => Value::Bool(a || b),
@@ -797,6 +847,8 @@ fn expression(
             let (va, vb) = (get(*arg), get(*other));
             let bounds=|value:&Value| match value {Value::Integer(n)=>Some((*n,*n)),Value::IntegerRange(a,b)=>Some((*a,*b)),_=>None};
             match (&va, &vb) {
+                (Value::RawGrid(s),Value::Number(0.)) | (Value::Number(0.),Value::RawGrid(s))
+                    if evaluation.grid && *fun==naga::MathFunction::Max => Value::Density((*s,false),1.),
                 (Value::Number(a), Value::Number(b)) if [*a, *b].into_iter().all(normal_f32) => {
                     Value::Number(if *fun == naga::MathFunction::Min { a.min(*b) } else { a.max(*b) })
                 }
@@ -849,6 +901,7 @@ fn expression(
             arg,
             ..
         } => match get(*arg) {
+            v if evaluation.grid => grid::saturate(v),
             Value::Number(x) if normal_f32(x) => Value::Number(x.clamp(0., 1.)),
             v => Value::dependent([v]),
         },
@@ -861,6 +914,7 @@ fn expression(
         } => {
             let (v, a, b) = (get(*arg), get(*lo), get(*hi));
             match (&v, &a, &b) {
+                (_, Value::Number(0.), Value::Number(1.)) if evaluation.grid => grid::saturate(v),
                 (Value::Number(x), Value::Number(lo), Value::Number(hi))
                     if lo <= hi && [*x, *lo, *hi].into_iter().all(normal_f32) =>
                 {
@@ -1353,11 +1407,21 @@ fn block(
                     };
                     values.push(value);
                 }
-                let follows = state.live.as_ref().is_some_and(Live::clear_alpha);
+                // Only the unconditioned pass observes sample coordinates.
+                let follows = state.live.as_ref().and_then(|live| live.image_alpha.as_ref())
+                    .is_some_and(|alpha| alpha.most == 0. && alpha.bounded.is_empty());
                 if follows { evaluation.enter_call(function, statement, &module.functions[*callee], arguments, &values); }
                 let evaluate = || evaluate_function(evaluation, &module.functions[*callee], &values, depth + 1,state.dependency,state.words.clone(),state.live.clone(),state.certified,state.numeric,state.image_reads.clone(),state.query_reads.clone(),state.work.clone(),state.output_slice,state.input_ranges.clone());
                 let (value, mut after) = match evaluation.partition {
                     Some(partition) => partition.call(statement, depth, module.functions.len(), evaluate),
+                    // Coordinate tracking and work counts observe each invocation.
+                    // Image slots accumulate as a set, so identical reads are idempotent.
+                    None if !follows && !evaluation.grid && state.work.is_none() && state.query_reads.is_none()
+                        && (state.words.is_some() || state.image_reads.is_some()) =>
+                    {
+                        let depth = if state.live.as_ref().is_some_and(|live| live.query_bounds) { 0 } else { depth };
+                        evaluation.reuse(*callee, depth, &values, evaluate)
+                    }
                     None => evaluate(),
                 };
                 if follows { evaluation.sampling.borrow_mut().calls.pop(); }
@@ -1771,7 +1835,7 @@ fn evaluate_mode(
     output_slice: bool,
     input_ranges: Option<std::sync::Arc<BTreeMap<usize, MediumInputRange>>>,
 ) -> (Value, State) {
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None, sampling: RefCell::default() };
+    let evaluation = Evaluation { grid: false, module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None, calls: RefCell::default(), sampling: RefCell::default() };
     evaluate_function(
         &evaluation, function, args, depth, dependency, words, live, certified, numeric,
         image_reads, query_reads, work, output_slice, input_ranges,
@@ -1783,7 +1847,7 @@ fn evaluate_front_facing(
     words: Option<std::sync::Arc<[Option<u32>]>>,
     front_facing: bool,
 ) -> (Value, State) {
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: Some(front_facing), partition: None, sampling: RefCell::default() };
+    let evaluation = Evaluation { grid: false, module, types: RefCell::default(), places: RefCell::default(), front_facing: Some(front_facing), partition: None, calls: RefCell::default(), sampling: RefCell::default() };
     evaluate_function(
         &evaluation, function, &[], 0, false, words, None, false, false,
         None, None, None, false, None,
@@ -1918,6 +1982,14 @@ fn evaluate_function(
         }
         if work.is_some() {
             return (Value::Unknown, State { work, words, arguments: args.to_vec(), ..Default::default() });
+        }
+        if evaluation.grid {
+            let v=match args {
+                [Value::Integer(slot),Value::GridPosition,..] if *slot>=0 =>
+                    Value::parts(vec![Value::RawGrid(*slot as usize),Value::Unknown,Value::Unknown]),
+                _=>Value::Unknown,
+            };
+            return (v,State{arguments:args.to_vec(),..Default::default()});
         }
         let is_endpoint = name.starts_with("vork_grid_endpoint");
         let value = if certified {
@@ -2731,6 +2803,7 @@ pub(super) fn program_input_facts_in(module: &naga::Module, entry: &str, abi: &A
         "object_index",
         "instance_index",
         "front_facing",
+        "is_camera_ray",
         "sample_spread",
         "rest_position",
     ];
@@ -2873,22 +2946,24 @@ impl EffectProbe {
         let alpha = (!unit_alpha_words.is_empty()).then(|| ImageAlpha { words: unit_alpha_words.into(), bounded: unit_alpha_words.into(), most: 1. });
         self.coverage_bound(words, alpha).0
     }
-    /// The images of `image_words` that show nothing wherever the one at `offset` has alpha zero:
+    /// The candidate images that show nothing wherever the one at `offset` has alpha zero:
     /// sampled at the same coordinates as that image, and at no others. Which those are is asked
     /// without the assumption, which would hide the samples of branches it rules out.
-    pub fn clear_alpha_hides(&self, words: &[Option<u32>], image_words: &[usize], offset: usize) -> Vec<usize> {
+    pub fn clear_alpha_hides(&self, words: &[Option<u32>], image_words: &[usize], offset: usize, candidates: &[usize]) -> Vec<usize> {
+        // A transparent endpoint can affect opacity via filtered RGB between
+        // texel centres. Eliminate those bindings before running the interval
+        // evaluation, which may have to simulate nested procedural loops.
+        let mut eligible = candidates.iter().copied().filter(|&word| !self.coverage_influence(word as u32, true)).peekable();
+        if eligible.peek().is_none() { return Vec::new(); }
         let cleared = |bounded: &[usize]| self.coverage_bound(words, Some(ImageAlpha { words: image_words.into(), bounded: bounded.into(), most: 0. }));
         if cleared(&[offset]).0 != 0. { return Vec::new(); }
         let sampling = cleared(&[]).1;
         let Some(&Some(at)) = sampling.images.get(&offset).filter(|_| !sampling.unknown) else { return Vec::new() };
-        // A transparent endpoint can still affect opacity via filtered RGB
-        // between texel centres. Preserve that binding's original colours.
-        sampling.images.into_iter().filter(|&(word, other)| other == Some(at)
-            && !self.coverage_influence(word as u32, true)).map(|(word, _)| word).collect()
+        eligible.filter(|word| sampling.images.get(word) == Some(&Some(at))).collect()
     }
     fn coverage_bound(&self, words: &[Option<u32>], image_alpha: Option<ImageAlpha>) -> (f32, Sampling) {
         let live = Live { volume_guide:false, emission_guide:false, image_alpha, texels: false, wavelength: true, query_bounds: true };
-        let evaluation = Evaluation { module: &self.module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None, sampling: RefCell::default() };
+        let evaluation = Evaluation { grid: false, module: &self.module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None, calls: RefCell::default(), sampling: RefCell::default() };
         let (_, state) = evaluate_function(&evaluation, &self.module.entry_points[self.entry].function,
             &[], 0, false, Some(words.into()), Some(live), true, false, None, None, None, false, None);
         (Self::opacity_bound(&state), evaluation.sampling.into_inner())
@@ -3075,7 +3150,7 @@ mod tests {
             let program = Compiler::discover().compile_surface(&Abi::openpbr(0), &source, &origin, "coverage")?;
             let paint = program.inputs.fields.iter().find(|f| f.name == "paint").unwrap().offset;
             let words = program.inputs.effect_words(&BTreeMap::from([("paint".into(), serde_json::json!({"image":"paint"}))]), &BTreeSet::new())?;
-            assert_eq!(program.effect_probe()?.clear_alpha_hides(&words, &[paint], paint) == [paint], hides, "{opacity}");
+            assert_eq!(program.effect_probe()?.clear_alpha_hides(&words, &[paint], paint, &[paint]) == [paint], hides, "{opacity}");
         }
         Ok(())
     }
@@ -3106,7 +3181,11 @@ mod tests {
             let images = ["paint", "mask", "detail"].map(|name| (name.to_owned(), serde_json::json!({"image":name})));
             let words = program.inputs.effect_words(&BTreeMap::from(images), &BTreeSet::new())?;
             let offset = |name: &str| program.inputs.fields.iter().find(|f| f.name == name).unwrap().offset;
-            let found = program.effect_probe()?.clear_alpha_hides(&words, &["paint", "mask", "detail"].map(offset), offset("mask"));
+            let all = ["paint", "mask", "detail"].map(offset);
+            let probe = program.effect_probe()?;
+            let found = probe.clear_alpha_hides(&words, &all, offset("mask"), &all);
+            assert_eq!(probe.clear_alpha_hides(&words, &all, offset("mask"), &[offset("paint")]),
+                       found.iter().copied().filter(|&word| word == offset("paint")).collect::<Vec<_>>());
             assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), hidden.iter().map(|name| offset(name)).collect(), "{body}");
         }
         Ok(())
@@ -3241,6 +3320,37 @@ mod tests {
                 assert_eq!(result.0, Value::Number(value), "{constructor}[{i}]");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_calls_write_each_pointer_and_observe_changed_inputs() -> Result<()> {
+        let module = naga::front::wgsl::parse_str("
+            fn bump(p: ptr<function, f32>) { *p = *p + 1.; }
+            fn test(x: f32) -> vec2f {
+                var a = x;
+                var b = x;
+                bump(&a);
+                bump(&b);
+                bump(&b);
+                return vec2f(a, b);
+            }")?;
+        let function = module.functions.iter().last().unwrap().1;
+        let (value, _) = evaluate(&module, function, &[Value::Number(2.)], 0, false, Some([].into()), None, true);
+        assert_eq!(value, Value::parts(vec![Value::Number(3.), Value::Number(4.)]));
+        assert!(!same_argument(&Value::Number(0.), &Value::Number(-0.)));
+        Ok(())
+    }
+
+    #[test]
+    fn reused_calls_respect_the_analysis_depth_limit() -> Result<()> {
+        let module = naga::front::wgsl::parse_str("
+            fn leaf(x: f32) -> f32 { return x; }
+            fn nested(x: f32) -> f32 { return leaf(x); }
+            fn test(x: f32) -> vec2f { return vec2f(leaf(x), nested(x)); }")?;
+        let function = module.functions.iter().last().unwrap().1;
+        let (_, state) = evaluate(&module, function, &[Value::Number(2.)], 31, false, Some([].into()), None, true);
+        assert!(!state.proof_failures.lock().unwrap().is_empty());
         Ok(())
     }
 

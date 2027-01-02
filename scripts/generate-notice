@@ -97,8 +97,10 @@ def generate():
                     'https://github.com/EaryChow/AgX\n'
                     'OCIO licence source: Blender commit 3237ae2855b6dbfad8ba9e86e6e7add0942403d7, '
                     'release/text/ocio-license.txt.\n')
+    # Keep standalone licence texts, but only include prose shipped with examples.
+    payload = set((ROOT / 'dist/example-payload.txt').read_text(encoding='utf-8').splitlines())
     for f in sorted((ROOT / 'examples/assets').iterdir(), key=posix_order):
-        if f.suffix in ('.txt', '.md'):
+        if f.suffix == '.txt' or (f.suffix == '.md' and f.relative_to(ROOT).as_posix() in payload):
             sections.append(f'\n--- Assets / {f.name} ---\n{f.read_text(encoding="utf-8")}\n')
     for f in sorted((ROOT / 'dist/licenses/assets').glob('*.md'), key=posix_order):
         sections.append(f'\n--- Benchmark assets / {f.name} ---\n{f.read_text(encoding="utf-8")}\n')

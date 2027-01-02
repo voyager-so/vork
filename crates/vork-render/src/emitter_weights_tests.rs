@@ -11,9 +11,9 @@ pub(crate) fn read(r:&Renderer,buffer:&wgpu::Buffer)->Result<Vec<f32>> {
 fn read_proposal_mass(r:&Renderer,slot:&FrameSlot)->Result<Vec<f32>> {
     let weights=slot.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap();
     let mut values=read(r,&weights.buffer)?;
-    // The six planes are proposal mass, centroid XYZ, area and flux.
-    assert_eq!(values.len()%6,0);
-    values.truncate(values.len()/6);
+    // Proposal mass occupies the first plane.
+    assert_eq!(values.len()%crate::emitters::PLANES,0);
+    values.truncate(values.len()/crate::emitters::PLANES);
     Ok(values)
 }
 fn document()->serde_json::Value {
@@ -93,7 +93,7 @@ fn final_tessellated_points_install_one_area_leaf_per_placement() -> Result<()> 
         );
         let plan = rays.emitter_weights.as_ref().expect("Final installs mesh emitters");
         assert_eq!(plan.leaves, leaves);
-        assert_eq!(plan.bytes, u64::from(leaves) * 48);
+        assert_eq!(plan.bytes, u64::from(leaves) * 2 * crate::emitters::PLANES as u64 * std::mem::size_of::<f32>() as u64);
         assert!(plan.subtrees.is_empty(), "point triangles need no retained guide");
     }
     Ok(())
@@ -198,6 +198,15 @@ struct Geometry : IHitGeometry {
     // Barycentric coordinates stay independently hashed.
     let u=float3((float(i)+.5)/65536.,(float(y>>9u)+.5)/8388608.,(float(z>>9u)+.5)/8388608.);
     let geometry=Geometry(support);
+    if(geometry.word(1u)==4u && !mesh_shared<Geometry>(geometry,0u)) {
+        for(uint component=0u;component<2u;component++) {
+            float2 square;
+            let sample=mesh_select<Geometry>(geometry,0u,float3(u.x,u.y,component==0u ? .005 : .505),x,distribution,true,float3(0.),square);
+            let replay=mesh_probability<Geometry>(geometry,0u,sample.instance,sample.primitive,distribution,true,float3(0.));
+            result[2u*i+component]=float4(sample.probability,replay,0.,float(sample.primitive));
+        }
+        return;
+    }
     if(mesh_shared<Geometry>(geometry,0u)) {
         // Hold both area coordinates fixed while the independent primitive
         // bits move through the full triangle range in each Final component.
@@ -235,6 +244,38 @@ struct Geometry : IHitGeometry {
             entry(0,distribution.as_entire_binding()),entry(1,objects.as_entire_binding()),
             entry(2,support.as_entire_binding()),entry(3,output.as_entire_binding()),
             entry(4,diagnostics.as_entire_binding())]});
+    // Exercise uniform and weighted draws against independent hit replay.
+    {
+        // Rank to primitive [2,0,3,1] and its inverse. Primitive 2 is dark.
+        let topology=init(&r.device,"spatial support",bytemuck::cast_slice(&[1u32,4,0x40000001,0,0,0,4,8,2,0,3,1,1,3,0,2]),wgpu::BufferUsages::STORAGE);
+        let mut weights=[0f32;72];
+        for node in 1..8 {
+            weights[node]=1.;
+            weights[8+node]=[0.,0.,-2.,2.,-3.,-1.,1.,3.][node];
+            weights[24+node]=1.;
+            weights[32+node]=1.;
+            weights[40+node]=1.;
+        }
+        weights[40+4]=0.;
+        weights[40+2]=0.5;
+        weights[40+1]=0.75;
+        let tree=init(&r.device,"spatial tree",bytemuck::cast_slice(&weights),wgpu::BufferUsages::STORAGE);
+        let bind=bind_proposal(&tree,&topology);
+        let mut encoder=r.device.create_command_encoder(&Default::default());
+        {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(1024,1,1);}
+        r.queue.submit([encoder.finish()]);
+        let samples=read(&r,&output)?;
+        for component in 0..2 {
+            for (i,sample) in samples.chunks_exact(4).skip(component).step_by(2).enumerate() {
+                assert!(sample[0]>0., "guided replay {sample:?}");
+                if component==0 {
+                    assert_eq!(sample[3] as usize,i/16384);
+                    if i/16384==2 { assert!((sample[0]-0.0025).abs()<1e-6); }
+                }
+                assert!(sample[3]<4. && sample[1]>0. && (sample[0]-sample[1]).abs()<1e-6,"spatial replay {sample:?}");
+            }
+        }
+    }
     for areas in [[0.5f32,2.,0.],[0.3,0.7,0.],[0.,2.,0.5],[0.,0.,0.],[1e38,1e38,1e38],[1e-20,2e-20,0.],[1e-35,2e-35,0.],[67108864.,1.,0.],[1.,67108864.,0.],[1e38,1e-20,1.]] {
         let total=areas.iter().map(|x|f64::from(*x)).sum::<f64>();
         let weights=[0.,(total/4.) as f32,0.5*areas[0]+0.5*areas[1],0.5*areas[2],areas[0],areas[1],areas[2],0.];
@@ -431,7 +472,7 @@ fn instanced_emitters_share_local_area_with_independent_world_power()->Result<()
     assert_eq!(plan.subtrees.len(),1);
     assert_eq!(plan.leaves,4);
     let weights=read(&r,&frame.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap().buffer)?;
-    assert_eq!(weights.len(),2*4*12);
+    assert_eq!(weights.len(),2*4*2*crate::emitters::PLANES);
     let root=plan.subtrees[0].offset as usize;
     assert_eq!(&weights[root+4..root+8],&[0.5,2.,0.,0.]);
     for (weight,scale) in weights[4..7].iter().zip([1.,2.,3.]) {
@@ -546,5 +587,56 @@ fn point_emitter_lights_diffuse_receiver_at_projected_solid_angle()->Result<()> 
     let expected=10.*0.05_f32.powi(2)/1.25_f32.powf(1.5);
     assert!(slot.rays.as_ref().unwrap().emitter_weights.is_some(),"sphere missing from the direct-light proposal");
     assert!((observed/expected-1.).abs()<0.08,"receiver radiance {observed}, expected {expected}");
+    Ok(())
+}
+
+#[test]
+#[ignore="requires pinned Slang and Vulkan ray queries (lavapipe works)"]
+fn joined_emitter_flux_integrates_vertex_color() -> Result<()> {
+    let mut scene = document();
+    scene["buffers"]["colors"] = serde_json::json!({"type":"vec3","data":[
+        [0,0,0],[3,3,3],[6,6,6], [1,1,1],[1,1,1],[1,1,1], [0,0,0],[0,0,0],[0,0,0]
+    ]});
+    scene["geometry"]["source"]["attributes"]["TINT"] = "colors".into();
+    scene["materials"]["source"]["inputs"]["emission_color"] = serde_json::json!({"attribute":"TINT"});
+    let r = Renderer::new()?;
+    let mut installed = r.install(vork_scene::v2::from_test_value(scene)?, Path::new("."))?;
+    let mut frame = installed.create_frame_slot(&r, Default::default())?;
+    installed.render_frame(&r, &mut frame, 1.)?;
+    let weights = frame.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap();
+    let values = read(&r, &weights.buffer)?;
+    let flux = &values[5 * values.len() / crate::emitters::PLANES..];
+    // World areas 3, 12, 3. Mean vertex intensities 3, 1, 0.
+    assert!((flux[4] / flux[5] - 0.75).abs() < 1e-5, "{flux:?}");
+    assert!(flux[6] > 0. && flux[6] < 0.001 * flux[5], "{flux:?}");
+    assert_eq!(flux[7], 0.);
+    r.errors.check()?;
+    Ok(())
+}
+
+#[test]
+fn emitter_order_survives_grouping_of_earlier_draws() -> Result<()> {
+    let r = pollster::block_on(Renderer::create(
+        DeviceNeeds::ALL,
+        DeviceMode::Noop(NoopWork::Check { shaders: false }),
+    ))?;
+    let mut scene = document();
+    scene.as_object_mut().unwrap().remove("animation");
+    scene["geometry"]["source"].as_object_mut().unwrap().remove("morphs");
+    scene["nodes"][1].as_object_mut().unwrap().remove("morph_weights");
+    scene["buffers"]["quad"] = serde_json::json!({"type":"u32","data":[0,1,2,2,1,3]});
+    scene["geometry"]["pair"] = serde_json::json!({
+        "attributes":{"POSITION":"p","NORMAL":"n"}, "indices":"quad"
+    });
+    let nodes = scene["nodes"].as_array_mut().unwrap();
+    for x in [10,20] {
+        nodes.insert(1, serde_json::json!({
+            "type":"mesh","geometry":"pair","materials":["source"],"translation":[x,0,0]
+        }));
+    }
+    let installed = r.install(vork_scene::v2::from_test_value(scene)?, Path::new("."))?;
+    let plan = installed.rays.as_ref().unwrap().emitter_weights.as_ref().unwrap();
+    assert_eq!(plan.subtrees.len(), 1);
+    assert_eq!(plan.subtrees[0].count, 2);
     Ok(())
 }

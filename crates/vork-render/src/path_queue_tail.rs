@@ -152,7 +152,7 @@ enum RoundField {
 }
 
 const ROUND_PRIMARY: &[&str] = &["CLOSEST", "SURFACE", "MISS", "FINISH"];
-const ROUND_MEDIUM: &[&str] = &["MEDIUM_RESOLVE", "MEDIUM_SOURCE"];
+const ROUND_MEDIUM: &[&str] = &["MEDIUM_RESOLVE", "MEDIUM_SOURCE", "GRID_CAMERA_RESUME", "GRID_SHADOW_RESUME"];
 const ROUND_COMPUTE: &[&str] = &[
     "COMPUTE_SURFACE",
     "COMPUTE_WALK_EXIT",

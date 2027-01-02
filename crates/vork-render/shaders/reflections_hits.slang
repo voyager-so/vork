@@ -449,7 +449,13 @@ float3 prepared_refl_emitted<V:IVariant>(HitSurface h, uint sorted_pos) {
     return emitter_mesh_first_lobe<V>(h);
 }
 
-public void reflections_fields<V:IVariant,C:IProgram>(uint3 gid) {
+public void reflections_fields<V:IVariant,C:IProgram,S:IProgram=C>(uint3 gid) {
+#ifndef VORK_NO_IMPLICIT
+    if(hit_eval_config.x==~0u) {
+        secondary_shadow_worker<V,C,S,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_alpha,gid.x);
+        return;
+    }
+#endif
     let slot=secondary_field_slot(gid.x);
     if(slot==~0u) return;
     uint original;float2 footprint;float3 direction,point;
@@ -583,7 +589,11 @@ public void reflections_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
 }
 
 public void reflections_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3 gid) {
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    let pos = begin_shadow_parent(gid.x);
+#else
     let pos = gid.x;
+#endif
     if (pos >= hit_eval_bins[0u]) return;
     let slot = hit_eval_bins[hit_wf_sorted_at(pos)];
     hit_eval_sorted_pos = pos;
@@ -649,6 +659,9 @@ public void reflections_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:I
         let world = SecondaryHitWorld<C>(
             sample_2d_installed(sampling, frame.sampling.x, cell, index, sampling[frame.sampling.x], REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT), footprint);
         let radiance = light_hit_radiance<V, SecondaryShadows<V, S>, P, SecondaryHitWorld<C>>(h, cell, index, REG_RAY_DIFFUSE | REG_RAY_SPECULAR, emitted, false, false, float2(-1., 1.), world);
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    if(shadow_waiting) return;
+#endif
         let mis = pdf / (pdf + light_pdf);
         source += transmission * (radiance - emitted + emitted * mis);
     }

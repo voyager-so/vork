@@ -1,3 +1,6 @@
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+import hit_eval_wavefront;
+#endif
 import loop_bound;
 __exported import surface;
 __exported import surface_albedo;
@@ -323,10 +326,22 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
 #endif
     let visible_count=policy.indirect_only ? 0u : sampled ? covered_taps*REG_ANALYTIC_LIGHT_SAMPLES : clustered ? cluster_lights[list_base] : count;
     var next=0u;
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    var first_tap=0u;
+    if(shadow_reply || visibility_world) {
+        let saved=hit_eval_requests[shadow_at(12u,shadow_pos)];
+        let scatter=hit_eval_requests[shadow_at(13u,shadow_pos)];
+        next=asuint(saved.w);direct=saved.xyz;
+        first_tap=asuint(scatter.w);scattering=scatter.xyz;
+    }
+#endif
     Sample2DSequence source_sequence;
     for(uint trips=0u;;trips++) {
     if(next>=visible_count) break;
     if(loop_exhausted(trips,visible_count,REG_LOOP_SITE_ANALYTIC_LIGHTS)) break;
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    let source_cursor=next;
+#endif
     let pick_index=next%REG_ANALYTIC_LIGHT_SAMPLES;
     var covered_sample=site.sample_index;var covered_world=v.world;var covered_weight=float3(0.);
     var light_weight=policy.selected_source>=0 ? 1./policy.source_probability : 1.;
@@ -343,10 +358,18 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
         let source_key=site.pixel^uint2(source_seed,pixel_hash(source_seed));
         // Each covered tap owns contiguous source picks. Advance before any
         // per-light rejection so rejected connections keep their RNG identity.
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+        // Seek directly to the interrupted pick using the same modular lattice.
+        if(pick_index==0u || shadow_reply) {
+            source_sequence=sample_2d_sequence(source_key,covered_sample*REG_ANALYTIC_LIGHT_SAMPLES+pick_index,
+                S.sample_count()*REG_ANALYTIC_LIGHT_SAMPLES,REG_SAMPLING_STREAM_ANALYTIC_SOURCE);
+        }
+#else
         if(pick_index==0u) {
             source_sequence=sample_2d_sequence(source_key,covered_sample*REG_ANALYTIC_LIGHT_SAMPLES,
                 S.sample_count()*REG_ANALYTIC_LIGHT_SAMPLES,REG_SAMPLING_STREAM_ANALYTIC_SOURCE);
         }
+#endif
         var u=sample_2d_next(source_sequence);
         // Complete the source rotation with the remaining hash bits. A 16-bit
         // rotation alone cannot reach every leaf in larger balanced trees.
@@ -421,7 +444,13 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
     let finite_quadrature=(frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u && record.falloff.y!=0. && record.params.y>0.;
     if(finite_quadrature) proposals=4u;
 #endif
-    for(uint tap=0u;tap<taps*proposals;tap++) {
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    let begin_tap=first_tap;
+    first_tap=0u;
+#else
+    let begin_tap=0u;
+#endif
+    for(uint tap=begin_tap;tap<taps*proposals;tap++) {
         var source_sample=sampled ? covered_sample : site.sample_index;var source_world=sampled ? covered_world : v.world;
         var sample_weight=covered_weight;
         if(!sampled) {sample_weight=S.integration_sample(tap/proposals,source_sample,source_world)/normalization;}
@@ -469,6 +498,9 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
             var sb=l.base;sb.base_color=float3(1.);sb.subsurface_weight=0.;
             scattered=direct_brdf(sb,view,axis,contribution_mask&REG_RAY_DIFFUSE,diffuse_albedo,reflection_scale);
         }
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+        if (!shadow_back)
+#endif
         if (any(response!=float3(0.)) || any(scattered!=float3(0.)) || any(transmitted!=float3(0.))) {
             let internal_solid=!s.front_facing && !c.geometry_thin_walled && c.transmission_weight>0.;
             let offset=receiver_offset(site.shadow_offset,facet,geometric,axis,c.geometry_thin_walled,internal_solid);
@@ -495,6 +527,13 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
             if ((thin || sheet_connection) && dot(geometric,axis)<0.) {shadow_normal=-geometric;}
             let connection=surface_ray_connection(shadow_world,source_world,axis,source.distance);
             let visibility=S.visibility_by_lobe(shadow_world,shadow_normal,record,i,connection.xyz,connection.w,site.position_error,source_sample,S.sample_count(),is_hair);
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+            if(shadow_waiting) {
+                suspend_shadow_parent(source_cursor,tap,direct,scattering,false);
+                indirect_scattering=float3(0.);
+                Response pending={};return pending;
+            }
+#endif
             var visible=(response+transmitted)*weight*visibility.glossy;
             if(any(visibility.diffuse!=visibility.glossy) && (contribution_mask&REG_RAY_DIFFUSE)!=0u
                 && (base_color_only || !is_hair)) {
@@ -516,6 +555,13 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
             if (chord>=0. && chord<source.distance) {
                 let boundary=source_world+axis*chord;
                 let visibility=S.visibility_by_lobe(boundary,axis,record,i,axis,source.distance-chord,site.position_error,source_sample,S.sample_count());
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+                if(shadow_waiting) {
+                    suspend_shadow_parent(source_cursor,tap,direct,scattering,true);
+                    indirect_scattering=float3(0.);
+                    Response pending={};return pending;
+                }
+#endif
                 let transmission=subsurface_transmission(original,geometric,view,axis,thickness)*max(-dot(geometric,axis),0.)/REG_PI*l.throughput*l.crossing*weight;
                 S.record_direct(transmission*s.weight);
                 direct+=transmission*visibility.diffuse;
@@ -523,6 +569,10 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
         }
     }
     }
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    visibility_world=true;
+    save_shadow_lighting(visible_count,0u,direct,scattering);
+#endif
     if (spatial) {scattering*=s.closure.subsurface_color/max(original.subsurface_color,float3(1e-20));}
     scattering*=l.throughput*l.scale;
     var o=surface_radiance_at<V,S>(v,s,l,specular,material_visibility,policy,site.position_error,indirect_scattering,site.sample_index,site.secondary,reflection_scale,(base_color_only || is_hair) ? float3(-1.) : prepared_diffuse);

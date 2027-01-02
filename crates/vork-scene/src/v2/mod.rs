@@ -1800,6 +1800,8 @@ mod launch_api_tests {
         // topology, and path bounce counts have a `volume` entry.
         let mut contract = super::schema().to_value();
         contract["$defs"].as_object_mut().unwrap().remove("PathBounces");
+        // The secondary transport recipe also accepts a volume bounce budget.
+        contract["$defs"]["Secondary"]["properties"].as_object_mut().unwrap().remove("volume");
         fn property_named(value: &serde_json::Value, name: &str) -> bool {
             match value {
                 serde_json::Value::Object(map) => {

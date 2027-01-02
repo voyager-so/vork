@@ -301,6 +301,8 @@ pub(crate) fn hit_eval_refl_resolve_layout(d: &wgpu::Device) -> wgpu::BindGroupL
 
 pub(crate) struct WavefrontBuffers {
     pub(crate) config_stride: u32,
+    pub(crate) shadow_rounds: u64,
+    pub(crate) shadow_prefix: Option<wgpu::BindGroup>,
     pub(crate) prefix_bind: wgpu::BindGroup,
     pub(crate) wf_bind: wgpu::BindGroup,
     pub(crate) eval_globals: wgpu::BindGroup,
@@ -349,7 +351,12 @@ pub(crate) fn secondary_wavefront_buffers(
     let total_bins = s.secondary_bins()?;
     let stride = d.limits().min_uniform_buffer_offset_alignment.max(16);
     let words_per_entry = (stride as usize) / 4;
-    let mut config_words = vec![0u32; (authored_bins as usize + 1) * words_per_entry];
+    let fields = total_bins > authored_bins + 1;
+    let mut config_words = vec![0u32; total_bins as usize * words_per_entry];
+    if fields {
+        let at = (total_bins as usize - 1) * words_per_entry;
+        config_words[at..at + 4].copy_from_slice(&[u32::MAX, max_hits, total_bins, pixel_slots]);
+    }
     config_words[0..4].copy_from_slice(&[0, max_hits, total_bins, pixel_slots]);
     for b in 0..authored_bins {
         let at = (b as usize + 1) * words_per_entry;
@@ -373,6 +380,7 @@ pub(crate) fn secondary_wavefront_buffers(
     let args_bytes = (8 + 4 * u64::from(total_bins)) * 4;
 
     let limits = d.limits();
+    crate::gpu_memory::storage_binding(&limits, "secondary hit wavefront requests", requests_bytes, "reduce resolution")?;
     crate::gpu_memory::storage_binding(&limits, "secondary hit wavefront transfer", transfer_bytes, "reduce resolution")?;
     crate::gpu_memory::storage_binding(&limits, "secondary hit wavefront pending", pending_bytes, "reduce resolution")?;
 
@@ -393,7 +401,7 @@ pub(crate) fn secondary_wavefront_buffers(
         "secondary hit wavefront indirect args",
         args_bytes,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT
-            | if has_continue { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
+            | if has_continue || fields { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
     );
 
     let config_binding = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -410,6 +418,18 @@ pub(crate) fn secondary_wavefront_buffers(
             entry(2, args.as_entire_binding()),
         ],
     });
+    let shadow_prefix = fields.then(|| d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("secondary shadow prefix"),
+        layout: &hit_eval_prefix_layout(d),
+        entries: &[
+            entry(0, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &config, offset: u64::from((total_bins - 1) * stride),
+                size: std::num::NonZeroU64::new(16),
+            })),
+            entry(1, bins.as_entire_binding()),
+            entry(2, args.as_entire_binding()),
+        ],
+    }));
     let wf_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("secondary hit wavefront buffers"),
         layout: &hit_eval_wavefront_layout(d),
@@ -437,6 +457,12 @@ pub(crate) fn secondary_wavefront_buffers(
     });
     Ok(WavefrontBuffers {
         config_stride: stride,
+        // At most four proposals per analytic source and two sides per
+        // proposal. Secondary hits use one rotation, two glossy integrals,
+        // two probe stencils, three World directions and one emitter segment.
+        shadow_rounds: 8 * (s.light_plan.capacity() as u64).max(u64::from(vork_slang::renderer_registry::REG_ANALYTIC_LIGHT_SAMPLES))
+            + 2 * u64::from(vork_slang::renderer_registry::REG_SURFACE_QUADRATURE_SAMPLES) + 16 + 3 + 1,
+        shadow_prefix,
         prefix_bind,
         wf_bind,
         eval_globals,
@@ -1084,6 +1110,7 @@ pub(crate) struct Rays {
     pub(crate) emitters: u32,
     /// Number of mesh emitter sources written at `emitters` in `alpha`.
     pub(crate) emitter_sources: u32,
+    ordered_emitters: crate::emitters::InstalledOrders,
     pub(crate) probe_emitters: bool,
     pub(crate) emitter_weights: Option<crate::emitter_weights::Plan>,
     /// Offset of per-instance solid-boundary capability descriptors.
@@ -1180,7 +1207,7 @@ impl ComputeSnapshot {
                 format!("warning: sim/particles collider object {id} matched zero static collider meshes; assign pass_index {id} to a static mesh with non-zero scale"),
             );
         }
-        let rays=Rays::new(r,draws,&selected,objects,&[],true,false,false,materials,integrator,integrator.path().map(|p| p.quality.film_filter.width),&[],&[],&[],&[],&[],false,None)?;
+        let rays=Rays::new(r,draws,&selected,objects,&[],true,false,false,materials,integrator,integrator.path().map(|p| p.quality.film_filter.width),&[],&[],&[],&[],&[],false,&Default::default(),None)?;
         let packed=gpu_objects(objects);
         let object_buffer=init(&r.device,"compute query objects",bytemuck::cast_slice(&packed),wgpu::BufferUsages::STORAGE);
         let tlas=r.device.create_tlas(&wgpu::CreateTlasDescriptor {label:Some("compute query snapshot"),max_instances:rays.instances.len().max(1) as u32,flags:BUILD_FLAGS,update_mode:wgpu::AccelerationStructureUpdateMode::Build});
@@ -1657,8 +1684,6 @@ fn alpha_table(
     ensure!(buffers.len()<=constants::RAY_HIT_BUFFERS as usize,"implicit grids exceed hit-buffer capacity");
     let implicit=[implicit_offset,fields.len() as u32,words.len() as u32,implicit_sources.len() as u32];
     words.extend_from_slice(implicit_sources);
-    let emitter_offset = words.len() as u32;
-    words.extend_from_slice(emitters);
     let boundary_offset = words.len() as u32;
     if !boundary_ids.is_empty() {
         words.extend(instances.iter().map(|&(draw, object)| {
@@ -1724,6 +1749,10 @@ fn alpha_table(
     }
     let film_filter = words.len() as u32;
     if let Some(radius) = film_radius { crate::sampling::append_path_filter(&mut words, radius); }
+    // A topology edit can resize the emitter suffix without relocating
+    // any hit records, solid identities or filtering data.
+    let emitter_offset = u32::try_from(words.len())?;
+    words.extend_from_slice(emitters);
     let bytes = words.len() as u64 * 4;
     let limits = r.device.limits();
     ensure!(
@@ -1736,7 +1765,6 @@ fn alpha_table(
         if row.is_none() { hit_record_words[draw] = Some(offset); }
     }
     let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-    #[cfg(test)]
     let usage = usage | wgpu::BufferUsages::COPY_SRC;
     let table = init(&r.device, "ray table", bytemuck::cast_slice(&words), usage);
     if buffers.is_empty() {
@@ -1794,6 +1822,11 @@ pub(crate) struct TriangleEdit {
     weight_slot: Option<crate::emitter_weights::Slot>,
     emissive: bool,
     emitters: Option<(Vec<u32>, Option<crate::emitter_weights::Plan>)>,
+    table: Option<(wgpu::Buffer, crate::emitters::InstalledOrders)>,
+}
+
+impl TriangleEdit {
+    pub(crate) fn changes_emitters(&self) -> bool { self.emitters.is_some() }
 }
 
 /// Active per-submission hang-watchdog candidate budget for inline ray queries.
@@ -1827,12 +1860,17 @@ impl Rays {
     pub(crate) fn grouped_placements(&self) -> bool { !self.visibility_groups.is_empty() }
 
     pub(crate) fn prepare_triangles(&self, r: &Renderer, draws: &[install::Draw],
-        materials: &[Material], index: usize, replacement: &install::Draw, kept_history: bool) -> Result<Option<TriangleEdit>> {
+        materials: &[Material], index: usize, replacement: &install::Draw, order: Option<Vec<u32>>, kept_history: bool, prior: Option<&mut TriangleEdit>) -> Result<Option<TriangleEdit>> {
         if self.emitter_weights.as_ref().is_some_and(|p| p.has_directory) || self.hit_record_words[index].is_none() || self.blas[index].is_none()
             || !self.visibility_groups.is_empty() || self.points[index].is_some() {
             return Ok(None);
         }
-        let mut buffers = self.hit_buffers.clone();
+        // A batch appends to one binding table. Move it forward so every
+        // hit record indexes the same final table and rollback is local.
+        let mut buffers = match prior {
+            Some(edit) => std::mem::take(&mut edit.buffers),
+            None => self.hit_buffers.clone(),
+        };
         let resources = [&replacement.vertices, &replacement.indices, &replacement.attributes];
         let mut slots = self.edited_slots.get(&index).copied().unwrap_or_default();
         for (slot, resource) in slots.iter_mut().zip(resources) {
@@ -1848,18 +1886,41 @@ impl Rays {
         let record = hit_record(replacement, &mut buffers, None, None);
         let emissive = self.emitter_weights.is_some() && materials[replacement.material].source_emission
             && !materials[replacement.material].zero_opacity;
-        let emitters = if draws[index].count != replacement.count && emissive && let Some(plan) = &self.emitter_weights {
-            let words = crate::emitters::emitter_topology_counts(draws, &self.instances, materials, false,
+        let order = order.map(|ids| (blake3::hash(bytemuck::cast_slice(&ids)), ids));
+        let reordered = self.ordered_emitters.get(&index).map(|v| v.0) != order.as_ref().map(|v| v.0);
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        let mut table = None;
+        let emitters = if (draws[index].count != replacement.count || reordered) && emissive && let Some(plan) = &self.emitter_weights {
+            let mut words = crate::emitters::emitter_topology_counts(draws, &self.instances, materials, false,
                 |slot, draw| {
                     let installed = if draw == index { replacement } else { &draws[draw] };
                     emitter_primitive_count(installed, self.points[draw].as_ref(), self.point_rows[slot])
                 })?;
+            if reordered {
+                let (orders, copies) = crate::emitters::edit_orders(
+                    &mut words, &self.instances, &self.ordered_emitters, index, order)?;
+                let prefix = u64::from(self.emitters) * 4;
+                let size = prefix + 4 * (words.len() as u64
+                    + copies.iter().map(|&(_, _, size)| u64::from(size)).sum::<u64>());
+                crate::gpu_memory::storage_binding(&r.device.limits(), "edited ray table", size, "reduce geometry and light count")?;
+                let alpha = crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+                    label: Some("edited ray table"), size, usage: self.alpha.usage(), mapped_at_creation: false,
+                });
+                r.errors.check()?;
+                encoder.copy_buffer_to_buffer(&self.alpha, 0, &alpha, 0, prefix);
+                for (old, new, count) in copies {
+                    encoder.copy_buffer_to_buffer(&self.alpha, prefix + 4 * u64::from(old),
+                        &alpha, prefix + 4 * u64::from(new), 4 * u64::from(count));
+                }
+                table = Some((alpha, orders));
+            } else if !self.ordered_emitters.is_empty() {
+                words[2] |= crate::emitters::ORDER_DIRECTORY;
+            }
             let weights = plan.resized(r, words[1])?;
             Some((words, weights))
         } else { None };
         let size = triangles_size(replacement, materials);
         let blas = blas(&r.device, "edited triangle BLAS", &size);
-        let mut encoder = r.device.create_command_encoder(&Default::default());
         encoder.build_acceleration_structures([&wgpu::BlasBuildEntry { blas: &blas,
             geometry: geometry(&size, &replacement.vertices,
                 u32::try_from(replacement.vertex_offset / replacement.layout.vertex_stride())?, replacement.layout.vertex_stride(),
@@ -1881,7 +1942,14 @@ impl Rays {
                 r.errors.check()?;
             }
         }
-        Ok(Some(TriangleEdit { draw: index, blas, buffers, slots, record, emitters, placements, weight_slot, emissive }))
+        Ok(Some(TriangleEdit { draw: index, blas, buffers, slots, record, emitters, table, placements, weight_slot, emissive }))
+    }
+
+    pub(crate) fn publish_ray_table(&mut self, edit: &mut TriangleEdit) {
+        if let Some((alpha, orders)) = edit.table.take() {
+            self.alpha = alpha;
+            self.ordered_emitters = orders;
+        }
     }
 
     pub(crate) fn publish_triangles(&mut self, mut edit: TriangleEdit, history: Option<&mut FrameRays>, uploads: &crate::upload::Uploads) {
@@ -1899,7 +1967,7 @@ impl Rays {
             if let Some(slot) = edit.weight_slot.take() { history.emitter_weights = Some(slot); }
         }
         self.blas[edit.draw] = Some(edit.blas);
-        self.hit_buffers = edit.buffers;
+        if !edit.buffers.is_empty() { self.hit_buffers = edit.buffers; }
         self.edited_slots.insert(edit.draw, edit.slots);
         uploads.write_buffer(&self.alpha, u64::from(self.hit_record_words[edit.draw].unwrap()) * 4,
             bytemuck::cast_slice(&edit.record));
@@ -1929,6 +1997,7 @@ impl Rays {
         subsurface_bounds: &[[f32; 6]],
         solids: &[crate::passes::path::PathSolid],
         shared_emitter_sources: bool,
+        orders: &crate::emitters::Orders,
         mut retained: Option<(&StaticBlas, &mut std::sync::Arc<StaticBlas>)>,
     ) -> Result<Self> {
         let path=integrator.is_path();
@@ -2159,6 +2228,7 @@ impl Rays {
         let area_layout = if emitter_sources != 0 {
             Some(crate::emitters::share_subtrees(&mut topology, draws, &ray_instances, &point_rows, &d.limits())?)
         } else { None };
+        let ordered_emitters = crate::emitters::append_orders(&mut topology, &ray_instances, orders)?;
         let absorbing=ray_instances.iter().filter_map(|&(draw,object)| {
             let solid=solid_owners.get(object as usize).copied().unwrap_or(NO_ALPHA);
             (draws[draw].implicit.is_none() && materials[draws[draw].material].solid_absorption && solid!=NO_ALPHA).then_some(solid)
@@ -2184,6 +2254,7 @@ impl Rays {
             opaque: draws.iter().all(|draw| !materials[draw.material].may_filter_connection() && draw.procedural_points.is_none() && draw.curves.is_none()),
             emitters,
             emitter_sources,
+            ordered_emitters,
             probe_emitters,
             emitter_weights: area_layout.map(|layout| crate::emitter_weights::Plan::new(r, emitters, layout)).transpose()?,
             boundaries,

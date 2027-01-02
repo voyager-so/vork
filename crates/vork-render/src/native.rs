@@ -1295,6 +1295,9 @@ import bsdf;
             void gi_wf_shade_test(uint3 gid : SV_DispatchThreadID) {{ gi_shade<Unspecialized, PreparedHitPrograms, NoPrograms, NoPrograms>(gid); }}
         "#);
         check_compute("gi_wf_shade_test", &gi_shade_src, "gi_wf_shade_test", "gi_ray", &shade_defines, gi_groups)?;
+        let mut gi_field_shade = shade_defines;
+        gi_field_shade[0] = "-DVORK_FIELD_OUTLINE";
+        check_compute("gi_wf_shade_test", &gi_shade_src, "gi_wf_shade_test", "gi_ray", &gi_field_shade, gi_groups)?;
 
         let refl_base = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_NO_PROCEDURAL_HITS", "-DVORK_HIT_WAVEFRONT", "-DVORK_NO_SPATIAL_LIGHTING", "-DVORK_RASTER_FILM"];
         let refl_shade_defs = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_NO_PROCEDURAL_HITS", "-DVORK_HIT_WAVEFRONT", "-DVORK_HIT_PREPARED", "-DVORK_NO_SPATIAL_LIGHTING", "-DVORK_RASTER_FILM"];
@@ -1322,6 +1325,9 @@ import bsdf;
             void refl_wf_shade_test(uint3 gid : SV_DispatchThreadID) {{ reflections_shade<Unspecialized, PreparedHitPrograms, NoPrograms, NoPrograms>(gid); }}
         "#);
         check_compute("refl_wf_shade_test", &refl_shade_src, "refl_wf_shade_test", "reflections_hits", &refl_shade_defs, refl_groups)?;
+        let mut refl_field_shade = refl_shade_defs;
+        refl_field_shade[0] = "-DVORK_FIELD_OUTLINE";
+        check_compute("refl_wf_shade_test", &refl_shade_src, "refl_wf_shade_test", "reflections_hits", &refl_field_shade, refl_groups)?;
         check_compute("refl_wf_continue_test", r#"
             import vork_constants; import variant; import reflections_hits; import hit_eval_wavefront; import surface; import frame;
             [shader("compute")][numthreads(64,1,1)]
@@ -1602,6 +1608,7 @@ import bsdf;
         let composite_groups = [&composite[..]];
         checked.extend([
             (&SUBSURFACE_SINGLE_SUBSURFACE_DIFFUSE, &filter_groups[..]),
+            (&SUBSURFACE_SINGLE_SUBSURFACE_DIFFUSE_COMPACT, &filter_groups[..]),
             (&SUBSURFACE_COMPOSITE_SINGLE_SUBSURFACE_VS, &composite_groups[..]),
             (&SUBSURFACE_COMPOSITE_SINGLE_SUBSURFACE_COMPOSE, &composite_groups[..]),
         ]);

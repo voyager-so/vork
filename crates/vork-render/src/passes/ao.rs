@@ -39,6 +39,13 @@ pub(super) fn default_query_budget(backend: wgpu::Backend) -> Option<u32> {
     (backend == wgpu::Backend::Metal).then_some(8192)
 }
 
+// A field worker drains once per tile. Let the accumulation band grow with
+// the retained hit storage so it does not force a drain at every small band.
+// Explicit submission limits and the non-ray passes keep their original cap.
+fn ray_query_budget(configured: Option<u32>, overridden: bool, field_growth: u32) -> Option<u32> {
+    configured.map(|limit| if overridden { limit } else { limit.saturating_mul(field_growth) })
+}
+
 fn query_budget(backend: wgpu::Backend) -> Result<(Option<u32>, bool)> {
     #[cfg(test)]
     if let Some(budget) = TEST_GI_BUDGET.with(|cap|cap.get()) { return Ok((Some(budget), true)); }
@@ -51,13 +58,43 @@ fn query_budget(backend: wgpu::Backend) -> Result<(Option<u32>, bool)> {
     Ok((Some(budget), true))
 }
 
-fn query_tiles(width: u32, height: u32, budget: u32) -> Vec<[u32; 4]> {
-    let tile_width = width.min(budget);
-    let tile_height = (budget / tile_width).min(height);
+fn query_grid(width: u32, height: u32, budget: u32, balance: bool) -> Vec<[u32; 4]> {
+    // A full row can strand almost half the capacity. Compare rectangular
+    // grids, keeping the widest on ties for coherent access. Once the
+    // area bound is attained no further subdivision can save a dispatch.
+    let mut tile_width = width.min(budget);
+    let mut tile_height = (budget / tile_width).min(height);
+    let mut count = u64::from(width.div_ceil(tile_width)) * u64::from(height.div_ceil(tile_height));
+    let lower = (u64::from(width) * u64::from(height)).div_ceil(u64::from(budget));
+    for columns in width.div_ceil(tile_width) + 1..=width {
+        if count == lower || u64::from(columns) >= count { break; }
+        let w = width.div_ceil(columns);
+        let h = (budget / w).min(height);
+        let candidate = u64::from(width.div_ceil(w)) * u64::from(height.div_ceil(h));
+        if candidate < count {
+            (tile_width, tile_height, count) = (w, h, candidate);
+        }
+    }
+    // A short edge pays the same submission and field drain as a full
+    // tile. Its time per group can then shrink every tile on the next
+    // frame. Distribute the remainder across the grid in whole groups.
+    // Pixel budgets retain their boundaries to avoid extra partial groups.
+    let spans = |length: u32, limit: u32| {
+        let n = length.div_ceil(limit);
+        (0..n).map(move |i| {
+            if balance {
+                let base = length / n;
+                let extra = length % n;
+                (i * base + i.min(extra), base + u32::from(i < extra))
+            } else {
+                (i * limit, limit.min(length - i * limit))
+            }
+        })
+    };
     let mut tiles = Vec::new();
-    for y in (0..height).step_by(tile_height as usize) {
-        for x in (0..width).step_by(tile_width as usize) {
-            tiles.push([x, y, tile_width.min(width-x), tile_height.min(height-y)]);
+    for (y, h) in spans(height, tile_height) {
+        for (x, w) in spans(width, tile_width) {
+            tiles.push([x, y, w, h]);
         }
     }
     tiles
@@ -88,11 +125,11 @@ fn tiled_dispatches(
 ) -> Vec<crate::graph::Dispatch> {
     let [width, height] = extent;
     let tiles = if in_workgroups {
-        query_tiles(width.div_ceil(8), height.div_ceil(8), budget).into_iter().map(|[x, y, w, h]| {
+        query_grid(width.div_ceil(8), height.div_ceil(8), budget, true).into_iter().map(|[x, y, w, h]| {
             [x*8, y*8, (w*8).min(width-x*8), (h*8).min(height-y*8)]
         }).collect()
     } else {
-        query_tiles(width, height, budget)
+        query_grid(width, height, budget, false)
     };
     let mut words = vec![0u32; tiles.len()*64];
     for (i,tile) in tiles.iter().enumerate() {
@@ -227,7 +264,11 @@ impl Resources {
                 if let Some(bytes)=cap.get() {limits.max_storage_buffer_binding_size=bytes;}
                 limits
             });
-            let (band_rows, accumulation_bytes) = accumulation_band(&limits, aw, ah, budget)?;
+            let tile = s.gi_wavefront.as_ref().map(|_| s.secondary_tile()).transpose()?;
+            let field_growth = s.gi_wavefront.as_ref().zip(tile.as_ref())
+                .filter(|(wf, _)| wf.fields.is_some()).map_or(1, |(_, tile)| tile.growth);
+            let ray_budget = ray_query_budget(configured_budget, budget_overridden, field_growth);
+            let (band_rows, accumulation_bytes) = accumulation_band(&limits, aw, ah, ray_budget.unwrap_or(u32::MAX))?;
             let bands = ah.div_ceil(band_rows);
             let guide_bytes = gi_guide_bytes(&d.limits(), aw, ah)?;
             #[cfg(not(test))]
@@ -349,8 +390,7 @@ impl Resources {
             let pilot_budget = if retain_budget { s.gi_budget[1].clone() } else { Default::default() };
             let beauty_budget = if retain_budget { s.gi_budget[0].clone() } else { Default::default() };
             let mut tile_growth = 1;
-            let gi_wavefront = if let Some(gi_wf) = &s.gi_wavefront {
-                let tile = s.secondary_tile()?;
+            let gi_wavefront = if let Some((gi_wf, tile)) = s.gi_wavefront.as_ref().zip(tile) {
                 let max_hits = tile.hits;
                 tile_growth = tile.growth;
                 let pixel_slots = max_hits.min(aw.saturating_mul(band_rows).max(64));
@@ -382,6 +422,8 @@ impl Resources {
                     fields: gi_wf.fields.clone(),
                     continue_trace: None,
                     resolve: s.pipelines.hit_eval_gi_resolve_pipeline.get().context("secondary hit wavefront GI resolve pipeline")?.clone(),
+                    shadow_rounds: bufs.shadow_rounds,
+                    shadow_prefix: bufs.shadow_prefix,
                     prefix_bind: bufs.prefix_bind,
                     wf_bind: bufs.wf_bind,
                     args: bufs.args,
@@ -407,7 +449,7 @@ impl Resources {
                 let pipeline = pipeline.context("incomplete installed AO plan")?;
                 if let Some(material) = material {
                     let full_groups = aw.div_ceil(8) * band_rows.div_ceil(8);
-                    let mut groups = configured_budget.map_or(full_groups, |b| full_groups.min((b / 64).max(1)));
+                    let mut groups = ray_budget.map_or(full_groups, |b| full_groups.min((b / 64).max(1)));
                     let max_batch_rays = batch_rays(visibility_samples);
                     let tile_pixels_for = |growth: u32| gi_wavefront.as_ref().map(|(_, _, max_hits, pixel_slots, _)| {
                         let hits_per_pixel = if pilot { 1 } else { (1 + u32::from(s.hit_mesh_emitters) + u32::from(s.hit_field_emitters)) * max_batch_rays };
@@ -422,6 +464,11 @@ impl Resources {
                     // smaller than the smallest tile.
                     if let Some(tile_pixels) = tile_pixels_for(tile_growth) {
                         smallest_groups = (tile_pixels / 64).max(1).next_power_of_two();
+                    }
+                    // Start at the original command budget. Only measured
+                    // throughput or the pilot hint can admit a larger tile.
+                    if field_growth > 1 && let Some(limit) = configured_budget {
+                        smallest_groups = smallest_groups.min((limit / 64).max(1));
                     }
                     let budget = if pilot { pilot_budget.clone() } else { beauty_budget.clone() };
                     let span = if pilot { "gi pilots" } else { "gi beauty" };
@@ -441,7 +488,7 @@ impl Resources {
                         let limit = if in_workgroups {
                             wf_groups.map_or(size, |cap| size.min(cap))
                         } else {
-                            let base = configured_budget.unwrap_or(u32::MAX);
+                            let base = ray_budget.unwrap_or(u32::MAX);
                             wf_tile_pixels.map_or(base, |cap| base.min(cap))
                         };
                         let entries = bindings.entries();
@@ -633,6 +680,14 @@ mod accumulation_tests {
     }
 
     #[test]
+    fn gi_ray_bands_grow_only_with_optional_storage_and_no_override() {
+        assert_eq!(ray_query_budget(Some(8192), false, 4), Some(32768));
+        assert_eq!(ray_query_budget(Some(37), true, 4), Some(37));
+        assert_eq!(ray_query_budget(Some(8192), false, 1), Some(8192));
+        assert_eq!(ray_query_budget(None, false, 8), None);
+    }
+
+    #[test]
     fn gi_work_budget_defaults_to_metal_only() {
         assert_eq!(default_query_budget(wgpu::Backend::Metal), Some(8192));
         assert_eq!(default_query_budget(wgpu::Backend::Vulkan), None);
@@ -640,14 +695,35 @@ mod accumulation_tests {
     }
 
     #[test]
-    fn gi_submission_tiles_cover_odd_and_wide_images_once() {
-        for (width,height,budget) in [(1,1,1),(33,25,7),(33,25,37),(960,540,8192),(16384,3,8192)] {
-            let mut visits=vec![0u8;(width*height) as usize];
-            for [x,y,w,h] in query_tiles(width,height,budget) {
-                assert!(w*h<=budget && w>0 && h>0);
-                for row in y..y+h { for col in x..x+w {visits[(row*width+col) as usize]+=1;} }
+    fn gi_submission_tiles_pack_partial_rows() {
+        let tiles = query_grid(120, 8, 170, true);
+        assert_eq!(tiles.len(), (120usize * 8).div_ceil(170));
+    }
+
+    #[test]
+    fn gi_submission_tiles_distribute_edge_work() {
+        for (width, height) in [(120, 9), (9, 120), (53, 37)] {
+            let tiles = query_grid(width, height, 170, true);
+            for axis in [2, 3] {
+                let sizes = tiles.iter().map(|t| t[axis]);
+                assert!(sizes.clone().max().unwrap() - sizes.min().unwrap() <= 1);
             }
-            assert!(visits.iter().all(|count|*count==1));
+            assert!(tiles.iter().all(|t| t[2] * t[3] <= 170));
+            assert_eq!(tiles.iter().map(|t| t[2]*t[3]).sum::<u32>(), width*height);
+        }
+    }
+
+    #[test]
+    fn gi_submission_tiles_cover_odd_and_wide_images_once() {
+        for balance in [false, true] {
+            for (width,height,budget) in [(1,1,1),(33,25,7),(33,25,37),(960,540,8192),(16384,3,8192)] {
+                let mut visits=vec![0u8;(width*height) as usize];
+                for [x,y,w,h] in query_grid(width,height,budget, balance) {
+                    assert!(w*h<=budget && w>0 && h>0);
+                    for row in y..y+h { for col in x..x+w {visits[(row*width+col) as usize]+=1;} }
+                }
+                assert!(visits.iter().all(|count|*count==1));
+            }
         }
     }
 

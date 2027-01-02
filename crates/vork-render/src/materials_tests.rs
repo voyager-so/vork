@@ -818,6 +818,29 @@
     }
 
     #[test]
+    fn openpbr_uses_the_same_shortened_attribute_layout_as_the_mesh() -> Result<()> {
+        let scene: Scene = vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2,
+            "nodes":[{"type":"mesh","geometry":"mesh","materials":["paint"]},{"type":"camera"}],
+            "buffers":{"p":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]},
+                "column":{"type":"f32","data":[0.5,0.5,0.5]}},
+            "geometry":{"mesh":{"attributes":{"POSITION":"p","opacity":"column","cutoff":"column"}},
+                        "other":{"attributes":{"POSITION":"p","opacity":"column"}}},
+            "materials":{"paint":{"inputs":{"geometry_opacity":{"attribute":"opacity"},
+                                             "alpha_cutoff":{"attribute":"cutoff"}}}}
+        }))?;
+        let names = crate::attributes::names(&scene)?;
+        assert_eq!(names, ["opacity", "cutoff"]);
+        let values = pack_openpbr_values(&scene, Some("paint"), &Default::default(), Some(&names), |_, _| {
+            panic!("attribute bindings do not need textures");
+        })?;
+        let material = openpbr_pending_unreported(&scene, Some("paint"), &Default::default(), values);
+        assert_eq!(material.taps[0][1] & !constants::FLAG_UV_BASIS, attribute_tap_flags(1)?);
+        assert_eq!(material.taps[1][1] & !constants::FLAG_UV_BASIS, attribute_tap_flags(0)?);
+        Ok(())
+    }
+
+    #[test]
     fn clay_preserves_default_transmittance_without_loading_the_transmission_texture() -> Result<()> {
         let mut s = scene(serde_json::json!({
             "glass":{"inputs":{"geometry_opacity":0.5,"transmission_weight":{"image":"d"}}}

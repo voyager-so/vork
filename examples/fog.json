@@ -1,0 +1,215 @@
+{
+  "version": 2,
+  "composition": {"space": "3d", "view": {
+      "program": "std/agx"
+    }},
+  "render": {
+    "resolution": [
+      640,
+      360
+    ]
+  },
+  "geometry": {
+    "box": {"attributes":{"POSITION":{"type":"vec3","file":"fog.json.geometry.bin","offset":0,"count":24},"NORMAL":{"type":"vec3","file":"fog.json.geometry.bin","offset":288,"count":24},"TEXCOORD_0":{"type":"vec2","file":"fog.json.geometry.bin","offset":576,"count":24}},"indices":{"type":"u32","file":"fog.json.geometry.bin","offset":768,"count":36}}
+  },
+  "materials": {
+    "mist": {
+      "program": "std/height_fog",
+      "inputs": {"color":[0.04,0.04,0.04],"absorption_color":[0.005,0.005,0.005],"anisotropy":0.3,"base_height":0,"falloff":0.18,"density":1.0}
+    },
+    "stone": {
+      "inputs": {
+        "base_color": [
+          0.24,
+          0.3,
+          0.38
+        ]
+      }
+    }
+  },
+  "nodes": [
+    {
+      "type": "camera",
+      "translation": [
+        0,
+        1.5,
+        7
+      ]
+    },
+    {
+      "type": "light",
+      "shape": "environment",
+      "color": [
+        0.55,
+        0.7,
+        1
+      ],
+      "energy": 0.3,
+      "medium": "mist"
+    },
+    {
+      "type": "light",
+      "shape": "sun",
+      "rotation": [
+        -0.29357787137382907,
+        -0.2064221286261709,
+        -0.06508464715365345,
+        0.9311100509380921
+      ],
+      "energy": 2
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "scale": [
+        8,
+        0.1,
+        50
+      ],
+      "translation": [
+        0,
+        -0.05,
+        -14
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        0,
+        0.8,
+        0
+      ],
+      "scale": [
+        1,
+        1.6,
+        1
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        -2.8,
+        1.5,
+        -4
+      ],
+      "scale": [
+        0.6,
+        3,
+        0.6
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        2.8,
+        1.5,
+        -4
+      ],
+      "scale": [
+        0.6,
+        3,
+        0.6
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        -2.8,
+        1.5,
+        -11
+      ],
+      "scale": [
+        0.6,
+        3,
+        0.6
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        2.8,
+        1.5,
+        -11
+      ],
+      "scale": [
+        0.6,
+        3,
+        0.6
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        -2.8,
+        1.5,
+        -19
+      ],
+      "scale": [
+        0.6,
+        3,
+        0.6
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        2.8,
+        1.5,
+        -19
+      ],
+      "scale": [
+        0.6,
+        3,
+        0.6
+      ]
+    },
+    {
+      "type": "mesh",
+      "geometry": "box",
+      "materials": [
+        "stone"
+      ],
+      "translation": [
+        0,
+        3.5,
+        -28
+      ],
+      "scale": [
+        10,
+        7,
+        1
+      ]
+    }
+  ]
+}

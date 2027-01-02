@@ -1427,7 +1427,9 @@ impl FrameSlot {
                     lights[index].radiance[..3].fill(0.);
                     continue;
                 }
-                if let Some(&address)=s.emitter_profiles.get(&id) {
+                if let Some(&(address,attenuation))=s.emitter_profiles.get(&id) {
+                    lights[index].falloff[2]=f32::from_bits(attenuation);
+                    if address==0 { continue; }
                     let source=node_view(id,&nodes,&self.worlds)?.inverse();
                     let mut rotation=source.to_scale_rotation_translation().1;
                     if rotation.w<0. {rotation=-rotation;}

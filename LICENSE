@@ -5,6 +5,12 @@ vork is licensed under either of
 
 at your option.
 
+The separately distributed Blender add-on in integrations/blender/
+(vork_blender/, docs/, build.py, test_runtime.py and accompanying guides)
+is GPL-3.0-or-later except where individually marked. See its LICENSE and
+vork_blender/NOTICE.md. The private comparison scripts alongside it remain
+MIT under LICENSE-MIT. The add-on is excluded from vork packages.
+
 Copyright (c) 2026 Nullframe, Inc.
 
 Unless you explicitly state otherwise, any contribution you intentionally submit for

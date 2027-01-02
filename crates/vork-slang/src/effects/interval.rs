@@ -958,7 +958,7 @@ fn partition_range(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&
     let guide = matches!(coefficient, MediumBound::EmissionGuide).then_some(Live {
         volume_guide:true, emission_guide:false, image_alpha:None, texels:false, wavelength:true, query_bounds:true,
     });
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition, sampling: RefCell::default() };
+    let evaluation = Evaluation { grid: false, module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition, calls: RefCell::default(), sampling: RefCell::default() };
     let (value,state)=evaluate_function(&evaluation,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),guide,true,false,None,None,None,false,ranges);
     let mut maximum=0f32;
     let mut varying_pair=false;

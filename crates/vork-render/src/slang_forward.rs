@@ -447,9 +447,8 @@ impl<'a> EntryPrograms<'a> {
 fn screen_camera_evaluator(kernel: Option<crate::pipelines::ProgramKernel>) -> bool {
     use crate::pipelines::{ProgramKernel, ShadeStage};
     matches!(kernel, Some(ProgramKernel::Decoupled {
-        stage: ShadeStage::EvaluateProgram(_) | ShadeStage::Evaluate | ShadeStage::EvaluateOpaque
-            | ShadeStage::EvaluatePrepared | ShadeStage::EvaluatePreparedOpaque, ..
-    }))
+        stage, ..
+    }) if stage.table() || stage.prepared() || matches!(stage, ShadeStage::EvaluateProgram(_)))
 }
 
 // Release catalogues and scene installs can request the same cold input.
@@ -804,7 +803,10 @@ impl SlangScene {
                 kernel_defines.extend(["-DVORK_RAY_SCENE_REGISTER=t17","-DVORK_RAY_ALPHA_REGISTER=t18","-DVORK_RAY_HITS_REGISTER=b19"].map(str::to_owned));
             }
         }
-        if !self.field_controls && !self.path_fields && !staged_path {kernel_defines.push("-DVORK_NO_IMPLICIT".into());}
+        // Visibility controls include unused declarations. Secondary queues and
+        // their request planes exist only for fields in the installed draws.
+        let controls = self.field_controls && !wavefront_secondary;
+        if !controls && !self.path_fields && !staged_path {kernel_defines.push("-DVORK_NO_IMPLICIT".into());}
         if self.queued {kernel_defines.push("-DVORK_FIELD_OUTLINE".into());}
         if self.unit_ior {kernel_defines.push("-DVORK_UNIT_IOR".into());}
         if self.unit_boundary_ior {kernel_defines.push("-DVORK_UNIT_BOUNDARY_IOR".into());}
@@ -879,6 +881,8 @@ impl SlangScene {
             kernel_defines.push(format!("-DVORK_REFRACTION_BOUNDARIES={boundaries}"));
             kernel_defines.push("-DVORK_CAMERA_SPLIT".into());
             if stage==ShadeStage::Compose {
+                let mapped = features & crate::forward_variant::FEATURE_MAPPED_CAMERA != 0;
+                kernel_defines.push(format!("-DVORK_CAMERA_MAPPED={}", u8::from(mapped)));
                 kernel_defines.push("-DVORK_COMPOSE_STORED".into());
                 if self.ranked_coverage {
                     kernel_defines.push("-DVORK_RANKED_COVERAGE".into());
@@ -921,10 +925,14 @@ impl SlangScene {
             kernel_defines.push("-O0".into());
         }
         let surface_outlining = !metal && !self.field_controls && self.medium.is_none() && secondary_kernel;
-        // Camera kernels otherwise duplicate the implicit grid walk at every
-        // classify/evaluate call site. Keep their existing Slang boundaries.
+        // Keep the implicit field walk outlined in evaluators. Only
+        // composition can share slot helpers in Slang, then let the driver
+        // inline them, just as in the triangle-only versions.
         let camera_outlining = !metal && matches!(kernel, Some(ProgramKernel::Decoupled {..}));
-        let camera_slang_outlining = camera_outlining && !self.field_controls;
+        let camera_slang_outlining = camera_outlining && (!self.field_controls
+            || matches!(kernel, Some(ProgramKernel::Decoupled {
+                stage: ShadeStage::Compose, ..
+            })));
         if camera_slang_outlining { kernel_defines.push("-DVORK_CAMERA_SLANG_OUTLINE".into()); }
         let camera_dispatch_outlining = camera_outlining && self.medium.is_none()
             && self.ray_refraction && casters.is_none()
@@ -1037,7 +1045,10 @@ impl SlangScene {
         let mut wavefront_extra_includes: Vec<String> = Vec::new();
         if secondary_kernel && let Some(p) = programs {
             let (cov_type, cov, shadow_type, shadow) = self.secondary_hit_roles(p);
-            let use_shadow = !wavefront_secondary || wavefront_shade;
+            let use_shadow = !wavefront_secondary || wavefront_shade || matches!(kernel, Some(
+                ProgramKernel::GiWavefront { stage: crate::pipelines::GiStage::Fields, .. }
+                | ProgramKernel::ReflectionsWavefront { stage: crate::pipelines::ReflectionsStage::Fields, .. }
+            ));
             if wavefront_secondary && (cov_type == "Programs" || (use_shadow && shadow_type == "Programs")) {
                 for module in &p.modules {
                     if !program_modules.iter().any(|(name, _)| name == &module.0) {
@@ -1227,7 +1238,7 @@ impl SlangScene {
             // OpFunction DontInline in probe trace compute shaders causes device loss
             // on NVIDIA Blackwell (issue #5865).
             driver_inline:(secondary_kernel || probe_kernel || entry.1=="callable" || self.field_controls || transport_outlining || camera_slang_outlining || controls_outlining)
-                && !metal && !(camera_outlining && self.field_controls),
+                && !metal && (!camera_outlining || camera_slang_outlining),
         })
     }
 
@@ -1520,7 +1531,7 @@ impl SlangScene {
             && matches!(
                 kernel,
                 Some(ProgramKernel::Decoupled {
-                    stage: ShadeStage::Evaluate | ShadeStage::EvaluatePrepared | ShadeStage::EvaluateProgram(_),
+                    stage: ShadeStage::Evaluate | ShadeStage::PrepareGlass | ShadeStage::EvaluatePrepared | ShadeStage::EvaluateProgram(_),
                     features,
                     ..
                 }) if features & FEATURE_SPECIALIZED == 0 || features & FEATURE_SOLID_TRANSMISSION != 0
@@ -2000,7 +2011,7 @@ impl SlangForward {
                 crate::camera_native::PREPARED_OPAQUE_SCALAR_COVERAGE_ENTRY,
             ShadeStage::EvaluatePreparedOpaque => crate::camera_native::PREPARED_OPAQUE_ENTRY,
             ShadeStage::EvaluatePrepared => crate::camera_native::PREPARED_ENTRY,
-            ShadeStage::PrepareProgram(_)|ShadeStage::EvaluateProgram(_)|ShadeStage::Occupancy|ShadeStage::Indirect=>return None,
+            ShadeStage::PrepareGlass|ShadeStage::LightGlass|ShadeStage::PrepareProgram(_)|ShadeStage::EvaluateProgram(_)|ShadeStage::Occupancy|ShadeStage::Indirect=>return None,
             // The bundled image program and its decoder ship with the same
             // composition ABI. Image handles and camera transforms are frame data.
             ShadeStage::Compose if image_composition && self.scene.no_spatial_lighting => "combine_environment_unfiltered",
@@ -2018,7 +2029,7 @@ impl SlangForward {
         Some(native::CAMERAS.iter().find(|(r,n,_)|*r==u8::from(self.ray_shadows) && *n==name).unwrap().2)
     }
     /// Fixed classification, composition and table evaluation without authored shadow casters.
-    fn camera_fixed(&self,kernel:crate::pipelines::ProgramKernel)->Option<&'static native::Compiled> {
+    pub(crate) fn camera_fixed(&self,kernel:crate::pipelines::ProgramKernel)->Option<&'static native::Compiled> {
         self.camera_shipped(kernel, false)
     }
 
@@ -2113,7 +2124,10 @@ impl SlangForward {
         let compose=matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::Compose,..});
         let occupancy=matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::Occupancy,..});
         let indirect=matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::Indirect,..});
-        let (threads,call)=if occupancy {
+        let (threads,call)=if matches!(stage_kind, ShadeStage::PrepareGlass | ShadeStage::LightGlass) {
+            let phase = if stage_kind == ShadeStage::PrepareGlass { 1 } else { 2 };
+            ((vork_slang::registry::CAMERA_BIN_GROUP_WIDTH,1,1),format!("evaluate_material<Key,NoPrograms,true,{transport},1,{phase}>(gid);"))
+        } else if occupancy {
             ((8,8,1),format!("prepare_refraction_occupancy<Key,{transport}>(gid);"))
         } else if indirect {
             ((vork_slang::registry::CAMERA_INDIRECT_GROUP,1,1),format!("indirect_material<Key,{program}>(gid);"))
@@ -2498,7 +2512,7 @@ impl SlangForward {
         }
         if let ProgramKernel::GiWavefront { stage, features, emitter_profiles } = kernel {
             let (entry_name, threads, call, needs_prepared, needs_shadow) = match stage {
-                GiStage::Fields => ("gi_wavefront_fields", (64, 1, 1), "gi_fields_worker<Key,", false, false),
+                GiStage::Fields => ("gi_wavefront_fields", (64, 1, 1), "gi_fields_worker<Key,", false, true),
                 GiStage::Trace => ("gi_wavefront_trace", native::GI_RAY_COMPUTE.threads, "gi_trace<Key,", false, false),
                 GiStage::Shade => ("gi_wavefront_shade", (64, 1, 1), "gi_shade<Key,PreparedHitPrograms,", true, true),
             };
@@ -2554,7 +2568,7 @@ impl SlangForward {
         if let ProgramKernel::ReflectionsWavefront { stage, features, emitter_profiles } = kernel {
             let threads = native::REFLECTIONS_HITS_COMPUTE.threads;
             let (entry_name, call, needs_prepared, needs_shadow) = match stage {
-                ReflectionsStage::Fields => ("reflections_wavefront_fields", "reflections_fields<Key,", false, false),
+                ReflectionsStage::Fields => ("reflections_wavefront_fields", "reflections_fields<Key,", false, true),
                 ReflectionsStage::Trace => ("reflections_wavefront_trace", "reflections_trace<Key,", false, false),
                 ReflectionsStage::Shade => ("reflections_wavefront_shade", "reflections_shade<Key,PreparedHitPrograms,", true, true),
                 ReflectionsStage::Continue => ("reflections_wavefront_continue", "reflections_continue<Key,", false, false),
@@ -2966,6 +2980,22 @@ mod tests {
     }
 
     #[test]
+    fn field_composition_slot_helpers_can_inline_without_inlining_the_evaluation_walk() {
+        use crate::pipelines::{ProgramKernel, ShadeStage};
+        let scene = SlangScene { field_controls: true, ..Default::default() };
+        for (stage, inline) in [(ShadeStage::Classify, false), (ShadeStage::Compose, true),
+            (ShadeStage::Evaluate, false), (ShadeStage::EvaluateOpaque, false)] {
+            let kernel = ProgramKernel::Decoupled {
+                stage, features: 0, subsurface: false, emitter_profiles: false, boundaries: 1,
+            };
+            let settings = scene.with_entry_inputs(false, false, true, "decoupled_programs",
+                Some(""), ("decoupled_programs", "compute"), ShaderInputs::General(Some(kernel)), None,
+                |_, args, _, _, transforms| (args.contains(&"-DVORK_CAMERA_SLANG_OUTLINE"), transforms.driver_inline));
+            assert_eq!(settings, (inline, inline), "{stage:?}");
+        }
+    }
+
+    #[test]
     fn probe_runtime_kernels_allow_driver_inlining_on_vulkan() {
         use crate::pipelines::ProgramKernel;
         let scene = SlangScene::default();
@@ -3206,6 +3236,25 @@ mod tests {
     }
 
     #[test]
+    fn secondary_shadow_storage_follows_drawn_fields_only() {
+        use crate::pipelines::{GiStage, ReflectionsStage};
+        for (module, kernel) in [
+            ("gi_wavefront_shade", ProgramKernel::GiWavefront {
+                stage: GiStage::Shade, features: 0, emitter_profiles: false,
+            }),
+            ("reflections_wavefront_shade", ProgramKernel::ReflectionsWavefront {
+                stage: ReflectionsStage::Shade, features: 0, emitter_profiles: false,
+            }),
+        ] {
+            for path_fields in [false, true] {
+                let scene = SlangScene { field_controls: true, path_fields, ..Default::default() };
+                let (flags, _) = scene.test_entry_inputs(module, (module, "compute"), Some(kernel));
+                assert_eq!(flags.iter().any(|flag| flag == "-DVORK_NO_IMPLICIT"), !path_fields);
+            }
+        }
+    }
+
+    #[test]
     fn raster_lighting_omits_spread_only_with_an_installed_light_proof() {
         use crate::pipelines::ShadeStage;
         let requests = [
@@ -3441,6 +3490,21 @@ mod tests {
         assert!(opaque.camera_fixed(kernel).is_none());
         assert_eq!(opaque.camera_generic(kernel).unwrap().name, "camera_1_evaluate_opaque");
         Ok(())
+    }
+
+    #[test]
+    fn composition_layout_survives_variant_selection() {
+        use crate::pipelines::{ProgramKernel, ShadeStage};
+        let dense = ProgramKernel::Decoupled {
+            stage: ShadeStage::Compose, features: 0, subsurface: false,
+            emitter_profiles: false, boundaries: 0,
+        };
+        let mapped = dense.camera_layout(true);
+        let scene = SlangScene { field_controls: true, ..Default::default() };
+        let inputs = |kernel| scene.test_entry_inputs("camera", ("camera_combine", "compute"), Some(kernel)).1;
+        assert_ne!(inputs(dense), inputs(mapped));
+        assert_eq!(mapped.camera_layout(false), dense);
+        assert_eq!(mapped.superset(), dense.superset().map(|key| key.camera_layout(true)));
     }
 
     #[test]
@@ -3938,7 +4002,19 @@ impl SlangScene {
         self.surface_calls = Some(reachable);
     }
 
+    // The camera walk needs the authored program only for emission.
+    fn grid_emission(&self, mode: u32) -> bool {
+        mode == 24 && self.medium.as_ref().is_some_and(|m|
+            m.grid_walk && m.grid_emission)
+    }
+
+    pub(crate) fn grid_without_callables(&self, mode: u32) -> bool {
+        matches!(mode, 23 | 29) || (mode == 24 && !self.grid_emission(mode))
+            || (mode == MEDIUM_CONNECTION_STAGE && self.medium.as_ref().is_some_and(|m| m.grid_walk))
+    }
+
     pub(crate) fn single_density_stage(&self, mode: u32) -> bool {
+        if self.grid_without_callables(mode) { return false; }
         crate::passes::path::stages::PathStage::of(mode).straight_medium
             && self.medium.as_ref().is_some_and(|m| !m.world_only && m.point_entries.len() == 1)
     }
@@ -4061,6 +4137,8 @@ impl SlangScene {
             self.camera.as_ref().is_some_and(|camera| camera.sensor));
         // Homogeneous stages already have a direct dispatcher. Keep its code
         // identical whether it is required at install or promoted later.
+        let caller_only = self.grid_without_callables(mode);
+        let direct = direct && !caller_only;
         let single_density = direct && self.single_density_evaluator(mode);
         // Only a reflecting lit closure can introduce a film response after surface evaluation.
         let no_film = requested.film && self.surface_response.no_film() && !programs.has_reflecting_lit();
@@ -4075,7 +4153,7 @@ impl SlangScene {
         let lit_direction = row.lit_direction && (self.setup_lit_direction || programs.has_lit_direction());
         let boundary_no_programs = mode == BOUNDARY_CONTACT_STAGE || (mode == 14 && self.boundary_compute);
         let boundary_compute = boundary_no_programs && !target.metal && target.supports_builtin_compute;
-        let material_stage = requested.material_table && !boundary_no_programs;
+        let material_stage = requested.material_table && !boundary_no_programs && !caller_only;
         let mut scene=Self::queued_mesh();
         if boundary_no_programs { scene.native_curves = false; }
         if variant == Some(MediumFirstOutputs::TriangleGuides) { scene.native_curves = false; }
@@ -4151,7 +4229,7 @@ impl SlangScene {
                 let payload="import vork_medium_point; public struct MediumCall { public float3 position; public float3 local_position; public uint base; public float wavelength; public MediumSample sample; };";
                 shell.modules.push(("medium_call".into(),payload.into()));
                 let mut dispatch = direct.then(|| programs::callable::DirectDispatch::new("medium_call", "MediumCall"));
-                if let Some(native)=&self.medium {
+                if !caller_only && let Some(native)=&self.medium {
                     anyhow::ensure!(native.modules.len() == native.point_entries.len(), "medium module and entry counts differ");
                     let medium_shell = shell.clone();
                     for ((name,source),entry) in native.modules.iter().zip(&native.point_entries) {
@@ -4232,7 +4310,28 @@ impl SlangScene {
         let stage_source_owned;
         let pane_connection = matches!(mode, SURFACE_STAGE | 9 | PHOTON_SURFACE_STAGE) && self.pane_connection;
         let thin_sheet_connection = row.thin_sheet_connection() && self.thin_sheet_connection;
-        let stage_source = if pane_connection || thin_sheet_connection {
+        let grid_stage = matches!(mode,23|24|29) || (matches!(mode,32|34)
+            && self.medium.as_ref().is_some_and(|medium|medium.grid_walk));
+        let stage_source = if mode == 6 && self.medium.as_ref().is_some_and(|medium|medium.grid_walk) {
+            stage_source_owned = format!("#define VORK_GRID_FLIGHT_WORDS {}u\n{stage_source}",crate::passes::path::GRID_FLIGHT_WORDS);
+            &stage_source_owned
+        } else if grid_stage {
+            // Keep the public material ABI (notably Closure) out of the
+            // transport module's namespace.
+            let shell = Arc::make_mut(scene.programs.as_mut().context("grid stage requires the material table")?);
+            shell.modules.push(("grid_reader".into(), "import vork; import std.grid; public uint grid_word(uint at) { return vork_input_word(at); } public float grid_lookup(uint at,float3 p) { return sample_grid(vork_float_grid(at),p); }".into()));
+            stage_source_owned = format!(
+                "{}{}#define VORK_GRID_FLIGHT_WORDS {}u\n#define VORK_GRID_WALK 1\n#define VORK_PATH_CONTEXT 1\nimport path_medium;\nimport grid_reader;\n{}\n{}\n{stage_source}\n{}",
+                if matches!(mode, 24 | 29) && self.medium.as_ref().is_some_and(|m| m.grid_carriers > 1) {
+                    "#define VORK_GRID_LIST 1\n"
+                } else { "" },
+                if self.grid_emission(mode) { "#define VORK_GRID_EMISSION 1\n" } else { "" },
+                crate::passes::path::GRID_FLIGHT_WORDS,
+                include_str!("../shaders/path_grid_walk.slang"),
+                include_str!("../shaders/path_grid_density.slang"),
+                include_str!("passes/path_grid_stages.slang"));
+            &stage_source_owned
+        } else if pane_connection || thin_sheet_connection {
             let mut prefix = String::new();
             let mut suffix = String::new();
             if pane_connection {
@@ -4333,6 +4432,7 @@ impl SlangScene {
             }));
         };
         let metal_callable_table = target.metal
+            && !caller_only
             && !empty_traversal
             && !boundary_no_programs
             && !direct_coverage
@@ -4362,8 +4462,6 @@ impl SlangScene {
                 if !metal && surface_math {
                     args.push("-DVORK_PRECISE_HIT_POSITION");
                 }
-                // The shared callable shell has no installed lamps. Use the
-                // owning scene for both raygen and its medium-leg callable.
                 if stage_program && self.face_images {
                     args.push("-DVORK_FACE_IMAGES");
                 }
@@ -4921,6 +5019,11 @@ fn screen_solid_evaluate_o0_scopes_to_blackwell_vulkan_shadowless_screen_refract
     let scene = SlangScene { no_shadow_containment: true, ..Default::default() };
     let solid = FEATURE_SPECIALIZED | FEATURE_TRANSMISSION | FEATURE_SOLID_TRANSMISSION;
     let thin = FEATURE_SPECIALIZED | FEATURE_TRANSMISSION;
+    let transport = ProgramKernel::Decoupled {
+        stage: ShadeStage::PrepareGlass, features: solid, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    assert!(scene.screen_solid_evaluate_o0(false, true, false, Some(transport)));
+    assert!(!scene.screen_solid_evaluate_o0(false, false, false, Some(transport)));
     let eval_table = ProgramKernel::Decoupled {
         stage: ShadeStage::Evaluate, features: solid, subsurface: false, emitter_profiles: false, boundaries: 0,
     };

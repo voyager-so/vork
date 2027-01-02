@@ -67,3 +67,51 @@ void secondary_field_skip(uint slot) {
     uint unused;
     InterlockedAdd(hit_eval_bins[hit_wf_bin_count_at(0u)],1u,unused);
 }
+
+#ifndef VORK_NO_IMPLICIT
+import shadow_coverage;
+import variant;
+import frame;
+import field_crossings;
+import implicit_scene;
+import vork_ray_alpha;
+import material;
+import hit;
+bool ordered_field_occlusion<C:IProgram,G:IHitGeometry>(G g,StructuredBuffer<uint> words,RayDesc ray,uint mask,float2 pixel,uint pos) {
+    let fields=ray_fields(words);
+    let segment=FieldRequest(ray.Origin,ray.TMin,ray.Direction,ray.TMax,mask,~0u);
+    let source=SecondaryFieldQuery<G,true>(g,fields,segment,mask==REG_RAY_DIFFUSE);
+    TransferCursors cursors={hit_eval_requests,hit_eval_config.y,shadow_at(15u,pos)};
+    var previous=crossing_miss().key();
+    let limit=field_visit_limit(g,fields);
+    for(uint trips=0u;;trips++) {
+        let reply=next_crossing(source,previous,cursors);
+        if(!reply.found()) return false;
+        if(loop_exhausted(trips,limit,REG_LOOP_SITE_DIFFUSE_FIELD)) return true;
+        previous=reply.key();
+        let h=field_surface<Unspecialized,C>(reply.geometric.w,unpack_field_hit(reply),ray.Direction,pixel,Lobe(0u,0.));
+        if(!h.s.discarded && h.s.closure.geometry_opacity>=1. && material_covers_side<Unspecialized>(h.v,h.entering)) return true;
+    }
+    return false;
+}
+void secondary_shadow_worker<V:IVariant,C:IProgram,S:IProgram,G:IHitGeometry>(G g,StructuredBuffer<uint> words,uint lane) {
+    let pos=shadow_parent(lane,7u);
+    if(pos==~0u) return;
+    let a=hit_eval_requests[shadow_at(9u,pos)];
+    let b=hit_eval_requests[shadow_at(10u,pos)];
+    let info=asuint(hit_eval_requests[shadow_at(11u,pos)]);
+    RayDesc ray;
+    ray.Origin=a.xyz;ray.TMin=0.;ray.Direction=b.xyz;ray.TMax=b.w;
+    hit_eval_requests[shadow_at(8u,lane)]=asfloat(uint4(pos,0u,0u,0u));
+    if(info.w>=2u) {
+        let blocked=ordered_field_occlusion<C,G>(g,words,ray,info.x,asfloat(info.yz),pos);
+        hit_eval_requests[shadow_at(9u,pos)]=float4(float(blocked),0.,0.,a.w);
+        return;
+    }
+    // TransferCursors skips its first plane. The private cursors start at 16.
+    let visibility=ordered_field_shadow<S,G,V>(g,words,ray,info.x,info.y!=0u,info.z,
+        hit_eval_requests,hit_eval_config.y,shadow_at(15u,pos));
+    hit_eval_requests[shadow_at(9u,pos)]=float4(visibility.diffuse,a.w);
+    hit_eval_requests[shadow_at(10u,pos)]=float4(visibility.glossy,0.);
+}
+#endif

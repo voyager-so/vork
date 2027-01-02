@@ -5,6 +5,8 @@ description: Make 2D motion graphics, 3D stills, animation and video with vork. 
 
 # vork
 
+For rendering inside Blender, see https://github.com/voyager-so/vork/tree/main/integrations/blender/
+
 Start with `vork help`; use `vork init` for a new scene. Look up commands,
 fields and defaults there. For parallel MP4 export, follow `vork help render`
 and use the bundled [stitch script](scripts/chunk-export.py).

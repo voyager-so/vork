@@ -7,6 +7,109 @@ pub(crate) use export_mesh::{EXPORT_UV_SETS, export_mesh};
 pub(crate) use acceleration::{CurveAcceleration,PosedCurves};
 pub(crate) use span::BezierGeometry;
 
+// A ray can traverse every overlapping curve box even when it misses all
+// the strands. On an L4, 512 converging tips took 14.9 ms at 4096 paths
+// and 21.3 ms at 65536. At 1024 paths, 8192 tips took 149 ms. Budget
+// latency as well as throughput: shrinking the launch cannot remove the
+// serial walk. Allow 50 us per expected box and 1 ns per box per path.
+#[derive(Clone, Copy)]
+pub(crate) struct CurveBudget(f64);
+
+impl CurveBudget {
+    pub(crate) fn round_ms(self, slots: u32) -> f64 {
+        self.0 * (0.05 + f64::from(slots) * 1e-6)
+    }
+
+    pub(crate) fn capacity(self) -> Result<u32> {
+        if self.0 == 0. { return Ok(u32::MAX); }
+        let target = crate::raster_budget::DISPATCH_TARGET_MS;
+        let slots = ((target / self.0 - 0.05) * 1e6) as u32;
+        anyhow::ensure!(slots > 0,
+            "Curve bounds overlap too densely for safe GPU traversal (estimated {:.0} spans per ray). Check for stray strand endpoints or reduce overlapping curves.", self.0);
+        Ok(slots)
+    }
+}
+
+#[test]
+fn curve_budget_bounds_rounds_and_refuses_unbounded_latency() -> Result<()> {
+    assert_eq!(CurveBudget(0.).capacity()?, u32::MAX);
+    let dense = CurveBudget(512.);
+    let slots = dense.capacity()?;
+    assert!(slots < 1 << 20);
+    assert!(dense.round_ms(slots) <= crate::raster_budget::DISPATCH_TARGET_MS);
+    assert!(dense.round_ms(slots + 1) > crate::raster_budget::DISPATCH_TARGET_MS);
+    assert!(CurveBudget(10_000.).capacity().is_err());
+    Ok(())
+}
+
+/// Surface area heuristic at both levels of the acceleration structure.
+/// Weight a child by the chance a ray crossing the parent also visits it.
+/// Never dilute a single expensive child by adding a distant placement.
+/// Accumulate in double precision so units and scene scale cancel.
+fn traversal_bounds(children: impl Iterator<Item = (Vec3, Vec3, f64)>) -> (Vec3, Vec3, f64) {
+    let area = |lo: Vec3, hi: Vec3| {
+        let d = hi.as_dvec3() - lo.as_dvec3();
+        d.x * d.y + d.y * d.z + d.z * d.x
+    };
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut sum = 0.;
+    let mut peak = 0f64;
+    for (a, b, cost) in children {
+        lo = lo.min(a);
+        hi = hi.max(b);
+        sum += area(a, b) * cost;
+        peak = peak.max(cost);
+    }
+    let outer = area(lo, hi);
+    (lo, hi, if outer > 0. { peak.max(sum / outer) } else { peak })
+}
+
+fn strand_bounds(geometry: &BezierGeometry) -> (Vec3, Vec3, f64) {
+    traversal_bounds(geometry.span_bounds().map(|(a,b)| (Vec3::from_array(a), Vec3::from_array(b), 1.)))
+}
+
+pub(crate) fn path_budget(scene: &InstalledScene) -> CurveBudget {
+    let placements = scene.draws.iter().filter_map(|d| d.curves.as_ref().map(|shape| (d,shape)))
+        .flat_map(|(draw, shape)| draw.instances.clone().map(move |row| {
+            let model = scene.objects[row as usize].model;
+            let (lo, hi) = crate::shadow_envelope::transformed(model, draw.bounds);
+            (lo, hi, shape.overlap)
+        }));
+    CurveBudget(traversal_bounds(placements).2)
+}
+
+#[test]
+fn separated_curve_placements_do_not_pay_for_coincident_traversal() {
+    let budget = |spacing: f32| CurveBudget(traversal_bounds((0..4096).map(|i| {
+        let lo = Vec3::new((i % 64) as f32, (i / 64) as f32, 0.) * spacing;
+        (lo, lo + Vec3::new(0.01, 0.01, 1.), 1.)
+    })).2);
+    assert_eq!(budget(1.).0, 1.);
+    assert!(budget(1.).capacity().is_ok());
+    assert!(budget(0.).capacity().is_err());
+}
+
+#[test]
+fn ray_cost_distinguishes_stray_tips_from_local_strands() {
+    let overlap = |scale: f32, stray: bool| {
+        let mut keys = Vec::new();
+        for i in 0..1024 {
+            let x = (i % 32) as f32 * scale;
+            let y = (i / 32) as f32 * scale;
+            keys.push([x, y, 0., 0.01 * scale]);
+            keys.push([x, y, scale, 0.01 * scale]);
+            if stray { keys.push([100. * scale, 100. * scale, 100. * scale, 0.01 * scale]); }
+        }
+        let counts = vec![if stray { 3 } else { 2 }; 1024];
+        strand_bounds(&BezierGeometry::new(&keys, &counts, false).unwrap()).2
+    };
+    for scale in [0.001, 1., 1000.] {
+        assert!(overlap(scale, false) == 1.);
+        assert!(overlap(scale, true) > 512.);
+    }
+}
+
 /// Install a strand draw directly from its authored keys for a ray camera.
 pub(crate) fn upload(
     import: &mut crate::import::GeometryUpload<'_>,
@@ -18,22 +121,40 @@ pub(crate) fn upload(
     use std::sync::Arc;
     let source = &scene.geometry[name];
     let geometry = crate::buffers::curve_geometry(source, data)?;
-    let (lo,hi) = geometry.span_bounds().fold((Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY)),
-        |(lo,hi),(a,b)| (lo.min(Vec3::from_array(a)),hi.max(Vec3::from_array(b))));
-    let count = data.data[&source.attributes["POSITION"]].count();
-    let (rows,stride) = crate::buffers::curve_attribute_rows(scene,name,data,import.attribute_names,count)?;
-    let r = import.r;
-    let shape = CurveAcceleration::upload(&r.device,r.adapter_info.backend,&geometry,import.rays,import.stream_layout)?;
-    let attrs = init(&r.device,"curve key attributes",bytemuck::cast_slice(&rows),wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
-    if shape.blas.is_some() {
-        let mut encoder = r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {label:Some("curve acceleration")});
-        shape.build(&mut encoder);
-        r.wait(Some(crate::command_finish::Segments::submit(&r.queue,encoder)))?;
+    let (lo, hi, overlap) = strand_bounds(&geometry);
+    if import.rays {
+        // Refuse an unsafe single geometry before building its acceleration structure.
+        CurveBudget(overlap).capacity().with_context(|| format!("curve geometry {name:?}"))?;
     }
+    let count = data.data[&source.attributes["POSITION"]].count();
+    let r = import.r;
+    let mut columns = crate::buffers::CurveAttributes::new(scene,name,data,import.attribute_names,count)?;
+    if !raster && !import.stream_layout {
+        columns.trim_unused_tail();
+    }
+    let bytes = columns.count.checked_mul(16).context("curve attribute size overflow")?;
+    crate::gpu_memory::storage_binding(&r.device.limits(), "curve key attributes", bytes as u64,
+        "split the strands across geometries or reduce curve attributes")?;
+    let shape = CurveAcceleration::upload(r,&geometry,import.rays,import.stream_layout,overlap)?;
+    let vertices=if raster {u32::try_from(geometry.segments.len())?.checked_mul(432).context("curve raster vertex count overflow")?} else {0};
+    drop(geometry);
+    let stride = columns.stride;
+    let mut scratch = Vec::new();
+    let attrs = crate::gpu_memory::buffer_init_with(
+        &r.device, "curve key attributes", bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        crate::upload::CHUNK_BYTES, |start, view| {
+            for offset in (0..view.len()).step_by(64 * 1024) {
+                let len = (view.len() - offset).min(64 * 1024);
+                scratch.clear();
+                scratch.extend(columns.values((start + offset) / 16, len / 16));
+                view.slice(offset..offset + len).copy_from_slice(bytemuck::cast_slice(&scratch));
+            }
+        },
+    );
     *import.min = import.min.min(lo);
     *import.max = import.max.max(hi);
     let custom = u8::try_from(import.attribute_names.len())?;
-    let vertices=if raster {u32::try_from(geometry.segments.len())?.checked_mul(432).context("curve raster vertex count overflow")?} else {0};
     import.draws.push(install::Draw {
         vertices:shape.controls.clone(), curves:Some(Arc::new(shape)), curve_attribute_stride:stride,
         procedural_points: None, pulled_points: false, adaptive_point_lod: false, point_placement: None, implicit:None, sort_order:0, attributes:attrs,
@@ -184,10 +305,18 @@ mod tests {
         let (rows, stride) = crate::buffers::curve_attribute_rows(
             &scene, "hair", &data, &["rough".into()], 2,
         )?;
+        let columns = crate::buffers::CurveAttributes::new(&scene, "hair", &data, &["rough".into()], 2)?;
+        assert_eq!(columns.values(1, 2).collect::<Vec<_>>(), rows[1..3]);
         assert_eq!(stride, 8);
         assert_eq!(rows[0], [1., 0., 0., 1.]);
         assert_eq!(rows[2], [0., 1., 0., 1.]);
         assert_eq!(rows[3], [0.8, 0.8, 0.8, 1.]);
+        let names = ["absent".into(), "rough".into(), "unused".into()];
+        let mut compact = crate::buffers::CurveAttributes::new(&scene, "hair", &data, &names, 2)?;
+        compact.trim_unused_tail();
+        assert_eq!(compact.stride, 12);
+        assert_eq!(compact.values(0, compact.count).collect::<Vec<_>>(),
+            [rows[0], [0.; 4], rows[1], rows[2], [0.; 4], rows[3]]);
         for (widths, counts, error) in [
             (serde_json::json!([-0.4, 0]), serde_json::json!([2]), "nonnegative"),
             (serde_json::json!([0.4, 0]), serde_json::json!([1, 1]), "at least two"),

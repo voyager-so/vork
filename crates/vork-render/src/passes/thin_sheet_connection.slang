@@ -85,7 +85,7 @@ struct ThinSheetProbe {
 // at max_t with no rough sheet (reached_end=true), or at any opaque/solid/
 // authored blocker (found=false, reached_end=false).
 ThinSheetProbe thin_sheet_probe_next(
-    float3 origin, float3 direction, float max_t, uint mask, uint groups, bool shadow_ray,
+    uint slot, float3 origin, float3 direction, float max_t, uint mask, uint groups, bool shadow_ray,
     bool want_closure, out Closure out_c
 ) {
     ThinSheetProbe result = {};
@@ -93,44 +93,19 @@ ThinSheetProbe thin_sheet_probe_next(
     result.prefix_transmittance = float3(1.);
     if (!(max_t > 0.)) { result.reached_end = true; return result; }
     let g = PathGeometry(path_words, path_hit_buffers);
-    let max_crossings = min(max(path_settings.limits.z, 1u), 64u);
+    let max_crossings = path_settings.limits.z;
     var cur_origin = origin;
     var cur_max = max_t;
-    for (uint crossing = 0u; crossing <= max_crossings; ++crossing) {
-        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
-        query.TraceRayInline(path_scene, RAY_FLAG_NONE, mask, path_ray(cur_origin, direction, cur_max));
-        for (uint trips = 0u; query.Proceed(); ++trips) {
-            if (loop_exhausted(trips, REG_RAY_QUERY_CANDIDATE_ALLOWANCE, REG_LOOP_SITE_PANE_QUERY)) return result;
-            if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-            uint object = query.CandidateInstanceID();
-            if (!catcher_keeps(object)) continue;
-            if (shadow_ray) {
-                if (groups != ~0u && !links_intersect(objects[object].metadata.x, groups)) continue;
-                let cand = RayIntersection(query.CandidateInstanceIndex(), object, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics());
-                if (!connection_owns_hit<PathGeometry>(g, cand, query.CandidateWorldToObject3x4(), direction)) continue;
-            } else {
-                let owner = instance_has_solid_owner<PathGeometry>(g, query.CandidateInstanceIndex(), path_settings.boundaries.xw);
-                if (!candidate_covers_side(object, query.CandidateTriangleFrontFace(), owner)) continue;
-            }
-            let r = material_record(object);
-            let mat = material_records[r];
-            if ((mat.tag.z & REG_FLAG_MEDIUM_BOUNDARY) != 0u) continue;
-            let cand = RayIntersection(query.CandidateInstanceIndex(), object, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics());
-            let cov = fixed_triangle_coverage(g, cand, r);
-            if (cov == 0.) continue;
-            query.CommitNonOpaqueTriangleHit();
-        }
-        if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
-            result.reached_end = true;
+    // Probe once more after the last allowed crossing. PathBounces caps the
+    // budget at 255, and a strict limit makes progress explicit in SPIR-V.
+    let max_probes = max_crossings + 1u;
+    for (uint crossing = 0u; crossing < max_probes; ++crossing) {
+        let hit = staged_closest_hit<NoPrograms,true,true>(slot, mask,
+            path_ray(cur_origin, direction, cur_max), uint2(~0u), 0., shadow_ray, groups);
+        if (hit.t < 0.) {
+            result.reached_end = hit.t == -1.;
             return result;
         }
-        DielectricHit hit = {};
-        hit.t = query.CommittedRayT();
-        hit.instance = query.CommittedInstanceIndex();
-        hit.object = query.CommittedInstanceID();
-        hit.primitive = query.CommittedPrimitiveIndex();
-        hit.world_to_object = query.CommittedWorldToObject3x4();
-        hit.barycentrics = query.CommittedTriangleBarycentrics();
         let r = material_record(hit.object);
         if (material_records[r].tag.x != 0u) return result;
         let h = dielectric_surface<Unspecialized, NoPrograms, PathGeometry>(g, hit, direction, float2(0.), Lobe(0u, 0.));
@@ -599,7 +574,7 @@ void thin_sheet_resolve(uint slot, uint conn_lg, bool track_layers, uint first_c
         [loop]
         for (uint step = 0u; step < 8u; ++step) {
             Closure probe_c;
-            let pr = thin_sheet_probe_next(p_orig, p_dir, p_max, p_mask, p_groups, p_shadow, p_want_c, probe_c);
+            let pr = thin_sheet_probe_next(slot, p_orig, p_dir, p_max, p_mask, p_groups, p_shadow, p_want_c, probe_c);
             bool launch_q1 = false;
             bool eval_end_light = false;
 

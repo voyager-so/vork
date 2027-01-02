@@ -967,11 +967,12 @@ fn animation_crossing_limit_warnings_deduplicate_stderr_and_summary() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let scene = dir.path().join("scene.json");
-    // 33 lower-priority liquid slabs inside a higher-priority glass shell produce
-    // 66 submerged crossings (> the internal 64-crossing transparent/submerged limit)
-    // on every frame of the animation while staying below the 12-crossing solid limit.
-    let slabs: Vec<_> = (0..33)
-        .map(|i| [0.0, 0.0, 0.8 - 0.05 * f64::from(i)])
+    // Each submerged slab contributes two transparent crossings. Keep both
+    // faces inside the higher-priority shell and separate adjacent slabs.
+    let limit = vork_scene::v2::PathBounces::TRANSPARENT_CROSSING_LIMIT;
+    let count = limit / 2 + 1;
+    let slabs: Vec<_> = (0..count)
+        .map(|i| [0.0, 0.0, 0.8 - 1.6 * f64::from(i) / f64::from(count)])
         .collect();
     let doc = json!({
         "version": 2,
@@ -1024,7 +1025,7 @@ fn animation_crossing_limit_warnings_deduplicate_stderr_and_summary() {
         "per-frame crossing warning should print detailed block once, got:\n{stderr}"
     );
     assert!(
-        stderr.contains("internal 64-crossing per-path limit")
+        stderr.contains(&format!("internal {limit}-crossing per-path limit"))
             && stderr.contains("submerged lower-priority overlapping dielectric boundaries")
             && stderr.contains("12-crossing solid limit from min(secondary.bounces, secondary.transmission.bounces)"),
         "warning should clarify both crossing limits:\n{stderr}"

@@ -405,6 +405,78 @@ struct CameraReflectionFields {RWStructuredBuffer<uint> buffers[REG_VISIBILITY_R
     }
     declarations
 }
+// One plane per float4, indexed by the local lane of the current bin chunk.
+// The header is also the validity marker, cleared before any early return.
+pub const GLASS_PLANES: u32 = 14;
+
+fn glass_packet_source() -> String {
+    let abi = vork_slang::Abi::openpbr(0);
+    // Frame vectors have already been transformed into world space.
+    let mut fields = abi.closure.clone();
+    for field in &mut fields { field.frame = false; }
+    let abi = vork_slang::Abi::new(0, Vec::new(), fields);
+    let pack = abi.pack_closure_slang("h.s.closure");
+    let unpack = abi.unpack_closure_slang("h.s.closure", "h.v.object");
+    let rows = abi.closure_vec4s();
+    format!(r#"
+void glass_store(uint plane,float4 value) {{
+    camera_surface_transfer[plane*camera_config.transfer_layout.w+camera_prepared_eval]=value;
+}}
+float4 glass_load(uint plane) {{
+    return camera_surface_transfer[plane*camera_config.transfer_layout.w+camera_prepared_eval];
+}}
+void glass_request(HitSurface h,float2 b,float distance,float3 transport) {{
+    glass_store(0,float4(transport,1.));
+    glass_store(1,float4(h.v.world,distance));
+    glass_store(2,float4(h.face,h.s.front_facing ? 1. : 0.));
+    glass_store(3,float4(h.s.geometric,b.x));
+    glass_store(4,float4(h.s.view,b.y));
+    glass_store(5,float4(h.s.normal,h.entering ? 1. : 0.));
+    glass_store(6,float4(h.v.position.xy,h.v.tangent_metadata));
+    glass_store(7,float4(h.v.TEXCOORD_0,h.v.TEXCOORD_1));
+    glass_store(8,float4(h.s.strand,h.k.material_filter.z));
+    glass_store(9,float4(h.k.uv_dx,h.k.uv_dy));
+    glass_store(10,float4(h.k.uv1_dx,h.k.uv1_dy));
+    glass_store(11,h.k.shadow_offset);
+    glass_store(12,float4(h.k.position_dx,h.k.material_filter.x));
+    glass_store(13,float4(h.k.position_dy,h.k.material_filter.y));
+    float4 r[{rows}];
+    {pack}
+    [ForceUnroll] for(uint i=0;i<{rows};i++) glass_store({GLASS_PLANES}+i,r[i]);
+}}
+HitSurface glass_surface<V:IVariant>(uint object_id,out float2 b,out float distance) {{
+    HitSurface h={{}};
+    h.v.world=glass_load(1).xyz;distance=glass_load(1).w;
+    h.face=glass_load(2).xyz;h.s.front_facing=glass_load(2).w!=0.;
+    h.s.geometric=glass_load(3).xyz;b.x=glass_load(3).w;
+    h.s.view=glass_load(4).xyz;b.y=glass_load(4).w;
+    h.s.normal=glass_load(5).xyz;h.entering=glass_load(5).w!=0.;
+    h.v.position.xy=glass_load(6).xy;h.v.tangent_metadata=glass_load(6).zw;
+    h.v.TEXCOORD_0=glass_load(7).xy;h.v.TEXCOORD_1=glass_load(7).zw;
+    h.s.strand=glass_load(8).xyz;
+    h.k.uv_dx=glass_load(9).xy;h.k.uv_dy=glass_load(9).zw;
+    h.k.uv1_dx=glass_load(10).xy;h.k.uv1_dy=glass_load(10).zw;
+    h.k.shadow_offset=glass_load(11);
+    h.k.position_dx=glass_load(12).xyz;h.k.position_dy=glass_load(13).xyz;
+    h.k.material_filter=float3(glass_load(12).w,glass_load(13).w,glass_load(8).w);
+    // The table has one unit-weight lobe. Vertex color and the normal maps
+    // are already applied. Material flags are outside the authored closure ABI.
+    h.s.weight=1.;h.s.lobes=1u;
+    h.v.object=object_id;
+#ifndef VORK_NO_GLTF_TINT
+    if(V.has_gltf_tint) {{
+        h.s.closure.gltf_flags=material_records[material_record(object_id)].tag.z
+            &(REG_FLAG_VERTEX_COLOR|REG_FLAG_GLTF_DIELECTRIC_SPECULAR);
+    }}
+#endif
+    float4 r[{rows}];
+    [ForceUnroll] for(uint i=0;i<{rows};i++) r[i]=glass_load({GLASS_PLANES}+i);
+    {unpack}
+    return h;
+}}
+"#)
+}
+
 #[allow(dead_code)]
 pub fn prepared_camera_programs_source() -> String {
     let abi = vork_slang::Abi::openpbr(0);
@@ -418,7 +490,7 @@ pub fn prepared_camera_programs_source() -> String {
 struct PreparedCameraPrograms : IProgram {{
     static const bool surface = true;
     static const bool coverage = false;
-    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result) {{result=float4(0.);return false;}}
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,bool is_camera_ray,out float4 result) {{result=float4(0.);return false;}}
 #ifdef VORK_CAMERA_PREPARED_LOBES
     static const bool lobes = true;
 #else
@@ -547,6 +619,7 @@ float evaluation_ray_distance(uint index) {let p=evaluation_place(index);return 
     // Runtime camera variants consume the same generated module as the shipped
     // shaders. Embed these headers there so variants need only that module.
     source.replace("// EVALUATION_STORAGE", &code)
+        .replace("// GLASS_PACKET", &glass_packet_source())
         .replace("// PREPARED_CAMERA_PROGRAMS", &prepared_camera_programs_source())
         .replace("#include \"incident_records.slangh\"", include_str!("../shaders/incident_records.slangh"))
         .replace("#include \"incident_gather.slangh\"", include_str!("../shaders/incident_gather.slangh"))

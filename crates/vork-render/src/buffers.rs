@@ -625,6 +625,97 @@ fn duplicate_id(words: &[u32]) -> Option<u32> {
     words.iter().copied().find(|id| !seen.insert(*id))
 }
 
+/// Run in a fresh process so other tests cannot raise the high-water mark.
+/// A 48 MiB POSITION column should fit once, with room for allocator and
+/// test overhead, but not a second full-size file buffer.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn scene_column_peak_memory() -> Result<()> {
+    const CHILD: &str = "VORK_TEST_COLUMN_PEAK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let case = thread.name().context("missing test name")?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", case, "--nocapture"])
+            .env(CHILD, "1").status()?;
+        ensure!(status.success(), "column memory test child failed: {status}");
+        return Ok(());
+    }
+    fn peak_kib() -> Result<u64> {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|value| value.split_whitespace().next()).context("missing VmHWM")?;
+        Ok(peak.parse()?)
+    }
+    let dir = tempfile::tempdir()?;
+    let vertices = 4_194_303;
+    std::fs::File::create(dir.path().join("positions.bin"))?.set_len(vertices * 12)?;
+    let scene: Scene = vork_scene::v2::from_test_value(json!({
+        "version": 2,
+        "nodes": [],
+        "buffers": {"p": {"type": "vec3", "file": "positions.bin"}},
+        "geometry": {"mesh": {"topology": "triangles", "attributes": {"POSITION": "p"}}}
+    }))?;
+    let before = peak_kib()?;
+    let columns = SceneBuffers::decode(&scene, dir.path())?;
+    assert_eq!(columns.data["p"].count() as u64, vertices);
+    let growth = peak_kib()?.saturating_sub(before);
+    eprintln!("scene column peak growth {growth} KiB");
+    ensure!(growth < 64 * 1024, "48 MiB scene column raised peak RSS by {growth} KiB");
+    Ok(())
+}
+
+/// Known-size decoded columns coexist through validation. Only charge new
+/// word storage. File views without a declared length need an open file to
+/// measure, so this lower bound does not visit those files a second time.
+fn admit_columns(
+    scene: &Scene,
+    admitted: &crate::programs::solvers::Admitted,
+    headroom: impl FnOnce() -> Option<u64>,
+) -> Result<()> {
+    let mut total = 0u64;
+    let mut largest = ("", 0u64);
+    for (name, buffer) in &scene.buffers {
+        if buffer.grid.is_some() || admitted.words.contains_key(name)
+            || scene.generated_buffer_words.contains_key(name)
+            || scene.export_snapshot.as_ref().is_some_and(|snapshot| snapshot.numeric.contains_key(name))
+        {
+            continue;
+        }
+        let Some(count) = buffer.len() else { continue };
+        let bytes = (count as u64).saturating_mul(buffer.element_type.width() as u64 * 4);
+        total = total.saturating_add(bytes);
+        if bytes > largest.1 {
+            largest = (name, bytes);
+        }
+    }
+    if total != 0 && let Some(room) = headroom() {
+        let (name, bytes) = largest;
+        ensure!(total <= room,
+            "Scene columns need at least {total} bytes of host memory with {room} bytes available for decoding, so reduce the largest buffer {name:?} ({bytes} bytes) or free memory.");
+    }
+    Ok(())
+}
+
+#[test]
+fn column_admission_counts_new_words_and_skips_shared_storage() -> Result<()> {
+    let scene: Scene = vork_scene::v2::from_test_value(json!({
+        "version": 2, "nodes": [],
+        "buffers": {
+            "positions": {"type": "vec3", "count": 3, "file": "positions.bin"},
+            "indices": {"type": "u32", "data": [0, 1, 2]}
+        }
+    }))?;
+    let mut admitted = crate::programs::solvers::Admitted::default();
+    admit_columns(&scene, &admitted, || Some(48))?;
+    let error = admit_columns(&scene, &admitted, || Some(47)).unwrap_err();
+    assert!(error.to_string().contains("positions"));
+    admitted.words.insert("positions".into(), std::sync::Arc::new(vec![0; 9]));
+    admit_columns(&scene, &admitted, || Some(12))?;
+    assert!(admit_columns(&scene, &admitted, || Some(11)).is_err());
+    admit_columns(&scene, &admitted, || None)
+}
+
 impl SceneBuffers {
     pub(crate) fn decode(scene: &::vork_scene::v2::Scene, base: &Path) -> Result<Self> {
         Self::decode_admitted(scene, base, &Default::default())
@@ -634,6 +725,7 @@ impl SceneBuffers {
     /// the buffers it read: those are read once, and uploaded as admitted.
     pub(crate) fn decode_admitted(scene: &::vork_scene::v2::Scene, base: &Path,
         admitted: &crate::programs::solvers::Admitted) -> Result<Self> {
+        admit_columns(scene, admitted, crate::subdivision::host_headroom)?;
         let mut data = vork_std::modelling::Named::default();
         let mut grids = std::collections::BTreeMap::new();
         let mut errors = Vec::new();
@@ -862,12 +954,12 @@ pub(crate) fn displaced_point_shape(
     Ok(shape)
 }
 
-pub(crate) fn retained_point_columns<'a>(
+pub(crate) fn retained_point_columns<'a, 'data: 'a>(
     scene: &'a Scene,
     geometry: &'a str,
-    attributes: &'a SceneBuffers,
+    attributes: &'data SceneBuffers,
     names: &'a [String],
-) -> impl Iterator<Item = (&'a str, &'a AttributeData, usize)> + Clone + 'a {
+) -> impl Iterator<Item = (&'a str, &'data AttributeData, usize)> + Clone + 'a {
     scene.geometry[geometry].attributes.iter().filter_map(move |(name, buffer)| {
         if crate::attributes::instance_name(scene, geometry, name) != name
             || (!names.contains(name) && name != "COLOR_0") {
@@ -888,13 +980,7 @@ fn point_attribute_columns(
     repeats: usize,
 ) -> Result<std::collections::BTreeMap<String, Vec<[f32; 4]>>> {
     let mut values_by_name = std::collections::BTreeMap::new();
-    use ::vork_scene::v2::diagnostics::buffer_reference;
-    for (name, buffer) in &scene.geometry[geometry_name].attributes {
-        let data = &attributes.data[buffer];
-        ensure!(data.count() == point_count,
-            "geometry {geometry_name:?}, {}: expected {point_count} {name} elements, found {}",
-            buffer_reference(buffer, &scene.buffers[buffer]), data.count());
-    }
+    validate_point_counts(scene, geometry_name, attributes, point_count)?;
     for (name, data, width) in retained_point_columns(scene, geometry_name, attributes, names) {
         let rows = point_count.checked_mul(repeats).context("point attribute column is too large")?;
         let mut values = Vec::with_capacity(rows);
@@ -906,22 +992,73 @@ fn point_attribute_columns(
     Ok(values_by_name)
 }
 
+fn validate_point_counts(
+    scene: &Scene, geometry_name: &str, attributes: &SceneBuffers, point_count: usize,
+) -> Result<()> {
+    use ::vork_scene::v2::diagnostics::buffer_reference;
+    for (name, buffer) in &scene.geometry[geometry_name].attributes {
+        let data = &attributes.data[buffer];
+        ensure!(data.count() == point_count,
+            "geometry {geometry_name:?}, {}: expected {point_count} {name} elements, found {}",
+            buffer_reference(buffer, &scene.buffers[buffer]), data.count());
+    }
+    Ok(())
+}
+
+/// Borrow the source columns. A staging chunk can split a key between slots.
+pub(crate) struct CurveAttributes<'a> {
+    slots: Vec<Option<&'a AttributeData>>,
+    pub count: usize,
+    pub stride: u32,
+}
+
+impl<'a> CurveAttributes<'a> {
+    pub fn new(scene: &Scene, name: &str, data: &'a SceneBuffers, names: &[String], count: usize) -> Result<Self> {
+        validate_point_counts(scene, name, data, count)?;
+        let mut slots = vec![None; 1 + names.len()];
+        let mut present = false;
+        for (key, column, _) in retained_point_columns(scene, name, data, names) {
+            for (slot, requested) in std::iter::once("COLOR_0").chain(names.iter().map(String::as_str)).enumerate() {
+                if key == requested {
+                    slots[slot] = Some(column);
+                    present = true;
+                }
+            }
+        }
+        if !present {
+            return Ok(Self { slots, count: 1, stride: 0 });
+        }
+        let count = count.checked_mul(slots.len()).context("curve attribute count overflow")?;
+        Ok(Self { stride: u32::try_from(slots.len() * 4)?, count, slots })
+    }
+
+    /// Static ray hits read the stored stride. Keep slot numbers stable
+    /// through the last authored column, with color always in slot zero.
+    /// Raster and computed writers still use the full scene layout.
+    pub fn trim_unused_tail(&mut self) {
+        if self.stride == 0 { return; }
+        let keys = self.count / self.slots.len();
+        while self.slots.len() > 1 && self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+        }
+        self.count = keys * self.slots.len();
+        self.stride = (self.slots.len() * 4) as u32;
+    }
+
+    pub fn values(&self, start: usize, len: usize) -> impl Iterator<Item = [f32; 4]> + '_ {
+        (start..start + len).map(|index| {
+            let slot = index % self.slots.len();
+            self.slots[slot].and_then(|column| column.point_value(index / self.slots.len()))
+                .unwrap_or(if slot == 0 { [1.; 4] } else { [0.; 4] })
+        })
+    }
+}
+
 pub(crate) fn curve_attribute_rows(
     scene: &Scene, name: &str, data: &SceneBuffers, names: &[String], count: usize,
 ) -> Result<(Vec<[f32; 4]>, u32)> {
-    let columns = point_attribute_columns(scene, name, data, names, count, 1)?;
-    if columns.is_empty() {
-        return Ok((vec![[1.; 4]], 0));
-    }
-    let color = columns.get("COLOR_0");
-    let slots: Vec<_> = names.iter().map(|n| columns.get(n)).collect();
-    let stride = 1 + slots.len();
-    let mut rows = Vec::with_capacity(count.checked_mul(stride).context("curve attribute count overflow")?);
-    for i in 0..count {
-        rows.push(color.map_or([1.; 4], |values| values[i]));
-        rows.extend(slots.iter().map(|column| column.map_or([0.; 4], |values| values[i])));
-    }
-    Ok((rows, u32::try_from(stride * 4)?))
+    let attrs = CurveAttributes::new(scene, name, data, names, count)?;
+    Ok((attrs.values(0, attrs.count).collect(), attrs.stride))
 }
 
 pub(crate) fn apply_point_attributes(

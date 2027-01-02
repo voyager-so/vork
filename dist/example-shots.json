@@ -1,4 +1,5 @@
 [
+  {"path": "examples/2d/bar-chart/scene.json", "frame": 48, "resolution": [320, 180], "profile": null},
   {"path": "examples/first-scene.json", "frame": 0, "resolution": [320, 180], "profile": "examples/quickstart/preview.profile.json"},
   {"path": "examples/quickstart/camera-move.json", "frame": 5, "resolution": [320, 180], "profile": "examples/quickstart/preview.profile.json"},
   {"path": "examples/quickstart/lower-third.json", "frame": 5, "resolution": [320, 180], "profile": null},

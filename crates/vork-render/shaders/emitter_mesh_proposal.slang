@@ -8,9 +8,9 @@ import frame;
 import vork_constants;
 import stream;
 
-public struct EmitterTriangle { public uint instance; public uint object; public uint primitive; public float2 barycentrics; public float probability; public float unguided_probability; };
+public struct EmitterTriangle { public uint instance; public uint object; public uint primitive; public float2 barycentrics; public float probability; };
 public uint emitter_mesh_source<G:IHitGeometry>(G g,uint base, uint source) {
-    return base+3u+(g.word(base+2u)&0x7fffffffu)+source*3u;
+    return base+3u+(g.word(base+2u)&0x3fffffffu)+source*3u;
 }
 public uint emitter_mesh_leaves(uint count) {return count<=1u ? 1u : (1u<<(firstbithigh(count-1u)+1u));}
 // Invert the immutable cumulative triangle counts, independently of weighting.
@@ -44,6 +44,18 @@ public bool mesh_shared<G:IHitGeometry>(G g,uint base) {return (g.word(base+2u)>
 public uint mesh_top_count<G:IHitGeometry>(G g,uint base) {
     if(mesh_shared<G>(g,base)) return g.word(mesh_directory<G>(g,base));
     return g.word(base+1u);
+}
+// Offsets are relative to the topology header. Shared placements reuse
+// both maps. The uniform component always stays in primitive space.
+public uint mesh_permute<G:IHitGeometry>(G g,uint base,uint instance,uint index,bool inverse) {
+    if((g.word(base+2u)&0x40000000u)==0u) return index;
+    let source=g.word(base+3u+instance);
+    let directory=mesh_directory<G>(g,base)+(mesh_shared<G>(g,base) ? 1u+2u*g.word(base) : 0u);
+    let offset=g.word(directory+source);
+    if(offset==0u) return index;
+    let record=emitter_mesh_source<G>(g,base,source);
+    let count=g.word(record+2u)-(source>0u ? g.word(record-1u) : 0u);
+    return g.word(base+offset+(inverse ? count : 0u)+index);
 }
 public MeshPlacement mesh_placement<G:IHitGeometry>(G g,uint base,uint source) {
     let rec=emitter_mesh_source<G>(g,base,source);
@@ -99,69 +111,102 @@ public float emitter_mesh_pdf<G:IHitGeometry>(G g,uint base, uint instance, floa
 }
 
 
-float mesh_node_score(StructuredBuffer<float> distribution,uint offset,uint leaves,uint node,float3 world) {
-    node+=offset;
+// Use only the previous position for triangle selection. Both techniques
+// can reconstruct the same distribution without retaining a closure.
+public struct MeshReceiver { public float4 normal; public FamilyLobes lobes; };
+float2 mesh_estimate(StructuredBuffer<float> weights,uint offset,uint leaves,uint index,float3 world,MeshReceiver guide) {
+    let node=offset+index;
     let stride=2u*leaves;
-    let center=float3(distribution[stride+node],distribution[2u*stride+node],distribution[3u*stride+node]);
-    let area=distribution[4u*stride+node];
-    let r=center-world;
-    return distribution[5u*stride+node]/max(max(dot(r,r),area/(2.*REG_PI)),1e-12);
+    let flux=weights[5u*stride+node];
+    if(!(flux>0.)) return float2(0.);
+    let delta=float3(weights[stride+node],weights[2u*stride+node],weights[3u*stride+node])-world;
+    if(index<leaves) {
+        let extent=float3(weights[6u*stride+node],weights[7u*stride+node],weights[8u*stride+node]);
+        return finite_group_estimate(delta,extent,float3(0.),flux,guide.normal,guide.lobes);
+    }
+    let d2=max(dot(delta,delta),1e-12);
+    let direction=delta*rsqrt(d2);
+    let cosine=dot(guide.normal.xyz,direction);
+    let incidence=any(guide.normal.xyz!=0.) ? max(.1,guide.normal.w>0. ? abs(cosine) : cosine) : 1.;
+    let area=weights[4u*stride+node]/REG_PI;
+    let response=guide.lobes.directional() ? guide.lobes.response(direction,area/d2) : 1.;
+    return float2(flux*incidence*response/max(d2,.5*area));
 }
 public float mesh_family_score<G:IHitGeometry>(G g,uint base,StructuredBuffer<float> weights,float3 world,float4 receiver,FamilyLobes lobes) {
     let leaves=emitter_mesh_leaves(mesh_top_count(g,base));
-    let stride=2u*leaves;
-    let delta=float3(weights[stride+1u],weights[2u*stride+1u],weights[3u*stride+1u])-world;
-    let cosine=dot(receiver.xyz,delta)*rsqrt(max(dot(delta,delta),1e-12));
-    let incidence=receiver.w>0. ? abs(cosine) : cosine;
-    let d2=max(dot(delta,delta),1e-12);
-    let response=lobes.response(delta*rsqrt(d2),weights[4u*stride+1u]/(REG_PI*d2));
-    return float(leaves)*mesh_node_score(weights,0u,leaves,1u,world)*max(.1,incidence)*response;
+    MeshReceiver guide={receiver,lobes};
+    let score=mesh_estimate(weights,0u,leaves,1u,world,guide);
+    // Convert area times radiance to one-sided power. Bound the near term
+    // when a receiver lies inside a large, mostly empty box.
+    return float(leaves)*REG_PI*.5*(score.y+min(score.x,4.*score.y));
 }
-float mesh_split(StructuredBuffer<float> distribution,uint offset,uint leaves,uint parent,float3 world) {
-    let left=mesh_node_score(distribution,offset,leaves,2u*parent,world);
-    let right=mesh_node_score(distribution,offset,leaves,2u*parent+1u,world);
-    // A distant receiver can underflow both scores. Split by positive flux
-    // in that case so the walk never enters a padded subtree.
-    if(max(left,right)<=0. || !isfinite(left) || !isfinite(right)) {
-        let flux=offset+10u*leaves;
-        return emitter_mesh_left_probability(distribution[flux+2u*parent],distribution[flux+2u*parent+1u]);
+// The position-only proposal compares siblings of the same depth. The
+// radiometric conversion is common to both, so only squared distances
+// and flux enter the ratios. A terminal pair has just one distance.
+float2 mesh_distances(StructuredBuffer<float> weights,uint node,uint stride,bool terminal,float3 world) {
+    let delta=float3(weights[stride+node],weights[2u*stride+node],weights[3u*stride+node])-world;
+    let d2=dot(delta,delta);
+    if(terminal) return float2(max(max(d2,REG_LIGHT_TREE_MIN_DISTANCE_SQUARED),weights[4u*stride+node]/(2.*REG_PI)));
+    let extent=float3(weights[6u*stride+node],weights[7u*stride+node],weights[8u*stride+node]);
+    let near=max(abs(delta)-extent,float3(0.));
+    return max(float2(dot(near,near),d2+dot(extent,extent)/6.),float2(REG_LIGHT_TREE_MIN_DISTANCE_SQUARED));
+}
+float mesh_split(StructuredBuffer<float> weights,uint offset,uint leaves,uint parent,float3 world) {
+    let stride=2u*leaves;
+    let node=offset+2u*parent;
+    let left=weights[node+5u*stride];
+    let right=weights[node+5u*stride+1u];
+    if(!(left>0.)) return 0.;
+    if(!(right>0.)) return 1.;
+    let terminal=2u*parent>=leaves;
+    // Cross multiply to avoid forming two reciprocals before normalization.
+    let a=left*mesh_distances(weights,node+1u,stride,terminal,world);
+    let b=right*mesh_distances(weights,node,stride,terminal,world);
+    let sum=a+b;
+    if(all(sum>1e-30) && all(sum<1e30)) {
+        let p=saturate(a/sum);
+        return .5*(p.x+p.y);
     }
+    // If the distance products exceed the normal range, fall back to
+    // positive flux, keeping the same support in both directions.
     return emitter_mesh_left_probability(left,right);
 }
 
-float mesh_branch(StructuredBuffer<float> weights,uint offset,uint leaves,uint node,bool guided,float3 receiver) {
+public float mesh_branch(StructuredBuffer<float> weights,uint offset,uint leaves,uint node,bool guided,float3 receiver) {
     if(guided) return mesh_split(weights,offset,leaves,node,receiver);
     return emitter_mesh_left_probability(weights[offset+2u*node],weights[offset+2u*node+1u]);
 }
-uint mesh_descend(StructuredBuffer<float> weights,uint offset,uint leaves,bool guided,float3 receiver,inout float choice,out float probability,out float unguided_probability) {
+uint mesh_descend(StructuredBuffer<float> weights,uint offset,uint leaves,bool guided,float3 receiver,uint target,inout float choice,out float probability) {
     uint node=1u;
     probability=1.;
-    unguided_probability=1.;
     let depth=uint(firstbithigh(leaves));
     for(uint level=0u;;level++) {
         if(node>=leaves) break;
-        if(loop_exhausted(level,depth,REG_LOOP_SITE_MESH_TREE_DESCENT)) { probability=0.; unguided_probability=0.; return 0u; }
+        if(loop_exhausted(level,depth,REG_LOOP_SITE_MESH_TREE_DESCENT)) { probability=0.; return 0u; }
         let wl=weights[offset+2u*node];
         let wr=weights[offset+2u*node+1u];
         let p=guided ? mesh_split(weights,offset,leaves,node,receiver) : emitter_mesh_left_probability(wl,wr);
-        bool left=choice<p;
-        if(!guided) {
-            if(max(wl,wr)<=0.) probability=0.;
-            else probability*=(left ? p : 1.-p);
-            unguided_probability=probability;
-        } else {
-            probability*=(left ? p : 1.-p);
-            if(max(wl,wr)<=0.) unguided_probability=0.;
-            else {
-                let pu=emitter_mesh_left_probability(wl,wr);
-                unguided_probability*=(left ? pu : 1.-pu);
-            }
+        // Uniform samples already chose a primitive. Follow its rank bits
+        // even on zero-mass branches, without conditioning the coordinate.
+        bool left=target<leaves ? ((target>>(depth-level-1u))&1u)==0u : choice<p;
+        if(!guided && max(wl,wr)<=0.) probability=0.;
+        else probability*=(left ? p : 1.-p);
+        if(target>=leaves) {
+            choice=left ? choice/p : (choice-p)/(1.-p);
+            choice=min(choice,asfloat(0x3f7fffffu));
         }
-        if(left) {choice/=p;node*=2u;}
-        else {choice=(choice-p)/(1.-p);node=2u*node+1u;}
-        choice=min(choice,asfloat(0x3f7fffffu));
+        node=2u*node+(left ? 0u : 1u);
     }
     return node-leaves;
+}
+// For compact repeated geometry, projected area already spans the
+// centroid distribution. Select by area in that local tree. Dispersed
+// groups keep position guidance. Re-evaluate after every refit.
+bool mesh_local_guidance(StructuredBuffer<float> weights,uint offset,uint leaves) {
+    let root=offset+1u;
+    let stride=2u*leaves;
+    let half=float3(weights[root+6u*stride],weights[root+7u*stride],weights[root+8u*stride]);
+    return REG_PI*dot(half,half)>weights[root+4u*stride];
 }
 float mesh_replay(StructuredBuffer<float> weights,uint offset,uint leaves,uint leaf,bool guided,float3 receiver) {
     float probability=1.;
@@ -179,12 +224,14 @@ public float mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint p
     let p=mesh_placement<G>(g,base,g.word(base+3u+instance));
     let leaves=emitter_mesh_leaves(mesh_top_count<G>(g,base));
     let mixture=guided ? (weights[10u*leaves+1u]>0. ? .01 : 1.) : REG_MESH_SOURCE_UNIFORM_MIX;
-    float weighted=mesh_replay(weights,0u,leaves,p.topStart+(p.subtree==0u ? primitive : 0u),guided,receiver);
+    let rank=mesh_permute<G>(g,base,instance,primitive,true);
+    float weighted=mesh_replay(weights,0u,leaves,p.topStart+(p.subtree==0u ? rank : 0u),guided,receiver);
     if(p.point_source()) {
         weighted/=float(p.count);
     } else if(p.shared_guide()) {
         let local=guided ? mul(object_normal(g.word(p.record+1u)),float4(receiver,1.)).xyz : float3(0.);
-        weighted*=mesh_replay(weights,p.subtree,emitter_mesh_leaves(p.count),primitive,guided,local);
+        let subLeaves=emitter_mesh_leaves(p.count);
+        weighted*=mesh_replay(weights,p.subtree,subLeaves,rank,guided && mesh_local_guidance(weights,p.subtree,subLeaves),local);
     }
     // The defensive component of a shared tree draws a placement and then
     // a primitive on independent coordinates. A single FP32 coordinate
@@ -221,48 +268,48 @@ public EmitterTriangle mesh_select<G:IHitGeometry>(G g,uint base,float3 u,uint p
     let point=(u.z-(uniform ? 0. : mixture))/(uniform ? mixture : 1.-mixture);
     EmitterTriangle result={};
     var radial=u.y;
+    // A rank outside the tree asks descent to sample its own leaf.
+    uint target=leaves, rank=0u;
     if(uniform) {
+        MeshPlacement placement;
+        uint primitive;
         if(mesh_shared<G>(g,base)) {
             let sources=g.word(base);
             let coordinate=choice*float(sources);
-            let source=min(uint(coordinate),sources-1u);
-            let p=mesh_placement<G>(g,base,source);
-            result.instance=g.word(p.record);result.object=g.word(p.record+1u);
-            if(p.point_source()) {
-                result.primitive=point_primitive(primitiveBits,p.count);
-            } else {
-                result.primitive=min(uint(u.y*float(p.count)),p.count-1u);
-                radial=frac(frac(coordinate)+frac(u.y*float(p.count)));
-            }
+            placement=mesh_placement<G>(g,base,min(uint(coordinate),sources-1u));
+            primitive=min(uint(u.y*float(placement.count)),placement.count-1u);
+            if(!placement.point_source())
+                radial=frac(frac(coordinate)+frac(u.y*float(placement.count)));
         } else {
             let count=g.word(base+1u);
-            result=emitter_mesh_triangle<G>(g,base,min(uint(choice*float(count)),count-1u));
+            let triangle=min(uint(choice*float(count)),count-1u);
+            placement=mesh_top_placement<G>(g,base,triangle);
+            primitive=triangle-placement.triangleStart;
         }
-        result.probability=mesh_probability<G>(g,base,result.instance,result.primitive,weights,guided,receiver);
-        result.unguided_probability=guided ? emitter_mesh_probability<G>(g,base,result.instance,result.primitive,weights) : result.probability;
-    } else {
-        float weighted,unguided_weighted;
-        let leaf=mesh_descend(weights,0u,leaves,guided,receiver,choice,weighted,unguided_weighted);
-        let p=mesh_top_placement<G>(g,base,leaf);
-        result.instance=g.word(p.record); result.object=g.word(p.record+1u);
-        result.primitive=leaf-p.topStart;
-        if(p.point_source()) {
-            result.primitive=point_primitive(primitiveBits,p.count);
-            weighted/=float(p.count);
-            unguided_weighted/=float(p.count);
-        } else if(p.shared_guide()) {
-            var primitiveChoice=min(u.y,asfloat(0x3f7fffffu));
-            let local=guided ? mul(object_normal(result.object),float4(receiver,1.)).xyz : float3(0.);
-            float sub_weighted,sub_unguided;
-            result.primitive=mesh_descend(weights,p.subtree,emitter_mesh_leaves(p.count),guided,local,primitiveChoice,sub_weighted,sub_unguided);
-            weighted*=sub_weighted;
-            unguided_weighted*=sub_unguided;
-            radial=frac(choice+primitiveChoice);
-        }
-        let uniformPdf=mesh_shared<G>(g,base) ? (1./float(g.word(base)))/float(p.count) : 1./float(g.word(base+1u));
-        result.probability=mixture*uniformPdf+(1.-mixture)*weighted;
-        result.unguided_probability=guided ? (REG_MESH_SOURCE_UNIFORM_MIX*uniformPdf+(1.-REG_MESH_SOURCE_UNIFORM_MIX)*unguided_weighted) : result.probability;
+        if(!placement.point_source())
+            rank=mesh_permute<G>(g,base,g.word(placement.record),primitive,true);
+        target=placement.topStart+(placement.subtree==0u ? rank : 0u);
     }
+    float weighted;
+    let leaf=mesh_descend(weights,0u,leaves,guided,receiver,target,choice,weighted);
+    let p=mesh_top_placement<G>(g,base,leaf);
+    result.instance=g.word(p.record); result.object=g.word(p.record+1u);
+    result.primitive=leaf-p.topStart;
+    if(p.point_source()) {
+        result.primitive=point_primitive(primitiveBits,p.count);
+        weighted/=float(p.count);
+    } else if(p.shared_guide()) {
+        var primitiveChoice=min(u.y,asfloat(0x3f7fffffu));
+        let local=guided ? mul(object_normal(result.object),float4(receiver,1.)).xyz : float3(0.);
+        float sub_weighted;
+        let subLeaves=emitter_mesh_leaves(p.count);
+        result.primitive=mesh_descend(weights,p.subtree,subLeaves,guided && mesh_local_guidance(weights,p.subtree,subLeaves),local,uniform ? rank : subLeaves,primitiveChoice,sub_weighted);
+        weighted*=sub_weighted;
+        if(!uniform) radial=frac(choice+primitiveChoice);
+    }
+    result.primitive=mesh_permute<G>(g,base,result.instance,result.primitive,false);
+    let uniformPdf=mesh_shared<G>(g,base) ? (1./float(g.word(base)))/float(p.count) : 1./float(g.word(base+1u));
+    result.probability=mixture*uniformPdf+(1.-mixture)*weighted;
     square=float2(radial,point);
     return result;
 }
@@ -361,6 +408,7 @@ public float emitter_mesh_surface_pdf<G:IHitGeometry>(
     float3 point,
     float3 face,
     bool unclamped,
+    bool guided=true,
 ) {
     if (g.word(base)==0u || g.word(base+3u+instance)==0xffffffffu) {return 0.;}
     let record=instance_hit_record(g,instance);
@@ -377,9 +425,9 @@ public float emitter_mesh_surface_pdf<G:IHitGeometry>(
         let triangle=hit_triangle_world_edges<G>(g,instance,primitive,object,world_to_object);
         if(unclamped) {
             let shape=angular_triangle_world(triangle,from);
-            if(shape.omega>0.) return emitter_mesh_probability<G>(g,base,instance,primitive,weights)/shape.omega;
+            if(shape.omega>0.) return mesh_probability<G>(g,base,instance,primitive,weights,guided,from)/shape.omega;
         }
         area=triangle.area();
     }
-    return emitter_mesh_pdf<G>(g,base,instance,area,from,point,face)*emitter_mesh_probability<G>(g,base,instance,primitive,weights);
+    return emitter_mesh_pdf<G>(g,base,instance,area,from,point,face)*mesh_probability<G>(g,base,instance,primitive,weights,guided,from);
 }

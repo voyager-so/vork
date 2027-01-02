@@ -2109,6 +2109,20 @@ impl FrameSlot {
         self.gpu_check(r)?;
         s.transients.check_recording()?;
         ensure!(!self.pending, "collect this frame slot before resubmitting");
+        // A fresh GPU denoiser requires at least one whole MiB of native
+        // headroom. Give credit for tiles it can release before the handoff.
+        if r.adapter_info.backend == wgpu::Backend::Metal && self.view.decoupled.is_some()
+            && !self.view.realtime.skip_denoise && self.sample_window.and_then(|w| w.denoise) != Some(false)
+            && let Some(plan) = self.view.post.denoiser.as_ref().and_then(|stage| stage.workspace_plan(r))
+            && let Some(needed) = plan.minimum_usage(|| {
+                let (used, _) = crate::residency::gpu_usage_headroom(&r.device)?;
+                Some(used.saturating_sub(s.secondary_tiles.reclaimable_bytes()))
+            })
+        {
+            ensure!(needed <= r.device_memory, crate::gpu_memory::DeviceLimit(format!(
+                "This raster frame with denoising needs at least {} MiB of GPU memory and the device budget is {} MiB, so reduce resolution or use --set denoise=false.",
+                needed.div_ceil(1 << 20), r.device_memory >> 20)));
+        }
         let time=request.numeric()?;
         self.nominal_request=request;
         self.nominal_frame = index;
@@ -2204,7 +2218,7 @@ impl FrameSlot {
             // The tile executor requires real queue boundaries for its timestamp ring.
             && !s.compute.as_ref().is_some_and(|compute| compute.streams_dispatches())
 
-            && !view.recording().steps.iter().any(|step| step.needs_interop() || match step.pass {
+            && !view.recording().steps.iter().any(|step| step.needs_interop() || step.needs_curve_pacing() || match step.pass {
                 // This external-resource producer remains in plans without captures.
                 crate::graph::Pass::Images => s.graph.views.image_renders().next().is_some(),
                 crate::graph::Pass::Shade => view.decoupled.as_ref().is_some_and(passes::decoupled::reads_live_counts),
@@ -3514,7 +3528,8 @@ impl FrameSlot {
                     };
                     // Only post passes and nominal controls follow the last colour
                     // sample. A new denoiser workspace may need the tiles' memory.
-                    if filter != Some(false) && self.view.post.denoiser.as_ref().is_some_and(|stage| stage.needs_workspace(r)) {
+                    if filter != Some(false) && self.view.post.denoiser.as_ref().and_then(|stage| stage.workspace_plan(r))
+                        .is_some_and(|plan| plan != crate::denoise::gpu::WorkspacePlan::Reuse) {
                         self.denoise_ms.finish_ms += self.sample_segments.interop(r, &mut encoder, "secondary tiles spent").1;
                         s.secondary_tiles.spend();
                     }

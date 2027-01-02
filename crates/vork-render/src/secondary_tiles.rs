@@ -20,7 +20,11 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Bytes per hit: ray request, transfer planes, pending state and sorted bins.
 // Four common float4s, then optional field point, face and shading normal.
-fn request_bytes(fields: bool) -> u64 { if fields { 7 * 16 } else { 4 * 16 } }
+// During shading, keep two lists, the ray/reply, its metadata, two
+// accumulators, visibility bits and private stream cursors after the seven hit planes.
+fn request_bytes(descriptors: u32) -> u64 {
+    if descriptors == 0 { 4 * 16 } else { (16 + u64::from(descriptors.div_ceil(2))) * 16 }
+}
 const PENDING_BYTES: u64 = 8 * 16;
 const BIN_BYTES: u64 = 3 * 4;
 
@@ -124,14 +128,14 @@ impl SecondaryTiles {
                 * crate::constants::REFLECTION_BATCH_SAMPLES;
             let limits = device.limits();
             let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-            while smallest > minimum && u64::from(smallest) * transfer_bytes(descriptors) > binding {
+            while smallest > minimum && u64::from(smallest) * transfer_bytes(descriptors).max(request_bytes(descriptors)) > binding {
                 smallest = (smallest / 2).max(minimum);
             }
         }
         let shared = Arc::new(Shared {
             device: device.clone(),
             device_memory,
-            request_bytes: request_bytes(descriptors != 0),
+            request_bytes: request_bytes(descriptors),
             transfer_bytes: transfer_bytes(descriptors),
             smallest,
             state: Mutex::default(),
@@ -170,6 +174,14 @@ impl SecondaryTiles {
             && self.shared.can_grow(&state, crate::residency::optional_headroom(&self.shared.device))
     }
 
+    /// Storage available to the denoiser after the last secondary pass.
+    pub(crate) fn reclaimable_bytes(&self) -> u64 {
+        let state = self.shared.state.lock().unwrap();
+        state.tile.as_ref().and_then(|t| t.storage.as_ref()).map_or(0, |s| {
+            s.requests.size() + s.bins.size() + s.transfer.size() + s.pending.size()
+        })
+    }
+
     pub(crate) fn generation(&self) -> u64 { self.shared.state.lock().unwrap().generation }
 
     /// Keep the storage while a frame that binds `generation` is recorded and
@@ -195,7 +207,7 @@ impl Shared {
         let limits = self.device.limits();
         let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         growth(self.smallest, self.request_bytes + PENDING_BYTES + BIN_BYTES + self.transfer_bytes,
-            binding / self.transfer_bytes.max(PENDING_BYTES), self.device_memory, free)
+            binding / self.transfer_bytes.max(PENDING_BYTES).max(self.request_bytes), self.device_memory, free)
     }
 
     /// Memory was short at the last choice and is not any more. Doubling keeps

@@ -50,15 +50,15 @@ DiffusionTap diffusion_sample(DiffusionReceiver center, DiffusionReceiver other,
     let w=select(active,radial_pdf(distance,max(center.radius,float3(1e-8)))/max(proposal,1e-20)*(r/distance),float3(0.));
     return DiffusionTap(other.light*w,other.ambient*w,w);
 }
-DiffusionTap diffusion_tap(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint pixel, uint object, DiffusionReceiver center, float r, float proposal, float footprint=0.) {
+DiffusionTap diffusion_tap(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, SlotPool info, uint pixel, uint object, DiffusionReceiver center, float r, float proposal, float footprint=0.) {
     var albedo=float3(0.);var coverage=0.;var geometric_coverage=0.;
     var covered=(DiffusionTap)0;var substrate=(DiffusionTap)0;
-    let pool=layout.pool_size(slots);
+    let pool=info.capacity;
     let limit=REG_VISIBILITY_SLOTS+pool;
     for(uint at=layout.first(slots,pixel,pool),visits=0u;at!=0xffffffffu;at=layout.next(slots,pixel,at,pool),visits++) {
         if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_DIFFUSION_TAPS)) break;
         if (slots[at]!=object) {continue;}
-        let c=load_diffusion(records,layout.diffusion(at));
+        let c=load_diffusion(records,layout.payload_index(slots,at,info)*REG_VISIBILITY_DIFFUSION_WORDS);
         if (c.coverage<=0.) {continue;}
         let tap=diffusion_sample(center,c,r,proposal,footprint);
         albedo+=c.albedo;coverage+=c.coverage;geometric_coverage+=c.geometric_coverage;
@@ -73,7 +73,7 @@ DiffusionTap diffusion_tap(StructuredBuffer<uint> slots, StructuredBuffer<uint> 
 }
 
 // Bilinear weights apply to complete taps, never to IDs or surface positions.
-DiffusionTap diffusion_footprint(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint2 size, float2 q, uint object, DiffusionReceiver center, float r, float proposal, float footprint) {
+DiffusionTap diffusion_footprint(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, SlotPool info, uint2 size, float2 q, uint object, DiffusionReceiver center, float r, float proposal, float footprint) {
     // Probes outside the bilinear support of [0, size) evaluate exclusively to
     // diffusion_self; returning early avoids int2(floor(q)) overflow and frac(Inf) NaN.
     if (!all(isfinite(q)) || !(all(q>float2(-1.)) && all(q<float2(size)))) {return diffusion_self(center,r,proposal);}
@@ -82,7 +82,7 @@ DiffusionTap diffusion_footprint(StructuredBuffer<uint> slots, StructuredBuffer<
         let p=base+int2(x,y);let w=select(x==0u,1.-f.x,f.x)*select(y==0u,1.-f.y,f.y);
         var tap=diffusion_self(center,r,proposal);
         if (all(p>=int2(0)) && all(p<int2(size))) {
-            tap=diffusion_tap(slots,records,layout,uint(p.y)*size.x+uint(p.x),object,center,r,proposal,footprint);
+            tap=diffusion_tap(slots,records,layout,info,uint(p.y)*size.x+uint(p.x),object,center,r,proposal,footprint);
         }
         result.light+=w*tap.light;result.ambient+=w*tap.ambient;result.weight+=w*tap.weight;
     }}

@@ -989,6 +989,7 @@ pub(crate) struct LivePacer {
     label: &'static str,
     in_flight: VecDeque<InFlightChunk>,
     in_flight_est_ms: f64,
+    drain_started: Option<Instant>,
     pass_started: Instant,
     completion_interval: std::ops::Range<Instant>,
     total_groups: u64,
@@ -1009,6 +1010,7 @@ impl LivePacer {
             label,
             in_flight: VecDeque::with_capacity(FAST_IN_FLIGHT_LIMIT + 1),
             in_flight_est_ms: 0.,
+            drain_started: None,
             pass_started: now,
             completion_interval: now..now,
             total_groups: 0,
@@ -1188,7 +1190,7 @@ impl LivePacer {
         est_ms: f64,
         next_label: &str,
     ) {
-        let submitted_at = Instant::now();
+        let submitted_at = self.drain_started.take().unwrap_or_else(Instant::now);
         let Some(submission) = segments.work_boundary_labeled_paced(r, encoder, Some(next_label)) else {
             return;
         };
@@ -1343,15 +1345,14 @@ impl Work {
                 // A warm pass can fit the frame budget while still needing
                 // several dispatches. Only live feedback depends on streaming.
                 let policy = self.adaptive_policy(effective);
-                // Keep the sample partition fixed until this packet finishes.
-                let build_chunk = |i, offset, limit| build_chunk(i, offset, limit, effective);
+
                 if use_pacer {
-                    return self.encode_adaptive_paced(r, encoder, segments, label, specialized, policy, &build_chunk);
+                    return self.encode_adaptive_paced(r, encoder, segments, label, specialized, policy, effective, build_chunk);
                 }
                 let chunk_groups = policy.chunk_groups();
                 let mut dispatches = Vec::new();
                 let mut cursor = (0usize, 0u32);
-                while let Some(chunk) = build_chunk(cursor.0, cursor.1, chunk_groups) {
+                while let Some(chunk) = build_chunk(cursor.0, cursor.1, chunk_groups, effective) {
                     dispatches.push((chunk.dispatch, chunk.weight));
                     cursor = (chunk.next_range, chunk.next_offset);
                 }
@@ -1457,7 +1458,8 @@ impl Work {
         label: &'static str,
         specialized: bool,
         policy: PacerPolicy,
-        build_chunk: &(dyn Fn(usize, u32, u32) -> Option<AdaptiveChunk> + Send + Sync),
+        mut rate: Option<f64>,
+        builder: &AdaptiveBuilder,
     ) -> anyhow::Result<()> {
         let is_metal = r.adapter_info.backend == wgpu::Backend::Metal;
         let mut pacer = LivePacer::new(label, policy);
@@ -1467,6 +1469,8 @@ impl Work {
         let mut open_est_ms: f64 = 0.;
 
         loop {
+            let phase_rate = rate;
+            let build_chunk = |i, offset, limit| builder(i, offset, limit, phase_rate);
             let chunk_groups = pacer.policy.chunk_groups();
             let Some(chunk) = build_chunk(cursor.0, cursor.1, chunk_groups) else {
                 break;
@@ -1491,6 +1495,9 @@ impl Work {
                 // no individual chunk took long enough to rule out empty sky.
                 if chunk.repeats_pixels && pacer.policy.worst_rate > 0. {
                     pacer.policy.cover_image();
+                    // A completed sample measures the whole image. Freeze
+                    // its upper rate for the rest of this cold packet.
+                    rate.get_or_insert(pacer.policy.worst_rate);
                 }
             }
 
@@ -1512,6 +1519,12 @@ impl Work {
 
             if !is_first && self.separate && !is_metal {
                 encoder.submission_boundary();
+            }
+            // A wavefront submits and waits inside encode_raster_work.
+            // Include that work in calibration, even when only the final
+            // resolve is left for submit_batch.
+            if chunk.dispatch.needs_drain() {
+                pacer.drain_started.get_or_insert_with(Instant::now);
             }
             chunk.dispatch.encode_raster_work(r, encoder, segments, specialized, &dlabel, None)?;
             open_groups += dispatch_groups;

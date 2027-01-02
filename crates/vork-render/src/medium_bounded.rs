@@ -127,7 +127,9 @@ impl super::Installed {
         }
         let mut prefix = self.words[..self.words[16] as usize + self.native.point_entries.len()].to_vec();
         // The immutable carrier descriptor and callable offsets are assigned after packing.
-        for i in [0, 1, 14, 15, 17, vork_slang::registry::MEDIUM_INTERVAL_LIMIT] { prefix[i] = 0; }
+        // Word 5 can point to a provisional grid directory for multiple
+        // carriers. Numeric-only edits use neither grids nor world height fog.
+        for i in [0, 1, 5, 14, 15, 17, vork_slang::registry::MEDIUM_INTERVAL_LIMIT] { prefix[i] = 0; }
         let layouts = self.instances.programs.iter().map(|(name, (p, words))| {
             let inputs = p.inputs.varying_words(words, &Default::default());
             let spectral = p.needs_spectral(&programs::abi(), &inputs)?;
@@ -519,6 +521,11 @@ impl super::Installed {
         self.words[15]=u32::from(self.native.convex);
         self.words[0] = self.words.len() as u32;
         self.words[1] = (descriptors.len() / constants::MEDIUM_BOUND_WORDS) as u32;
+        // Convex carriers each occupy one interval. Keep the complete active
+        // set in one lane word, including on continuation and shadow rays.
+        self.native.grid_carriers = if self.native.tracking && self.native.convex
+            && (1..=32).contains(&self.words[1]) && self.words[2] == u32::MAX
+            && descriptors.chunks_exact(constants::MEDIUM_BOUND_WORDS).all(|row| row[3] >> 31 == 0) { self.words[1] } else { 0 };
         self.words.extend(descriptors);
         self.native.volume_emitters=emission_domains.iter().any(Option::is_some);
         if self.native.volume_emitters {
@@ -537,6 +544,11 @@ impl super::Installed {
                 });
                 self.words[directory+i]=address;
             }
+        }
+        if self.native.grid_carriers > 1 {
+            // No world, so the height fog directory pointer is available.
+            self.words[5] = self.words.len() as u32;
+            self.words.resize(self.words.len() + 6 * self.words[1] as usize, 0);
         }
         // Reserve stable addresses before binding. Numeric rates are installed
         // once; dense rates are written with the corresponding grid generation.
@@ -1024,6 +1036,8 @@ impl super::Installed {
     pub(crate) fn certify_inputs(
         &mut self, scene: &v2::Scene, plan: &animation::Plan, medium_base: u32, table: &mut [u32],
     ) -> Result<(Vec<(String, u32)>, Vec<crate::dense::Certificate>, Vec<crate::dense::TileCertificate>, Vec<VacuumCertificate>)> {
+        self.native.grid_media.clear();
+        self.native.grid_emission = false;
         let mut destinations = Vec::new();
         let mut certificates = Vec::new();
         let mut emitters = Vec::new();
@@ -1049,6 +1063,15 @@ impl super::Installed {
         for (name, base, offset) in copies {
             let (program, inputs) = &self.instances.programs[name];
             let (proof, proof_slots) = grid_proof_words(program, inputs, &animated.get(name).cloned().unwrap_or_default())?;
+            if self.native.tracking && self.instances.domains.contains_key(name)
+                && !proof_slots.is_empty()
+                && let Some((slot, extinction, saturate, emitting)) = evaluator_for(name)?.grid_extinction(&proof)
+                && let Some(field) = program.inputs.fields.iter().find(|f|
+                    matches!(f.ty, vork_slang::Type::FloatGrid) && proof_slots.get(&f.name) == Some(&slot))
+            {
+                self.native.grid_emission |= emitting;
+                self.native.grid_media.insert(base, super::GridMedium { field: field.offset, extinction, saturate });
+            }
             let mut grids = Vec::new();
             let mut temporal_slots = BTreeSet::new();
             for field in &program.inputs.fields {
@@ -1152,6 +1175,23 @@ impl super::Installed {
                         loose_checked: std::sync::Once::new(), certified: Default::default(),
                     });
                 }
+            }
+        }
+        if self.native.grid_carriers != 0 {
+            let descriptors = table[0] as usize;
+            for i in 0..table[1] as usize {
+                let base = table[descriptors + i * constants::MEDIUM_BOUND_WORDS + 4];
+                let Some(grid) = self.native.grid_media.get(&base) else {
+                    self.native.grid_carriers = 0;
+                    break;
+                };
+                let directory = table[5] as usize + 6 * i;
+                let input = base as usize + grid.field;
+                // Copies may point backwards to the original grid payload.
+                table[directory] = medium_base + base.wrapping_add(table[input]);
+                table[directory + 1] = medium_base + base - MEDIUM_TRACKING_BOUND_BACK as u32;
+                table[directory + 2..directory + 5].copy_from_slice(&grid.extinction.map(f32::to_bits));
+                table[directory + 5] = u32::from(grid.saturate);
             }
         }
         vork_slang::progress::medium_majorants(majorants);

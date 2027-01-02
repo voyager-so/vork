@@ -41,11 +41,11 @@ float3 analytic_mis_response(Closure c, float3 view, float3 direction, float3 ge
 // Both strategies use the same joint event / solid-angle measure. Scaling by
 // the largest density avoids overflow for tiny or nearly edge-on emitters.
 uint mesh_emitters() {return asuint(path_settings.adaptive.y);}
-float mesh_pdf<V:IVariant>(DielectricHit hit, float3 from, float3 point, float3 face,bool unclamped) {
+float mesh_pdf<V:IVariant>(DielectricHit hit, float3 from, float3 point, float3 face,bool unclamped,bool guided=true) {
     if(hit.field) {return field_emitter_pdf<PathGeometry>(PathGeometry(path_words,path_hit_buffers),path_fields<V>(),hit.instance,from);}
     return emitter_mesh_surface_pdf<PathGeometry>(
         PathGeometry(path_words,path_hit_buffers),mesh_emitters(),path_emitter_weights,
-        hit.instance,hit.primitive,hit.object,hit.world_to_object,from,point,face,unclamped);
+        hit.instance,hit.primitive,hit.object,hit.world_to_object,from,point,face,unclamped,guided);
 }
 uint continuation_mask(uint bounce, uint diffuse, uint glossy, uint transmission) {
     if (bounce>=path_settings.bounces.x) {return 0u;}
@@ -114,7 +114,7 @@ bool sampled_mesh_emission<V:IVariant,P:IProgram>(DielectricHit hit,float3 axis,
 #endif
         float4 answer;
         uint tag=material_records[r].tag.x;
-        if(P.mesh_request(tag,hit.instance,hit.primitive,hit.object,float3(hit.barycentrics,0.),axis,float2(0.),(float3x3)hit.world_to_object,true,answer)) {
+        if(P.mesh_request(tag,hit.instance,hit.primitive,hit.object,float3(hit.barycentrics,0.),axis,float2(0.),(float3x3)hit.world_to_object,true,false,answer)) {
             offset_face=dot(face,axis)<0. ? face : -face;
             emitted=path_spectrum(answer.xyz,true)*answer.w;
             return material_covers_side<V>(hit.object,dot(face,axis)<0.);

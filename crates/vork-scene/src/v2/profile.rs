@@ -112,7 +112,9 @@ pub struct PathBounces {
 impl PathBounces {
     /// Internal per-path safety bound for transparent crossings (cutouts, thin
     /// transparent sheets, and submerged lower-priority dielectric boundaries).
-    pub const TRANSPARENT_CROSSING_LIMIT: u32 = 64;
+    /// Dense stacks of transparent strokes can exceed 64 crossings without
+    /// scattering. Allow the full depth range supported by PathBounces.
+    pub const TRANSPARENT_CROSSING_LIMIT: u32 = u8::MAX as u32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -732,7 +734,7 @@ mod tests {
         ] {
             assert!(!properties.contains_key(field), "{field} is published");
             for base in ["std/path", "std/final"] {
-                for lobe in ["diffuse", "glossy", "transmission"] {
+                for lobe in ["diffuse", "glossy", "transmission", "volume"] {
                     let file = serde_json::json!({
                         "version": 5, "base": base, "secondary": { (lobe): { (field): value } }
                     });
@@ -754,6 +756,19 @@ mod tests {
                 Profile::parse(&path.to_string_lossy(), &std::fs::read(&path).unwrap())
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             }
+        }
+    }
+
+    #[test]
+    fn volume_limit_inherits_total_unless_authored() {
+        for count in [None, Some(0), Some(1), Some(5)] {
+            let mut file = serde_json::json!({"version":1,"base":"std/path","secondary":{"bounces":5}});
+            if let Some(n) = count {
+                file["secondary"]["volume"] = serde_json::json!({"bounces":n});
+            }
+            let profile = Profile::parse("custom", &serde_json::to_vec(&file).unwrap()).unwrap();
+            let limits = profile.blocks.secondary.path_picks(None).quality.bounces;
+            assert_eq!((limits.total, limits.volume), (5, count.unwrap_or(5)));
         }
     }
 
@@ -1004,7 +1019,7 @@ mod tests {
 
     #[test]
     fn non_object_secondary_lobes_report_expected_bounces_shape() {
-        for lobe in ["diffuse", "glossy", "transmission"] {
+        for lobe in ["diffuse", "glossy", "transmission", "volume"] {
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "version": 1,
                 "base": "std/path",

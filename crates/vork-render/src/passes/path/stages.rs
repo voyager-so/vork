@@ -232,7 +232,7 @@ const MEDIUM_FIRST_OUTPUTS: &str = "first_hit_outputs<Programs,Programs,true>(Di
 
 /// Engines first, in setup order (stable within a warm priority); the
 /// thin authored surface caller owns the shared surface callable bank.
-pub(crate) const STAGES: [PathStage; 60] = [
+pub(crate) const STAGES: [PathStage; 63] = [
     stage(SURFACE_STAGE, "shade_opaque<Programs>(DispatchRaysIndex())", Queue(QUEUE_SURFACE)).flight(Both)
         .film().hair().lamp_hits().lit_as(MARKER_RESUME_LIT).warm(1).group(2),
     stage(AUTHORED_SURFACE_STAGE, "prepare_authored_surface<Programs>(DispatchRaysIndex())", Queue(QUEUE_AUTHORED_SURFACE))
@@ -271,6 +271,9 @@ pub(crate) const STAGES: [PathStage; 60] = [
     // Lit receivers produce their lighting here; stage 26 resolves the hook.
     stage(MARKER_RECORD_LIT, "record_lit<Programs>(DispatchRaysIndex())", Queue(QUEUE_LIT_RECEIVER)).flight(Both).material_table().surface_bank()
         .lit_direction().warm(2).group(4),
+    stage(23, "prepare_grid(DispatchRaysIndex())", Queue(QUEUE_CLOSEST)).material_table().requires_medium().medium_calls().metal_callables(MetalCallables::None).warm(2),
+    stage(24, "walk_grid(DispatchRaysIndex(),false)", Queue(QUEUE_CLOSEST)).material_table().requires_medium().medium_calls().straight_medium().direct().warm(2),
+    stage(29, "walk_grid(DispatchRaysIndex(),true)", Queue(QUEUE_CONNECTION)).material_table().requires_medium().medium_calls().lit().metal_callables(MetalCallables::None).warm(2),
     stage(MEDIUM_INTEGRATION_STAGE, "integrate_medium<Programs>(DispatchRaysIndex())", Queue(QUEUE_CLOSEST)).material_table().direct().requires_medium()
         .medium_calls().straight_medium().sensor(Sensor::Medium).warm(2),
     stage(MEDIUM_CONNECTION_STAGE, "medium_connection(DispatchRaysIndex())", Queue(QUEUE_CONNECTION)).material_table().direct().requires_medium().medium_calls()
@@ -323,12 +326,12 @@ pub(crate) const STAGES: [PathStage; 60] = [
 
 /// Each round's dispatch order. The reflecting-lit phase runs the stages
 /// with a lit marker, in the same order.
-pub(crate) const ROUND: [u32; 47] = [
-    CLOSEST_STAGE, 46, 49, 37, 32, 35, 27, 14, BOUNDARY_CONTACT_STAGE, 10, 11, 44, 41, 38, AUTHORED_SURFACE_STAGE, PHOTON_GATHER_STAGE, SURFACE_STAGE, FIRST_OUTPUTS_STAGE, 25, 17, 48, 40, 45, MARKER_WALK_EXIT_AUTHORED, MARKER_WALK_EXIT_PHOTON_GATHER, 19, 22, 8,
+pub(crate) const ROUND: [u32; 50] = [
+    CLOSEST_STAGE, 46, 49, 37, 23, 24, 32, 35, 27, 14, BOUNDARY_CONTACT_STAGE, 10, 11, 44, 41, 38, AUTHORED_SURFACE_STAGE, PHOTON_GATHER_STAGE, SURFACE_STAGE, FIRST_OUTPUTS_STAGE, 25, 17, 48, 40, 45, MARKER_WALK_EXIT_AUTHORED, MARKER_WALK_EXIT_PHOTON_GATHER, 19, 22, 8,
     // Both surface passes publish fresh connections to their own phase header.
     // Straight connections can test transmittance on the resolved, visible
     // contribution. Authored propagation owns a sequence of ray legs.
-    16, 39, 3, 47, 50, 51, 52, 53, 54, SHADOW_SHADING_STAGE, MEDIUM_CONNECTION_STAGE,
+    16, 39, 3, 47, 50, 51, 52, 53, 54, SHADOW_SHADING_STAGE, 29, MEDIUM_CONNECTION_STAGE,
     36, 42, 9, 26, 43, 4, 15, 5,
 ];
 

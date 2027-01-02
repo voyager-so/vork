@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "base": "std/final",
+  "description": "Compositor preview without denoising.",
+  "sampling": {
+    "seed": 0,
+    "samples": 8
+  },
+  "reconstruct": "film"
+}

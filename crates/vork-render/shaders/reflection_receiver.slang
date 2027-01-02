@@ -113,7 +113,7 @@ struct ReflectionSlots {
                 coverage=1u;
                 if (merged) {coverage=slots[at+REG_VISIBILITY_KEY_WORDS+word];}
                 if ((coverage&mask)==0u) {continue;}
-                base=layout.reflection(at,!merged);
+                base=layout.payload(slots,at,!merged);
                 payload=unpackHalf2x16ToFloat(records[5u][base]);
                 if (surface_world_specular(payload.x)!=(world_class==0u) || !surface_reflection_traceable(payload)) {continue;}
                 break;

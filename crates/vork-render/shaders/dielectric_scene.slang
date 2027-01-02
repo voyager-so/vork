@@ -26,7 +26,7 @@ import closure;
 import path_boundary;
 #include "path_work_arguments.slang"
 #include "camera_crossing_layout.slang"
-struct DielectricHit { float t; uint instance; uint primitive; uint object; float2 barycentrics; float3x4 world_to_object; bool field; FieldHit field_hit;
+struct DielectricHit { bool is_camera_ray=false; float t; uint instance; uint primitive; uint object; float2 barycentrics; float3x4 world_to_object; bool field; FieldHit field_hit;
 #if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
     float3 gaussian_point;
 #endif
@@ -35,7 +35,7 @@ struct DielectricHit { float t; uint instance; uint primitive; uint object; floa
 // descriptor. A rejected root advances its distance before the next request.
 struct FieldRootCursor { uint index; float minimum; };
 bool next_field_root<G:IHitGeometry>(G g,DielectricHit closest,uint2 fields,float3 origin,float3 direction,float distance,uint mask,uint only_object,
-    inout FieldRootCursor cursor,out DielectricHit candidate,bool gi_occluders=false) {
+    inout FieldRootCursor cursor,out DielectricHit candidate,bool gi_occluders=false,uint caster_groups=~0u) {
     candidate={};
     let maximum=closest.t>=0. ? closest.t : distance;
     for(uint trips=0u;;trips++) {
@@ -44,6 +44,7 @@ bool next_field_root<G:IHitGeometry>(G g,DielectricHit closest,uint2 fields,floa
         let at=fields.x+cursor.index*3u;
         let object=g.word(at+1u);let descriptor=g.word(at+2u);
         if((only_object==~0u || only_object==object) && catcher_keeps(object) && (objects[object].metadata.y&mask)!=0u && !collapsed_endpoint(objects[object].model)
+            && (caster_groups==~0u || links_intersect(objects[object].metadata.x,caster_groups))
             && (!gi_occluders || field_gi_occluder(g,descriptor))) {
             let root=field_intersection<G>(g,descriptor,object,origin,direction,cursor.minimum,maximum);
             bool nearer=root.found;
@@ -92,16 +93,17 @@ DielectricHit merge_field_hits<P:IProgram,G:IHitGeometry>(G g,DielectricHit h,ui
     for(uint trips=0u;next_field_root<G>(g,h,fields,origin,direction,distance,mask,only_object,cursor,candidate,gi_occluders);trips++) {
         if(loop_exhausted(trips,limit,REG_LOOP_SITE_MERGE_FIELD)) return h;
 #ifdef VORK_QUEUED_PATH
-        let point=field_point(candidate.object,candidate.field_hit,direction,float2(0.),P.gradient_material(candidate.object));
+        var point=field_point(candidate.object,candidate.field_hit,direction,float2(0.),P.gradient_material(candidate.object));
+        point.k.is_camera_ray=h.is_camera_ray;
         float alpha; bool discarded;
         path_candidate_coverage<P>(point,direction,alpha,discarded);
         let accepted=!discarded && alpha>0.;
 #else
-        let surface=field_surface<Unspecialized,P>(candidate.object,candidate.field_hit,direction,float2(0.),Lobe(0u,0.));
+        let surface=field_surface<Unspecialized,P>(candidate.object,candidate.field_hit,direction,float2(0.),Lobe(0u,0.),h.is_camera_ray);
         let accepted=!surface.s.discarded && surface.s.closure.geometry_opacity>0.;
 #endif
         finish_field_root(cursor,candidate.t,h.t>=0. ? h.t : distance,accepted);
-        if(accepted) h=candidate;
+        if(accepted) {candidate.is_camera_ray=h.is_camera_ray;h=candidate;}
     }
     return h;
 }
@@ -126,7 +128,11 @@ HitTriangle dielectric_curve<G:IHitGeometry>(G g,DielectricHit h,float3 directio
 #endif
 HitSurface dielectric_point<P:IProgram,G:IHitGeometry,let need_shadow_offset:bool=true,let load_attributes:bool=true>(G g,DielectricHit h,float3 direction,float2 pixel) {
     let gradient=P.gradient_material(h.object);
-    if(h.field) return field_point(h.object,h.field_hit,direction,pixel,gradient);
+    if(h.field) {
+        var point=field_point(h.object,h.field_hit,direction,pixel,gradient);
+        point.k.is_camera_ray=h.is_camera_ray;
+        return point;
+    }
     HitTriangle triangle;
 #ifdef VORK_NATIVE_CURVES
     if(h.barycentrics.x == -2.) {
@@ -146,6 +152,7 @@ HitSurface dielectric_point<P:IProgram,G:IHitGeometry,let need_shadow_offset:boo
     }
     var point=triangle_point<need_shadow_offset,load_attributes>(triangle,h.primitive,h.barycentrics,direction,pixel,gradient);
     point.k.material_filter=float3(0.);
+    point.k.is_camera_ray=h.is_camera_ray;
     return point;
 }
 // Compact boundary hit: carries only world position, geometric face, optical
@@ -261,6 +268,7 @@ DielectricHit merge_curve_hits<V:IVariant,P:IProgram,G:IHitGeometry>(G g,Raytrac
         ray_query_observe(progress,trips,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
         if(query.CandidateType()!=CANDIDATE_PROCEDURAL_PRIMITIVE) continue;
         DielectricHit h={};
+        h.is_camera_ray=closest.is_camera_ray;
         h.object=query.CandidateInstanceID();
         if((only_object!=~0u && h.object!=only_object) || !catcher_keeps(h.object)) continue;
         h.instance=query.CandidateInstanceIndex();
@@ -560,6 +568,7 @@ BoundaryEvent<N> boundary_event<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,
         if(!solid_bounds_hold<G>(g,identity,cand_w2o,world,tables)
             && !solid_bounds_hold<G>(g,boundary.object,first_w2o,cand_world,tables)) continue;
         DielectricHit hit={};
+        hit.is_camera_ray=first.is_camera_ray;
         hit.t=first.t;hit.instance=instance;hit.primitive=primitive;hit.object=cand_object;
         hit.barycentrics=candidate.barycentrics;hit.world_to_object=cand_w2o;
 #if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
@@ -698,8 +707,8 @@ struct CameraBatch<S:ICameraCrossings> {
 // Retain a crossing's solid if the origin lies inside it: its nearest boundary
 // on the ray is an exit of a transmissive, not thin-walled surface. Each
 // sample evaluates the surface with its own lobe.
-void camera_crossing<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint>(inout PathOccupancy<N> state,G g,CameraCrossing c,float3 origin,float3 direction,uint2 tables,float2 pixel,Lobe contact_lobe) {
-    DielectricHit hit={};hit.t=c.t;hit.instance=c.instance;hit.object=c.object;
+void camera_crossing<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint>(inout PathOccupancy<N> state,G g,CameraCrossing c,float3 origin,float3 direction,uint2 tables,float2 pixel,Lobe contact_lobe,bool camera) {
+    DielectricHit hit={};hit.is_camera_ray=camera;hit.t=c.t;hit.instance=c.instance;hit.object=c.object;
     hit.primitive=c.primitive;hit.barycentrics=c.barycentrics;
 #if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
     hit.gaussian_point=origin+direction*c.t;
@@ -711,7 +720,7 @@ void camera_crossing<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint>(inout Path
 }
 // Walk the containment ray in batches until a walk meets no identity beyond
 // its batch: m crossed solids cost ceil(m/REG_CAMERA_SOLID_BATCH) traversals.
-void camera_walks<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,S:ICameraCrossings>(inout PathOccupancy<N> state,G g,RaytracingAccelerationStructure scene,float3 origin,float3 direction,uint2 tables,float2 pixel,uint solid_count,S storage VORK_WORK_PARAMETER,Lobe contact_lobe) {
+void camera_walks<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,S:ICameraCrossings>(inout PathOccupancy<N> state,G g,RaytracingAccelerationStructure scene,float3 origin,float3 direction,uint2 tables,float2 pixel,uint solid_count,S storage VORK_WORK_PARAMETER,Lobe contact_lobe,bool camera) {
     var first=0u;
     for(uint walks=0u;;walks++) {
         CameraBatch<S> batch;
@@ -723,14 +732,14 @@ void camera_walks<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,S:ICameraCross
 #ifdef VORK_MEDIUM_WORK_LIMIT
             if(!medium_work_step(medium_work)) return;
 #endif
-            camera_crossing<V,P,G,N>(state,g,batch.nearest.read(i),origin,direction,tables,pixel,contact_lobe);
+            camera_crossing<V,P,G,N>(state,g,batch.nearest.read(i),origin,direction,tables,pixel,contact_lobe,camera);
         }
         if(!batch.deferred) return;
         // A deferring walk resolved a full batch, so at most solid_count/batch of them.
         if(loop_exhausted(walks,solid_count,REG_LOOP_SITE_SOLID_IDENTITY)) return;
     }
 }
-PathOccupancy<N> camera_occupancy<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,S:ICameraCrossings>(G g,RaytracingAccelerationStructure scene,float3 origin, float3 direction,uint2 tables,float2 pixel,uint field_offset,uint field_count,uint solid_count,S crossings VORK_WORK_PARAMETER, Lobe contact_lobe=Lobe(0u,0.),uint first_node=0u,uint row=0u,uint stride=0u,uint path_slot=0u) {
+PathOccupancy<N> camera_occupancy<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,S:ICameraCrossings>(G g,RaytracingAccelerationStructure scene,float3 origin, float3 direction,uint2 tables,float2 pixel,uint field_offset,uint field_count,uint solid_count,S crossings VORK_WORK_PARAMETER, Lobe contact_lobe=Lobe(0u,0.),uint first_node=0u,uint row=0u,uint stride=0u,uint path_slot=0u,bool camera=true) {
     PathOccupancy<N> state={};
     state.spill=first_node;state.limit=row;
 #ifdef VORK_QUEUED_PATH
@@ -745,7 +754,7 @@ PathOccupancy<N> camera_occupancy<V:IVariant,P:IProgram,G:IHitGeometry,let N:uin
     // Only identities the containment ray meets are enumerated, in batches:
     // a ray outside all finite bounds completes in one query, regardless of
     // the scene's solid count, and no scene-sized candidate set is retained.
-    camera_walks<V,P,G,N,S>(state,g,scene,origin,direction,tables,pixel,solid_count,crossings VORK_WORK_ARGUMENT,contact_lobe);
+    camera_walks<V,P,G,N,S>(state,g,scene,origin,direction,tables,pixel,solid_count,crossings VORK_WORK_ARGUMENT,contact_lobe,camera);
     for(uint i=0u;i<field_count;i++) {
         let at=field_offset+i*3u;let instance=g.word(at);let object=g.word(at+1u);
         let identity=instance_solid<G>(g,instance,tables);
@@ -753,7 +762,7 @@ PathOccupancy<N> camera_occupancy<V:IVariant,P:IProgram,G:IHitGeometry,let N:uin
         if(state.find(identity)<state.count) continue;
         let root=field_intersection<G>(g,g.word(at+2u),object,origin,direction,0.,REG_FP32_MAX);
         if(!root.found) continue;
-        let h=field_surface<V,P>(object,root,direction,pixel,contact_lobe);
+        let h=field_surface<V,P>(object,root,direction,pixel,contact_lobe,camera);
         if(h.entering || h.s.closure.geometry_thin_walled || h.s.closure.transmission_weight<=0.) continue;
         DielectricHit boundary_hit={};boundary_hit.instance=instance;boundary_hit.object=object;
         camera_interior(state,boundary_descriptor<V,P,G,true>(g,boundary_hit,direction,h,tables,pixel,contact_lobe.index==LOBE_PICK),root.t);

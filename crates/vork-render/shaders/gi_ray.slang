@@ -819,7 +819,13 @@ void gi_publish_pilot(uint2 pixel, float4 pilot_stats, float4 learned, float4 bu
     gi_guide[winner + 1u] = gi_guide_record(budget);
 }
 
-void gi_fields_worker<V:IVariant,C:IProgram>(uint3 gid) {
+void gi_fields_worker<V:IVariant,C:IProgram,S:IProgram=C>(uint3 gid) {
+#ifndef VORK_NO_IMPLICIT
+    if(hit_eval_config.x==~0u) {
+        secondary_shadow_worker<V,C,S,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_alpha,gid.x);
+        return;
+    }
+#endif
     let slot=secondary_field_slot(gid.x);
     if(slot==~0u) return;
     let at=slot*GI_PEND_WORDS;
@@ -1212,7 +1218,11 @@ void gi_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
 }
 
 void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3 gid) {
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    let pos = begin_shadow_parent(gid.x);
+#else
     let pos = gid.x;
+#endif
     if (pos >= hit_eval_bins[0u]) return;
     let slot = hit_eval_bins[hit_wf_sorted_at(pos)];
     hit_eval_sorted_pos = pos;
@@ -1261,6 +1271,9 @@ void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3
                                        dir_lobe.xyz,h.v.world,closest.object,h.face)) rgb=float3(0.);
         }
 #endif
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+        if(shadow_waiting) return;
+#endif
         hit_eval_pending[slot * GI_PEND_WORDS + 1u] = float4(rgb, 0.);
         return;
     }
@@ -1280,6 +1293,9 @@ void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3
     let sample_pixel = pilot ? gi_pixel_key(pixel) ^ uint2(0x91e10da5u, 0x6c8e9cf5u) : gi_pixel_key(pixel);
     if (light_pilot && (dot(n, dir_lobe.xyz) <= 0. ||
         !gi_visible_endpoint<C>(position, ng, position_error, dir_lobe.xyz, world_orig.xyz, closest.object, h.face))) {
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+        if(shadow_waiting) return;
+#endif
         hit_eval_pending[slot * GI_PEND_WORDS + 1u] = float4(0.);
         return;
     }
@@ -1287,6 +1303,9 @@ void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3
         h, sample_pixel, first + k, REG_RAY_DIFFUSE, emitted, false, false,
         gi_hit_light<V>(h.v.world, sample_pixel, first + k, count, pilot, false),
         gi_visible_world<C>(sample_pixel, first + k, count));
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    if(shadow_waiting) return;
+#endif
     float source_pdf = 0.;
     bool curve = false;
 #ifdef VORK_NATIVE_CURVES

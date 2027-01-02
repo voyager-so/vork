@@ -103,13 +103,13 @@ LightConnection spread_center_li<V:IVariant>(LightValues l,float3 world,LightCon
     sample.pdf=distance*distance*distance/(region.area*f.z);
     let incident=l.projection.w*weight*(distance/f.z)/(REG_PI*spread_emitter_area(f));
 #ifdef VORK_FACE_IMAGES
-    let profile=emitter_profile<V>(l,-sample.direction,words);
+    let profile=emitter_profile<V>(l,-sample.direction,words,sample.distance);
     let window=emitter_window(l,world,sample.direction,sample.distance);
     if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
         sample.radiance=l.radiance.rgb*profile*(incident*sample.pdf)*window;
     else sample.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,sample.direction,words),profile,incident*sample.pdf,window);
 #else
-    sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words)
+    sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words,sample.distance)
         *(incident*sample.pdf)*emitter_window(l,world,sample.direction,sample.distance);
 #endif
     return sample;
@@ -123,13 +123,13 @@ LightConnection spread_parallel_li<V:IVariant>(LightValues l,float3 world,LightC
     sample.distance=f.z;
     sample.endpoint=world+sample.direction*f.z;
 #ifdef VORK_FACE_IMAGES
-    let profile=emitter_profile<V>(l,f.forward,words);
+    let profile=emitter_profile<V>(l,f.forward,words,sample.distance);
     let window=emitter_window(l,world,sample.direction,sample.distance);
     if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
         sample.radiance=l.radiance.rgb*profile/spread_emitter_area(f)*window;
     else sample.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,sample.direction,words),profile,1./spread_emitter_area(f),window);
 #else
-    sample.radiance=l.radiance.rgb*emitter_profile<V>(l,f.forward,words)/spread_emitter_area(f)
+    sample.radiance=l.radiance.rgb*emitter_profile<V>(l,f.forward,words,sample.distance)/spread_emitter_area(f)
         *emitter_window(l,world,sample.direction,sample.distance);
 #endif
     return sample;
@@ -152,9 +152,9 @@ LightConnection emitter_sample_non_area<V:IVariant>(LightValues l,float3 world,f
         if(dot(axis,sample.direction)>0. && dot(perpendicular,perpendicular)<=sine*sine) {
             sample.pdf=1./(4.*REG_PI*half_sine*half_sine);
 #ifdef VORK_FACE_IMAGES
-            sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words)/(REG_PI*sine*sine);
+            sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words,sample.distance)/(REG_PI*sine*sine);
 #else
-            sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words)/(REG_PI*sine*sine);
+            sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words,sample.distance)/(REG_PI*sine*sine);
 #endif
         }
         return sample;
@@ -189,9 +189,9 @@ LightConnection emitter_sample_li_no_spread<V:IVariant>(LightValues l,LightConne
         }
         if(l.position.w>0.) {sample.endpoint=world+sample.direction*sample.distance;}
 #ifdef VORK_FACE_IMAGES
-        sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words);
+        sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words,sample.distance);
 #else
-        sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words);
+        sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words,sample.distance);
 #endif
         if(l.position.w>0.) {
             let squared=sample.distance*sample.distance;
@@ -241,13 +241,13 @@ LightConnection emitter_sample_li_no_spread<V:IVariant>(LightValues l,LightConne
         sample.pdf=d2/denom;
     }
 #ifdef VORK_FACE_IMAGES
-    let profile=emitter_profile<V>(l,-sample.direction,words);
+    let profile=emitter_profile<V>(l,-sample.direction,words,sample.distance);
     let window=emitter_window(l,world,sample.direction,sample.distance);
     if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
         sample.radiance=l.radiance.rgb*profile/(REG_PI*area)*window;
     else sample.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,sample.direction,words),profile,1./(REG_PI*area),window);
 #else
-    sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words)/(REG_PI*area)
+    sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words,sample.distance)/(REG_PI*area)
         *emitter_window(l,world,sample.direction,sample.distance);
 #endif
     return sample;

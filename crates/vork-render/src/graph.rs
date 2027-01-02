@@ -311,7 +311,7 @@ fn declare(b: &mut Builder, plan: &crate::plan::ScenePlan) {
     b.pass(Refraction)
         .when(plan.screen_refraction)
         .run(Run::Color)
-        .reads(&["visibility slots", "cluster light lists", "ray structures", "light probe volume", "refraction pyramid", "refraction receivers", "HDR resolved", "AOV resolved"])
+        .reads(&["visibility slots", "cluster light lists", "ray structures", "light probe volume", "refraction pyramid", "refraction receivers", "HDR resolved", "AOV resolved", "reflection records", "reflection guides"])
         .writes(&["refraction pyramid", "HDR resolved", "AOV resolved", "raster coverage", "reflection records", "reflection guides"]);
     b.pass(Path)
         .when(e.path)
@@ -819,15 +819,21 @@ impl PathFeedback {
     fn counter_empty(state: &wgpu::Buffer, offset: u64, readback: &wgpu::Buffer,
                      encoder: &mut wgpu::CommandEncoder, r: &crate::Renderer,
                      segments: &mut crate::command_finish::Segments) -> Result<bool> {
+        Ok(Self::queue_status(state, offset, readback, encoder, r, segments)? == 0)
+    }
+
+    fn queue_status(state: &wgpu::Buffer, offset: u64, readback: &wgpu::Buffer,
+                    encoder: &mut wgpu::CommandEncoder, r: &crate::Renderer,
+                    segments: &mut crate::command_finish::Segments) -> Result<u32> {
         encoder.copy_buffer_to_buffer(state, offset, readback, 0, 4);
         let (submission, _) = segments.interop(r, encoder, "check next ray queue");
         let (tx, rx) = std::sync::mpsc::channel();
         readback.map_async(wgpu::MapMode::Read, ..8, move |status| { let _ = tx.send(status); });
         r.wait(submission)?;
         rx.recv()??;
-        let empty = readback.get_mapped_range(..8)[..4] == [0; 4];
+        let status = u32::from_ne_bytes(readback.get_mapped_range(..8)[..4].try_into().unwrap());
         readback.unmap();
-        Ok(empty)
+        Ok(status)
     }
 
     fn stream_status(&self, stream: &StreamWavefront, parity: usize, total_work: u64,
@@ -941,6 +947,8 @@ pub(crate) struct SecondaryWavefront {
     pub(crate) fields: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) continue_trace: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) resolve: wgpu::ComputePipeline,
+    pub(crate) shadow_rounds: u64,
+    pub(crate) shadow_prefix: Option<wgpu::BindGroup>,
     pub(crate) prefix_bind: wgpu::BindGroup,
     pub(crate) wf_bind: wgpu::BindGroup,
     pub(crate) args: wgpu::Buffer,
@@ -1067,7 +1075,7 @@ impl Dispatch {
     }
 
     pub(crate) fn needs_drain(&self) -> bool {
-        self.wavefront.as_ref().is_some_and(|wf| wf.continue_trace.is_some())
+        self.wavefront.as_ref().is_some_and(|wf| wf.continue_trace.is_some() || wf.fields.is_some())
     }
 
     pub(crate) fn encode_raster_work(&self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder,
@@ -1083,6 +1091,59 @@ impl Dispatch {
         let wf = self.wavefront.as_ref().unwrap();
         let readback = PathFeedback::timing_readback(&r.device, 8);
         let mut remaining = vork_slang::registry::REFLECTION_WAVEFRONT_CONTINUE_ROUNDS;
+        if let Some(fields) = &wf.fields {
+            let prefix = wf.shadow_prefix.as_ref().unwrap();
+            let offset = (wf.eval_units.len() as u32 + 1) * wf.config_stride;
+            let args = 32 + 16 * (wf.eval_units.len() as u64 + 1);
+            let mut first = true;
+            'parents: loop {
+                self.encode_secondary_batch(&mut pass, specialized, first, u32::from(!first));
+                let publish = |pass: &mut wgpu::ComputePass<'_>| {
+                    pass.set_pipeline(&wf.prefix);
+                    pass.set_bind_group(0, prefix, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                };
+                publish(&mut pass);
+                let mut left = wf.shadow_rounds;
+                // Let the GPU consume a short chain before checking either
+                // queue. Empty lists dispatch zero groups. Long chains amortize
+                // the submission boundary over progressively larger batches.
+                let mut batch = 2;
+                loop {
+                    let steps = batch.min(left);
+                    for _ in 0..steps {
+                        for stage in [fields, &wf.shade] {
+                            pass.set_pipeline(stage.current(specialized));
+                            self.bind_groups(&mut pass);
+                            pass.set_bind_group(4, &wf.wf_bind, &[offset]);
+                            pass.dispatch_workgroups_indirect(&wf.args, args);
+                        }
+                        publish(&mut pass);
+                    }
+                    left -= steps;
+                    drop(pass);
+                    let status = PathFeedback::queue_status(&wf.args, 28, &readback, encoder, r, segments)?;
+                    pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(label), timestamp_writes: None,
+                    });
+                    if status & 1 == 0 {
+                        if status & 2 == 0 { break 'parents; }
+                        break;
+                    }
+                    anyhow::ensure!(left != 0, "secondary lighting did not finish its visibility requests");
+                    batch = (batch * 2).min(256);
+                }
+                let prepare = wf.prepare_continue.as_ref().ok_or_else(|| anyhow::anyhow!("unexpected secondary continuation"))?;
+                pass.set_pipeline(prepare);
+                pass.set_bind_group(0, &wf.prefix_bind, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+                anyhow::ensure!(remaining != 0, "reflection queue remained live beyond the crossing allowance");
+                remaining -= 1;
+                first = false;
+            }
+            self.resolve_secondary(&mut pass, wf);
+            return Ok(());
+        }
         let mut batch = 8u32;
         let mut first = true;
         loop {
@@ -1174,7 +1235,7 @@ impl Dispatch {
             pass.set_bind_group(4, &wf.wf_bind, &[0]);
             pass.dispatch_workgroups_indirect(&wf.args, 16);
             run_eval_and_shade(pass);
-            prepare(pass);
+            if wf.fields.is_none() { prepare(pass); }
         }
     }
 
@@ -1336,6 +1397,8 @@ pub(crate) struct FilmWindows {
 /// mode when `total_work > capacity` and zero-refill fast mode with dense
 /// round-0 camera queue when `total_work <= capacity`).
 pub(crate) struct StreamWavefront {
+    /// Geometry cost charged even on the first round and after a cheap tail.
+    pub(crate) curve_round_ms: f64,
     pub(crate) film: Option<FilmWindows>,
     pub(crate) photon: Vec<PhotonWavefront>,
     pub(crate) catcher: Option<CatcherWavefront>,
@@ -1351,6 +1414,15 @@ pub(crate) struct StreamWavefront {
     pub(crate) header_offsets: [u64; 2],
     pub(crate) boundary_offsets: Option<[u64; 2]>,
     pub(crate) profile: Option<StreamStageProfile>,
+}
+
+impl StreamWavefront {
+    fn admit_round(&self, segments: &mut crate::command_finish::Segments, r: &crate::Renderer,
+        encoder: &mut wgpu::CommandEncoder, additional: bool, estimate: f64) {
+        if additional || self.curve_round_ms > 0. {
+            segments.admit(r, encoder, self.curve_round_ms.max(estimate));
+        }
+    }
 }
 
 /// In zero-refill mode (`total_work <= capacity`), every path starts at round 0
@@ -1796,6 +1868,9 @@ pub(crate) struct Step {
 impl Step {
     pub(crate) fn has_nested_path_spans(&self) -> bool {
         matches!(&self.work, Work::Compute(work) if work.nested_path)
+    }
+    pub(crate) fn needs_curve_pacing(&self) -> bool {
+        matches!(&self.work, Work::Compute(work) if work.stream.as_ref().is_some_and(|stream| stream.curve_round_ms > 0.))
     }
     #[cfg(test)]
     pub(crate) fn path_stream_admission(&self) -> Option<(u32, bool)> {
@@ -2371,9 +2446,7 @@ pub(crate) fn encode_view(
                         let predicted = feedback.probe.0.lock().unwrap().photon_predicted_iters;
                         let drained_iter = drive_photon_wavefront(max_photon_iters, predicted, |p_batch_start, target| {
                             for p_iter in p_batch_start..target {
-                                if p_iter > p_batch_start {
-                                    segments.admit(r, encoder, 1.0);
-                                }
+                                stream.admit_round(segments, r, encoder, p_iter > p_batch_start, 1.0);
                                 let round_dispatches = if p_iter % 2 == 0 { &photon.even } else { &photon.odd };
                                 encode_path_band(encoder, round_dispatches, f.color_enabled, specialized, ready_mask);
                             }
@@ -2445,9 +2518,7 @@ pub(crate) fn encode_view(
                                 .max(0.5)
                                 .min(crate::raster_budget::TARGET_MS * 0.5);
                             for iter in 0..rounds {
-                                if iter > 0 {
-                                    segments.admit(r, encoder, iter_est_ms);
-                                }
+                                stream.admit_round(segments, r, encoder, iter > 0, iter_est_ms);
                                 let round_dispatches = if iter == 0 {
                                     stream.first_even.as_deref().unwrap_or(&stream.even)
                                 } else if iter % 2 == 0 {
@@ -2468,9 +2539,7 @@ pub(crate) fn encode_view(
                             if !f.nominal_sample && let Some(catcher) = &stream.catcher {
                                 encode_path_band(encoder, &catcher.init, f.color_enabled, specialized, ready_mask);
                                 for c_iter in 0..rounds {
-                                    if c_iter > 0 {
-                                        segments.admit(r, encoder, iter_est_ms);
-                                    }
+                                    stream.admit_round(segments, r, encoder, c_iter > 0, iter_est_ms);
                                     let round_dispatches = if c_iter % 2 == 0 { &catcher.even } else { &catcher.odd };
                                     let slice = if stream.profile.is_none() && c_iter + 1 == rounds && round_dispatches.len() > 1 {
                                         &round_dispatches[..round_dispatches.len() - 1]
@@ -2519,9 +2588,7 @@ pub(crate) fn encode_view(
                                     let wall_start = std::time::Instant::now();
                                     for iter in batch_start..target {
                                         if stopped(segments) { return Ok(None); }
-                                        if iter > batch_start {
-                                            segments.admit(r, encoder, iter_est_ms);
-                                        }
+                                        stream.admit_round(segments, r, encoder, iter > batch_start, iter_est_ms);
                                         let round_dispatches = if iter == 0 {
                                             stream.first_even.as_deref().unwrap_or(&stream.even)
                                         } else if wave_iter % 2 == 0 {
@@ -2563,9 +2630,7 @@ pub(crate) fn encode_view(
                                             let c_pred = feedback.probe.0.lock().unwrap().catcher_predicted_iters;
                                             let c_drained = drive_photon_wavefront(max_catcher_iters, c_pred, |c_batch_start, c_target| {
                                                 for c_iter in c_batch_start..c_target {
-                                                    if c_iter > c_batch_start {
-                                                        segments.admit(r, encoder, iter_est_ms);
-                                                    }
+                                                    stream.admit_round(segments, r, encoder, c_iter > c_batch_start, iter_est_ms);
                                                     let round_dispatches = if c_iter % 2 == 0 { &catcher.even } else { &catcher.odd };
                                                     encode_stream_round(
                                                         encoder, round_dispatches, c_iter, stream.profile, work.marker.as_ref(),
@@ -3200,6 +3265,7 @@ mod tests {
         );
         recorder.feedback_last(&r, Some(feedback.clone()));
         recorder.stream_last(StreamWavefront {
+            curve_round_ms: 0.,
             film: None,
             photon: Vec::new(),
             catcher: None,

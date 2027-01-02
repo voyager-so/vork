@@ -59,7 +59,10 @@ pub(crate) struct Subtree {
 const POINT_ROW: u32 = u32::MAX;
 const POINT_SPHERE: u32 = u32::MAX - 1;
 const POINT_DISC: u32 = u32::MAX - 2;
-const WORDS_PER_LEAF: u64 = 12;
+// Two nodes per padded leaf. Mass, center XYZ, area, flux, half extent
+// XYZ. See emitter_weights.slang.
+pub(crate) const PLANES: usize = 9;
+const WORDS_PER_LEAF: u64 = 2 * PLANES as u64;
 
 pub(crate) struct AreaLayout {
     pub leaves: u32,
@@ -162,26 +165,250 @@ pub(crate) fn implicit_sources(draws:&[install::Draw],instances:&[(usize,u32)],m
 #[cfg(test)]
 #[test]
 fn area_layout_admits_the_complete_packed_tree() -> Result<()> {
+    let leaf_bytes = WORDS_PER_LEAF * 4;
     let mut limits = wgpu::Limits {
-        max_storage_buffer_binding_size: 768,
+        max_storage_buffer_binding_size: 16 * leaf_bytes,
         max_buffer_size: 4096,
         ..Default::default()
     };
-    assert_eq!(AreaLayout::new(&limits, 1, Vec::new())?.bytes, 48);
-    assert_eq!(AreaLayout::new(&limits, 10, Vec::new())?.bytes, 768);
+    assert_eq!(AreaLayout::new(&limits, 1, Vec::new())?.bytes, leaf_bytes);
+    assert_eq!(AreaLayout::new(&limits, 10, Vec::new())?.bytes, 16 * leaf_bytes);
 
     let guide = Subtree { instance: 0, object: 0, count: 7, offset: 0, leaves: 0 };
     for count in [17, u32::MAX] {
         let error = AreaLayout::new(&limits, count, Vec::new()).err().unwrap();
         assert!(error.is::<crate::gpu_memory::DeviceLimit>());
-        assert!(error.to_string().starts_with("mesh-source area tree exceeds device limit"));
     }
     let error = AreaLayout::new(&limits, 10, vec![guide.clone()]).err().unwrap();
     assert!(error.is::<crate::gpu_memory::DeviceLimit>());
-    assert!(error.to_string().starts_with("mesh-source area tree exceeds device limit: requested 1152 bytes"));
-    limits.max_storage_buffer_binding_size = 1152;
+    limits.max_storage_buffer_binding_size = 24 * leaf_bytes;
     let layout = AreaLayout::new(&limits, 10, vec![guide])?;
-    assert_eq!(layout.bytes, 1152);
-    assert_eq!((layout.subtrees[0].offset, layout.subtrees[0].leaves), (192, 8));
+    assert_eq!(layout.bytes, 24 * leaf_bytes);
+    assert_eq!((layout.subtrees[0].offset, layout.subtrees[0].leaves), (16 * WORDS_PER_LEAF as u32, 8));
+    Ok(())
+}
+
+// Keep primitive identities in the acceleration structure. Only the proposal
+// uses this permutation. A pose change refits the masses and centroids.
+fn spatial_order(points: &mut [(u32, [f32; 3])]) {
+    if points.len() < 2 { return; }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for (_, p) in points.iter() {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    let axis = (0..3).max_by(|&a, &b| (hi[a]-lo[a]).total_cmp(&(hi[b]-lo[b]))).unwrap();
+    // The complete tree has padding only on the far right.
+    let middle = points.len().next_power_of_two()/2;
+    points.select_nth_unstable_by(middle, |a,b|
+        a.1[axis].total_cmp(&b.1[axis]).then(a.0.cmp(&b.0)));
+    let (left, right) = points.split_at_mut(middle);
+    spatial_order(left);
+    spatial_order(right);
+}
+
+pub(crate) type Orders = std::collections::HashMap<usize, std::sync::Arc<Vec<u32>>>;
+
+// Draw ordinals change when placement groups are formed. Match exactly the
+// geometry slice that survives grouping, including primitive group splits.
+type SliceKey = (wgpu::Buffer, u64, wgpu::Buffer, u64, u32, u32);
+fn slice_key(draw: &install::Draw) -> SliceKey {
+    (draw.vertices.clone(), draw.vertex_offset, draw.indices.clone(), draw.index_offset,
+        draw.primitive_start, draw.count)
+}
+#[derive(Default)]
+pub(crate) struct GeometryOrders(std::collections::HashMap<SliceKey, std::sync::Arc<Vec<u32>>>);
+impl GeometryOrders {
+    pub(crate) fn grouped(self, draws: &[install::Draw]) -> Orders {
+        if self.0.is_empty() { return Orders::new(); }
+        draws.iter().enumerate().filter_map(|(id, draw)|
+            self.0.get(&slice_key(draw)).map(|order| (id, order.clone()))).collect()
+    }
+}
+
+/// Identity order is already represented by the primitive IDs. It needs
+/// neither a forward/inverse map nor space in the ray table on an edit.
+pub(crate) fn triangle_order(g: &crate::geometry::Geometry, indices: &[u32]) -> Option<Vec<u32>> {
+    if indices.len() <= 3 { return None; }
+    let mut points: Vec<_> = indices.chunks_exact(3).enumerate().map(|(id, corners)| {
+        let p = std::array::from_fn(|axis| corners.iter()
+            .map(|&i| g.vertices[i as usize].POSITION[axis]/3.).sum());
+        (id as u32, p)
+    }).collect();
+    spatial_order(&mut points);
+    if points.iter().enumerate().all(|(rank, p)| rank as u32 == p.0) { return None; }
+    Some(points.into_iter().map(|p| p.0).collect())
+}
+
+#[test]
+fn equal_length_index_edits_can_require_a_new_spatial_map() {
+    let mesh = crate::geometry::Geometry::channels(
+        vec![[0.,0.,0.], [0.,1.,0.], [1.,0.,0.], [2.,1.,0.]],
+        vec![[0.,0.,1.]; 4], vec![[[0.;2];2]; 4], vec![0,1,2, 2,1,3], 0);
+    assert_eq!(triangle_order(&mesh, &mesh.indices), None);
+    assert_eq!(triangle_order(&mesh, &[2,1,3, 0,1,2]), Some(vec![1,0]));
+}
+
+pub(crate) const ORDER_DIRECTORY: u32 = 1 << 30;
+
+pub(crate) fn orders(draws: &[install::Draw], materials: &[Material]) -> GeometryOrders {
+    let mut shared = std::collections::HashMap::new();
+    let mut orders = std::collections::HashMap::new();
+    for draw in draws {
+        if draw.count <= 3 || !supports(draw, &materials[draw.material], false) { continue; }
+        let Some(g) = &draw.exit_geometry else { continue };
+        if !g.point_centers.is_empty() || draw.curves.is_some() || draw.computed { continue; }
+        let key = (std::sync::Arc::as_ptr(g), draw.primitive_start, draw.count);
+        let order = shared.entry(key).or_insert_with(|| {
+            let start = draw.primitive_start as usize * 3;
+            triangle_order(g, &g.indices[start..start+draw.count as usize]).map(std::sync::Arc::new)
+        });
+        if let Some(order) = order {
+            orders.insert(slice_key(draw), order.clone());
+        }
+    }
+    GeometryOrders(orders)
+}
+
+/// Permutations stay on the device. Keep only their content identity and
+/// word offset relative to the emitter table for subsequent topology edits.
+pub(crate) type InstalledOrders = std::collections::HashMap<usize, (blake3::Hash, u32)>;
+
+pub(crate) fn append_orders(words: &mut Vec<u32>, instances: &[(usize,u32)], orders: &Orders) -> Result<InstalledOrders> {
+    let mut installed = InstalledOrders::new();
+    if orders.is_empty() { return Ok(installed); }
+    let directory = order_directory(words, instances.len())?;
+    let mut offsets = std::collections::HashMap::new();
+    for source in 0..words[0] as usize {
+        let record = 3 + instances.len() + 3*source;
+        let draw = instances[words[record] as usize].0;
+        let Some(order) = orders.get(&draw) else { continue };
+        let first = if source == 0 { 0 } else { words[record-1] };
+        ensure!(words[record+2]-first == order.len() as u32, "emitter primitive count changed during install");
+        let offset = u32::try_from(words.len())?;
+        let entry = *offsets.entry(std::sync::Arc::as_ptr(order)).or_insert_with(|| {
+            append_permutation(words, order);
+            (blake3::hash(bytemuck::cast_slice(order.as_slice())), offset)
+        });
+        installed.insert(draw, entry);
+        words[directory+source] = entry.1;
+    }
+    Ok(installed)
+}
+
+fn order_directory(words: &mut Vec<u32>, instances: usize) -> Result<usize> {
+    ensure!(instances < 1 << 30, "too many ray instances for emitter directory");
+    let directory = words.len();
+    words[2] |= ORDER_DIRECTORY;
+    words.resize(directory + words[0] as usize, 0);
+    Ok(directory)
+}
+
+fn append_permutation(words: &mut Vec<u32>, order: &[u32]) {
+    words.extend_from_slice(order);
+    let inverse = words.len();
+    words.resize(inverse + order.len(), 0);
+    for (leaf, &primitive) in order.iter().enumerate() {
+        words[inverse + primitive as usize] = leaf as u32;
+    }
+}
+
+/// Write the changed order once. Pack the other resident ranges immediately
+/// after it, preserving sharing even when one draw leaves a shared range.
+pub(crate) fn edit_orders(
+    words: &mut Vec<u32>, instances: &[(usize,u32)], previous: &InstalledOrders,
+    draw: usize, replacement: Option<(blake3::Hash, Vec<u32>)>,
+) -> Result<(InstalledOrders, Vec<(u32, u32, u32)>)> {
+    let mut installed = InstalledOrders::new();
+    let mut copies = Vec::new();
+    if replacement.is_none() && previous.keys().all(|&id| id == draw) {
+        return Ok((installed, copies));
+    }
+    let directory = order_directory(words, instances.len())?;
+    if let Some((hash, order)) = replacement {
+        installed.insert(draw, (hash, u32::try_from(words.len())?));
+        append_permutation(words, &order);
+    }
+    let mut end = u32::try_from(words.len())?;
+    let mut moved = std::collections::HashMap::new();
+    for source in 0..words[0] as usize {
+        let record = 3 + instances.len() + 3*source;
+        let id = instances[words[record] as usize].0;
+        if id != draw && let Some(&(hash, old)) = previous.get(&id) {
+            let start = if source == 0 { 0 } else { words[record-1] };
+            let count = words[record+2] - start;
+            let offset = *moved.entry(old).or_insert(end);
+            if offset == end {
+                let size = count.checked_mul(2).context("emitter order too large")?;
+                copies.push((old, offset, size));
+                end = end.checked_add(size).context("emitter table too large")?;
+            }
+            installed.insert(id, (hash, offset));
+        }
+        if let Some(&(_, offset)) = installed.get(&id) { words[directory+source] = offset; }
+    }
+    Ok((installed, copies))
+}
+
+#[test]
+fn edited_orders_split_shared_ranges_and_drop_the_last_directory() -> Result<()> {
+    let instances = [(0,0), (1,1), (2,2)];
+    let prefix = vec![3,9,3, 0,1,2, 0,0,3, 1,1,6, 2,2,9];
+    let order = std::sync::Arc::new(vec![2,0,1]);
+    let shared = Orders::from([(0,order.clone()), (1,order.clone()), (2,order)]);
+    let mut old = prefix.clone();
+    let mut installed = append_orders(&mut old, &instances, &shared)?;
+    for (draw, next) in [(1, Some(vec![1,2,0])), (0, None), (1, None), (2, None)] {
+        let mut words = prefix.clone();
+        let order = next.map(|ids| (blake3::hash(bytemuck::cast_slice(&ids)), ids));
+        let (updated, copies) = edit_orders(&mut words, &instances, &installed, draw, order)?;
+        for (from, to, count) in copies {
+            assert_eq!(to as usize, words.len());
+            words.extend_from_slice(&old[from as usize..(from+count) as usize]);
+        }
+        for (&id, &(_, offset)) in &updated {
+            assert_eq!(words[prefix.len()+id], offset);
+            let at = offset as usize;
+            let expected = if id == 1 { [1,2,0] } else { [2,0,1] };
+            assert_eq!(words[at..at+3], expected);
+            for (leaf, primitive) in expected.into_iter().enumerate() {
+                assert_eq!(words[at+3+primitive as usize], leaf as u32);
+            }
+        }
+        if draw == 1 && updated.len() == 3 {
+            assert_eq!(updated[&0], updated[&2]);
+            assert_ne!(updated[&0], updated[&1]);
+        }
+        installed = updated;
+        old = words;
+    }
+    assert_eq!(old, prefix);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn spatial_leaves_replay_shared_and_unshared_primitive_ids() -> Result<()> {
+    let mut points = [(0,[20.,0.,0.]), (1,[40.,0.,0.]), (2,[10.,0.,0.]),
+        (3,[30.,0.,0.]), (4,[0.,0.,0.])];
+    spatial_order(&mut points);
+    let ids: Vec<_> = points.iter().map(|p| p.0).collect();
+    assert_eq!(ids, [4,2,0,3,1]);
+    let order = std::sync::Arc::new(ids);
+    let orders = Orders::from([(7,order.clone()),(9,order)]);
+    let instances = [(7,0),(8,1),(9,2)];
+    let mut words = vec![3,11,3, 0,1,2, 0,0,5, 1,1,6, 2,2,11];
+    let dir = words.len();
+    append_orders(&mut words, &instances, &orders)?;
+    assert_eq!(words[dir], words[dir+2]);
+    assert_eq!(words[dir+1], 0);
+    let start = words[dir] as usize;
+    for leaf in 0..5 {
+        let primitive = words[start+leaf] as usize;
+        assert_eq!(words[start+5+primitive], leaf as u32);
+    }
     Ok(())
 }

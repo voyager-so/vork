@@ -98,9 +98,33 @@ float emitter_profile_words(LightValues l,float3 outgoing,StructuredBuffer<uint>
     let b=lerp(asfloat(words[values+uint(h.y)*nv+uint(v.x)]),asfloat(words[values+uint(h.y)*nv+uint(v.y)]),v.z);
     return lerp(a,b,h.z);
 }
+float emitter_fade(float t,uint curve) {
+    if(curve==0u) return t;
+    if(curve==1u) return t*t*(3.-2.*t);
+    return t*t*t*(10.+t*(6.*t-15.));
+}
+float emitter_attenuation(uint base,float distance,StructuredBuffer<uint> words) {
+    if(base==0u) return 1.;
+    let nearEnd=asfloat(words[base+1u]);
+    if(distance<nearEnd) {
+        let start=asfloat(words[base]);
+        return emitter_fade(saturate((distance-start)/(nearEnd-start)),words[base+4u]);
+    }
+    let farEnd=asfloat(words[base+3u]);
+    if(farEnd==0.) return 1.;
+    if(distance>=farEnd) return 0.;
+    let start=asfloat(words[base+2u]);
+    return emitter_fade(saturate((farEnd-distance)/(farEnd-start)),words[base+4u]);
+}
+// Photon launch has no hit distance yet. Apply the fade once at the first hit.
+// Distant lights also evaluate only the angular profile.
 float emitter_profile<V:IVariant>(LightValues l,float3 outgoing,StructuredBuffer<uint> words) {
     if(!V.has_emitter_profiles) {return 1.;}
     return emitter_profile_words(l,outgoing,words);
+}
+float emitter_profile<V:IVariant>(LightValues l,float3 outgoing,StructuredBuffer<uint> words,float distance) {
+    if(!V.has_emitter_profiles) {return 1.;}
+    return emitter_profile_words(l,outgoing,words)*emitter_attenuation(asuint(l.falloff.z),distance,words);
 }
 #ifdef VORK_FACE_IMAGES
 // Keep the ordinary product fast. Recover representable products when an
@@ -245,13 +269,13 @@ EmitterEvaluation spread_eval_offset<V:IVariant>(LightValues l,float3 world,Spre
     result.pdf=distance*distance*distance/(region.area*f.z);
     if(!(edge>0.) || !spread_covers(f,offset)) return result;
 #ifdef VORK_FACE_IMAGES
-    let profile=emitter_profile<V>(l,-direction,words);
+    let profile=emitter_profile<V>(l,-direction,words,distance);
     let window=emitter_window(l,world,direction,distance);
     if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
         result.radiance=l.radiance.rgb*profile*(l.projection.w*edge/(REG_PI*spread_emitter_area(f)))*window;
     else result.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,direction,words),profile,l.projection.w*edge/(REG_PI*spread_emitter_area(f)),window);
 #else
-    result.radiance=l.radiance.rgb*emitter_profile<V>(l,-direction,words)*(l.projection.w*edge/(REG_PI*spread_emitter_area(f)))
+    result.radiance=l.radiance.rgb*emitter_profile<V>(l,-direction,words,distance)*(l.projection.w*edge/(REG_PI*spread_emitter_area(f)))
         *emitter_window(l,world,direction,distance);
 #endif
     return result;
@@ -481,7 +505,7 @@ float3 local_emitter_radiance<V:IVariant>(LightValues l,float3 world,float3 dire
     float distance,StructuredBuffer<uint> words) {
     let radius=l.params.y;
     return l.radiance.rgb/(4.*REG_PI*REG_PI*radius*radius)
-        *emitter_window(l,world,direction,distance)*emitter_profile<V>(l,-direction,words);
+        *emitter_window(l,world,direction,distance)*emitter_profile<V>(l,-direction,words,distance);
 }
 EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float3 direction, StructuredBuffer<uint> words,float minimum=0.) {
     EmitterEvaluation result={};if (emitter_delta(l)) {return result;}
@@ -545,13 +569,13 @@ EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float
     let area=4.*sqrt(square)*(ellipse ? REG_PI*.25 : 1.);
     result.pdf=distance*distance/(area*abs(denominator)/sqrt(square));
 #ifdef VORK_FACE_IMAGES
-    let profile=emitter_profile<V>(l,-direction,words);
+    let profile=emitter_profile<V>(l,-direction,words,distance);
     let window=l.position.w>0. ? emitter_window(l,world,direction,distance) : 1.;
     if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
         result.radiance=l.radiance.rgb*profile/(REG_PI*area)*window;
     else result.radiance=panel_radiance(l.radiance.rgb,emitter_face<V>(l,q,words),profile,1./(REG_PI*area),window);
 #else
-    result.radiance=l.radiance.rgb*emitter_profile<V>(l,-direction,words)/(REG_PI*area);
+    result.radiance=l.radiance.rgb*emitter_profile<V>(l,-direction,words,distance)/(REG_PI*area);
 #endif
     result.distance=l.position.w>0. ? distance : REG_FP32_MAX;
 #ifndef VORK_FACE_IMAGES

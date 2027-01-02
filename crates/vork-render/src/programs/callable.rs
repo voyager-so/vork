@@ -20,6 +20,7 @@ fn pack_direct_emission_context(abi: &Abi) -> String {
             "object_index" => "q.hit.z",
             "instance_index" => "objects[q.hit.z].padding.y",
             "front_facing" => "entering",
+            "is_camera_ray" => "q.is_camera_ray",
             "sample_spread" => "sample_spread",
             "rest_position" => "rest",
             _ => return None,
@@ -116,7 +117,7 @@ fn pack_mesh_call_bank(normal: &str) -> String {
         data.bank[2]=float4(-k.incoming,material_texture_scale);
         [ForceUnroll] for(uint i=0;i<3;i++) data.bank[3+i]=float4(k.normal_matrix[i],v.rest[i]);
         data.bank[6]=float4({normal},0.);
-        data.bank[7]=float4(k.material_filter,0.);
+        data.bank[7]=float4(k.material_filter,float(k.is_camera_ray));
         data.bank[8]=float4(v.world,float(s.front_facing));"#
     )
 }
@@ -179,6 +180,7 @@ fn callable_hit_context(gradient: bool) -> String {
     var k=point.k;
     k.incoming=-data.bank[2].xyz;
     k.material_filter=data.bank[7].xyz;
+    k.is_camera_ray=data.bank[7].w!=0.;
     material_texture_scale=data.bank[2].w;
     vork_path_wavelength=asfloat(id.w);
     surface_material_context(v,k);
@@ -255,7 +257,7 @@ import surface;
 struct Programs : IProgram {
     static const bool surface = false;
     static const bool coverage = false;
-    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result) {result=float4(0.);return false;}
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,bool is_camera_ray,out float4 result) {result=float4(0.);return false;}
     static const bool lobes = false;
     static const bool lit = false;
     static const bool lit_reflects = false;
@@ -288,7 +290,7 @@ import surface_transfer;
 struct Programs : IProgram {{
     static const bool surface = true;
     static const bool coverage = false;
-    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 normal_matrix,bool emission,out float4 result) {{
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 normal_matrix,bool emission,bool is_camera_ray,out float4 result) {{
         result=float4(0.);
         if(!emission || program==0u) return false;
         let stored=asfloat(path_surface_transfer[(1u+{k}u)*path_authored_surface_stride+path_authored_surface_index]);
@@ -364,22 +366,34 @@ struct Programs : IProgram {{
     Ok(shell)
 }
 
+struct CallableVariants {
+    coverage: Vec<usize>,
+    emission: Vec<usize>,
+    layered: Vec<bool>,
+}
+
 impl Programs {
-    fn callable_variants(&self) -> (Vec<usize>, Vec<usize>) {
+    fn callable_variants(&self) -> CallableVariants {
         let coverage = self.compiled.iter().any(|p| p.capabilities.opacity);
         let coverage_units = self.compiled.iter().enumerate()
             .filter_map(|(i, p)| (crate::proofs::Group::Coverage.disabled() || (coverage && (p.capabilities.opacity || p.capabilities.hair))).then_some(i))
             .collect();
         // One callable serves every installed instance of this program. Tracked
         // inputs are unknown in the proof; an edit changing these facts reinstalls.
-        let mut emits = vec![crate::proofs::Group::Constant.disabled(); self.compiled.len()];
+        let unbound = crate::proofs::Group::Constant.disabled();
+        let mut emits = vec![unbound; self.compiled.len()];
+        // The lightweight emission module cannot attenuate through coat or
+        // fuzz. A shared callable must handle every binding of its program.
+        let mut layered = self.compiled.iter().map(|p| unbound &&
+            (p.capabilities.coat || p.capabilities.fuzz)).collect::<Vec<_>>();
         for (instance, &index) in &self.instances {
             let facts = self.bound.get(instance).map_or(&self.compiled[index].capabilities, |bound| &bound.facts.transport.capabilities);
             emits[index] |= facts.emission;
+            layered[index] |= facts.coat || facts.fuzz;
         }
         let emission_units = emits.into_iter().enumerate()
             .filter_map(|(i, emits)| emits.then_some(i)).collect();
-        (coverage_units, emission_units)
+        CallableVariants { coverage: coverage_units, emission: emission_units, layered }
     }
 
     fn lit_units(&self) -> impl Iterator<Item = usize> + '_ {
@@ -390,14 +404,14 @@ impl Programs {
     pub(crate) fn has_surface_programs(&self) -> bool { !self.compiled.is_empty() }
 
     pub(crate) fn callable_count(&self) -> u32 {
-        let (coverage, emission) = self.callable_variants();
+        let CallableVariants { coverage, emission, .. } = self.callable_variants();
         (self.compiled.len() + coverage.len() + emission.len() + self.lit_units().count()) as u32
     }
 
     /// Coverage, emission and lit callable indices preceding the reflected input block.
     pub(crate) fn callable_slots(&self) -> Vec<[u32; 3]> {
         let mut slots = vec![[u32::MAX; 3]; self.compiled.len()];
-        let (coverage, emission) = self.callable_variants();
+        let CallableVariants { coverage, emission, .. } = self.callable_variants();
         let mut next = self.compiled.len() as u32;
         for (column, programs) in [coverage, emission, self.lit_units().collect()].into_iter().enumerate() {
             for program in programs {
@@ -436,6 +450,7 @@ impl Programs {
         }};
         public struct MeshEmissionCall {{
             public float local_z;
+            public bool is_camera_ray;
             public uint4 hit;
             public float4 point;
             public float4 ray;
@@ -496,7 +511,7 @@ impl Programs {
         let lit_pack = pack.replace("s.closure.geometry_normal", "s.normal");
         let lit_unpack = abi.unpack_closure_slang("o.closure", "v.object");
         let unpack = abi.unpack_closure_slang("o.closure", "v.object") + CLAMPS;
-        let (coverage_units, emission_units) = self.callable_variants();
+        let CallableVariants { coverage: coverage_units, emission: emission_units, layered } = self.callable_variants();
         shell.capabilities.lit_reads_direction = lit_reads_direction;
         shell.modules.push(("surface_call".into(),payload.clone()));
         shell.modules.push(("lit_call".into(), lit_payload(lit_reads_direction)));
@@ -521,7 +536,7 @@ struct Programs : IProgram {{
 #endif
     static const bool surface = true;
     static const bool coverage = true;
-    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 normal_matrix,bool emission,out float4 result) {{
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 normal_matrix,bool emission,bool is_camera_ray,out float4 result) {{
         result=float4(0.);
         if(program==0u) return false;
         #ifdef VORK_PROGRAM_TRACE
@@ -531,6 +546,7 @@ struct Programs : IProgram {{
         q.hit=uint4(instance,primitive,object,asuint(vork_path_wavelength));
         q.point=float4(location.xy,pixel);
         q.local_z=location.z;
+        q.is_camera_ray=is_camera_ray;
         q.ray=float4(direction,program_texture_scale(material_record(object),MATERIAL_AT_POINT));
         if(emission) {{
             let slot=material_words[material_records[material_record(object)].tag.w-1u];
@@ -836,7 +852,7 @@ import vork;
             let mut unit = native_callable(program)?;
             let use_emission_module = program.capabilities.lobes
                 && !program.capabilities.hair
-                && (!emission || (!program.capabilities.coat && !program.capabilities.fuzz));
+                && (!emission || !layered[index]);
             if use_emission_module {
                 let unit_abi = vork_slang::Abi::openpbr(program.inputs.aov_count());
                 if let Some((_, src)) = unit.modules.iter_mut().find(|(name, _)| name == "vork") {
@@ -940,8 +956,9 @@ import vork;
     let m=float3x3(data.rows[0].xyz,data.rows[1].xyz,data.rows[2].xyz);
     let inverse=float3x4(float4(m[0],0.),float4(m[1],0.),float4(m[2],0.));
     let triangle=hit_triangle<RayGeometry>(geom,q.hit.x,q.hit.y,q.hit.z,inverse);
-    let h=triangle_point<false>(triangle,q.hit.y,q.point.xy,q.ray.xyz,q.point.zw,{gradient});
+    var h=triangle_point<false>(triangle,q.hit.y,q.point.xy,q.ray.xyz,q.point.zw,{gradient});
     let v=h.v;
+    h.k.is_camera_ray=q.is_camera_ray;
     let k=h.k;
     surface_material_context(v,k);
     let geometric=surface_geometric(v,h.entering);
@@ -962,8 +979,7 @@ import vork;
             let single_lobe_emission = !program.capabilities.lobes || use_emission_module;
             let direct_emission = emission
                 && single_lobe_emission
-                && !program.capabilities.coat
-                && !program.capabilities.fuzz
+                && !layered[index]
                 && !program.capabilities.hair
                 && !program.capabilities.lit;
             if direct_emission {
@@ -1016,6 +1032,7 @@ float4 emission_full_fallback(RayGeometry geom,MeshEmissionCall q,float3x4 inver
     }}
     if(((tag_z&REG_FLAG_DOUBLE_SIDED)==0u && !h.entering) || (tag_z&(h.entering ? REG_FLAG_NO_FRONT_EMISSION : REG_FLAG_NO_BACK_EMISSION))!=0u) return float4(0.);
     let v=h.v;
+    h.k.is_camera_ray=q.is_camera_ray;
     let k=h.k;
     surface_material_context(v,k);
     let geometric=surface_geometric(v,h.entering);
@@ -1232,6 +1249,7 @@ HitSurface emission_footprint_point(HitTriangle triangle,uint primitive,float2 b
     }}
     if(((tag_z&REG_FLAG_DOUBLE_SIDED)==0u && !h.entering) || (tag_z&(h.entering ? REG_FLAG_NO_FRONT_EMISSION : REG_FLAG_NO_BACK_EMISSION))!=0u) {{ data.ray=float4(0.); return; }}
     let v=h.v;
+    h.k.is_camera_ray=q.is_camera_ray;
     let k=h.k;
     surface_material_context(v,k);
     let geometric=surface_geometric(v,h.entering);
@@ -1328,10 +1346,11 @@ HitSurface emission_footprint_point(HitTriangle triangle,uint primitive,float2 b
             h=emission_footprint_point(triangle,q.hit.y,bary,q.ray.xyz,q.point.zw);
         }
     }
+    h.k.is_camera_ray=q.is_camera_ray;
     h.s=surface_at<Key,Programs>(h.v,h.entering,-q.ray.xyz,h.k,Lobe(0u,0.));
     if(!h.entering) h.face=-h.face;"#
             } else {
-                "let h=hit_surface<Unspecialized,Programs,RayGeometry>(geom,q.hit.x,q.hit.y,q.hit.z,inverse,q.point.xy,q.ray.xyz,q.point.zw,Lobe(0u,0.));"
+                "let h=hit_surface<Unspecialized,Programs,RayGeometry>(geom,q.hit.x,q.hit.y,q.hit.z,inverse,q.point.xy,q.ray.xyz,q.point.zw,Lobe(0u,0.),q.is_camera_ray);"
             };
             writeln!(unit.code,r#"import hit;
 import gaussian_geometry;
@@ -1487,6 +1506,110 @@ mod direct_bank_tests {
         assert!(uv_unit.code.contains("implicit_scene"));
         assert!(uv_unit.code.contains("field_point("));
         assert!(uv_unit.code.contains("triangle_point<false>("));
+        Ok(())
+    }
+
+    #[test]
+    fn emission_layers_cover_every_material_sharing_the_callable() -> Result<()> {
+        let source = r#"import vork;
+struct Inputs { float coat; float fuzz; };
+Blend surface(ShadingContext ctx, Inputs inputs) {
+    Closure e = {};
+    e.emission_color = abs(ctx.NORMAL);
+    e.emission_luminance = 2.;
+    e.coat_weight = inputs.coat;
+    e.fuzz_weight = inputs.fuzz;
+    return add(e, unlit(float3(1.), 1.));
+}"#;
+        let program = Compiler::discover().compile_surface(&abi(), source,
+            std::path::Path::new("layers.slang"), "layers")?;
+        let probe = program.effect_probe()?;
+        let mut programs = Programs::default();
+        programs.compiled.push(program.into());
+        let layout = &programs.compiled[0].inputs;
+        let binding = |coat: f32, fuzz: f32, animated: bool| -> Result<BoundProgram> {
+            let values = [("coat".into(), serde_json::json!(coat)), ("fuzz".into(), serde_json::json!(fuzz))].into();
+            let dynamic = if animated { ["coat".into()].into() } else { Default::default() };
+            let words = layout.effect_words(&values, &dynamic)?;
+            Ok(BoundProgram {
+                facts: ProgramFacts::from_probe(&probe, &words, &ImageWords::default()),
+                animated, live_texels: false, opacity_images: Default::default(),
+                clear_images: Default::default(), clay_images: None,
+            })
+        };
+        programs.instances.insert("first".into(), 0);
+        programs.instances.insert("second".into(), 0);
+        programs.bound.insert("first".into(), binding(0., 0., false)?);
+        assert!(programs.callable_variants().layered[0]);
+        for (coat, fuzz, animated, layered) in [(1., 0., false, true), (0., 1., false, true),
+                (0., 0., true, true), (0., 0., false, false)] {
+            programs.bound.insert("second".into(), binding(coat, fuzz, animated)?);
+            assert_eq!(programs.callable_variants().layered[0], layered, "{coat} {fuzz} {animated}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn sampled_emission_retains_static_and_animated_layers() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let source = r#"import vork;
+struct Inputs { float coat; float fuzz; };
+Closure surface(ShadingContext ctx, Inputs i) {
+    Closure e = {};
+    e.base_color = float3(.2);
+    e.emission_color = float3(1., .5, .2) * (.8 + .2 * abs(ctx.incoming.z));
+    e.emission_luminance = 1000.;
+    e.coat_weight = i.coat; e.coat_roughness = .3;
+    e.fuzz_weight = i.fuzz; e.fuzz_roughness = .5;
+    return e;
+}"#;
+        let render = |field: &str, weight: u32, animated: bool| -> Result<Vec<f64>> {
+            use serde_json::json;
+            let mut doc = json!({
+                "version": 2,
+                "geometry":{"quad":{"topology":"triangles","attributes":{"POSITION":{"type":"vec3",
+                    "data":[[-1,-1,0],[1,-1,0],[1,1,0],[-1,-1,0],[1,1,0],[-1,1,0]]}}}},
+                "materials":{"wall":{"inputs":{"base_color":[0.8,0.6,0.4],"specular_weight":0}}},
+                "nodes":[
+                    {"name":"camera","type":"camera","translation":[0,0,-0.5],
+                     "material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":1.6}}},
+                    {"type":"mesh","geometry":"quad","materials":["wall"],"translation":[0,0,-1]},
+                    {"type":"mesh","geometry":"quad","materials":["source"],"visible_camera":false,
+                     "translation":[0.2,0,0.8],"scale":[0.02,0.02,1]},
+                    {"type":"light","shape":"environment","energy":0}]
+            });
+            doc["render"] = json!({"resolution":[40,32], "duration":2, "fps":2,
+                "settings":{"integrator":"path","samples":32,"seed":123,"denoiser":null}});
+            doc["materials"]["source"] = json!({"double_sided":true, "program":{"source":source},
+                "inputs":{"coat":0, "fuzz":0}});
+            doc["materials"]["source"]["inputs"][field] = json!(weight);
+            if animated {
+                doc["animation"] = json!([{"tracks":[{"path":["materials","source","inputs",field],
+                    "keys":[[0,0],[1,1]]}]}]);
+            }
+            let base = std::path::Path::new(".");
+            let mut installed = renderer.install(crate::test_scene(doc, base)?, base)?;
+            let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+            let mut means = Vec::new();
+            for frame in 0..=u32::from(animated) {
+                let pixels = installed.render_frame(&renderer, &mut slot, frame as f32)?
+                    .linear_rgba.context("receiver pixels")?;
+                means.push(pixels.iter().map(|p| f64::from(p[0])).sum::<f64>() / pixels.len() as f64);
+            }
+            Ok(means)
+        };
+        let off = render("coat", 0, false)?[0];
+        assert!(off > 0.);
+        for field in ["coat", "fuzz"] {
+            let on = render(field, 1, false)?[0];
+            let animated = render(field, 0, true)?;
+            assert!(on > 0. && on < off * 0.99, "{field} should attenuate emission: {on} vs {off}");
+            for (frame, expected) in [off, on].into_iter().enumerate() {
+                assert!((animated[frame] / expected - 1.).abs() < 0.01,
+                    "{field} frame {frame}: {} vs {expected}", animated[frame]);
+            }
+        }
         Ok(())
     }
 
@@ -2159,7 +2282,7 @@ Blend surface(ShadingContext ctx, Inputs inputs) {
                 "translation": [0, 0, if direct_view { 2.0 } else { 1.0 }],
                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 2.0}}
             }));
-            let doc = serde_json::json!({
+            let mut doc = serde_json::json!({
                 "version": 2,
                 "render": {
                     "resolution": [48, 16],
@@ -2172,6 +2295,15 @@ Blend surface(ShadingContext ctx, Inputs inputs) {
                 "materials": materials,
                 "nodes": nodes
             });
+            // Keep the reference on full replay even when its first frame
+            // has no coat. A later key requires the layer in the same bank.
+            if inputs.get("coat_gate").is_some() {
+                let tracks: Vec<_> = (0..3).map(|col| serde_json::json!({
+                    "path": ["materials", format!("em{col}"), "inputs", "coat_gate"],
+                    "keys": [[0, 0], [1, 1]]
+                })).collect();
+                doc["animation"] = serde_json::json!([{"tracks": tracks}]);
+            }
             let mut installed = renderer.install(crate::test_scene(doc, std::path::Path::new("."))?, std::path::Path::new("."))?;
             let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
             let linear = installed.render_frame(&renderer, &mut slot, 0.)?.linear_rgba.context("linear readback")?;

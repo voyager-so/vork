@@ -33,6 +33,8 @@ pub struct State {
     pub shaders_done: usize,
     pub pipelines_started: usize,
     pub pipelines_done: usize,
+    /// Longest running foreground compilation at the time of observation.
+    pub active_compile: Option<(String, std::time::Duration)>,
     /// The extinction majorant path tracing uses in each medium material, per world metre.
     pub medium_majorants: std::collections::BTreeMap<String, f32>,
 }
@@ -41,6 +43,7 @@ struct Storage {
     generation: u64,
     completed: usize,
     snapshot: State,
+    compiles: Vec<(usize, Instant, String)>,
     simulations: Vec<(std::thread::ThreadId, f64, f64)>,
     install_stages: Vec<(std::thread::ThreadId, &'static str)>,
 }
@@ -185,6 +188,7 @@ pub fn snapshot_with_install_stage() -> (State, usize, Option<&'static str>) {
     let storage = STATE.get().expect("progress enabled").lock().unwrap();
     let stage = storage.install_stages.last().map(|&(_, name)| name);
     let mut snapshot = storage.snapshot.clone();
+    snapshot.active_compile = storage.compiles.first().map(|(_, start, name)| (name.clone(), start.elapsed()));
     snapshot.simulation = storage.simulations.last().map(|&(_, current, target)| (current, target));
     (snapshot, storage.completed, stage)
 }
@@ -334,7 +338,7 @@ fn json_string(text: &str) -> String {
 
 /// Count Slang invocations and driver pipeline creations, including driver-only work.
 /// Slang jobs also enter the pass timeline, whether or not progress is enabled.
-pub struct Job { driver: bool, generation: Option<u64>, pass: Option<(Pass, Instant)>, announced: Option<Announced> }
+pub struct Job { compile_id: Option<usize>, driver: bool, generation: Option<u64>, pass: Option<(Pass, Instant)>, announced: Option<Announced> }
 
 fn kill_pipeline() -> Option<&'static std::ffi::OsStr> {
     KILL_PIPELINE.get_or_init(|| std::env::var_os("VORK_TEST_KILL_PIPELINE")).as_deref()
@@ -351,8 +355,7 @@ impl Job {
         Self::begin(driver, (!driver).then_some(Pass::CodeGeneration))
     }
     pub fn pipeline(label: &str) -> Self {
-        let mut job = Self::start(true);
-        job.announced = announce("pipeline", label);
+        let job = Self::start(true).named(label);
         #[cfg(unix)]
         if journaling() && kill_pipeline().is_some_and(|value| value == label) {
             // Exercise the real worker boundary after publishing the active pipeline.
@@ -365,12 +368,16 @@ impl Job {
         Self::begin(false, Some(Pass::FrontEnd))
     }
     fn begin(driver: bool, pass: Option<Pass>) -> Self {
+        let mut compile_id = None;
         let generation = active().map(|mut storage| {
             let state = &mut storage.snapshot;
             if driver { state.pipelines_started += 1; } else { state.shaders_started += 1; }
+            if !BACKGROUND.get() {
+                compile_id = Some(state.shaders_started + state.pipelines_started);
+            }
             storage.generation
         });
-        Self { driver, generation, pass: pass.map(|pass| (pass, Instant::now())), announced: None }
+        Self { compile_id, driver, generation, pass: pass.map(|pass| (pass, Instant::now())), announced: None }
     }
     /// Name the job, which announces it (see `events`): a Slang front end, a
     /// Slang code generation or a driver pipeline, by what it is.
@@ -380,6 +387,12 @@ impl Job {
             (false, Some((Pass::FrontEnd, _))) => "Slang front end",
             (false, _) => "Slang",
         };
+        if let (Some(generation), Some(id)) = (self.generation, self.compile_id)
+            && let Some(mut storage) = active()
+            && storage.generation == generation
+        {
+            storage.compiles.push((id, Instant::now(), format!("{kind} {label}")));
+        }
         self.announced = announce(kind, label);
         self
     }
@@ -394,6 +407,9 @@ impl Drop for Job {
             && storage.generation == generation {
             let state = &mut storage.snapshot;
             if self.driver { state.pipelines_done += 1; } else { state.shaders_done += 1; }
+            if let Some(id) = self.compile_id {
+                storage.compiles.retain(|entry| entry.0 != id);
+            }
         }
     }
 }

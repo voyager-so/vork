@@ -431,9 +431,7 @@ impl ProgramFacts {
         };
         let opacity_images = chosen(&|word| probe.coverage_reads_word(word as u32));
         let hidden: Vec<_> = opacity_images.iter().flat_map(|&i| {
-            let mut hidden = probe.clear_alpha_hides(words, &images.all, images.all[i]);
-            hidden.retain(|word| images.alike[i].contains(word));
-            hidden
+            probe.clear_alpha_hides(words, &images.all, images.all[i], &images.alike[i])
         }).collect();
         Self {
             emission_guide: if capabilities.emission && capabilities.constant_emission.is_none() {
@@ -874,6 +872,7 @@ fn pack_inputs_with_buffers(
         let slot = scene.buffers.keys().position(|n| n == name).context("unknown material buffer")?;
         grids.extend([u32::try_from(slot)?, 0]);
     }
+    let mut attribute_names = None;
     let mut words = layout.pack(values, |name, value| {
         let field = layout.fields.iter().find(|f| f.name == name).context("program resource field")?;
         let expected = match field.ty {
@@ -885,7 +884,10 @@ fn pack_inputs_with_buffers(
             }
             vork_slang::Type::Attribute(width,_) => {
                 let binding: v2::AttributeBinding=serde_json::from_value(value.clone()).with_context(||format!("input {name}: Attribute inputs require {{attribute, channel?, factor?}}"))?;
-                let names=crate::attributes::names(scene)?;
+                let names = match &attribute_names {
+                    Some(names) => names,
+                    None => attribute_names.insert(crate::attributes::names(scene)?),
+                };
                 let slot=names.iter().position(|n|n==&binding.attribute).context("attribute binding not installed")?;
                 let channel=crate::attributes::channel(&binding,width)?;
                 let factors=crate::attributes::factor(&binding,width)?;
@@ -2873,6 +2875,7 @@ fn pack_surface_context(abi: &Abi) -> String {
             ("instance_index", _) => "objects[v.object].padding.y",
             ("primitive_id", _) => "authored_primitive_id(objects[v.object], v.primitive, uint(v.tangent_metadata.y), material_words)",
             ("front_facing", _) => "s.front_facing",
+            ("is_camera_ray", _) => "k.is_camera_ray",
             ("tangent_sign", _) => "select(v.tangent_metadata.x<0.,-1.,1.)*select(s.front_facing,1.,-1.)",
             ("sample_spread", _) => "k.material_filter",
             ("has_tangent", _) => "abs(v.tangent_metadata.x)<2. && dot(v.TANGENT.xyz,v.TANGENT.xyz)>=1e-12",
@@ -2902,6 +2905,7 @@ fn pack_direct_bank_context(abi: &Abi) -> String {
             "object_index" => "id.z",
             "instance_index" => "objects[id.z].padding.y",
             "front_facing" => "data.bank[8].w!=0.",
+            "is_camera_ray" => "data.bank[7].w!=0.",
             "sample_spread" => "data.bank[7].xyz",
             "rest_position" => "float3(data.bank[3].w,data.bank[4].w,data.bank[5].w)",
             _ => return None,
@@ -3371,7 +3375,7 @@ pub(crate) fn hit_prepared_programs_source(has_hair: bool, physical_hair: bool) 
 struct PreparedHitPrograms : IProgram {{
     static const bool surface = true;
     static const bool coverage = false;
-    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result) {{result=float4(0.);return false;}}
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,bool is_camera_ray,out float4 result) {{result=float4(0.);return false;}}
     static const bool lobes = true;
     static const bool lit = false;
     static const bool lit_reflects = false;
@@ -3561,7 +3565,7 @@ fn native_subset_with_base<'a>(
          struct Programs : IProgram {{\n\
          static const bool surface = true;\n\
          static const bool coverage = {coverage};\n\
-         static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result) {{result=float4(0.);return false;}}\n\
+         static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,bool is_camera_ray,out float4 result) {{result=float4(0.);return false;}}\n\
          static const bool lobes = {lobes};\n\
          #ifdef VORK_SKIP_LIT\n\
          static const bool lit = false;\n\

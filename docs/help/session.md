@@ -1,7 +1,7 @@
 SESSION
 vork session [--gpu N|cpu] [--gpu-memory-mib MIB] keeps the GPU, pipelines and the open
 scene between requests. Send one JSON request per line on stdin. On stdout, each request
-ends with a JSON reply line containing ok, in request order. With "progress":true, open
+ends with a JSON reply line containing ok, in request order. With "progress":true, open, update
 and render can emit JSON progress event lines on stdout before that reply. Read through
 the reply before consuming any binary payload. Ordinary diagnostics and warnings go to
 stderr. This framing is a public, versioned contract for programs that drive vork.
@@ -16,7 +16,7 @@ meaning or loses a field. Additions (an op, an optional request field, a reply f
 leave it alone and add a name to features. A listed feature keeps its meaning within a
 protocol. A vork that predates hello refuses it with kind usage.
 Ignore reply fields you do not know; fields that start with _ are private.
-Features: jpeg (JPEG REPLY), rgba8 (RGBA8 REPLY), supersedes (SUPERSEDES), progressive (PROGRESSIVE),
+Features: update (UPDATES), rgba32f and shared_rgba32f (LINEAR REPLY), jpeg (JPEG REPLY), rgba8 (RGBA8 REPLY), supersedes (SUPERSEDES), progressive (PROGRESSIVE),
 view (VIEW), ray (ask rays: vork help ask), extras (node extras: vork help nodes),
 object_index (OBJECT INDEX REPLY), clip (CLIP FACTS), progress (PROGRESS EVENTS), camera_view and camera_view_target (VIEW), error_codes and request_warnings (REPLIES), frame_budget (FRAME BUDGET).
 
@@ -26,16 +26,47 @@ echoed in the reply; supersedes and progressive renders need one. Requests run o
 time in arrival order; a client may write the next before reading the reply.
   hello
   open    {"scene":PATH} or {"document":SCENE,"base":DIR}
+  update  {"revision":N,"replace":[[POINTER,VALUE],...]}
   render  out, at, frame_start, frame_end, profile, set, view, channels, exr_codec,
           png_depth, provisional, supersedes, sample_budget, continue_from, frame_budget
   ask     {"questions":[...]} (vork help ask)
   close   ends the session after its reply.
 render takes the vork render options as JSON: out is one destination or a list (a path,
-{"file":PATH,...}, {"reply":"rgba8"}, {"reply":"jpeg","quality":85} or {"reply":"object_index"}), at seconds or a rational string, set the --set
+{"file":PATH,...}, {"reply":"rgba8"}, {"reply":"rgba32f"}, {"reply":"jpeg","quality":85} or {"reply":"object_index"}), at seconds or a rational string, set the --set
 keys (resolution as [W,H] or "WxH", camera a node name), profile a name or file.
 
+UPDATES
+Use the revision from the last successful open or update on this session.
+  {"op":"update","revision":1,"replace":[["/nodes/2/translation",[1,2,3]],["/buffers/positions/file","next.bin"]]}
+Each pair replaces an existing value by JSON Pointer (RFC 6901, zero-based array
+indices). Escape ~ as ~0 and / as ~1. Replace the parent to add or delete members.
+Use open to replace the root. Pairs apply in order to a private candidate. A stale
+revision, missing path or invalid candidate leaves the open revision unchanged.
+The base directory stays fixed. Use a new asset path for changed bytes to keep
+the prior revision readable. An empty list rechecks external inputs. A successful
+update has the same reply and exposure lifetime as open. Without update, resend
+the whole document with open.
+
+LINEAR REPLY
+  {"id":2,"op":"render","out":{"reply":"rgba32f"},"set":{"resolution":[640,360]}}
+A 3D still with premultiplied scene-linear RGBA before exposure or display
+conversion, four little-endian float32 values per pixel, top row first. Read
+result.pixels.bytes (16*width*height) after the reply line. Supports progressive
+delivery with out.denoise and camera replacement like rgba8.
+With shared_rgba32f and a local worker, create a named memory slot and send
+  {"id":3,"op":"render","out":{"reply":"rgba32f","shared":{"name":"vork_view01","capacity":3686400}},"set":{"resolution":[640,360]}}
+The client creates a POSIX shared memory object (/ followed by name) or Windows
+named mapping (name). Use a unique vork_ prefix followed by 1 to 25 ASCII letters,
+digits or underscores. Allocate capacity bytes and keep the object alive and
+exclusively available for writing until completion. The worker writes at offset
+zero. result.pixels.bytes is zero and result.pixels.shared gives name and bytes.
+Only read on success. Reuse after consuming the image. The client closes and
+unlinks its slots. Remote clients omit shared to read the same pixels over stdout.
+The supervisor can stage large pipe replies in temporary storage to avoid
+partial frames on worker loss. Shared pixel data bypasses that staging.
+
 PROGRESS EVENTS
-After hello advertises "progress", send "progress":true on an open or render to
+After hello advertises "progress", send "progress":true on an open, update or render to
 receive JSON lines before its reply. Each has the request id and "event":"progress".
 The worker reports at start, about once per second during work, and at completion.
 elapsed_ms is time since work began. phase describes the current operation and stage
@@ -124,7 +155,7 @@ inputs change and the installation proves the move, as for a camera edit through
 Other changes, and a render without view after one with it, install again.
 
 OBJECT INDEX REPLY
-out {"reply":"object_index"}, alone or listed with a colour reply (rgba8 or jpeg), returns the still's
+out {"reply":"object_index"}, alone or listed with a colour reply (rgba8, rgba32f or jpeg), returns the still's
 object IDs instead of a file, for picking what each pixel shows:
   {"id":5,"op":"render","out":[{"reply":"rgba8"},{"reply":"object_index"}],"view":{...},"set":{"resolution":[640,360]}}
 The reply line carries result.object_index:
@@ -143,21 +174,23 @@ SUPERSEDES
 Render 5 then replies
   {"id":5,"ok":false,"kind":"superseded","superseded_by":6,"error":"render superseded by a later request"}
 with no pixels and no files, or with its ordinary reply if it finished first; then 6
-runs. Only a colour still (RGBA8 or JPEG reply, or PNG/JPEG files without channels, png_depth or
+runs. Only a colour still (RGBA8, RGBA32F or JPEG reply, or PNG/JPEG files without channels, png_depth or
 output settings) that passes the checks a request can get without the scene stops its
-target early; anything else, or a render queued behind an open, waits its turn. A view
+target early; anything else, or a render queued behind an open or update, waits its turn. A view
 render can stop its target; one with set.camera cannot. A replacement refused by those
 checks leaves its target running. A view input std/camera refuses (a negative lens) is
 reported by the replacement after its target stopped.
 
 PROGRESSIVE
-An RGBA8 or JPEG still with "sample_budget":N and "set":{"samples":K} starts a fixed-seed exposure
+An RGBA8, RGBA32F or JPEG still with "sample_budget":N and "set":{"samples":K} starts a fixed-seed exposure
 of N samples and returns its first K (result.samples K). Then
   {"id":8,"op":"render","out":{"reply":"rgba8"},"continue_from":7,"set":{"samples":M}}
 adds M samples to the exposure request 7 delivered and returns the accumulated picture
 (result.samples K+M), equal to one render of that many samples. continue_from names the
 last delivered exposure; repeat its other options or omit them, as any change refuses;
-the total stays within N. A new exposure, an open or another delivered render ends it.
+the total stays within N. A new exposure, successful open or update, or another delivered render ends it.
+Keep linear precision fixed within an exposure. Float replies may switch between
+shared memory and the pipe.
 Progressive renders need an id and refuse provisional.
 
 For a progressive std/path exposure, choose the filter on each colour reply delivery:

@@ -104,6 +104,8 @@ pub const FEATURE_SURFACE_COVERAGE: FeatureMask = 1 << 82;
 pub const FEATURE_SECONDARY_EXACT_LIGHTS: FeatureMask = 1 << 83;
 pub const FEATURE_SECONDARY_SINGLE_LIGHT: FeatureMask = 1 << 84;
 pub const FEATURE_SECONDARY_NO_MESH_EMITTERS: FeatureMask = 1 << 85;
+/// The same installed camera can draw views with different storage layouts.
+pub const FEATURE_MAPPED_CAMERA: FeatureMask = 1 << 86;
 pub const FEATURE_SECONDARY_SOURCE_BOUNDS: FeatureMask = FEATURE_SECONDARY_EXACT_LIGHTS
     | FEATURE_SECONDARY_SINGLE_LIGHT | FEATURE_SECONDARY_NO_MESH_EMITTERS;
 /// Four emitter kinds, matching Light.position.w (sun, point, spot, area).

@@ -28,6 +28,7 @@ struct Coordinates {
     float4 attribute_dx[VORK_ATTRIBUTES];float4 attribute_dy[VORK_ATTRIBUTES];
 #endif
     float3 position_dx; float3 position_dy;
+    bool is_camera_ray;
     float3 material_filter;
     // How this evaluation reads opacity (vork_material_table.slang).
     uint opacity_use;
@@ -54,13 +55,13 @@ float authored_base_opacity(uint record,float vertex_alpha) {
     let value=material_value(record,MATERIAL_OPACITY_WORD);
     return (material_records[record].tag.z&REG_FLAG_VERTEX_ALPHA)!=0u ? value*vertex_alpha : value;
 }
-Coordinates raster_coordinates(inout Varying v, bool object_front, float3 incident) {
+Coordinates raster_coordinates(inout Varying v, bool object_front, float3 incident,bool is_camera_ray) {
     // The derivative cross has screen orientation; recover the object's winding side.
     let face=cross(ddx(v.world),ddy(v.world));
     let winding=face*select(dot(face,incident)>=0.,1.,-1.)*select(object_front,1.,-1.);
     v.NORMAL=winding_normal(v.NORMAL,winding);
     let geometric=surface_geometric(v,object_front);
-    Coordinates k;k.material_filter=float3(0.);k.opacity_use=MATERIAL_AT_POINT;k.shadow_offset=float4(0.);
+    Coordinates k;k.is_camera_ray=is_camera_ray;k.material_filter=float3(0.);k.opacity_use=MATERIAL_AT_POINT;k.shadow_offset=float4(0.);
     let uv1=v.TEXCOORD_1;
     k.position_dx=ddx(v.world);k.position_dy=ddy(v.world);
     k.uv_dx=ddx(v.TEXCOORD_0);k.uv_dy=ddy(v.TEXCOORD_0);k.uv1_dx=ddx(uv1);k.uv1_dy=ddy(uv1);
@@ -272,7 +273,7 @@ interface IProgram {
     static const bool surface;
     static const bool coverage;
     // The lobe index a candidate-coverage query passes to apply.
-    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result);
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,bool is_camera_ray,out float4 result);
     static const bool lobes;
     static const bool lit;
     static const bool lit_reflects;
@@ -287,7 +288,7 @@ interface IProgram {
 struct NoPrograms : IProgram {
     static const bool surface = false;
     static const bool coverage = false;
-    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result) {result=float4(0.);return false;}
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,bool is_camera_ray,out float4 result) {result=float4(0.);return false;}
     static const bool lobes = false;
     static const bool lit = false;
     static const bool lit_reflects = false;
@@ -432,7 +433,7 @@ Surface surface<V:IVariant, P:IProgram>(Varying v, bool front, uint lobe, out Co
     if (!material_covers_side<V>(v,object_front)) {discard;}
     let view=camera_view(v.world,frame);
     // Derivatives first: everything after the record read is non-uniform.
-    k=raster_coordinates(v,object_front,view);
+    k=raster_coordinates(v,object_front,view,true);
     // Coverage samples of a program are points: its opacity need not be linear in the image.
     let record=material_records[material_record(v.object)];
     k.opacity_use=material_coverage(record).blends() || record.tag.x==0u ? MATERIAL_AVERAGE : MATERIAL_AT_POINT;

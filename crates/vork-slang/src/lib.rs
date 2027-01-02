@@ -468,6 +468,7 @@ impl Abi {
         }
         fields.push(Field::new("incoming_dx", v3, None));
         fields.push(Field::new("incoming_dy", v3, None));
+        fields.push(Field::new("is_camera_ray", Type::Bool, None));
         fields
     }
     /// Public declarations from the exact module supplied to shader programs.

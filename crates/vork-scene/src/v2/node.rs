@@ -384,6 +384,9 @@ pub enum NodeKind {
         #[schemars(extend("x-source" = "Blender Light Falloff Smooth", "x-help-path" = "light.falloff_smooth", "x-help" = "nonnegative squared scene distance; local emission scales by d²/(d²+falloff_smooth) at sampled distance d"))]
         falloff_smooth: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-source" = "Arnold light_decay", "x-help-path" = "light.attenuation", "x-help" = "local lights only. Fade in from near_start to near_end and out from far_start to far_end in scene units at the sampled distance. Omit either pair to disable that fade. Ordered intervals cannot overlap. Curve defaults to linear, with smoothstep and smootherstep options"))]
+        attenuation: Option<LightAttenuation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("x-source" = "vork finite local light geometry", "x-help-path" = "light.emitter_shape", "x-help" = "outward_sphere|two_sided_sphere|receiver_facing_disk; finite point and spot emitters; omitted uses profile default"))]
         emitter_shape: Option<EmitterShape>,
         #[serde(default = "constants::spot_size")]
@@ -1009,4 +1012,23 @@ mod audio_tests {
             assert_eq!(flat.audio.unwrap().file.as_deref(), Some("track.wav"));
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct LightAttenuation {
+    pub near_start: f32,
+    pub near_end: f32,
+    pub far_start: f32,
+    pub far_end: f32,
+    pub curve: AttenuationCurve,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AttenuationCurve {
+    #[default]
+    Linear,
+    Smoothstep,
+    Smootherstep,
 }

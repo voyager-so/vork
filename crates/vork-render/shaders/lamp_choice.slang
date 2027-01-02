@@ -6,6 +6,7 @@ import vork_prelude;
 import variant;
 import frame;
 import emitter;
+import material;
 import closure;
 import light_tree;
 // Transmissive interfaces and translucent sheets admit incident light on either
@@ -35,6 +36,15 @@ float lamp_score_record(Light l,float3 world,float power,float4 receiver,FamilyL
         return power*lamp_incidence(receiver,axis)*(directional ? lobes.response(axis,0.) : 1.);
     }
     let delta=world-l.position.xyz;
+    let attenuation=asuint(l.falloff.z);
+    if(attenuation!=0u) {
+        // Maximise the window over a sphere enclosing the whole emitter.
+        // The end of the near fade is on the plateau, even for far-only lights.
+        let radius=l.position.w==3. ? .5*(length(l.emitter_u.xyz)+length(l.emitter_v.xyz)) : l.params.y;
+        let distance=length(delta);
+        let peak=clamp(asfloat(material_words[attenuation+1u]),max(0.,distance-radius),distance+radius);
+        power*=emitter_attenuation(attenuation,peak,material_words);
+    }
     let squared=max(dot(delta,delta),1e-12);
     let direction=delta*rsqrt(squared);
     if(l.position.w==3.) {
@@ -139,39 +149,13 @@ struct LampGuide : ILightTreePairImportance {
             if(radial*cosine-axial*sqrt(max(0.,1.-cosine*cosine))>length(half)) return float2(0.);
             facing=0.;
         }
-        let near=max(abs(center)-half,float3(0.));
-        let distances=max(float2(dot(near,near),dot(center,center)+dot(half,half)/6.),float2(REG_LIGHT_TREE_MIN_DISTANCE_SQUARED));
-        let inverse=rsqrt(distances);
-        // Project the box on the receiver's normal and on the mean facing. Each
-        // projection has a largest value and a mean of its positive part, so a
-        // box that straddles a horizon keeps the part above it.
-        var projected=float2(dot(receiver.xyz,center),-dot(facing,center));
-        if(receiver.w>0.) projected.x=abs(projected.x);
-        let spread=float2(dot(abs(receiver.xyz),half),dot(abs(facing),half));
-        let largest=max(projected+spread,0.);
-        let mean=select(projected>=spread,projected,largest*largest/(4.*max(spread,float2(1e-20))));
-        float2 incidence=1.;
-        if(any(receiver.xyz!=0.)) incidence=clamp(float2(largest.x,mean.x)*inverse,.1,1.);
-        let directed=length(facing);
-        let emission=max(1.-directed+4.*min(float2(largest.y,mean.y)*inverse,directed),.1);
-        // Mean square extent of the box, so a group beside the reflection keeps
-        // less mass than one that contains it.
-        if(lobes.directional())
-            power*=lobes_showing(lobes,child.mirrored).response(center*rsqrt(max(dot(center,center),1e-12)),dot(half,half)/(3.*distances.y));
-        return (power/(4.*REG_PI))*incidence*emission*(inverse*inverse);
+        return finite_group_estimate(center,half,facing,power,receiver,lobes_showing(lobes,child.mirrored));
     }
     // Half follows the average, half the nearest point, which the average
     // misses when a long group passes the receiver.
     // Each pair is normalized alone so a near point cannot erase the average.
     float branch(LightTreeChild a, LightTreeChild b, float fallback) {
-        let x=estimate(a);let y=estimate(b);let sum=x+y;
-        if(all(sum>0.) && all(isfinite(sum))) {
-            // Division may round x/x below one, so a dark sibling is exact.
-            let left=select(y<=0. || x==sum,float2(1.),saturate(x/sum));
-            return .5*(left.x+left.y);
-        }
-        let near=light_tree_branch_ratio(x.x,y.x,fallback);
-        return .5*(near+light_tree_branch_ratio(x.y,y.y,near));
+        let x=estimate(a);let y=estimate(b);return group_branch(x,y,fallback);
     }
 };
 #ifdef VORK_FACE_IMAGES

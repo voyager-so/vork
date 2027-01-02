@@ -1,3 +1,6 @@
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+import hit_eval_wavefront;
+#endif
 import loop_bound;
 import curve_candidate;
 #ifdef VORK_NATIVE_CURVES
@@ -259,6 +262,9 @@ float3 light_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurfa
         let response=analytic_radiance_at<V,S,P.lit_reads_direction>(h.v,surface,site,policy,scattering,indirect_scattering,false,true,best_light,choose_direction && !final && i==0u);
 #else
         let response=analytic_radiance_at<V,S>(h.v,surface,site,policy,scattering,indirect_scattering);
+#endif
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+        if(shadow_waiting) return float3(0.);
 #endif
         var shading_hit=h;
         shading_hit.s=surface;

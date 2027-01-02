@@ -1,3 +1,8 @@
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+import hit_eval_wavefront;
+import field_queue;
+import implicit_scene;
+#endif
 import loop_bound;
 import curve_candidate;
 import vork_visibility;
@@ -67,7 +72,25 @@ public RasterShadowVisibility shadow_connection_transmittance<P:IProgram,G:IHitG
         return visibility;
     }
 #endif
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    var result=RasterShadowVisibility(float3(1.));
+    if(shadow_reply) {
+        result=RasterShadowVisibility(hit_eval_requests[shadow_at(9u,shadow_pos)].xyz,
+            hit_eval_requests[shadow_at(10u,shadow_pos)].xyz);
+        shadow_reply=false;
+        shadow_back=false;
+    } else {
+        if(shadow_field_overlap(geometry,words,ray,groups,all_casters)) {
+            hit_eval_requests[shadow_at(9u,shadow_pos)]=float4(ray.Origin,ray.TMin);
+            hit_eval_requests[shadow_at(10u,shadow_pos)]=float4(ray.Direction,ray.TMax);
+            hit_eval_requests[shadow_at(11u,shadow_pos)]=asfloat(uint4(groups,uint(all_casters),sample_index,0u));
+            shadow_waiting=true;
+            return RasterShadowVisibility(float3(0.));
+        }
+    }
+#else
     var result=field_shadow_transmittance<P,G,V>(geometry,words,ray,groups,all_casters,sample_index);
+#endif
     if(!any(result.diffuse>float3(0.))) return RasterShadowVisibility(float3(0.));
     // Use the installed opacity/link proof across primary and secondary connections.
     if (proven_opaque) {

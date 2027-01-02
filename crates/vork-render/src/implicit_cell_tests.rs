@@ -607,6 +607,11 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
         for(uint j=0u;j<128u;j++) {
             let reply=next_crossing(layers,cursor,storage);
             cursor=reply.key();
+            // Absorption uses the exact prior root of this descriptor, even
+            // when another descriptor won the intervening tie.
+            if(!reply.found()) return;
+            let previous=asfloat(storage.load_cursor(cursor.index).x);
+            if(previous!=max(0.,float(j/2u)-1.)) return;
             if(cursor.index!=(j&1u) || cursor.t!=float(j/2u) ||
                reply.geometric.w!=17u+(j&1u) ||
                any(asfloat(reply.point.xyz)!=float3(cursor.t,float(j&1u),-1.)) ||

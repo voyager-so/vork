@@ -14,8 +14,21 @@ impl std::fmt::Display for SampledRefusal {
 }
 impl std::error::Error for SampledRefusal {}
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GridMedium {
+    pub field: usize,
+    pub saturate: bool,
+    pub extinction: [f32; 3],
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Native {
+    /// Zero unless every carrier fits the convex grid walk.
+    pub grid_carriers: u32,
+    pub grid_walk: bool,
+    pub grid_emission: bool,
+    /// Indexed by input base since one program can have different scales.
+    pub grid_media: std::collections::BTreeMap<u32, GridMedium>,
     /// Resource-free point dispatch over the same reflected programs/words.
     pub point: String,
     pub point_entries: Vec<String>,

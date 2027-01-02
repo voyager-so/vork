@@ -8,7 +8,7 @@ import secondary_field_candidates;
 import loop_bound;
 import vork_constants;
 
-struct SecondaryFieldQuery<G:IHitGeometry> : ICrossingSource {
+struct SecondaryFieldQuery<G:IHitGeometry,let visibility:bool=false> : ICrossingSource {
     G geometry;
     uint2 fields;
     FieldRequest ray;
@@ -22,6 +22,11 @@ struct SecondaryFieldQuery<G:IHitGeometry> : ICrossingSource {
     uint object_at(uint i) { return geometry.word(fields.x+3u*i+1u); }
     uint descriptor_at(uint i) { return geometry.word(fields.x+3u*i+2u); }
     bool eligible(uint i) {
+        if(visibility) {
+            let object=object_at(i);
+            return (objects[object].metadata.y&ray.mask)!=0u && !collapsed_endpoint(objects[object].model)
+                && (!gi_occluders || field_gi_occluder(geometry,descriptor_at(i)));
+        }
         return field_eligible(geometry,fields,i,ray,gi_occluders);
     }
     CrossingReply first(uint i,float start) {
@@ -32,7 +37,7 @@ struct SecondaryFieldQuery<G:IHitGeometry> : ICrossingSource {
     }
     bool advance(uint i,uint consumed,float t,out float start) {
         start=t+REG_FP32_GAMMA7*max(1.,abs(t));
-        if(loop_exhausted(consumed,field_root_limit(geometry,descriptor_at(i)),REG_LOOP_SITE_MERGE_FIELD)) return false;
+        if(loop_exhausted(consumed,field_root_limit(geometry,descriptor_at(i)),visibility ? REG_LOOP_SITE_DIFFUSE_FIELD : REG_LOOP_SITE_MERGE_FIELD)) return false;
         return start<ray.upper;
     }
 };

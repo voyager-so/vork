@@ -1464,7 +1464,7 @@ impl Export {
                     radius,
                     spot_size,
                     spot_blend,
-                    falloff_smooth,
+                    falloff_smooth, attenuation,
                     illuminates,
                     shadowed_by,
                     image,
@@ -1512,13 +1512,13 @@ impl Export {
                                 true,
                             );
                         }
-                        if *falloff_smooth > 0. {
+                        if *falloff_smooth > 0. || attenuation.is_some() {
                             w.issue(
                                 "light_falloff",
                                 &address,
-                                "distance smoothing",
+                                "distance smoothing or attenuation",
                                 "punctual emitter uses inverse-square falloff at every distance",
-                                "set falloff_smooth to zero or acknowledge light_falloff",
+                                "remove custom falloff or acknowledge light_falloff",
                                 false,
                             );
                         }

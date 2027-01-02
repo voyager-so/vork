@@ -135,3 +135,70 @@ uint hit_wf_enqueue(
         direction,lobe_u,hit_world,orig_hit_id_override,use_override,root);
     return slot;
 }
+
+#ifndef VORK_NO_IMPLICIT
+// The worker copies each compact ID to the reply list before shading
+// appends the next generation. Sorted positions still index live closures.
+uint shadow_at(uint plane,uint pos) { return plane*hit_eval_config.y+pos; }
+uint shadow_parent(uint lane,uint plane) {
+    if(lane>=hit_eval_bins[hit_wf_bin_offset_at(hit_eval_config.z-1u)]) return ~0u;
+    return asuint(hit_eval_requests[shadow_at(plane,lane)].x);
+}
+#ifdef VORK_HIT_PREPARED
+static uint shadow_pos=0u;
+static bool shadow_waiting=false;
+static bool shadow_reply=false;
+static bool shadow_back=false;
+// Secondary World visibility is binary. Remember the completed prefix of
+// the two 64-tap glossy integrals, two eight-corner probes, three environment
+// directions and the optional GI emitter endpoint. One rotation per hit.
+static uint visibility_index=0u;
+static uint visibility_count=0u;
+static bool visibility_reply=false;
+static bool visibility_world=false;
+static uint4 visibility_bits[2];
+void remember_visibility(bool blocked) {
+    let i=visibility_count++;
+    if(blocked) visibility_bits[i/128u][(i/32u)%4u]|=1u<<(i%32u);
+}
+bool saved_visibility(uint i) {
+    return (visibility_bits[i/128u][(i/32u)%4u]&(1u<<(i%32u)))!=0u;
+}
+uint begin_shadow_parent(uint lane) {
+    shadow_reply=hit_eval_config.x==~0u;
+    shadow_waiting=false;
+    shadow_pos=shadow_reply ? shadow_parent(lane,8u) : lane;
+    shadow_back=false;
+    visibility_bits[0]=uint4(0u);
+    visibility_bits[1]=uint4(0u);
+    if(shadow_reply && shadow_pos!=~0u) {
+        let mode=asuint(hit_eval_requests[shadow_at(11u,shadow_pos)].w);
+        shadow_back=mode==1u;
+        visibility_reply=mode>=2u;
+        visibility_world=mode==3u;
+        shadow_reply=!visibility_reply;
+        visibility_bits[0]=asuint(hit_eval_requests[shadow_at(14u,shadow_pos)]);
+        visibility_bits[1]=asuint(hit_eval_requests[shadow_at(15u,shadow_pos)]);
+        visibility_count=asuint(hit_eval_requests[shadow_at(9u,shadow_pos)].w);
+    }
+    return shadow_pos;
+}
+void enqueue_shadow_parent() {
+    hit_eval_requests[shadow_at(14u,shadow_pos)]=asfloat(visibility_bits[0]);
+    hit_eval_requests[shadow_at(15u,shadow_pos)]=asfloat(visibility_bits[1]);
+    hit_eval_requests[shadow_at(9u,shadow_pos)].w=asfloat(visibility_count);
+    uint lane;
+    InterlockedAdd(hit_eval_bins[hit_wf_bin_count_at(hit_eval_config.z-1u)],1u,lane);
+    hit_eval_requests[shadow_at(7u,lane)]=asfloat(uint4(shadow_pos,0u,0u,0u));
+}
+void save_shadow_lighting(uint source,uint tap,float3 direct,float3 scattering) {
+    hit_eval_requests[shadow_at(12u,shadow_pos)]=float4(direct,asfloat(source));
+    hit_eval_requests[shadow_at(13u,shadow_pos)]=float4(scattering,asfloat(tap));
+}
+void suspend_shadow_parent(uint source,uint tap,float3 direct,float3 scattering,bool back) {
+    save_shadow_lighting(source,tap,direct,scattering);
+    hit_eval_requests[shadow_at(11u,shadow_pos)].w=asfloat(uint(back));
+    enqueue_shadow_parent();
+}
+#endif
+#endif

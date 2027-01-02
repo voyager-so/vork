@@ -33,9 +33,9 @@ Correction subsurface_compose(float4 pos : SV_Position) {
 [[vk::binding(4,0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> ambient_correction : register(u1);
 [[vk::binding(5,0)]] ConstantBuffer<uint4> probe_range : register(b3);
 [[vk::binding(6,0)]] RWStructuredBuffer<float> accumulation : register(u4);
-[shader("compute")]
-[numthreads(8,8,1)]
-void subsurface_diffuse(uint3 tid : SV_DispatchThreadID) {
+// The camera planner selects the entry. Keep the donor loop free of
+// descriptor decoding and map loads when all records are directly indexed.
+void filter_receivers<let compact:bool>(uint3 tid) {
     uint w,h;correction.GetDimensions(w,h);let size=uint2(w,h);let p=int2(tid.xy);
     if (any(tid.xy>=size)) {return;}
     // The nominal/control view can use a shorter sequence than the colour view.
@@ -44,18 +44,20 @@ void subsurface_diffuse(uint3 tid : SV_DispatchThreadID) {
     if (probe_range.x>=end) {return;}
     let layout=SlotLayout(w*h,uint(frame.sampling.w));let pixel=tid.y*w+tid.x;
     var color=float3(0.);var ambient=float3(0.);
-    let pool=layout.pool_size(slots);
+    let header=slots[layout.pool_word()];
+    let info=SlotPool(compact ? header&0x7fffffffu : header,compact);
+    let pool=info.capacity;
     let limit=REG_VISIBILITY_SLOTS+pool;
     for(uint at=layout.first(slots,pixel,pool),visits=0u;at!=0xffffffffu;at=layout.next(slots,pixel,at,pool),visits++) {
         if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_DIFFUSION_RECEIVERS)) break;
-        let base=layout.record(at)*REG_SUBSURFACE_ACCUMULATION_WORDS;
+        let base=layout.payload_index(slots,at,info)*REG_SUBSURFACE_ACCUMULATION_WORDS;
         var sum=float3(0.);var ambient_sum=float3(0.);var weights=float3(0.);
         if (probe_range.x!=0u) {
             sum=float3(accumulation[base],accumulation[base+1u],accumulation[base+2u]);
             ambient_sum=float3(accumulation[base+3u],accumulation[base+4u],accumulation[base+5u]);
             weights=float3(accumulation[base+6u],accumulation[base+7u],accumulation[base+8u]);
         }
-        float3 c,a;diffuse_range(slots,records,layout,at,p,size,frame.projection.yx,frame.flags.x>.5,frame.integrator.z,uint(frame.temporal.x),probe_range.x,end,sum,ambient_sum,weights,c,a);
+        float3 c,a;diffuse_range(slots,records,layout,info,at,p,size,frame.projection.yx,frame.flags.x>.5,frame.integrator.z,uint(frame.temporal.x),probe_range.x,end,sum,ambient_sum,weights,c,a);
         if (end<count) {
             for (uint channel=0u;channel<3u;channel++) {
                 accumulation[base+channel]=sum[channel];
@@ -69,4 +71,10 @@ void subsurface_diffuse(uint3 tid : SV_DispatchThreadID) {
         ambient_correction[p]=float4(clamp(ambient,float3(-65504.),float3(65504.)),0.);
     }
 }
+[shader("compute")]
+[numthreads(8,8,1)]
+void subsurface_diffuse(uint3 tid : SV_DispatchThreadID) {filter_receivers<false>(tid);}
+[shader("compute")]
+[numthreads(8,8,1)]
+void subsurface_diffuse_compact(uint3 tid : SV_DispatchThreadID) {filter_receivers<true>(tid);}
 #endif

@@ -59,6 +59,7 @@ pub struct Secondary {
     pub diffuse: Lobe,
     pub glossy: Lobe,
     pub transmission: Lobe,
+    pub volume: Lobe,
     pub indirect_clamp: f32,
 }
 
@@ -131,7 +132,7 @@ impl Secondary {
                     diffuse: limit(&secondary.diffuse),
                     glossy: limit(&secondary.glossy),
                     transmission: limit(&secondary.transmission),
-                    volume: total,
+                    volume: limit(&secondary.volume),
                     transparent: PathBounces::TRANSPARENT_CROSSING_LIMIT,
                 },
                 sample_clamp: SampleClamp {
@@ -231,7 +232,8 @@ fn retired_repair(path: &str) -> Option<&'static str> {
         "clay.albedo" => "use shading=clay for fixed grey or a material for custom albedo",
         "clay.lighting.scene" => "set fragment to null for scene lighting",
         "clay.lighting.studio" => "use fragment=std/studio",
-        "path.bounces.total" | "path.bounces.volume" => "use secondary.bounces",
+        "path.bounces.total" => "use secondary.bounces",
+        "path.bounces.volume" => "use secondary.volume.bounces",
         "path.bounces.diffuse" => "use secondary.diffuse.bounces",
         "path.bounces.glossy" => "use secondary.glossy.bounces",
         "path.bounces.transmission" => "use secondary.transmission.bounces",
@@ -284,14 +286,14 @@ fn validate_fields(value: &serde_json::Value, parent: &str) -> Result<()> {
         "" => {
             "version description base delivery fragment primary shading secondary sampling reconstruct"
         }
-        "secondary" => "bounces indirect_clamp diffuse glossy transmission",
-        "secondary.diffuse" | "secondary.glossy" | "secondary.transmission" => "bounces",
+        "secondary" => "bounces indirect_clamp diffuse glossy transmission volume",
+        "secondary.diffuse" | "secondary.glossy" | "secondary.transmission" | "secondary.volume" => "bounces",
         "sampling" => "samples auto_samples fallback_samples noise_target seed",
         _ => return Ok(()),
     };
     for (key, field) in value.as_object().with_context(|| match parent {
         "" => "profile must be an object".to_owned(),
-        "secondary.diffuse" | "secondary.glossy" | "secondary.transmission" => {
+        "secondary.diffuse" | "secondary.glossy" | "secondary.transmission" | "secondary.volume" => {
             format!(r#"{parent} must be an object, e.g. {{"bounces": 4}}"#)
         }
         _ => format!("{parent} must be an object"),
@@ -458,6 +460,7 @@ impl Profile {
             ("diffuse", &mut secondary.diffuse, 1),
             ("glossy", &mut secondary.glossy, 1),
             ("transmission", &mut secondary.transmission, max_transmission),
+            ("volume", &mut secondary.volume, 0),
         ] {
             let inherited = if raster { secondary.bounces.min(raster_limit) } else { secondary.bounces };
             let count = *lobe.bounces.get_or_insert(inherited);

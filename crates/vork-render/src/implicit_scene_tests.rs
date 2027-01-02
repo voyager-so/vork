@@ -1181,11 +1181,8 @@ fn huge_triangle_reports_its_range_without_blaming_the_implicit_grid() -> Result
     Ok(())
 }
 
-#[test]
-#[ignore = "requires ray queries and pinned Slang"]
-fn implicit_emitter_visible_only_in_mirror() -> Result<()> {
+fn sphere_in_mirror() -> serde_json::Value {
     use serde_json::json;
-    let renderer = crate::test_renderer()?;
     let mut doc = sphere_document();
     // The camera looks down -Z. Only the mirror can see the red sphere
     // behind it. Corner rays overlap its grid but miss the zero set.
@@ -1197,6 +1194,15 @@ fn implicit_emitter_visible_only_in_mirror() -> Result<()> {
     doc["geometry"]["quad"] = json!({"attributes":{"POSITION":"p","NORMAL":"n"},"indices":"i"});
     doc["materials"]["mirror"] = json!({"inputs":{"base_color":[1,1,1],"base_metalness":1,"specular_roughness":0}});
     doc["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","geometry":"quad","materials":["mirror"]}));
+    doc
+}
+
+#[test]
+#[ignore = "requires ray queries and pinned Slang"]
+fn implicit_emitter_visible_only_in_mirror() -> Result<()> {
+    use serde_json::json;
+    let renderer = crate::test_renderer()?;
+    let doc = sphere_in_mirror();
     let mut scene: Scene = vork_scene::v2::from_test_value(doc)?;
     let settings = vork_scene::Profile::load("std/final")?.resolve(&Default::default())?;
     let overrides = json!({"samples":4,"fast_gi":null,"reflections":"ray","denoiser":null});
@@ -1212,5 +1218,47 @@ fn implicit_emitter_visible_only_in_mirror() -> Result<()> {
     let corner = pixels[0];
     assert!((corner[0] - corner[1]).abs() < 0.01 && corner[0] < center[0],
         "field box produced a false hit {corner:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ray queries and pinned Slang"]
+fn reflected_field_keeps_each_light_across_shadow_requests() -> Result<()> {
+    use serde_json::json;
+    let renderer = crate::test_renderer()?;
+    let settings = vork_scene::Profile::load("std/final")?.resolve(&Default::default())?;
+    let overrides = json!({"samples":4,"fast_gi":null,"reflections":"ray","denoiser":null});
+    let center = |blockers: usize| -> Result<[f32; 2]> {
+        let mut doc = sphere_in_mirror();
+        doc["materials"]["m"]["inputs"] = json!({"base_color":[0.8,0.8,0.8],"specular_weight":0});
+        let nodes = doc["nodes"].as_array_mut().unwrap();
+        nodes.push(json!({"type":"light","shape":"environment","color":[0,0,0]}));
+        // The reflected ray meets the receiver at z=4.35. Each smaller
+        // sphere sits halfway along a light segment, off the reflected ray.
+        for (i, (x, color)) in [(0.8,[1,0,0]),(-0.8,[0,1,0])].into_iter().enumerate() {
+            nodes.push(json!({"type":"light","shape":"point","energy":70,
+                "color":color,"translation":[2.*x,0,2.85]}));
+            if i < blockers {
+                nodes.push(json!({"type":"mesh","geometry":"sphere","materials":["m"],
+                    "translation":[x,0,3.6],"scale":[0.38,0.38,0.38]}));
+            }
+        }
+        let mut scene: Scene = vork_scene::v2::from_test_value(doc)?;
+        scene.render.settings = vork_scene::test_settings(&settings, overrides.as_object().unwrap())?;
+        let mut installed = renderer.install(scene, Path::new("."))?;
+        assert!(installed.reflections_wavefront.as_ref().is_some_and(|wf| wf.fields.is_some()));
+        let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+        let frame = installed.render_frame(&renderer, &mut slot, 0.)?;
+        let p = frame.linear_rgba.context("float reflection readback")?[16*32+16];
+        Ok([p[0],p[1]])
+    };
+    let clear = center(0)?;
+    let red_blocked = center(1)?;
+    let both = center(2)?;
+    for channel in 0..2 {
+        assert!(clear[channel] > 0.001 && both[channel] < 0.01*clear[channel], "{clear:?} {both:?}");
+    }
+    assert!(red_blocked[0] < 0.01*clear[0] && (red_blocked[1]-clear[1]).abs() < 0.01*clear[1],
+        "{clear:?} {red_blocked:?}");
     Ok(())
 }

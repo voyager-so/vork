@@ -211,7 +211,7 @@ public HitTriangle curve_surface_plane<G:IHitGeometry>(G g, uint instance, uint 
         c.COLOR_0 = hit_vec4<G>(g, attrs, row);
 #if defined(VORK_ATTRIBUTES) && VORK_ATTRIBUTES > 0
         [unroll] for(uint a = 0u; a < VORK_ATTRIBUTES; ++a) {
-            c.attributes[a] = stride == 0u ? float4(0.) : hit_vec4<G>(g, attrs, row + 4u + a * 4u);
+            c.attributes[a] = 4u + a * 4u >= stride ? float4(0.) : hit_vec4<G>(g, attrs, row + 4u + a * 4u);
         }
 #endif
         plane.c[i] = c;

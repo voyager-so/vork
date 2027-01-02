@@ -635,8 +635,10 @@ uint photon_record_at(uint id) {
 float photon_launch_window(uint id,float3 world) {
     let at=photon_record_at(id);
     let smooth=asfloat(path_blockers[at+REG_PHOTON_FLUX]);
-    if(smooth==0.) return 1.;
-    return emitter_distance_window(smooth,length(world-photon_read3(at+REG_PHOTON_POSITION)));
+    let attenuation=path_blockers[at+REG_PHOTON_FLUX+1u];
+    if(smooth==0. && attenuation==0u) return 1.;
+    let distance=length(world-photon_read3(at+REG_PHOTON_POSITION));
+    return emitter_distance_window(smooth,distance)*emitter_attenuation(attenuation,distance,material_words);
 }
 VORK_SURFACE_OUTLINE
 void photon_deposit(uint id,uint object,float3 position,float3 flux,float3 incoming,uint transmissions,uint reflections,
@@ -1419,7 +1421,7 @@ void photon_build_sources() {
     let count=uint(frame_light_count(frame))+1u;
     photon_build_prefix<PathPhotonSourceWeights>(path_blockers,photon_meta()-count,count);
 }
-bool photon_source(uint id,out float3 origin,out float3 direction,out float3 power,out uint source_flags,out float smoothing) {
+bool photon_source(uint id,out float3 origin,out float3 direction,out float3 power,out uint source_flags,out float2 smoothing) {
     smoothing=0.;
     origin=0.;direction=float3(0.,1.,0.);power=0.;source_flags=0u;
     let bundled=photon_spectral_bundled(id);
@@ -1449,7 +1451,7 @@ bool photon_source(uint id,out float3 origin,out float3 direction,out float3 pow
     let disk=polar_disk(uv);
     if(choice<lamps) {
         let lamp=light_values<Unspecialized>(choice);
-        smoothing=lamp.falloff.x;
+        smoothing=lamp.falloff.xz;
         let finite_flag=emitter_delta(lamp) ? 0u : photon_finite_source_bit;
         if(lamp.position.w==3.) {
             source_flags=finite_flag;

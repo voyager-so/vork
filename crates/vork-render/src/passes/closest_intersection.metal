@@ -9,7 +9,7 @@ struct VorkTraversal {
     VorkCoveragePayload payload;
 };
 inline float2x4 vork_filtered_intersect(raytracing::instance_acceleration_structure scene,
-    float3 origin,float3 direction,float minimum,float maximum,uint mask,float2 pixel,float wavelength,thread VorkTraversal* traversal,uint4 identity) {
+    float3 origin,float3 direction,float minimum,float maximum,uint mask,float2 pixel,float wavelength,bool camera,thread VorkTraversal* traversal,uint4 identity) {
     raytracing::intersector<VORK_INTERSECTION_TAGS> intersector;
 #ifdef VORK_FILTERED_CURVES
     intersector.assume_geometry_type(raytracing::geometry_type::all);
@@ -33,6 +33,7 @@ inline float2x4 vork_filtered_intersect(raytracing::instance_acceleration_struct
 #endif
     traversal->payload.pixel=pixel;
     traversal->payload.wavelength=wavelength;
+    traversal->payload.camera=camera;
     auto hit=intersector.intersect(raytracing::ray(origin,direction,minimum,maximum),scene,mask,traversal->table,traversal->payload);
     if(hit.type==raytracing::intersection_type::none) return float2x4(float4(-1,0,0,0),float4(0));
 #ifdef VORK_FILTERED_CURVES

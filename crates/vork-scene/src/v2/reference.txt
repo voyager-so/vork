@@ -110,6 +110,7 @@ image.time: number|rational string|null; seconds from first displayed frame; nul
 image.wrap_s: repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge; default repeat; JSON shape: "repeat"|"clamp_to_edge"|"mirrored_repeat"
 image.wrap_t: repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge; default repeat; JSON shape: "repeat"|"clamp_to_edge"|"mirrored_repeat"
 node.angle (light): number; sun full angular diameter in radians; 0 = sharp shadows; default 0.009180432; JSON shape: number
+node.attenuation (light): local lights only. Fade in from near_start to near_end and out from far_start to far_end in scene units at the sampled distance. Omit either pair to disable that fade. Ordered intervals cannot overlap. Curve defaults to linear, with smoothstep and smootherstep options; JSON shape: LightAttenuation object|null
 node.color (light): RGB; JSON shape: [number, number, number]|null
 node.emitter_shape (light): outward_sphere|two_sided_sphere|receiver_facing_disk; finite point and spot emitters; omitted uses profile default; JSON shape: "outward_sphere"|"two_sided_sphere"|"receiver_facing_disk"|null
 node.energy (light): number|null; sun W/m²; local W; environment multiplier; JSON shape: number|null
@@ -444,6 +445,6 @@ node [type="node"]: {"type":"node", …}; flat sibling fields: instances; no var
 node [type="mesh"]: {"type":"mesh", …}; flat sibling fields: geometry, instances, materials, morph_weights, skin; no variant wrapper
 node [type="asset"]: {"type":"asset", …}; flat sibling fields: file, materials, nodes; no variant wrapper
 node [type="camera"]: {"type":"camera", …}; flat sibling fields: focus_object, material; no variant wrapper
-node [type="light"]: {"type":"light", …}; flat sibling fields: angle, color, emitter_shape, energy, face_image, falloff_smooth, illuminates, image, lightgroup, material, medium, radius, shadowed_by, shape, size, size_y, spot_blend, spot_size, spread, temperature; no variant wrapper
+node [type="light"]: {"type":"light", …}; flat sibling fields: angle, attenuation, color, emitter_shape, energy, face_image, falloff_smooth, illuminates, image, lightgroup, material, medium, radius, shadowed_by, shape, size, size_y, spot_blend, spot_size, spread, temperature; no variant wrapper
 node [type="text"]: {"type":"text", …}; flat sibling fields: content, direction, fill, font, font-feature-settings, font-size, font-style, font-variation-settings, font-weight, letter-spacing, line-break, line-height, stroke, stroke-width, tab-size, text-align, white-space, width, word-break, word-spacing; no variant wrapper
 node [type="path"]: {"type":"path", …}; flat sibling fields: d, fill, fill-opacity, fill-rule, paint-order, pathLength, stroke, stroke-dasharray, stroke-dashoffset, stroke-linecap, stroke-linejoin, stroke-miterlimit, stroke-opacity, stroke-width; no variant wrapper

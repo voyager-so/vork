@@ -878,9 +878,10 @@ impl Stage {
         encoder.copy_buffer_to_buffer(&self.accumulation, 0, &saved, 0, saved.size());
         (saved, self.accumulation.clone())
     }
-    /// Whether the next run allocates GPU memory outside wgpu.
-    pub(crate) fn needs_workspace(&self, r: &Renderer) -> bool {
-        self.gpu.as_ref().is_some_and(|gpu| gpu.needs_workspace(self, r))
+    pub(crate) fn workspace_plan(&self, r: &Renderer) -> Option<gpu::WorkspacePlan> {
+        self.gpu.as_ref()?;
+        let engine = r.denoiser.lock().ok()?;
+        Some(self.gpu_workspace_plan(engine.as_ref()?))
     }
 
     pub(crate) fn run(

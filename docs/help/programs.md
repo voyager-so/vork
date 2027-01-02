@@ -71,7 +71,7 @@ read_attribute(inputs.a, ctx) returns AttributeSample<T> (.value/.dx/.dy) for
 ShadingContext and T directly for DisplacementContext; names and types must match
 every bound geometry or instance column.
 ShadingContext: time (s), instance_index (authored row), primitive_id, front_facing,
-tangent_sign; wavelength (nm; 0 in RGB) is available in surface.
+tangent_sign, is_camera_ray (true for camera paths through transparent pass-through, false for shadow and scattered rays); wavelength (nm; 0 in RGB) is available in surface.
 ShadingContext.rest_position is the shaded point in object-local space before deformation (skinning,
 morph targets, computed geometry), so patterns driven by it stay on a bending or animated mesh; on an
 undeformed mesh it equals the object-local position. rest_position_dx and rest_position_dy are its derivatives.

@@ -218,7 +218,7 @@ pub(crate) fn filtered_caller(source: &str, evaluator: &str, (textures,samplers)
     let (filter_prefix, rest) = evaluator.split_once("[[kernel]] void path_coverage(").context("missing coverage entry")?;
     let (filter_signature, filter_body) = rest.split_once(")\n{").context("missing coverage body")?;
     let mut signature = signature.to_owned();
-    let mut fields = String::from("float2 pixel; float wavelength;\n#ifdef VORK_CLOSEST_VISIBILITY\nuint visibility;\n#endif\n");
+    let mut fields = String::from("float2 pixel; float wavelength; bool camera;\n#ifdef VORK_CLOSEST_VISIBILITY\nuint visibility;\n#endif\n");
     fields.push_str("#ifdef VORK_FILTERED_POINTS\nuint3 identity;\n#endif\n");
 
     let mut setup = String::from("VorkTraversal traversal; traversal.table=table;\n");

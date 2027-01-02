@@ -3784,10 +3784,15 @@ impl ProgramKernel {
             Self::Reflections { emitter_profiles, .. } => Some(Self::Reflections { features: all, emitter_profiles }),
             Self::Probes {directional,..} => Some(Self::Probes { features: all, directional }),
             // Evaluation and composition share the scene's record layout and diffusion storage.
-            Self::Decoupled { stage: ShadeStage::Indirect | ShadeStage::Evaluate | ShadeStage::EvaluateOpaque | ShadeStage::EvaluatePrepared | ShadeStage::EvaluatePreparedOpaque | ShadeStage::Compose, .. } => {
+            Self::Decoupled { stage, .. } if stage.table() || stage.prepared()
+                || matches!(stage, ShadeStage::Indirect | ShadeStage::Compose) => {
                 use crate::forward_variant::{FEATURE_EXACT_RECORD, FEATURE_RECEIVER_DIFFUSION, FEATURE_RECORD_WORDS};
                 let mut superset = self;
-                if let Self::Decoupled { features, .. } = &mut superset { *features = all | FEATURE_EXACT_RECORD | *features & (FEATURE_RECORD_WORDS | FEATURE_RECEIVER_DIFFUSION); }
+                if let Self::Decoupled { features, .. } = &mut superset {
+                    let layout = FEATURE_RECORD_WORDS | FEATURE_RECEIVER_DIFFUSION
+                        | crate::forward_variant::FEATURE_MAPPED_CAMERA;
+                    *features = all | FEATURE_EXACT_RECORD | (*features & layout);
+                }
                 Some(superset)
             }
             Self::Decoupled { stage: ShadeStage::Occupancy, .. } => {
@@ -3836,10 +3841,23 @@ impl ProgramKernel {
         }
     }
 
+    /// Composition reads the retained records. Include their addressing mode
+    /// in the same key used for the driver pipeline and the Slang request.
+    pub(crate) fn camera_layout(mut self, compact: bool) -> Self {
+        use crate::forward_variant::FEATURE_MAPPED_CAMERA;
+        if let Self::Decoupled { stage: ShadeStage::Compose, ref mut features, .. } = self {
+            *features &= !FEATURE_MAPPED_CAMERA;
+            if compact { *features |= FEATURE_MAPPED_CAMERA; }
+        }
+        self
+    }
+
     pub(crate) fn camera_label(self)->Option<String> {
         let Self::Decoupled {stage,..}=self else {return None;};
         Some(match stage {
             ShadeStage::EvaluateOpaque=>"camera material evaluate opaque table".into(),
+            ShadeStage::PrepareGlass=>"camera transparent surface and transport".into(),
+            ShadeStage::LightGlass=>"camera transparent lighting".into(),
             ShadeStage::Evaluate=>"camera material evaluate table".into(),
             ShadeStage::EvaluatePreparedOpaque=>"camera material evaluate prepared opaque".into(),
             ShadeStage::EvaluatePrepared=>"camera material evaluate prepared".into(),
@@ -3857,11 +3875,11 @@ impl ProgramKernel {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShadeStage {
-    Indirect, Occupancy, Index, Classify, Prefix, Scatter, EvaluateOpaque, Evaluate, EvaluatePreparedOpaque, EvaluatePrepared, PrepareProgram(u32), EvaluateProgram(u32), Compose }
+    Indirect, Occupancy, Index, Classify, Prefix, Scatter, PrepareGlass, LightGlass, EvaluateOpaque, Evaluate, EvaluatePreparedOpaque, EvaluatePrepared, PrepareProgram(u32), EvaluateProgram(u32), Compose }
 impl ShadeStage {
-    /// Stages that evaluate the built-in material table (Evaluate, EvaluateOpaque);
+    /// Stages that evaluate the built-in material table, including split transport and lighting;
     /// each program evaluates its own bin.
-    pub(crate) fn table(self)->bool {matches!(self,Self::Evaluate|Self::EvaluateOpaque)}
+    pub(crate) fn table(self)->bool {matches!(self,Self::Evaluate|Self::EvaluateOpaque|Self::PrepareGlass|Self::LightGlass)}
     /// Stages that shade authored material closures prepared in camera_surface_transfer.
     pub(crate) fn prepared(self)->bool {matches!(self,Self::EvaluatePrepared|Self::EvaluatePreparedOpaque)}
 }
@@ -5818,7 +5836,7 @@ pub(crate) fn builtin_geometry_batches() -> impl Iterator<Item = (u32, u32)> {
 pub(crate) fn warm_builtin_batch(r: &Renderer, samples: u32, attributes: u32) -> Result<()> {
     if attributes == 0 {
         if samples == 1 { render_images::publication_pipeline(r); }
-        passes::subsurface::pipelines(r, samples);
+        for compact in [false, true] { passes::subsurface::pipelines(r, samples, compact); }
     }
     for denoise in [false, true] {
         let p = if denoise || attributes>0 {

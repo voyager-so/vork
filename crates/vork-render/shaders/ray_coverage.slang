@@ -19,7 +19,7 @@ import bsdf;
 import light_connection;
 import vork_ray_sampling;
 import loop_bound;
-public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, float3x4 world_to_object, float3 direction, float2 pixel) {
+public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, float3x4 world_to_object, float3 direction, float2 pixel,bool is_camera_ray=false) {
     // Installation unions the same coverage-mode fact this reader tests below.
     // Full scalar coverage still permits glass, solid exits and null interfaces.
     // Metal's reduced candidate loop misrenders solid glass on M5 (Slang
@@ -45,7 +45,7 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
         // Candidate masks sample a point, like the table path below. Keep
         // geometric derivatives for normal frames; only image LOD is zero.
         float4 answer;
-        if(P.mesh_request(record.tag.x,hit.instance_index,hit.primitive_index,hit.instance_custom_data,float3(hit.barycentrics,0.),direction,pixel,(float3x3)world_to_object,false,answer)) {
+        if(P.mesh_request(record.tag.x,hit.instance_index,hit.primitive_index,hit.instance_custom_data,float3(hit.barycentrics,0.),direction,pixel,(float3x3)world_to_object,false,is_camera_ray,answer)) {
             return candidate_scalar_opacity(r,answer.w);
         }
         let texture_scale=material_texture_scale;material_texture_scale=0.;
@@ -67,7 +67,7 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
             let h=hit_surface<Unspecialized,NoPrograms,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(0u,0.));
             alpha=h.s.closure.geometry_opacity;
 #else
-            let h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(LOBE_COVERAGE,0.));
+            let h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(LOBE_COVERAGE,0.),is_camera_ray);
             alpha=h.s.closure.geometry_opacity;
 #endif
         }
@@ -82,9 +82,9 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
 public bool candidate_covers_side(uint object, bool front, bool solid_owner=false) {
     return material_covers_side<Unspecialized>(object,front) || solid_owner;
 }
-public bool candidate_accepts<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, bool front, float3x4 world_to_object, float3 direction, float2 pixel, bool solid_owner=false) {
+public bool candidate_accepts<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, bool front, float3x4 world_to_object, float3 direction, float2 pixel, bool solid_owner=false,bool is_camera_ray=false) {
     if (!candidate_covers_side(hit.instance_custom_data,front,solid_owner)) {return false;}
-    return candidate_coverage<P,G,V>(g,words,hit,world_to_object,direction,pixel)>0.;
+    return candidate_coverage<P,G,V>(g,words,hit,world_to_object,direction,pixel,is_camera_ray)>0.;
 }
 // Reflection rays integrate blended surface coverage. Keep the sequence fixed as camera samples
 // move their hit point, so coverage remains stratified over the exposure.
@@ -175,24 +175,7 @@ public bool diffuse_candidate_accepts<P:IProgram,G:IHitGeometry>(G g,StructuredB
 #if defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))
 [noinline]
 #endif
-public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayDesc ray,uint mask,float2 pixel) {
-    let fields=ray_fields(words);
-    for(uint i=0u;i<fields.y;i++) {
-        let at=fields.x+i*3u;let object=g.word(at+1u);
-        if((objects[object].metadata.y&mask)==0u || collapsed_endpoint(objects[object].model)) continue;
-        let descriptor=g.word(at+2u);
-        if(mask==REG_RAY_DIFFUSE && !field_gi_occluder(g,descriptor)) continue;
-        var minimum=ray.TMin;
-        let limit=field_root_limit(g,descriptor);
-        for(uint crossing=0u;;crossing++) {
-            let root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,minimum,ray.TMax);
-            if(!root.found) break;
-            if(loop_exhausted(crossing,limit,REG_LOOP_SITE_DIFFUSE_FIELD)) return true;
-            let h=field_surface<Unspecialized,P>(object,root,ray.Direction,pixel,Lobe(0u,0.));
-            if(!h.s.discarded && h.s.closure.geometry_opacity>=1. && material_covers_side<Unspecialized>(h.v,h.entering)) return true;
-            minimum=root.t+REG_FP32_GAMMA7*max(1.,abs(root.t));if(minimum>=ray.TMax) break;
-        }
-    }
+bool hardware_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayDesc ray,uint mask,float2 pixel) {
 #ifdef VORK_NATIVE_CURVES
     SurfaceQuery query;
 #else
@@ -233,6 +216,63 @@ public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccele
         if (diffuse_candidate_accepts<P,G>(g,words,candidate,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),ray.Direction,pixel)) {query.CommitNonOpaqueTriangleHit();}
     }
     return query.CommittedStatus()!=COMMITTED_NOTHING;
+}
+
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+import hit_eval_wavefront;
+import field_queue;
+#endif
+public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayDesc ray,uint mask,float2 pixel) {
+#if defined(VORK_HIT_PREPARED) && !defined(VORK_NO_IMPLICIT)
+    if(shadow_waiting) return true;
+    let index=visibility_index++;
+    if(index<visibility_count) return saved_visibility(index);
+    if(visibility_reply) {
+        visibility_reply=false;
+        let blocked=hit_eval_requests[shadow_at(9u,shadow_pos)].x!=0.;
+        remember_visibility(blocked);
+        return blocked;
+    }
+    if(hardware_ray_occluded<P,G>(g,scene,words,ray,mask,pixel)) {
+        remember_visibility(true);
+        return true;
+    }
+    let segment=FieldRequest(ray.Origin,ray.TMin,ray.Direction,ray.TMax,mask,~0u);
+    let fields=ray_fields(words);
+    for(uint i=0u;i<fields.y;i++) {
+        let at=fields.x+i*3u;let object=g.word(at+1u);
+        if((objects[object].metadata.y&mask)==0u || collapsed_endpoint(objects[object].model)) continue;
+        if(mask==REG_RAY_DIFFUSE && !field_gi_occluder(g,g.word(at+2u))) continue;
+        if(!field_overlaps(segment,(float3x4)object_normal(object))) continue;
+        hit_eval_requests[shadow_at(9u,shadow_pos)]=float4(ray.Origin,0.);
+        hit_eval_requests[shadow_at(10u,shadow_pos)]=float4(ray.Direction,ray.TMax);
+        hit_eval_requests[shadow_at(11u,shadow_pos)]=asfloat(uint4(mask,asuint(pixel),visibility_world ? 3u : 2u));
+        shadow_waiting=true;
+        enqueue_shadow_parent();
+        return true;
+    }
+    remember_visibility(false);
+    return false;
+#else
+    let fields=ray_fields(words);
+    for(uint i=0u;i<fields.y;i++) {
+        let at=fields.x+i*3u;let object=g.word(at+1u);
+        if((objects[object].metadata.y&mask)==0u || collapsed_endpoint(objects[object].model)) continue;
+        let descriptor=g.word(at+2u);
+        if(mask==REG_RAY_DIFFUSE && !field_gi_occluder(g,descriptor)) continue;
+        var minimum=ray.TMin;
+        let limit=field_root_limit(g,descriptor);
+        for(uint crossing=0u;;crossing++) {
+            let root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,minimum,ray.TMax);
+            if(!root.found) break;
+            if(loop_exhausted(crossing,limit,REG_LOOP_SITE_DIFFUSE_FIELD)) return true;
+            let h=field_surface<Unspecialized,P>(object,root,ray.Direction,pixel,Lobe(0u,0.));
+            if(!h.s.discarded && h.s.closure.geometry_opacity>=1. && material_covers_side<Unspecialized>(h.v,h.entering)) return true;
+            minimum=root.t+REG_FP32_GAMMA7*max(1.,abs(root.t));if(minimum>=ray.TMax) break;
+        }
+    }
+    return hardware_ray_occluded<P,G>(g,scene,words,ray,mask,pixel);
+#endif
 }
 
 // A finite diffuse connection uses the same accepted geometry as probe capture.

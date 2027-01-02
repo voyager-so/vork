@@ -5,14 +5,14 @@ use anyhow::{Context, Result};
 use wgpu::{BlasGeometries, BufferUsages};
 
 pub(crate) struct CurveAcceleration {
+    pub overlap: f64,
     pub control_mapping: Vec<u32>,
     pub posed_cones: bool,
     pub blas: Option<wgpu::Blas>,
     pub controls: wgpu::Buffer,
-    pub segments: wgpu::Buffer,
+    segments: Option<wgpu::Buffer>,
     pub source: wgpu::Buffer,
     pub cones: Option<wgpu::Buffer>,
-    boxes: Option<(wgpu::Buffer, wgpu::BlasAabbGeometrySizeDescriptor)>,
 }
 
 const POSED_SLOTS_PER_SPAN: u32 = super::span::MAX_CONES_PER_SEGMENT + 1;
@@ -46,7 +46,7 @@ fn pack_cone_vertex(point: [f32; 4], capped: bool) -> [u32; 4] {
 /// bounds finite and local. With NaN bounds lavapipe drops later cones,
 /// while shader indexing still includes the intervening slots.
 fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<u32>, Vec<[f32; 6]>)> {
-    let mut verts: Vec<[u32; 4]> = Vec::new();
+    let mut words = vec![0u32; 4];
     let mut meta: Vec<[u32; 2]> = Vec::new();
     let mut boxes: Vec<[f32; 6]> = Vec::new();
     let mut last_end: Option<[f32; 4]> = None;
@@ -58,12 +58,12 @@ fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<u32>, Vec<[f32; 6]>)> {
         let count = cone_count(p);
         let continuous = !root && last_end == Some(p[0]);
         if !continuous {
-            if !verts.is_empty() {
+            if words.len() > 4 {
                 let [x, y, z, _] = p[0];
                 boxes.push([x, y, z, x, y, z]);
                 meta.push([0, 0]);
             }
-            verts.push(pack_cone_vertex(p[0], root));
+            words.extend(pack_cone_vertex(p[0], root));
         }
         let mut start = p[0];
         let span_id = u32::try_from(id)?;
@@ -83,31 +83,25 @@ fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<u32>, Vec<[f32; 6]>)> {
                 }
             }));
             meta.push([span_id, (step << 4) | count]);
-            verts.push(pack_cone_vertex(end, tip && step + 1 == count));
+            words.extend(pack_cone_vertex(end, tip && step + 1 == count));
             start = end;
         }
         last_end = if tip { None } else { Some(start) };
     }
-    let meta_word_offset = u32::try_from(4 + verts.len() * 4).context("curve cone buffer overflow")?;
-    let mut words = Vec::with_capacity(4 + verts.len() * 4 + meta.len() * 2);
-    words.extend_from_slice(&[meta_word_offset, 0, 0, 0]);
-    for v in &verts {
-        words.extend_from_slice(v);
-    }
-    for m in &meta {
-        words.extend_from_slice(m);
-    }
+    words[0] = u32::try_from(words.len()).context("curve cone buffer overflow")?;
+    words.extend_from_slice(bytemuck::cast_slice(&meta));
     Ok((words, boxes))
 }
 
 impl CurveAcceleration {
     pub(crate) fn upload(
-        d: &wgpu::Device,
-        backend: wgpu::Backend,
+        r: &crate::Renderer,
         geometry: &BezierGeometry,
         rays: bool,
         dynamic: bool,
+        overlap: f64,
     ) -> Result<Self> {
+        let d = &r.device;
         let control_count = u32::try_from(geometry.controls.len())?;
         let segment_count = u32::try_from(geometry.segments.len())?;
         for (label, bytes) in [
@@ -121,7 +115,7 @@ impl CurveAcceleration {
                 "split the strands across geometries",
             )?;
         }
-        let native = rays && backend == wgpu::Backend::Metal;
+        let native = rays && r.adapter_info.backend == wgpu::Backend::Metal;
         let input = if native {
             BufferUsages::BLAS_INPUT
         } else {
@@ -133,8 +127,8 @@ impl CurveAcceleration {
             bytemuck::cast_slice(&geometry.controls),
             BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC | input,
         );
-        let segments = init(d, "curve span indices", bytemuck::cast_slice(&geometry.segments),
-            if native { BufferUsages::BLAS_INPUT } else { BufferUsages::STORAGE });
+        let segments = native.then(|| init(d, "curve span indices",
+            bytemuck::cast_slice(&geometry.segments), BufferUsages::BLAS_INPUT));
         // Key and strand are authored identities. The other three values avoid
         // searching for strand endpoints while reconstructing each ray hit.
         let mut spans = Vec::with_capacity(geometry.segments.len());
@@ -156,6 +150,7 @@ impl CurveAcceleration {
             bytemuck::cast_slice(&spans),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
+        drop(spans);
         let control_mapping = if dynamic {
             super::positions_changed(geometry)
         } else {
@@ -163,6 +158,7 @@ impl CurveAcceleration {
         };
         if dynamic || !rays {
             return Ok(Self {
+                overlap,
                 control_mapping,
                 posed_cones: dynamic && rays && !native,
                 blas: None,
@@ -170,7 +166,6 @@ impl CurveAcceleration {
                 segments,
                 source,
                 cones: None,
-                boxes: None,
             });
         }
         let (size, boxes, cones) = if native {
@@ -200,6 +195,7 @@ impl CurveAcceleration {
                 bytemuck::cast_slice(&bounds),
                 BufferUsages::BLAS_INPUT | BufferUsages::COPY_DST,
             );
+            drop(bounds);
             let cones = init(
                 d,
                 "curve cone hits",
@@ -222,21 +218,12 @@ impl CurveAcceleration {
             },
             size,
         );
-        Ok(Self {
-            control_mapping,
-            posed_cones: false,
-            blas: Some(blas),
-            controls,
-            segments,
-            source,
-            cones,
-            boxes,
-        })
-    }
-
-    pub(crate) fn build(&self, encoder: &mut wgpu::CommandEncoder) {
-        let Some(blas) = &self.blas else { return };
-        let geometry = match &self.boxes {
+        // Static build inputs live only through submission. Posed curves
+        // keep their own build inputs because they rebuild on every pose.
+        let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("curve acceleration"),
+        });
+        let geometry = match &boxes {
             Some((bounds, size)) => BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry {
                 size,
                 buffer: bounds,
@@ -244,14 +231,25 @@ impl CurveAcceleration {
                 stride: 24,
             }]),
             None => BlasGeometries::Curves {
-                controls: &self.controls,
-                indices: &self.segments,
+                controls: &controls,
+                indices: segments.as_ref().expect("native curve indices"),
             },
         };
         encoder.build_acceleration_structures(
-            [&wgpu::BlasBuildEntry { blas, geometry }],
+            [&wgpu::BlasBuildEntry { blas: &blas, geometry }],
             std::iter::empty(),
         );
+        r.wait(Some(crate::command_finish::Segments::submit(&r.queue, encoder)))?;
+        Ok(Self {
+            overlap,
+            control_mapping,
+            posed_cones: false,
+            blas: Some(blas),
+            controls,
+            segments: None,
+            source,
+            cones,
+        })
     }
 }
 
@@ -395,7 +393,7 @@ impl PosedCurves {
         } else {
             BlasGeometries::Curves {
                 controls,
-                indices: &shape.segments,
+                indices: shape.segments.as_ref().expect("native curve indices"),
             }
         };
         encoder.build_acceleration_structures(

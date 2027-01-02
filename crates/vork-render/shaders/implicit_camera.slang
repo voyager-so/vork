@@ -22,7 +22,7 @@ bool accepted_camera_field<V:IVariant,P:IProgram>(uint descriptor,uint object,
         hit=field_intersection<FragmentGeometry>(FragmentGeometry(fragment_draw_table,fragment_hit_buffers),descriptor,object,origin,direction,minimum,maximum);
         if(!hit.found) return false;
         if(loop_exhausted(crossing,limit,REG_LOOP_SITE_CAMERA_FIELD)) return false;
-        point=field_surface<V,P>(object,hit,direction,float2(2.)/float2(size),Lobe(0u,0.));
+        point=field_surface<V,P>(object,hit,direction,float2(2.)/float2(size),Lobe(0u,0.),true);
         let clip=camera_world_clip(point.v.world,frame);
         point.v.position=float4(position.xy,clip.z/clip.w,1./clip.w);
         point.v.primitive=~crossing;

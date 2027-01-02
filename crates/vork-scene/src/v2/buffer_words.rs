@@ -121,9 +121,14 @@ impl Buffer {
 
     /// Words of the file view's bytes: exactly [`Self::file_length`] of them.
     pub fn words_from_bytes(&self, bytes: &[u8]) -> Result<Vec<u32>> {
-        let words: Vec<_> = bytes.chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-            .collect();
+        self.checked_words(Self::decode_words(bytes).collect())
+    }
+
+    fn decode_words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+        bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+    }
+
+    fn checked_words(&self, words: Vec<u32>) -> Result<Vec<u32>> {
         if self.element_type.is_float() {
             ensure!(
                 words.iter().all(|v| f32::from_bits(*v).is_finite()),
@@ -138,12 +143,24 @@ impl Buffer {
     pub fn read_view(&self, reader: &mut dyn std::io::Read, size: u64, path: &std::path::Path) -> Result<Vec<u32>> {
         use std::io::Read;
         let length = self.file_length(size)?;
-        let mut bytes = Vec::with_capacity(usize::try_from(length)?);
-        reader.take(length).read_to_end(&mut bytes)
-            .with_context(|| format!("read buffer {}", path.display()))?;
-        ensure!(bytes.len() as u64 == length,
-            "buffer file is too short: expected {length} bytes after the offset, read {} bytes", bytes.len());
-        self.words_from_bytes(&bytes)
+        // File views are whole words. Bound the input scratch independently
+        // of the column size, including when the reader returns partial words.
+        let length = usize::try_from(length)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(length / 4)
+            .with_context(|| format!("cannot allocate {length} bytes for buffer {}", path.display()))?;
+        let mut bytes = Vec::with_capacity(length.min(64 * 1024));
+        while words.len() < length / 4 {
+            let offset = words.len() * 4;
+            let count = (length - offset).min(64 * 1024);
+            bytes.clear();
+            reader.take(count as u64).read_to_end(&mut bytes)
+                .with_context(|| format!("read buffer {}", path.display()))?;
+            ensure!(bytes.len() == count,
+                "buffer file is too short: expected {length} bytes after the offset, read {}", offset + bytes.len());
+            words.extend(Self::decode_words(&bytes));
+        }
+        self.checked_words(words)
     }
 
     /// Read the view from a seekable file of `size` bytes.
@@ -362,6 +379,26 @@ mod tests {
         let words = buffer(BufferType::Vec3, 16, Some(2)).read_file_view(&mut reader, bytes.len() as u64, "view.bin".as_ref()).unwrap();
         assert_eq!(words, (4..10).map(|i| (i as f32).to_bits()).collect::<Vec<_>>());
         assert_eq!(reader.1, 16 + 24);
+    }
+
+    #[test]
+    fn large_file_view_bounds_scratch_and_checks_the_tail() {
+        struct Fragmented<'a>(&'a [u8]);
+        impl std::io::Read for Fragmented<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                assert!(out.len() <= 64 * 1024);
+                let n = out.len().min(997);
+                std::io::Read::read(&mut self.0, &mut out[..n])
+            }
+        }
+        let view = buffer(BufferType::Vec3, 0, None);
+        let mut bytes: Vec<u8> = (0..300_003).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let size = bytes.len();
+        let read = |data: &[u8]| view.read_view(&mut Fragmented(data), size as u64, "view.bin".as_ref());
+        assert_eq!(read(&bytes).unwrap(), view.words_from_bytes(&bytes).unwrap());
+        assert!(read(&bytes[..size - 1]).is_err());
+        bytes[size - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(read(&bytes).is_err());
     }
 
     /// Several views of one file come from one pass: a seekable file reads

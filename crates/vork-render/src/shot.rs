@@ -70,6 +70,8 @@ pub struct Shot {
     pub stop: Option<Arc<dyn StopSignal>>,
     /// Destination for a single display-referred RGBA8 still.
     pub sample_window: Option<SampleWindow>,
+    /// Use the EXR colour readback for premultiplied linear replies.
+    pub reply_linear: bool,
     pub reply_pixels: Option<Arc<std::sync::OnceLock<Vec<u8>>>>,
     /// Destination for the same still's object IDs (a session's object_index reply).
     pub reply_ids: Option<Arc<std::sync::OnceLock<ReplyIds>>>,
@@ -363,6 +365,7 @@ impl Default for Shot {
             test_settle_after_first_submit: false,
             #[cfg(all(test, target_os = "linux"))]
             test_variants_pending: None,
+            reply_linear: false,
             reply_pixels: None,
             reply_ids: None,
             #[cfg(test)]
@@ -796,14 +799,14 @@ struct PictureDelivery<'a> {
 }
 
 impl DeliveryPlan {
-    fn picture<'a>(&self, paths: &'a [PathBuf], outputs: &Outputs, reply: bool, gpu_only: bool,
+    fn picture<'a>(&self, paths: &'a [PathBuf], outputs: &Outputs, reply: bool, linear: bool, gpu_only: bool,
         depth: crate::PngDepth) -> PictureDelivery<'a> {
         let (video_paths, directory_paths): (Vec<_>, Vec<_>) = paths.iter().partition(|p| video_destination(p));
         let video = !video_paths.is_empty();
         let frames = if self.still.is_some() && !video { 1 } else { self.last + 1 - self.first };
         let still_pass = video && self.still.is_some() && !directory_paths.is_empty();
-        let readback = outputs.readback(reply || directory_paths.iter().any(|p| !exr_destination(p)),
-            directory_paths.iter().any(|p| exr_destination(p)), depth);
+        let readback = outputs.readback((reply && !linear) || directory_paths.iter().any(|p| !exr_destination(p)),
+            linear || directory_paths.iter().any(|p| exr_destination(p)), depth);
         let install_readback = if still_pass || !(gpu_only || (video && directory_paths.is_empty())) {
             readback
         } else { Default::default() };
@@ -1118,7 +1121,7 @@ impl Shot {
         if !matches!(settings.integrator, vork_scene::Integrator::Path(_)) { return Ok(()); }
         if world.render().settings.pinhole_instant != settings.pinhole_instant { return Ok(()); }
         let outputs = Outputs::new(resolve_outputs(self.outputs.clone(), &scene.render.aovs)?);
-        let picture = delivery.picture(&paths, &outputs, self.replies(), self.gpu_only, target.png_depth(self.png_depth));
+        let picture = delivery.picture(&paths, &outputs, self.replies(), self.reply_linear, self.gpu_only, target.png_depth(self.png_depth));
         // This check uses the current view only for medium coverage. Vector
         // needs the resolved camera and dimensions of the incoming installation.
         let requests = delivery.medium_requests(&picture, self.gpu_only).map(|(request, mut outputs)| {
@@ -1280,7 +1283,7 @@ impl Shot {
             test_blas_triangle_limit,
             stop,
             document,
-            reply_pixels, reply_ids, sample_window,
+            reply_pixels, reply_linear, reply_ids, sample_window,
         } = self;
         let destinations = out;
         let out: Vec<PathBuf> = destinations.iter().map(|d| d.file.clone()).collect();
@@ -1417,6 +1420,7 @@ impl Shot {
             admitted
         };
         let expansion_renderer = erosion.and_then(crate::terrain_erosion::ErosionDevice::into_opened);
+        ensure_usage!(!reply_linear || !scene.is_canvas(), "rgba32f requires a 3D scene");
         view::require_compatible_scene(view.as_ref(), scene.is_canvas())?;
         // An identified export hashes the effective camera. Session look admission
         // keeps the authored scene shared until a new device installation needs the view.
@@ -1632,7 +1636,7 @@ impl Shot {
         let at = still.as_ref().map(|still| still.time);
         let [w, h] = scene.render.resolution;
         // A trailing separator always names a directory, whatever its extension.
-        let mut picture = delivery_plan.picture(&out, &outputs, reply_pixels.is_some() || reply_ids.is_some(), gpu_only, png_depth);
+        let mut picture = delivery_plan.picture(&out, &outputs, reply_pixels.is_some() || reply_ids.is_some(), reply_linear, gpu_only, png_depth);
         let sequence_denoise_requested = picture.frames > 1
             && scene.render.settings.integrator.denoiser().is_some_and(|d| d.sequence);
         if sequence_denoise_requested {
@@ -1756,6 +1760,7 @@ impl Shot {
                                     };
                                     if let Some(view_update) = view_update
                                         && key == plan.delivery && (!plan.requires_pinned || installed.pinned_variants)
+                                        && installed.render().background == plan.options.render.as_ref().unwrap_or(&scene.render).background
                                         && installed.select_camera(camera, diagnostic)
                                         && installed.resize_view(&renderer, &scene)?
                                         && match view_update {
@@ -1870,7 +1875,7 @@ impl Shot {
             && effective.integrator.denoiser().is_some_and(|d| d.sequence)
             && installed.plan.effects.denoise
             && installed.main_outputs.beauty;
-        let precision = if sequence_denoise || directory_paths.iter().any(|p| exr_destination(p)) {
+        let precision = if sequence_denoise || reply_linear || directory_paths.iter().any(|p| exr_destination(p)) {
             crate::ReadbackPrecision::Float
         } else {
             crate::ReadbackPrecision::Packed
@@ -2532,7 +2537,11 @@ impl Shot {
             if reply_pixels.is_some() || reply_ids.is_some() {
                 let unpacked = p.clone().unpack()?;
                 if let Some(sink) = &reply_pixels {
-                    sink.set(unpacked.rgba).map_err(|_| anyhow::anyhow!("pixel destination received multiple stills"))?;
+                    let bytes = if reply_linear {
+                        let floats = unpacked.linear_rgba.context("missing linear colour readback")?;
+                        bytemuck::cast_slice(&floats).to_vec()
+                    } else { unpacked.rgba };
+                    sink.set(bytes).map_err(|_| anyhow::anyhow!("pixel destination received multiple stills"))?;
                 }
                 if let Some(sink) = &reply_ids {
                     sink.set(ReplyIds { ids: unpacked.ids, object_ids: installed.object_ids.clone() })
@@ -3071,6 +3080,11 @@ pub(crate) fn install_plan(renderer: &Renderer, scene: &vork_scene::Scene,
     identity.settings.samples = 1;
     identity.camera = None;
     identity.resolution = [1, 1];
+    // A retained session can publish new RGB values between deliveries.
+    // Compare the live value at reuse, not a copy frozen at installation.
+    if let vork_scene::v2::Background::Color(rgb) = &mut identity.background {
+        *rgb = [0.; 3];
+    }
     if !scene.has_composition_parts() && !scene.images.values().any(|image| image.render.is_some()) {
         identity.settings.seed = 0;
         match &mut identity.settings.integrator {

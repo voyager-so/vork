@@ -421,6 +421,9 @@ pub struct MediumBoundsEvaluator {
 }
 
 impl MediumBoundsEvaluator {
+    pub fn grid_extinction(&self, words: &[Option<u32>]) -> Option<(usize, [f32; 3], bool, bool)> {
+        effects::grid::prove(&self.module, &self.entry, words)
+    }
     pub fn shell_bound(&self, words:&[Option<u32>], ranges:&BTreeMap<usize,MediumInputRange>,
         position:[[f32;2];3], world:Option<[[f32;2];3]>, times:[f32;2], radius:[f64;2]) -> Result<f32> {
         effects::shell_majorant(&self.module,&self.entry,words,ranges,position,world,times,radius)

@@ -28,13 +28,13 @@ Against each competitor’s fastest measured settings, vork exported fastest on 
 Choose vork as your render engine in Blender 5.2 LTS or 5.3 for stills and image sequences.
 This is an early version. Try one frame before rendering a film.
 
-![Dusk, rendered with vork from Blender](https://raw.githubusercontent.com/voyager-so/vork-blender/main/docs/dusk.png)
+![Dusk, rendered with vork from Blender](integrations/blender/docs/dusk.png)
 
-1. Download [vork_blender.zip](https://github.com/voyager-so/vork-blender/releases/latest/download/vork_blender.zip) and leave it zipped.
+1. Download [vork_blender.zip](https://github.com/voyager-so/vork/releases/latest/download/vork_blender.zip) and leave it zipped.
 2. In **Edit → Preferences → Add-ons**, choose **Install from Disk**, select the ZIP and enable **vork**.
 3. In **Render Properties**, choose **vork** as the render engine and click **Install vork for this user**.
 
-[Requirements, first render and limitations](https://github.com/voyager-so/vork-blender)
+[Requirements, first render and limitations](integrations/blender/)
 
 ## Why vork
 
@@ -152,5 +152,5 @@ Start with `vork help` and use `vork help TOPIC --all` for the fields in a topic
 
 ## Licence
 
-Open source under MIT OR Apache-2.0. [Licence](LICENSE) ·
+The [Blender add-on](integrations/blender/) is GPL-3.0-or-later. The engine is available under MIT OR Apache-2.0. [Licence](LICENSE) ·
 [Third-party notices](NOTICE). Example assets and renders retain their own licences.

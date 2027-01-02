@@ -180,7 +180,7 @@ void merge(uint3 gid : SV_DispatchThreadID) {
     let layout=SlotLayout(w*h,merge_pass.samples,merge_pass.packet_pixels,merge_pass.first_row*w);
     let pixel=gid.y*w+gid.x;
     let word=REG_VISIBILITY_KEY_WORDS+merge_pass.first/32u;
-    let heads=capacity==0u ? 0u : layout.entry(overflow[2]);
+    let heads=capacity==0u ? 0u : layout.entry(overflow[2])+(overflow[3]>>31u)*layout.pixels*(REG_VISIBILITY_SLOTS-1u);
     let links=heads==0u ? 0u : heads+layout.pixels;
     let root=heads+layout.local(pixel);
     // Each distinct key of the batch gathers its coverage bits before one slot
@@ -202,9 +202,7 @@ void merge(uint3 gid : SV_DispatchThreadID) {
     }
     for (uint t=0u;t<n;t++) {insert_opaque(gathered[t],bits[t],layout,pixel,word,links,root);}
     // Then the transparent fragments the batch's passes listed for the pixel.
-    if (capacity==0u) {return;}
-
-    for (uint layer=0u;layer<merge_pass.count;layer++) {
+    for (uint layer=0u;capacity!=0u && layer<merge_pass.count;layer++) {
         var head=fragments[list.head(layer,gid.xy)];
         if (head==0u) {continue;}
         var cursor=root;
@@ -226,6 +224,24 @@ void merge(uint3 gid : SV_DispatchThreadID) {
             let at=list.record(e-1u);
             insert_fragment(at,layout,pixel,word,links,cursor);
             e=fragments[at];
+        }
+    }
+    // Keep all dense keys through the last batch so repeated samples
+    // coalesce even when the payload reservation is exhausted. Only
+    // overflow links need payload IDs while visibility is being merged.
+    if ((overflow[3]>>31u)!=0u && merge_pass.first+merge_pass.count==merge_pass.samples) {
+        var extra=0u;
+        for(uint i=1u;i<REG_VISIBILITY_SLOTS;i++) {
+            if(slots[layout.dense(pixel,i)]!=0u) {extra++;}
+        }
+        if(extra!=0u) {
+            uint base;InterlockedAdd(overflow[0],extra,base);
+            if(base+extra>overflow[2]) {InterlockedMax(overflow[1],base+extra);}
+            for(uint i=0u;i<extra;i++) {
+                let at=layout.dense(pixel,i+1u);
+                if(base+i<overflow[2]) {slots[layout.map_word(at/layout.stride,overflow[2])]=base+i;}
+                else {slots[at]=0u;}
+            }
         }
     }
 }

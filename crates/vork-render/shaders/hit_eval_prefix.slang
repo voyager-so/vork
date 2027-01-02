@@ -28,6 +28,24 @@ void reset(uint3 gid : SV_DispatchThreadID) {
 void prefix(uint3 gid : SV_DispatchThreadID) {
     if (gid.x != 0u) { return; }
     let bins = hit_eval_config.z;
+    // After scatter the last bin is free. Publish its child list without
+    // touching the parents, their material offsets or the continuation count.
+    if (hit_eval_config.x == ~0u) {
+        let b = bins - 1u;
+        let count = hit_eval_bins[3u + b];
+        hit_eval_bins[3u + b] = 0u;
+        hit_eval_bins[3u + bins + b] = count;
+        let arg = 8u + 4u * b;
+        hit_eval_args[arg] = (count + 63u) / 64u;
+        hit_eval_args[arg + 1u] = 1u;
+        hit_eval_args[arg + 2u] = 1u;
+        hit_eval_args[arg + 3u] = count;
+        // The continuation dispatch has finished consuming its arguments.
+        // Report both queues together. Only prepare_continue may reset the
+        // parent bins, and only after the last visibility reply.
+        hit_eval_args[7u] = uint(count != 0u) | (uint(hit_eval_bins[1u] != 0u) << 1u);
+        return;
+    }
     var running = 0u;
     for (uint b = 0u; b < bins; b++) {
         let count = hit_eval_bins[3u + b];

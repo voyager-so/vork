@@ -565,7 +565,7 @@ impl ViewState {
         let lighting_resolved=decoupled.as_ref().is_some_and(|v|v.lighting_resolved);
         let subsurface = if view_graph.runs(Pass::SubsurfaceDiffuse) {
             let visibility=decoupled.as_ref().context("subsurface visibility")?;
-            Some(passes::subsurface::Resources::new(s, r, internal, settings.settings.samples, &uniform, &targets.resolved, &targets.post_ambient, &visibility.slots, &frame_materials.as_ref().unwrap_or_else(||s.material_table.shared_frame()).shader_errors, &visibility.subsurface_records, visibility.refraction_source.as_ref(), &mut work)?)
+            Some(passes::subsurface::Resources::new(s, r, internal, settings.settings.samples, &uniform, &targets.resolved, &targets.post_ambient, &visibility.slots, &frame_materials.as_ref().unwrap_or_else(||s.material_table.shared_frame()).shader_errors, &visibility.subsurface_records, visibility.compact, &visibility.shade_scratch, visibility.refraction_source.as_ref(), &mut work)?)
         } else {
             None
         };

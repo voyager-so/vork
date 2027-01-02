@@ -1053,8 +1053,8 @@ mod tests {
         }
         let fallback_camera: Vec<_> = fallback_pipelines.built_kernels().into_iter()
             .filter(|kernel| matches!(kernel, pipelines::ProgramKernel::Decoupled {
-                stage: pipelines::ShadeStage::Evaluate | pipelines::ShadeStage::EvaluateOpaque, ..
-            }))
+                stage, ..
+            } if stage.table()))
             .collect();
         assert!(!fallback_camera.is_empty(), "expected transmissive camera evaluation stages");
         for kernel in &fallback_camera {
@@ -1087,10 +1087,13 @@ mod tests {
         }
         let exact_camera: Vec<_> = inline_pipelines.built_kernels().into_iter()
             .filter(|kernel| matches!(kernel, pipelines::ProgramKernel::Decoupled {
-                stage: pipelines::ShadeStage::Evaluate | pipelines::ShadeStage::EvaluateOpaque, ..
-            }) && Some(*kernel) != kernel.superset())
+                stage, ..
+            } if stage.table()) && Some(*kernel) != kernel.superset())
             .collect();
-        assert!(!exact_camera.is_empty(), "the scene's own camera specializations are not setup's");
+        for fallback in &fallback_camera {
+            assert!(exact_camera.iter().any(|kernel| kernel.superset() == Some(*fallback)),
+                "inline draw did not specialize camera stage {fallback:?}");
+        }
         for kernel in &exact_camera {
             let key = inline_pipelines.compute_pipeline(*kernel).key(true)?;
             assert!(!before_recipes.contains(key.as_bytes()),

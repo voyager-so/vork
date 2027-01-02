@@ -4131,8 +4131,8 @@ fn pack_openpbr_values(
     );
     let attribute_slot = |attribute: &str| -> Result<usize> {
         match attribute_names {
-            Some(names) => names.binary_search_by(|name| name.as_str().cmp(attribute))
-                .map_err(|_| anyhow::anyhow!("material {name}: unknown attribute {attribute}")),
+            Some(names) => names.iter().position(|name| name == attribute)
+                .ok_or_else(|| anyhow::anyhow!("material {name}: unknown attribute {attribute}")),
             None => Ok(0),
         }
     };

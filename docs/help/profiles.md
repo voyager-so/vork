@@ -71,20 +71,21 @@ Other installed fragments and delivery defaults use the same naming convention
 in libraries/std/fragments and libraries/std/delivery.
 
 secondary.bounces defaults to zero. Per-lobe limits are nested objects with a
-bounces field (secondary.diffuse.bounces, secondary.glossy.bounces and
-secondary.transmission.bounces) that inherit the total bounce limit when
+bounces field (secondary.diffuse.bounces, secondary.glossy.bounces,
+secondary.transmission.bounces and secondary.volume.bounces) that inherit the total bounce limit when
 omitted, for example
 <!-- help-example secondary-bounces -->
 {"version":1,"base":"std/path","secondary":{"bounces":6,"diffuse":{"bounces":3},"glossy":{"bounces":4},"transmission":{"bounces":6}}}.
 <!-- /help-example -->
 secondary.indirect_clamp limits each indirect contribution in scene-linear radiance, independent of view exposure. Zero (the default) disables it.
+Volume bounces limit continued scattering after direct volume lighting. Zero retains direct volume lighting only. Raster accepts zero volume bounces.
 Raster accepts total and transmission limits from 0 through 12, and diffuse and
 glossy limits of 0 or 1 (inheriting at most one bounce). Solid glass counts
 entry, internal reflections and exit against the smaller limit. In ray
 profiles, straight/matched solid crossings also spend min(secondary.bounces,
 secondary.transmission.bounces) (12 in std/path), while cutouts, thin transparent
 sheets and submerged lower-priority overlapping dielectric boundaries share a
-fixed internal 64-crossing per-path safety limit; truncating either emits
+fixed internal 255-crossing per-path safety limit; truncating either emits
 transparent_crossing_limit. A positive indirect clamp requires primary=ray.
 sampling.samples accepts 1..4096 or auto. For auto, set sampling.auto_samples
 for the preferred budget and sampling.fallback_samples for native reconstruction.

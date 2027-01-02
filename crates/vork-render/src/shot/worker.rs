@@ -315,6 +315,46 @@ impl Worker {
     pub fn gpu_loss(&self) -> &crate::failure::SessionLoss { &self.loss }
     /// Installations renders have drawn from.
     pub fn installs(&self) -> u64 { self.installs }
+    /// Apply replacements to a private candidate. Only open publishes a revision.
+    pub fn update(&mut self, revision: u64, replacements: Vec<(String, serde_json::Value)>) -> Result<Opened> {
+        let (document, base) = self.edited_document(revision, replacements)
+            .map_err(|error| if crate::failure::kind(&error).is_some() { error }
+                else { error.context(crate::failure::FailureKind::Usage) })?;
+        self.open(Source::Document { document, base: &base })
+    }
+
+    fn edited_document(&self, revision: u64, replacements: Vec<(String, serde_json::Value)>)
+        -> Result<(serde_json::Value, PathBuf)> {
+        let current = self.open.as_ref().context("update requires an open scene")
+            .context(crate::failure::FailureKind::NoOpenScene)?;
+        anyhow::ensure!(current.revision == revision, "stale update revision, use the revision from the last successful open or update");
+        let base = current.base.clone();
+        let mut document = current.document.as_ref().clone();
+        for (path, value) in replacements {
+            anyhow::ensure!(!path.is_empty(), "use open to replace the entire document");
+            // Bound the composed tree before assigning. Individually shallow
+            // replacements can otherwise build an arbitrarily deep chain.
+            let depth = path.bytes().filter(|b| *b == b'/').count();
+            let mut stack = vec![(&value, depth)];
+            while let Some((item, n)) = stack.pop() {
+                match item {
+                    serde_json::Value::Array(items) => {
+                        anyhow::ensure!(n < vork_scene::MAX_JSON_DEPTH, "update exceeds scene depth limit");
+                        stack.extend(items.iter().map(|child| (child, n+1)));
+                    }
+                    serde_json::Value::Object(items) => {
+                        anyhow::ensure!(n < vork_scene::MAX_JSON_DEPTH, "update exceeds scene depth limit");
+                        stack.extend(items.values().map(|child| (child, n+1)));
+                    }
+                    _ => {}
+                }
+            }
+            let target = document.pointer_mut(&path).with_context(|| format!("unknown update path {path}"))?;
+            *target = value;
+        }
+        Ok((document, base))
+    }
+
     pub fn revision(&self) -> Option<u64> { self.open.as_ref().map(|open| open.revision) }
 
     /// Read values from the last successful open without rendering or changing its revision.
@@ -445,22 +485,28 @@ impl Worker {
             } else { None };
             let column = topology::replacement(&open.decoded.scene, scene, &planned)
                 .and_then(|(_,_,old,new)| open.decoded.scene.buffers[old].file.as_ref().zip(scene.buffers[new].file.as_ref()));
-            let replaced_file = if let Some((old, new)) = module.or(column)
+            // An immutable file replacement need not rename its buffer. Only
+            // exempt paths belonging to the edited columns, and never exempt
+            // a version change of a file retained in both revisions.
+            let columns = if let Some(pair) = column {
+                Some(vec![pair])
+            } else if !planned.is_empty() {
+                topology::file_columns(&planned).and_then(|names| names.into_iter().map(|name| {
+                    open.decoded.scene.buffers.get(name)?.file.as_ref().zip(scene.buffers.get(name)?.file.as_ref())
+                }).collect::<Option<Vec<_>>>())
+            } else { None };
+            let replaced_file = if (module.is_some() || columns.is_some()) && open.base == base
                 && let Some((a, b)) = open.sources.reusable.as_ref().zip(files.as_ref()) {
-                let old = base.join(old);
-                let new = base.join(new);
+                let replaced: std::collections::BTreeSet<_> = module.into_iter()
+                    .chain(columns.iter().flatten().copied())
+                    .flat_map(|(old, new)| [base.join(old), base.join(new)]).collect();
                 decoded_current && previous.is_some() && open.sources.fonts.same(&fonts)
                     && open.sources.compiler_current(&open.decoded.scene)
                     && sources.absent == open.sources.absent
                     && sources.painted_sequences.same(&open.sources.painted_sequences)
-                    && a.iter().filter(|(p, _)| p != &old && p != &new)
-                        .eq(b.iter().filter(|(p, _)| p != &old && p != &new))
-                    // Either file may also be an image, buffer or compiler
-                    // import. Any version seen in both revisions must agree.
-                    && [old, new].iter().all(|p| match (a.iter().find(|(path, _)| path == p), b.iter().find(|(path, _)| path == p)) {
-                        (Some(left), Some(right)) => left == right,
-                        _ => true,
-                    })
+                    && a.iter().filter(|(p, _)| !replaced.contains(p))
+                        .eq(b.iter().filter(|(p, _)| !replaced.contains(p)))
+                    && changed_file_versions(a, b).next().is_none()
             } else { false };
             same_canvas_sources = scene.is_canvas() && same_installed_files;
             reuse = match &open.installed {
@@ -473,7 +519,7 @@ impl Worker {
                         None => Reuse::Recompiled,
                     }
                 }
-                Some(installed) if (same_installed_files || (column.is_some() && replaced_file)) && !recompile && !scene.is_canvas() =>
+                Some(installed) if (same_installed_files || (columns.is_some() && replaced_file)) && !recompile && !scene.is_canvas() =>
                     match installed.plan(&open.decoded.scene, scene, &planned, &base, &sources.published,
                         self.renderer.as_ref().expect("installed device"))? {
                     ValueEdit::Write(plan) => { updates = Some(plan); Reuse::Updated }
@@ -648,7 +694,7 @@ impl Worker {
         // request selects a range or a still time for delivery.
         let delivery = super::plan_delivery(&super::DeliveryScene::from_scene(&scene), &paths, &template.outputs,
             None, Some(0), Some(0), template.replies(), template.png_depth, template.exr_codec)?;
-        let picture = delivery.picture(&paths, &outputs, template.replies(), template.gpu_only,
+        let picture = delivery.picture(&paths, &outputs, template.replies(), template.reply_linear, template.gpu_only,
             target.png_depth(template.png_depth));
         let video = !picture.video_paths.is_empty();
         let initial_time = delivery.frame_request(0, video);
@@ -1507,6 +1553,7 @@ impl MotionEdit {
 
 #[derive(Default)]
 pub(crate) struct Updates {
+    background: Option<[f32; 3]>,
     rebind: Option<rebind::Rebind>,
     topology: Option<Box<topology::Edit>>,
     motion: Option<MotionEdit>,
@@ -1775,7 +1822,7 @@ impl RevisionSources {
 impl Installed {
     fn static_resources(&self) -> Option<crate::install::StaticResources> {
         match &self.kept {
-            Kept::World(scene, _) => Some(scene.static_resources.clone()),
+            Kept::World(scene, _) => Some(crate::install::StaticResources::for_edit(scene)),
             Kept::Canvas(_) => None,
         }
     }
@@ -1824,7 +1871,7 @@ impl Installed {
                 else { return fallback("medium instance layout changed") };
             let Some(trace) = path.replace_medium(renderer, native)? else { return fallback("medium transport capabilities changed") };
             let Some(installed_compiler) = world.compiler_inputs.clone() else { return fallback("missing installed compiler receipt") };
-            return Ok(Some(Updates { rebind: None, topology: None, motion: None, nodes: Vec::new(), bindings: Vec::new(), object_poses: Vec::new(), poses: Vec::new(), optics: Vec::new(),
+            return Ok(Some(Updates { background: None, rebind: None, topology: None, motion: None, nodes: Vec::new(), bindings: Vec::new(), object_poses: Vec::new(), poses: Vec::new(), optics: Vec::new(),
                 camera_exterior: None, enclosure: true, source: Some(ProgramEdit { program_name: name.to_owned(),
                     change: ProgramChange::Medium { trace: Box::new(trace), writes, vacuum },
                     compiler: crate::programs::session_inputs::current().expect("program edit capture"), installed_compiler }) }));
@@ -1882,7 +1929,7 @@ impl Installed {
         phase("check installed layout and per-instance transport facts");
         let Some(trace) = path.replace_surface(renderer, old, program.clone())? else { return fallback("no matching callable slot") };
         phase("build changed callable groups and link");
-        Ok(Some(Updates { rebind: None, topology: None, motion: None, nodes: Vec::new(), bindings: Vec::new(), object_poses: Vec::new(), poses:Vec::new(), optics:Vec::new(), camera_exterior: None, enclosure, source: Some(ProgramEdit {
+        Ok(Some(Updates { background: None, rebind: None, topology: None, motion: None, nodes: Vec::new(), bindings: Vec::new(), object_poses: Vec::new(), poses:Vec::new(), optics:Vec::new(), camera_exterior: None, enclosure, source: Some(ProgramEdit {
             program_name: name.to_owned(), change: ProgramChange::Surface { program, trace, bindings }, compiler: capture, installed_compiler,
         }) }))
     }
@@ -1933,11 +1980,23 @@ impl InstalledScene {
         let simulation = before.simulation.is_some();
         let (cameras, materials): (&[bool], &[&str]) = if simulation { (&[], &[]) }
             else { (&installed.editable_poses, &changed) };
-        let Some(nodes) = changes_with_bindings(before, next, cameras, &installed.animation, materials)? else {
+        // Static RGB is a frame uniform. Preserve the installed background mode,
+        // profile overrides and animated defaults, which can affect planning.
+        use vork_scene::v2::Background;
+        let background = match (&before.render.background, &next.render.background) {
+            (Background::Color(old), Background::Color(new)) if old != new
+                && !simulation && before.animation.is_empty()
+                && installed.render.settings.integrator.is_path()
+                && installed.render.settings.studio_clay.is_none()
+                && installed.render.background == before.render.background
+                && installed.scene.render.background == before.render.background => Some(*new),
+            _ => None,
+        };
+        let Some(nodes) = changes_with_bindings(before, next, cameras, &installed.animation, materials, background.is_some())? else {
             if simulation { return Ok(ValueEdit::Reinstall("edit may change a simulation input")); }
             if animation_changed
                 && let Some(motion) = MotionEdit::plan(installed, before, next)? {
-                return Ok(ValueEdit::Write(Updates { rebind: None, topology: None, motion: Some(motion), nodes: Vec::new(),
+                return Ok(ValueEdit::Write(Updates { background: None, rebind: None, topology: None, motion: Some(motion), nodes: Vec::new(),
                     bindings: Vec::new(), optics: Vec::new(), object_poses: Vec::new(), poses: Vec::new(), camera_exterior: None, source: None, enclosure: false }));
             }
             return Ok(ValueEdit::Reinstall("edit changes the scene beyond material and static node values"));
@@ -2148,7 +2207,7 @@ impl InstalledScene {
                 Err(reason) => return Ok(ValueEdit::Reinstall(reason)),
             }
         }
-        Ok(ValueEdit::Write(Updates { rebind: None, topology: None, motion: None, nodes, bindings, optics, poses, object_poses, camera_exterior, source: None, enclosure }))
+        Ok(ValueEdit::Write(Updates { background, rebind: None, topology: None, motion: None, nodes, bindings, optics, poses, object_poses, camera_exterior, source: None, enclosure }))
     }
 
     /// Static stock bindings only. Raster approximation erases aperture from
@@ -2310,6 +2369,11 @@ impl InstalledScene {
             }
             MotionEdit::set_translations(&mut installed.scene.nodes, &motion.translations);
         }
+        if let Some(rgb) = updates.background {
+            installed.render.background = vork_scene::v2::Background::Color(rgb);
+            installed.scene.render.background = installed.render.background.clone();
+            installed.transients.submit.lock().unwrap().invalidate_captures();
+        }
         if updates.nodes.is_empty() { return; }
         // Static rows were baked into the initial frame. Publish the new pose at
         // all shutter endpoints and let the ordinary instance evaluator own them
@@ -2442,11 +2506,15 @@ fn static_camera_placement(nodes: &[crate::install::EvalNode], animation: &crate
 /// scene field fails closed without extending this classifier.
 #[cfg(test)]
 fn changes(before_scene: &Scene, after_scene: &Scene, cameras: &[bool], animation: &crate::animation::Plan) -> Result<Option<Vec<(usize, serde_json::Value)>>> {
-    changes_with_bindings(before_scene, after_scene, cameras, animation, &[])
+    changes_with_bindings(before_scene, after_scene, cameras, animation, &[], false)
 }
-fn changes_with_bindings(before_scene: &Scene, after_scene: &Scene, cameras: &[bool], animation: &crate::animation::Plan, bindings: &[&str]) -> Result<Option<Vec<(usize, serde_json::Value)>>> {
+fn changes_with_bindings(before_scene: &Scene, after_scene: &Scene, cameras: &[bool], animation: &crate::animation::Plan, bindings: &[&str], background: bool) -> Result<Option<Vec<(usize, serde_json::Value)>>> {
     let mut before = serde_json::to_value(before_scene)?;
     let mut after = serde_json::to_value(after_scene)?;
+    if background {
+        before["render"]["background"] = serde_json::Value::Null;
+        after["render"]["background"] = serde_json::Value::Null;
+    }
     for &name in bindings {
         if before_scene.materials[name].graph.is_some() && after_scene.materials[name].graph.is_some() {
             before["materials"][name]["graph"] = serde_json::Value::Null;
@@ -5870,13 +5938,15 @@ mod tests {
         worker.open(Source::Document { document: document.clone(), base })?;
         worker.render(shot.clone())?;
         let mut previous = pixels()?;
-        for scale in [true, false] {
-            if scale {
+        for step in 0..3 {
+            if step == 0 {
                 document["nodes"][1]["children"][0]["scale"] = json!([0.5,1,1]);
-            } else {
+            } else if step == 1 {
                 document["buffers"].as_object_mut().unwrap().remove("old");
                 document["buffers"]["new"] = json!({"type":"vec2","file":"new.bin"});
                 document["geometry"]["panel"]["attributes"]["TEXCOORD_0"] = json!("new");
+            } else {
+                document["buffers"]["new"]["file"] = json!("old.bin");
             }
             let edit = worker.open(Source::Document { document: document.clone(), base })?;
             assert_eq!(edit.reuse, Reuse::Updated);
@@ -5901,13 +5971,16 @@ mod tests {
             "buffers":{
                 "corners":{"type":"vec3","data":[[2,0,1],[2,1,1],[3,0,1],[3,1,1]]},
                 "faces":{"type":"u32","data":[0,1,2]},
+                "reverse":{"type":"u32","data":[2,1,3,0,1,2]},
                 "center":{"type":"vec3","data":[[0.5,0,1.5]]},"width":{"type":"f32","data":[0.3]}},
             "geometry":{"panel":{"attributes":{"POSITION":"corners"},"indices":"faces"},
+                "ordered":{"attributes":{"POSITION":"corners"},"indices":"reverse"},
                 "point":{"topology":"points","attributes":{"POSITION":"center"},"widths":"width"}},
             "materials":{"source":{"inputs":{"emission_luminance":10}},
                 "receiver":{"inputs":{"base_color":[1,1,1],"specular_weight":0}}},
             "nodes":[{"type":"camera","translation":[0,0,5],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.1}}},
                 {"type":"mesh","geometry":"panel","materials":["source"]},
+                {"type":"mesh","geometry":"ordered","translation":[0,2,0],"materials":["source"]},
                 {"type":"mesh","geometry":"point","materials":["source"]},
                 {"type":"mesh","geometry":{"std":"box","size":[1,1,1]},"materials":["receiver"]},
                 {"type":"light","shape":"environment","energy":0}]});
@@ -5923,7 +5996,8 @@ mod tests {
             let data = crate::emitter_weights::tests::read(worker.renderer.as_ref().unwrap(), &rays.alpha)?;
             let table = &data[rays.emitters as usize..];
             let sources = table[0].to_bits() as usize;
-            let instances = table[2].to_bits() as usize;
+            // The high bits announce the placement and spatial order directories.
+            let instances = (table[2].to_bits() & 0x3fff_ffff) as usize;
             Ok(table[..3 + instances + 3*sources].iter().map(|v| v.to_bits()).collect())
         };
         let mut worker = Worker::new();
@@ -5941,18 +6015,19 @@ mod tests {
         fresh.render(shot)?;
         let table = topology(&worker)?;
         assert_eq!(table, topology(&fresh)?);
-        assert_eq!(&table[..2], &[2,3], "two sources cover three primitives");
+        assert_ne!(table[2] & crate::emitters::ORDER_DIRECTORY, 0, "unchanged mesh keeps its permutation");
+        assert_eq!(&table[..2], &[3,5], "three sources cover five primitives");
         let mut prior = 0;
         let mut counts = Vec::new();
-        for entry in table[3 + table[2] as usize..].chunks_exact(3) {
+        for entry in table[table.len() - 3 * table[0] as usize..].chunks_exact(3) {
             counts.push(entry[2] - prior);
             prior = entry[2];
         }
         counts.sort_unstable();
-        assert_eq!(counts, [1,2], "one sphere and two replacement triangles");
+        assert_eq!(counts, [1,2,2], "one sphere, one ordered panel and two replacement triangles");
         let reference = proposal(&mut fresh)?;
-        let leaves = reference.len() / 12;
-        assert_eq!(reference[leaves..2*leaves].iter().filter(|w| **w > 0.).count(), 3);
+        let leaves = reference.len() / (2 * crate::emitters::PLANES);
+        assert_eq!(reference[leaves..2*leaves].iter().filter(|w| **w > 0.).count(), 5);
         assert_eq!(weights, reference);
         assert!(edited.iter().any(|pixel| pixel[0] > 0.));
         assert_eq!(edited, linear_pixels(&base.join("emitters-000000.exr"))?);
@@ -5985,9 +6060,9 @@ mod tests {
         assert_eq!(reuse, Reuse::Reused);
         assert_eq!(receipt["install_reused"], true);
         let retained = proposal(&mut worker)?;
-        // The six planes end with flux. Procedural emitters keep area in the
+        // Flux is plane five. Procedural emitters keep area in the
         // first plane for the area-weighted branch of the sampling mixture.
-        let root_flux = 5 * (before.len() / 6) + 1;
+        let root_flux = 5 * (before.len() / crate::emitters::PLANES) + 1;
         assert!((retained[root_flux] / before[root_flux] - 4.).abs() < 1e-6,
             "root flux {} -> {}", before[root_flux], retained[root_flux]);
         let mut fresh = Worker::new();

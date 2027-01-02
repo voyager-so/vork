@@ -288,6 +288,8 @@ impl Resources {
                     fields: refl_wf.fields.clone(),
                     continue_trace: refl_wf.continue_trace.clone(),
                     resolve: s.pipelines.hit_eval_refl_resolve_pipeline.get().context("secondary hit wavefront reflections resolve pipeline")?.clone(),
+                    shadow_rounds: bufs.shadow_rounds,
+                    shadow_prefix: bufs.shadow_prefix,
                     prefix_bind: bufs.prefix_bind,
                     wf_bind: bufs.wf_bind,
                     args: bufs.args,
@@ -331,12 +333,15 @@ impl Resources {
                     let batch = reflection_batch(rate.unwrap_or(0.), dispatch_groups);
                     #[cfg(test)]
                     let batch = match FIXED_BATCH.load(std::sync::atomic::Ordering::Relaxed) { 0 => batch, fixed => fixed };
-                    let level = batch.ilog2().min(levels);
+                    // The cursor counts samples on a paced pass. After the
+                    // pilot, enter a wider prebuilt partition only where its
+                    // first sample coincides with the next untraced sample.
+                    let level = batch.ilog2().min(levels).min(range_index.trailing_zeros());
                     let ranges = &partitions[level as usize];
-                    while let Some((offset, range, phase, sample_start, sample_end)) = ranges.get(range_index) {
+                    while let Some((offset, range, phase, sample_start, sample_end)) = ranges.get(range_index >> level) {
                         let span = range.end.saturating_sub(range.start);
                         if pixel_offset >= span {
-                            range_index += 1;
+                            range_index += 1 << level;
                             pixel_offset = 0;
                             continue;
                         }
@@ -353,7 +358,7 @@ impl Resources {
                         let (next_range, next_offset) = if end_pixel < range.end {
                             (range_index, end_pixel - range.start)
                         } else {
-                            (range_index + 1, 0)
+                            (range_index + (1 << level), 0)
                         };
                         let dispatch = crate::graph::Dispatch::new(&pipeline, trace.clone(), [groups, 1, classes])
                             .with_offset(at).with_pipeline(variant.clone())

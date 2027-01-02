@@ -74,7 +74,7 @@ public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site, bool again
     let direct_keys = camera_config.direct != 0u;
     if (direct_keys) { eval_pixel_key = visibility_keys.Load(int4(pixel, 0, 0)); }
     let at = evaluation_bins[entry + 1u];
-    if (camera_config.screen != 0u && camera_config.lit != 0u && !eval_transparent_slot(at)) { return false; }
+    if (camera_config.lit == 2u && !eval_transparent_slot(at)) { return false; }
     var sample = evaluation_bins[entry + 2u];
     let output = evaluation_bins[entry + 3u];
     if (output >= evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) { return false; }
@@ -82,7 +82,7 @@ public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site, bool again
     let meta_words = samples == 1u ? REG_CAMERA_SINGLE_METADATA_WORDS : REG_CAMERA_EVALUATION_METADATA_WORDS;
     let layout = SlotLayout(w * h, samples, camera_config.packet_pixels, camera_config.packet_first_pixel);
     if (again && !direct_keys && sample == 0xffffffffu) { sample = first_covered_sample(EvalSlotCoverage(at, layout.masks)); }
-    let metadata = layout.record(at, direct_keys) * meta_words;
+    let metadata = layout.payload(slots,at, direct_keys) * meta_words;
     let shading_count = evaluation_metadata[metadata + 2u];
     let centroid = samples == 1u ? eval_visibility_lattice(0u) - .5
         : asfloat(uint2(evaluation_metadata[metadata + 3u], evaluation_metadata[metadata + 4u]));
@@ -102,6 +102,7 @@ public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site, bool again
     let record = material_records[record_idx];
     let grad = (record.tag.z & REG_FLAG_SURFACE_DIFFERENTIALS) != 0u;
     var hs = triangle_point(st.t, st.primitive, b, direction, float2(2.) / float2(size), grad);
+    hs.k.is_camera_ray=true;
     hs.k.material_filter = footprint;
     hs.k.opacity_use = slot_opacity_use(eval_transparent_slot(at), again);
     surface_material_context(hs.v, hs.k);
